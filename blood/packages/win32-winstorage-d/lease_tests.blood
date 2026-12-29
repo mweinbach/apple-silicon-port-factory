@@ -37,6 +37,8 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
         let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
         let aq_dir = Win64Args.from_regs(0u64, AQ_DIRECT.to_u64(), 0u64, 0u64, 0u64)
         let aq_other = Win64Args.from_regs(0u64, 0xFFFF_FFFFu64, 0u64, 0u64, 0u64)
+        let save_va = DISPATCH_BASE + EXPORT_ID_CPRIVATE_PROFILE_CACHE_SAVE.to_u64() * DISPATCH_STRIDE
+        assert save_va == 0xFFFF_4000_7500_0040u64
         let inv_va = DISPATCH_BASE + EXPORT_ID_DATA_ACCESS_CACHES_INVALIDATE_FOR_LIBRARY.to_u64() * DISPATCH_STRIDE
         let cfu_va = DISPATCH_BASE + EXPORT_ID_GET_CACHED_FILE_UPDATE_INFO.to_u64() * DISPATCH_STRIDE
         let set_va = COM_VTABLE_BASE + SLOT_ELEM_SET_SOURCE * DISPATCH_STRIDE
@@ -45,6 +47,7 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
         provide { TestWsdLease(slot.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
             assert try_dispatch_unlocked(eq_va, aq_other) is .Fallback
+            assert try_dispatch_unlocked(save_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(inv_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(cfu_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(set_va, z) is .StateUnavailable
@@ -54,6 +57,7 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
         let st = WinstorageDState.new()
         provide { TestWsdLease(slot.share()) } {
             WinstorageDStateLease.put(move st)
+            assert try_dispatch_unlocked(save_va, z) is .Handled(0u64)
             assert try_dispatch_unlocked(inv_va, z) is .Handled(0u64)
             assert try_dispatch_unlocked(cfu_va, z) is .Handled(_)
             assert try_dispatch_unlocked(set_va, z) is .Handled(_)
@@ -65,6 +69,7 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
             }
             back.destroy()
             WinstorageDStateLease.put(move back)
+            assert try_dispatch_unlocked(save_va, z) is .Fallback
             assert try_dispatch_unlocked(inv_va, z) is .Fallback
             assert try_dispatch_unlocked(cfu_va, z) is .Fallback
             assert try_dispatch_unlocked(set_va, z) is .Fallback
@@ -73,5 +78,473 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
             rem.destroy()
         }
         std.sync.Shared.release_mutex(move slot)
+    }
+}
+
+// Config offsets `0x300..0x3F8` are unused by `t_make_cfg` / `t_mock_call_guest`.
+priv const P498_OFF_COMMIT_CALLS: u64 = 0x300u64
+priv const P498_OFF_GUEST_CALLS: u64 = 0x308u64
+priv const P498_OFF_HELD_IN_CB: u64 = 0x310u64
+priv const P498_OFF_FIND_REG: u64 = 0x318u64
+priv const P498_OFF_REL_REG: u64 = 0x320u64
+priv const P498_OFF_REENTER_ARMED: u64 = 0x328u64
+priv const P498_OFF_REENTER_FIRED: u64 = 0x330u64
+priv const P498_OFF_REENTER_TAG: u64 = 0x338u64 // 1=Handled(0), 2=Handled(nz), 3=Unavail, 4=Fallback
+priv const P498_OFF_REENTER_LE: u64 = 0x340u64
+priv const P498_OFF_SAVING_IN_COMMIT: u64 = 0x348u64
+priv const P498_OFF_SAVING_POST_REENTER: u64 = 0x350u64
+priv const P498_OFF_FAIL_MASK: u64 = 0x358u64 // 1=Commit, 2=QI, 4=CreateInstance, 8=OpenCache
+priv const P498_OFF_STEAL_ON_COMMIT: u64 = 0x360u64
+priv const P498_OFF_OBJ_COUNT: u64 = 0x368u64
+priv const P498_OFF_OBJS_BASE: u64 = 0x370u64 // up to 16 object pointers (`0x370..0x3F0`)
+priv const P498_SENTINEL_LE: u32 = 0x1337_0042u32
+
+priv fn lt_slot_has_state(slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>) -> bool {
+    slot.with { m => m.with { v => !v.is_empty() } }
+}
+
+priv fn lt_slot_profile_saving(slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>) -> bool {
+    slot.with { m => m.with { v => !v.is_empty() && v[0u64].profile_saving } }
+}
+
+priv fn lt_slot_live_blocks(slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>) -> u64 {
+    slot.with { m =>
+        m.with { v =>
+            if v.is_empty() || v[0u64].heaps.is_empty() { 0u64 } else { v[0u64].heaps[0u64].stats().live_blocks }
+        }
+    }
+}
+
+priv fn lt_record_obj(cfg: u64, obj: u64) needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return }
+    let n = t_rd(cfg, P498_OFF_OBJ_COUNT)
+    if n < 16u64 {
+        t_wr(cfg, P498_OFF_OBJS_BASE + n * 8u64, obj)
+        t_wr(cfg, P498_OFF_OBJ_COUNT, n + 1u64)
+    }
+}
+
+priv fn lt_assert_all_objs_released(cfg: u64) needs { port_guest_mem.GuestMemSys } {
+    let n = t_rd(cfg, P498_OFF_OBJ_COUNT)
+    for i in 0u64..n {
+        let obj = t_rd(cfg, P498_OFF_OBJS_BASE + i * 8u64)
+        assert t_rd(obj, 0x10u64) == 0u64
+    }
+    t_wr(cfg, P498_OFF_OBJ_COUNT, 0u64)
+}
+
+priv fn lt_release_host_slots(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>,
+    move stash: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>,
+) {
+    std.sync.Shared.release_mutex(move slot)
+    std.sync.Shared.release_mutex(move stash)
+}
+
+priv fn lt_reenter_profile_save(
+    cfg: u64,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>,
+    move stash: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>,
+) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDStateLease, win32_rt_base.GuestIo } {
+    let save_va = DISPATCH_BASE + EXPORT_ID_CPRIVATE_PROFILE_CACHE_SAVE.to_u64() * DISPATCH_STRIDE
+    provide { MockProfileLeaseHost(cfg, move slot, move stash) } {
+        try_dispatch_unlocked_io(save_va, Win64Args {})
+    }
+}
+
+priv layer MockProfileLeaseHost(
+    cfg: u64,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>,
+    move stash: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>,
+): WinstorageDHost needs { port_guest_mem.GuestMemSys, WinstorageDStateLease, win32_rt_base.GuestIo } {
+    defer lt_release_host_slots(move slot, move stash)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len) && addr != T_BAD_VA
+    }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= T_SLOT_BASE && fn_va < T_SLOT_BASE + T_SLOT_COUNT * 16u64
+            && ((fn_va - T_SLOT_BASE) % 16u64) == 0u64
+    }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 1u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 1u64 }
+    fn heap_alloc_size(_ptr: u64) -> Option<u64> { .None }
+    fn is_unborrowed_process_heap_exact(base: u64, size: u64) -> bool {
+        base != 0u64 && base == t_rd(cfg, 0x70u64) && size == t_rd(cfg, 0x78u64)
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if !lt_slot_has_state(slot) { t_inc(cfg, P498_OFF_HELD_IN_CB) }
+        t_inc(cfg, P498_OFF_GUEST_CALLS)
+        if fn_va < T_SLOT_BASE || fn_va >= T_SLOT_BASE + T_SLOT_COUNT * 16u64 { return .None }
+        let mslot = (fn_va - T_SLOT_BASE) / 16u64
+        let kind: u32 = if !args.is_empty() && args[0u64] != 0u64 { t_rd(args[0u64], 0x08u64).to_u32() } else { 0u32 }
+        let fail_mask = t_rd(cfg, P498_OFF_FAIL_MASK)
+        if kind == K_PROF_REG && mslot == 0u64 && (fail_mask & 2u64) != 0u64 {
+            return .Some(hr_rax(E_NOINTERFACE))
+        }
+        if kind == K_PROF_FAC && mslot == 3u64 && (fail_mask & 4u64) != 0u64 {
+            return .Some(hr_rax(E_FAIL))
+        }
+        if kind == K_PROF_MGR && mslot == 3u64 && (fail_mask & 8u64) != 0u64 {
+            return .Some(hr_rax(E_FAIL))
+        }
+        if kind == K_PROF_CACHE && mslot == 6u64 {
+            t_inc(cfg, P498_OFF_COMMIT_CALLS)
+            if lt_slot_profile_saving(slot) { t_wr(cfg, P498_OFF_SAVING_IN_COMMIT, 1u64) }
+            if t_rd(cfg, P498_OFF_REENTER_ARMED) != 0u64 {
+                t_wr(cfg, P498_OFF_REENTER_ARMED, 0u64)
+                t_wr(cfg, P498_OFF_REENTER_FIRED, 1u64)
+                win32_rt_base.tls_set_last_error(P498_SENTINEL_LE)
+                let inner = lt_reenter_profile_save(cfg, slot.share(), stash.share())
+                let tag: u64 = match inner {
+                    .Handled(0u64) => 1u64
+                    .Handled(_) => 2u64
+                    .StateUnavailable => 3u64
+                    .Fallback => 4u64
+                }
+                t_wr(cfg, P498_OFF_REENTER_TAG, tag)
+                t_wr(cfg, P498_OFF_REENTER_LE, win32_rt_base.tls_get_last_error().to_u64())
+                if lt_slot_profile_saving(slot) { t_wr(cfg, P498_OFF_SAVING_POST_REENTER, 1u64) }
+            }
+            if t_rd(cfg, P498_OFF_STEAL_ON_COMMIT) != 0u64 {
+                t_wr(cfg, P498_OFF_STEAL_ON_COMMIT, 0u64)
+                if WinstorageDStateLease.take() is .Some(stolen) {
+                    let staged = std.sync.Mutex.new<Vec<WinstorageDState>>([move stolen])
+                    stash.with { m =>
+                        m.with { mut v =>
+                            if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                                v.push(move item)
+                            }
+                        }
+                    }
+                    let _ = std.sync.Mutex.into_inner(move staged)
+                }
+                return .Some(hr_rax(E_FAIL))
+            }
+            if (fail_mask & 1u64) != 0u64 {
+                return .Some(hr_rax(E_FAIL))
+            }
+            return .Some(0u64)
+        }
+        let ret = t_mock_call_guest(cfg, mslot, args)
+        if ret == 0u64 {
+            if kind == K_PROF_REG && mslot == 0u64 && args.len() >= 3u64 {
+                lt_record_obj(cfg, t_rd(args[2u64], 0u64))
+            } else if kind == K_PROF_FAC && mslot == 3u64 && args.len() >= 4u64 {
+                lt_record_obj(cfg, t_rd(args[3u64], 0u64))
+            } else if kind == K_PROF_MGR && mslot == 3u64 && args.len() >= 7u64 {
+                lt_record_obj(cfg, t_rd(args[6u64], 0u64))
+            } else if kind == K_PROF_CACHE && mslot == 5u64 && args.len() >= 3u64 {
+                lt_record_obj(cfg, t_rd(args[2u64], 0u64))
+            } else if kind == K_PROF_MEM && mslot == 7u64 && args.len() >= 3u64 {
+                lt_record_obj(cfg, t_rd(args[2u64], 0u64))
+            }
+        }
+        .Some(ret)
+    }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn process_view_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn process_view_free(_ptr: u64) {}
+    fn prop_variant_clear(_pv_va: u64) -> Option<i32> { .None }
+
+    fn windows_create_string(_units: [u16]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn windows_delete_string(_hstr: u64) {}
+    fn hstring_to_str(_hstr: u64) -> Option<str> { .None }
+    fn ro_get_activation_factory(_class_name: str, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn current_apartment_id() -> Option<u64> { .Some(T_APT_ID) }
+    fn activation_resolve_unspecified(clsid: Guid) -> Result<Guid, i32> { .Ok(clsid) }
+    fn find_registered_class_object_inproc(clsid: Guid) -> Option<RegisteredClassObj> {
+        if !lt_slot_has_state(slot) { t_inc(cfg, P498_OFF_HELD_IN_CB) }
+        if clsid != CLSID_SHARED_MEM_CACHE_MGR { return .None }
+        let p = t_rd(cfg, 0x120u64)
+        if p == 0u64 { return .None }
+        t_inc(cfg, P498_OFF_FIND_REG)
+        .Some(RegisteredClassObj { token_id: T_REG_TOKEN_ID, ptr: p })
+    }
+    fn release_registered_class_object(_token_id: u64) {
+        if !lt_slot_has_state(slot) && t_rd(cfg, P498_OFF_HELD_IN_CB) == 0u64 {
+            // Only flag when state was not intentionally removed by `P498_OFF_STEAL_ON_COMMIT`.
+            if !lt_slot_has_state(stash) { t_inc(cfg, P498_OFF_HELD_IN_CB) }
+        }
+        t_inc(cfg, P498_OFF_REL_REG)
+    }
+
+    fn explorer_server_mode() -> bool { t_flag(cfg, F_EXPLORER_MODE) }
+    fn create_storage_item_from_path_full_trust(_path_va: u64, _flags: u32, _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn create_storage_object(_win_path: str, _is_file: bool, _simple: bool, _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+
+    fn ps_create_memory_property_store(_iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_id_list_from_object(_psi_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_create_item_from_id_list(_pidl_va: u64, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_create_item_with_parent(_psf_parent: u64, _child_pidl: [u8], _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_instance(_clsid: Guid, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_known_folder_path(folder_id: Guid, _flags: u32, _token: u64) -> Result<str, i32> {
+        if folder_id == FOLDERID_PROFILE { .Ok("C:\\Users\\t") } else { .Err(HRESULT_FILE_NOT_FOUND) }
+    }
+    fn sh_get_known_folder_id_list(_folder_id: Guid, _flags: u32, _token: u64) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_directory_ex_w(_hwnd: u64, _path: str, _psa_va: u64) -> i32 {
+        ERROR_CALL_NOT_IMPLEMENTED.cast_signed()
+    }
+    fn sh_file_operation_w(_op_va: u64) -> i32 { ERROR_CALL_NOT_IMPLEMENTED.cast_signed() }
+    fn sh_free_name_mappings(_h_mappings: u64) {}
+    fn sh_parse_display_name(_path: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_evaluate_system_command_template(_cmd: str) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn il_free(_pidl_va: u64) {}
+
+    fn assoc_is_dangerous(_ext: str) -> bool { true }
+    fn assoc_get_perceived_type(_ext: str) -> Result<PerceivedTypeInfo, i32> { .Err(E_NOTIMPL) }
+    fn query_source_create_from_key_ex(_root: u64, _subkey: Option<str>, _sam: u32) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_load_indirect_string(_src: str) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn url_unescape_inplace(_units: [u16]) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn zone_check_url_ex_w(_url_z: [u16], _action: u32, _flags: u32) -> Option<ZoneCheckResult> { .None }
+    fn safe_open_prompt_for_shell_exec(
+        _hwnd: u64,
+        _path_z: [u16],
+        _has_source: bool,
+        _source_z: [u16],
+        _dw_flags: u32,
+    ) -> Option<u32> { .None }
+    fn sh_global_counter_get_value(_id: u32) -> Option<i32> { .Some(1i32) }
+    fn wldp_query_policy_setting_enabled2(_name: str) -> bool { false }
+    fn capability_check(_token: u64, _capability: str) -> bool { false }
+
+    fn reg_open_key_ex_w(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_query_value_sz(_hkey: u64, _value: Option<str>) -> Option<str> { .None }
+    fn reg_close_key(_hkey: u64) {}
+    fn open_thread_token(_thread: u64, _access: u32, _open_as_self: bool) -> Result<u64, u32> {
+        .Err(ERROR_NO_TOKEN)
+    }
+    fn open_process_token(_process: u64, _access: u32) -> Result<u64, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn get_token_information(_token: u64, _info_class: u32, _buf_va: u64, _buf_len: u32) -> TokenInfoResult {
+        TokenInfoResult { ok: false, returned_len: 0u32, win32_err: ERROR_CALL_NOT_IMPLEMENTED }
+    }
+    fn duplicate_token_impersonation(
+        _token: u64,
+        _required_access: u32,
+        _imp_level: u32,
+        _token_type: u32,
+    ) -> Result<u64, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn close_handle(_handle: u64) {}
+
+    fn get_environment_variable_w(_name: str) -> Option<str> { .None }
+    fn get_package_path_by_full_name(_full_name: str) -> Result<str, u32> {
+        .Err(APPMODEL_ERROR_NO_PACKAGE)
+    }
+    fn get_volume_name_for_volume_mount_point_w(_root: str) -> Result<str, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn get_volume_path_names_for_volume_name_w(_vol_root: str) -> Result<Vec<str>, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn get_file_attributes_w(_win_path: str) -> Result<u32, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn find_first_file_w(_pattern: str) -> Result<FindFirstResult, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn find_next_file_w(_handle: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn find_close(_handle: u64) {}
+    fn vfs_normalize_path(raw: str) -> Option<str> { .Some(raw.replace("/", "\\")) }
+    fn vfs_absolute_path(raw: str) -> Option<str> { .Some(raw.replace("/", "\\")) }
+    fn vfs_guest_dos_target(raw: str) -> Option<str> { .Some(raw.replace("/", "\\")) }
+    fn vfs_is_protected_host_write(_win_path: str) -> bool { false }
+    fn vfs_stat(_win_path: str) -> VfsStatResult { .Unmapped }
+    fn vfs_file_inode(_win_path: str) -> u64 { 0u64 }
+    fn vfs_checked_host_info(_win_path: str) -> CheckedHostResult { .Invalid }
+    fn vfs_read_library_ms_xml(_win_path: str, _max_bytes: u64) -> LibraryXmlReadResult { .Invalid }
+    fn vfs_verified_folder_nt_path(_dos_path: str) -> Option<str> { .None }
+    fn vfs_host_starts_with(_host_path: str, _base_host: str) -> bool { false }
+    fn profile_verify_dir(win_path: str) -> Option<VerifiedDirInfo> {
+        let hp = "/vfs/"
+        hp.push(ascii_to_lower(win_path).replace(":", "").replace("\\", "/"))
+        .Some(VerifiedDirInfo {
+            mount_root: "C:\\"
+            canon_mount_root: "/vfs/c"
+            host_path: hp
+            dev: 1u64
+            ino: win_path.len()
+        })
+    }
+    fn profile_verify_file_parent(_win_path: str, _mount_root: str, _parent_host: str) -> bool { true }
+    fn profile_read_pinned_snapshot(
+        _win_path: str,
+        _mount_root: str,
+        _canon_mount_root: str,
+        _parent_host: str,
+        _parent_dev: u64,
+        _parent_ino: u64,
+    ) -> Option<PinnedSnapshot> {
+        .Some(PinnedSnapshot {
+            bytes: std.bytes.of_str("[.ShellClassInfo]\r\nIconIndex=3\r\n")
+            modified: 0x01DB_0000_0000_0001u64
+            child_stamp_lo: 1u64
+            child_stamp_hi: 2u64
+            dev: 1u64
+            ino: 999u64
+            has_birth: false
+            birth_sec: 0i64
+            birth_nsec: 0i64
+            mtime_sec: 100i64
+            mtime_nsec: 0i64
+        })
+    }
+    fn profile_drain_pending() -> Vec<ProfilePendingOp> { [] }
+    fn monotonic_nanos() -> u64 { 0u64 }
+    fn system_time_as_filetime() -> u64 { 0u64 }
+}
+
+test "winstorage_d_lease_profile498_save_reentry_and_errors" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let st_host = WinstorageDState.new()
+        let cfg = t_make_cfg(mut st_host)
+        let reg_obj = t_new_obj(cfg, K_PROF_REG, 0u64, 0u64)
+        t_wr(cfg, 0x120u64, reg_obj)
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageDState>>([]))
+        let stash = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageDState>>([]))
+        let save_va = DISPATCH_BASE + EXPORT_ID_CPRIVATE_PROFILE_CACHE_SAVE.to_u64() * DISPATCH_STRIDE
+        let z = Win64Args {}
+
+        provide { TestWsdLease(slot.share()), MockProfileLeaseHost(cfg, slot.share(), stash.share()) } {
+            // Missing state with explorer_server_mode on -> .StateUnavailable, LastError preserved.
+            t_set_flag(cfg, F_EXPLORER_MODE)
+            win32_rt_base.tls_set_last_error(P498_SENTINEL_LE)
+            assert try_dispatch_unlocked_io(save_va, z) is .StateUnavailable
+            assert win32_rt_base.tls_get_last_error() == P498_SENTINEL_LE
+
+            let st_empty = WinstorageDState.new()
+            WinstorageDStateLease.put(move st_empty)
+            win32_rt_base.tls_set_last_error(P498_SENTINEL_LE)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert win32_rt_base.tls_get_last_error() == P498_SENTINEL_LE
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 0u64
+            assert !lt_slot_profile_saving(slot)
+            let .Some(st) = WinstorageDStateLease.take() else {
+                assert false
+                return
+            }
+            let sec = win32_rt_base.utf8_to_utf16_units("IconIndex=3\0")
+            profile_cache_record_with_host(mut st, "C:\\Users\\t\\Documents\\desktop.ini", sec.view_of())
+            WinstorageDStateLease.put(move st)
+
+            // 1. Explorer server mode off -> immediate .Handled(0), no guest calls, LastError preserved.
+            t_clr_flag(cfg, F_EXPLORER_MODE)
+            win32_rt_base.tls_set_last_error(P498_SENTINEL_LE)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert win32_rt_base.tls_get_last_error() == P498_SENTINEL_LE
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 0u64
+            assert t_rd(cfg, P498_OFF_GUEST_CALLS) == 0u64
+            assert !lt_slot_profile_saving(slot)
+
+            // 2. Normal save path: writes header, releases state around every COM callback, clears profile_saving & heap.
+            t_set_flag(cfg, F_EXPLORER_MODE)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 1u64
+            assert t_rd(cfg, P498_OFF_GUEST_CALLS) > 0u64
+            assert t_rd(cfg, P498_OFF_HELD_IN_CB) == 0u64
+            assert t_rd(cfg, P498_OFF_SAVING_IN_COMMIT) == 1u64
+            assert !lt_slot_profile_saving(slot)
+            assert lt_slot_live_blocks(slot) == 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) > 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            lt_assert_all_objs_released(cfg)
+            let pbase = t_rd(cfg, 0x70u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(pbase) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(pbase + 4u64) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(pbase + 12u64) == 1u32
+
+            // 3. Re-entrant CPrivateProfileCache_Save inside Commit -> .Handled(0), never .StateUnavailable,
+            //    preserves LastError, keeps profile_saving set until outer exits, then clears it.
+            t_wr(cfg, P498_OFF_SAVING_IN_COMMIT, 0u64)
+            t_wr(cfg, P498_OFF_REENTER_ARMED, 1u64)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert t_rd(cfg, P498_OFF_REENTER_FIRED) == 1u64
+            assert t_rd(cfg, P498_OFF_REENTER_TAG) == 1u64
+            assert t_rd(cfg, P498_OFF_REENTER_LE) == P498_SENTINEL_LE.to_u64()
+            assert t_rd(cfg, P498_OFF_SAVING_IN_COMMIT) == 1u64
+            assert t_rd(cfg, P498_OFF_SAVING_POST_REENTER) == 1u64
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 2u64
+            assert t_rd(cfg, P498_OFF_HELD_IN_CB) == 0u64
+            assert !lt_slot_profile_saving(slot)
+            assert lt_slot_live_blocks(slot) == 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            lt_assert_all_objs_released(cfg)
+
+            // 4. Error paths: Commit / QI / CreateInstance / OpenCache failures all clear profile_saving,
+            //    free all private staging buffers, and balance COM releases & class-object tokens.
+            t_wr(cfg, P498_OFF_FAIL_MASK, 1u64)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 3u64
+            assert !lt_slot_profile_saving(slot)
+            assert lt_slot_live_blocks(slot) == 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            lt_assert_all_objs_released(cfg)
+
+            t_wr(cfg, P498_OFF_FAIL_MASK, 2u64)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 3u64
+            assert !lt_slot_profile_saving(slot)
+            assert lt_slot_live_blocks(slot) == 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            lt_assert_all_objs_released(cfg)
+
+            t_wr(cfg, P498_OFF_FAIL_MASK, 4u64)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 3u64
+            assert !lt_slot_profile_saving(slot)
+            assert lt_slot_live_blocks(slot) == 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            lt_assert_all_objs_released(cfg)
+
+            t_wr(cfg, P498_OFF_FAIL_MASK, 8u64)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 3u64
+            assert !lt_slot_profile_saving(slot)
+            assert lt_slot_live_blocks(slot) == 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            lt_assert_all_objs_released(cfg)
+
+            // Subsequent normal save succeeds (profile_saving is not stuck after errors).
+            t_wr(cfg, P498_OFF_FAIL_MASK, 0u64)
+            assert try_dispatch_unlocked_io(save_va, z) is .Handled(0u64)
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 4u64
+            assert !lt_slot_profile_saving(slot)
+            assert lt_slot_live_blocks(slot) == 0u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            assert t_rd(cfg, P498_OFF_HELD_IN_CB) == 0u64
+            lt_assert_all_objs_released(cfg)
+
+            // 5. Missing state mid-save (state removed inside Commit) -> .StateUnavailable cleanly.
+            t_wr(cfg, P498_OFF_STEAL_ON_COMMIT, 1u64)
+            assert try_dispatch_unlocked_io(save_va, z) is .StateUnavailable
+            assert t_rd(cfg, P498_OFF_COMMIT_CALLS) == 5u64
+            assert t_rd(cfg, P498_OFF_FIND_REG) == t_rd(cfg, P498_OFF_REL_REG)
+            assert t_rd(cfg, P498_OFF_HELD_IN_CB) == 0u64
+        }
+
+        if stash.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem_stash) {
+            rem_stash.destroy()
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move stash)
+        std.sync.Shared.release_mutex(move slot)
+        st_host.destroy()
     }
 }

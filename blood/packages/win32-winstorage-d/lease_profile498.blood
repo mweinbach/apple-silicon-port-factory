@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/profile498.rs, with
+// portions adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (C) The Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Lease-unlocked `CPrivateProfileCache_Save` (`#127`, export ID `4`) for
+/// `win32_winstorage_d` so re-entrant calls from inside guest COM callbacks
+/// (such as `Commit` or class-object `AddRef`/`Release`) observe
+/// `profile_saving` and return `0` without hitting `BUSY` on slot `0x75` or
+/// clobbering `LastError`.
+namespace win32_winstorage_d
+
+priv fn wd_disk_valid_unlocked(entries: [ProfileEntry]) -> bool needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return false }
+    let ok = !st.destroyed && disk_valid(mut st, entries)
+    WinstorageDStateLease.put(move st)
+    ok
+}
+
+priv fn wd_profile_watches_live_unlocked(
+    registered: MethodWatch,
+    manager: MethodWatch,
+    main: MethodWatch,
+    sub: MethodWatch,
+    cache: MethodWatch,
+) -> bool needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return false }
+    let ok = !st.destroyed
+        && method_watch_target(st, registered, 2u64).is_ok()
+        && method_watch_target(st, manager, 2u64).is_ok()
+        && method_watch_target(st, main, 2u64).is_ok()
+        && method_watch_target(st, sub, 2u64).is_ok()
+        && method_watch_target(st, cache, 6u64).is_ok()
+    WinstorageDStateLease.put(move st)
+    ok
+}
+
+priv fn profile_adopt_unlocked(
+    sess: ProfileSession,
+    ptr: u64,
+    slots: [u64],
+) -> Result<MethodWatch, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let s2: [u64; 1] = [2u64]
+    let rel_w = wd_method_watch_capture_unlocked(ptr, s2)?
+    let w = match wd_method_watch_capture_unlocked(ptr, slots) {
+        .Ok(v) => v
+        .Err(e) => {
+            wd_safe_release_watched_unlocked(rel_w)
+            return .Err(e)
+        }
+    }
+    if !profile_session_live(sess) {
+        wd_safe_release_watched_unlocked(w)
+        return .Err(E_FAIL)
+    }
+    .Ok(w)
+}
+
+priv fn profile_call_unlocked(
+    sess: ProfileSession,
+    w: MethodWatch,
+    slot: u64,
+    args: [u64],
+) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    if !profile_session_live(sess) { return .Err(E_FAIL) }
+    let hr = wd_invoke_watch_hr_unlocked(w, slot, args)?
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+priv fn profile_read_base_unlocked(
+    sess: ProfileSession,
+    w: MethodWatch,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let out = wd_priv_alloc_zero_unlocked(8u64)
+    if out == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let a: [u64; 1] = [out]
+    let r = profile_call_unlocked(sess, w, 5u64, a)
+    let val = (win32_rt_base.rd_u64_io(out) ?? 0u64)
+    wd_priv_free_unlocked(out)
+    r?
+    .Ok(val)
+}
+
+priv fn profile_suballoc_unlocked(
+    sess: ProfileSession,
+    w: MethodWatch,
+    size: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let out = wd_priv_alloc_zero_unlocked(4u64)
+    if out == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = win32_rt_base.wr_u32_io(out, std.u32.MAX)
+    let a: [u64; 2] = [size, out]
+    let r = profile_call_unlocked(sess, w, 3u64, a)
+    let off = (win32_rt_base.rd_u32_io(out) ?? 0u32).to_u64()
+    wd_priv_free_unlocked(out)
+    r?
+    .Ok(off)
+}
+
+priv fn profile_child_unlocked(
+    sess: ProfileSession,
+    w: MethodWatch,
+    slot: u64,
+    arg: u64,
+    slots: [u64],
+) -> Result<MethodWatch, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let out = wd_priv_alloc_zero_unlocked(8u64)
+    if out == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let a: [u64; 2] = [arg, out]
+    let r = profile_call_unlocked(sess, w, slot, a)
+    let ptr = (win32_rt_base.rd_u64_io(out) ?? 0u64)
+    wd_priv_free_unlocked(out)
+    r?
+    profile_adopt_unlocked(sess, ptr, slots)
+}
+
+priv fn profile_save_with_objects_unlocked(
+    sess: ProfileSession,
+    registered: MethodWatch,
+    manager: MethodWatch,
+    total_count: u64,
+    selected: [ProfileEntry],
+    payloads: [Vec<u8>],
+) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let args = wd_priv_alloc_zero_unlocked(32u64)
+    if args == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(args, GUID_PROFILE_CACHE_KEY)
+    let am: [u64; 6] = [args, 1u64, 0xAu64, 0u64, args + 16u64, args + 24u64]
+    let r_open = profile_call_unlocked(sess, manager, 3u64, am)
+    let cache_ptr = (win32_rt_base.rd_u64_io(args + 24u64) ?? 0u64)
+    wd_priv_free_unlocked(args)
+    if r_open is .Err(e) { return e }
+
+    let s_cache: [u64; 3] = [2u64, 5u64, 6u64]
+    let cache = match profile_adopt_unlocked(sess, cache_ptr, s_cache) { .Ok(w) => w, .Err(e) => return e }
+    defer wd_safe_release_watched_unlocked(cache)
+
+    let size = PROFILE_HEADER + total_count * 0x9F8u64
+    let s_main: [u64; 4] = [2u64, 3u64, 5u64, 7u64]
+    let main = match profile_child_unlocked(sess, cache, 5u64, size, s_main) { .Ok(w) => w, .Err(e) => return e }
+    defer wd_safe_release_watched_unlocked(main)
+
+    let base = match profile_read_base_unlocked(sess, main) { .Ok(b) => b, .Err(e) => return e }
+    if base == 0u64 || checked_add64(base, size).is_none()
+        || !WinstorageDHost.is_unborrowed_process_heap_exact(base, size)
+    {
+        return E_POINTER
+    }
+    let span_gen = WinstorageDHost.span_generation(base, size)
+    let ranges: Vec<LayoutClaim> = []
+    let b2 = profile_read_base_unlocked(sess, main)
+    let hdr_off = profile_suballoc_unlocked(sess, main, PROFILE_HEADER)
+    let b3 = profile_read_base_unlocked(sess, main)
+    let hdr_ok = match (b2, hdr_off, b3) {
+        (.Ok(v2), .Ok(ho), .Ok(v3)) => v2 == base && v3 == base && layout_claim(size, mut ranges, ho, PROFILE_HEADER) is .Ok(0u64)
+        _ => false
+    }
+    if !hdr_ok { return E_POINTER }
+
+    let items = match profile_suballoc_unlocked(sess, main, PROFILE_ITEM * total_count) {
+        .Ok(io) => match layout_claim(size, mut ranges, io, PROFILE_ITEM * total_count) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        .Err(e) => return e
+    }
+    let s_sub: [u64; 3] = [2u64, 3u64, 5u64]
+    let sub = match profile_child_unlocked(sess, main, 7u64, PROFILE_DATA * total_count, s_sub) {
+        .Ok(w) => w
+        .Err(e) => return e
+    }
+    defer wd_safe_release_watched_unlocked(sub)
+
+    let writes: Vec<StagedWrite> = []
+    let hdr_bytes: Vec<u8> = []
+    push_u32_le(mut hdr_bytes, 1u32)
+    push_u32_le(mut hdr_bytes, selected.len().to_u32())
+    push_u32_le(mut hdr_bytes, items.to_u32())
+    push_u32_le(mut hdr_bytes, total_count.to_u32())
+    writes.push(StagedWrite { off: 0u64, bytes: move hdr_bytes })
+
+    let build_err: i32 = S_OK
+    for i in 0u64..selected.len() {
+        let entry = selected[i]
+        let data = payloads[i]
+        let path_bytes = win32_rt_base.utf8_to_utf16le_z(entry.path)
+        let po = match profile_suballoc_unlocked(sess, main, path_bytes.len()) {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let path_off = match layout_claim(size, mut ranges, po, path_bytes.len()) {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let mb = profile_read_base_unlocked(sess, main)
+        let sb = profile_read_base_unlocked(sess, sub)
+        if !(match mb { .Ok(v) => v == base, .Err(_) => false })
+            || !(match sb { .Ok(v) => v == base, .Err(_) => false })
+        {
+            build_err = E_POINTER
+            break
+        }
+        let doff = match profile_suballoc_unlocked(sess, sub, data.len()) {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let data_off = match layout_claim(size, mut ranges, doff, data.len()) {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let item: Vec<u8> = Vec.with_capacity(28u64)
+        push_u32_le(mut item, path_off.to_u32())
+        push_u64_le(mut item, entry.modified)
+        push_u32_le(mut item, entry.bytes.len().to_u32())
+        push_u32_le(mut item, 0u32)
+        push_u32_le(mut item, data.len().to_u32())
+        push_u32_le(mut item, data_off.to_u32())
+        writes.push(StagedWrite { off: items + PROFILE_ITEM * i, bytes: move item })
+        writes.push(StagedWrite { off: path_off, bytes: move path_bytes })
+        writes.push(StagedWrite { off: data_off, bytes: data.clone() })
+    }
+
+    if build_err < 0i32 {
+        build_err
+    } else if !wd_disk_valid_unlocked(selected) || !profile_session_live(sess) {
+        E_FAIL
+    } else if method_watch_overlaps(registered, base, size)
+        || method_watch_overlaps(manager, base, size)
+        || method_watch_overlaps(cache, base, size)
+        || method_watch_overlaps(main, base, size)
+        || method_watch_overlaps(sub, base, size)
+    {
+        E_POINTER
+    } else if !wd_profile_watches_live_unlocked(registered, manager, main, sub, cache) {
+        E_POINTER
+    } else if WinstorageDHost.span_generation(base, size) != span_gen
+        || !WinstorageDHost.is_unborrowed_process_heap_exact(base, size)
+    {
+        E_FAIL
+    } else {
+        for i in 0u64..writes.len() {
+            guest_write_bytes_raw(base + writes[i].off, writes[i].bytes.view_of())
+        }
+        let ac: [u64; 1] = [main.ptr]
+        match profile_call_unlocked(sess, cache, 6u64, ac) {
+            .Ok(()) => S_OK
+            .Err(e) => e
+        }
+    }
+}
+
+priv fn profile_save_entries_unlocked(entries: [ProfileEntry]) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let selected: Vec<ProfileEntry> = []
+    let payloads: Vec<Vec<u8>> = []
+    for i in 0u64..entries.len() {
+        if profile_parsed_bytes(entries[i].bytes.view_of()) is .Some(p) {
+            selected.push(entries[i].clone())
+            payloads.push(move p)
+        }
+    }
+    if selected.is_empty() { return S_OK }
+    let .Some(apartment) = WinstorageDHost.current_apartment_id() else { return E_FAIL }
+    match WinstorageDHost.activation_resolve_unspecified(CLSID_SHARED_MEM_CACHE_MGR) {
+        .Ok(resolved) => if resolved != CLSID_SHARED_MEM_CACHE_MGR { return E_FAIL }
+        .Err(hr) => return hr
+    }
+    let .Some(reg_obj) = WinstorageDHost.find_registered_class_object_inproc(CLSID_SHARED_MEM_CACHE_MGR) else {
+        return E_FAIL
+    }
+    defer WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+
+    let s02: [u64; 2] = [0u64, 2u64]
+    let registered = match wd_method_watch_capture_unlocked(reg_obj.ptr, s02) {
+        .Ok(w) => w
+        .Err(e) => return e
+    }
+    let sess = ProfileSession { apartment, reg_token_id: reg_obj.token_id, reg_ptr: reg_obj.ptr }
+    if !profile_session_live(sess) { return E_FAIL }
+
+    // Activate IClassFactory -> IID_SHARED_MEM_CACHE_MGR
+    let stage = wd_priv_alloc_zero_unlocked(24u64)
+    if stage == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(stage, IID_ICLASS_FACTORY)
+    let aqi: [u64; 2] = [stage, stage + 16u64]
+    let qi_res = wd_invoke_watch_hr_unlocked(registered, 0u64, aqi)
+    let fac_ptr = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
+    let qi_hr = match qi_res {
+        .Ok(v) => v
+        .Err(e) => {
+            wd_priv_free_unlocked(stage)
+            return e
+        }
+    }
+    if qi_hr < 0i32 {
+        wd_priv_free_unlocked(stage)
+        return qi_hr
+    }
+    let s23: [u64; 2] = [2u64, 3u64]
+    let factory = match profile_adopt_unlocked(sess, fac_ptr, s23) {
+        .Ok(w) => w
+        .Err(e) => {
+            wd_priv_free_unlocked(stage)
+            return e
+        }
+    }
+    guest_write_guid_raw(stage, IID_SHARED_MEM_CACHE_MGR)
+    let _ = win32_rt_base.wr_u64_io(stage + 16u64, 0u64)
+    let aci: [u64; 3] = [0u64, stage, stage + 16u64]
+    let ci_res = profile_call_unlocked(sess, factory, 3u64, aci)
+    let mgr_ptr = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
+    wd_priv_free_unlocked(stage)
+    wd_safe_release_watched_unlocked(factory)
+    if ci_res is .Err(e) { return e }
+
+    let manager = match profile_adopt_unlocked(sess, mgr_ptr, s23) {
+        .Ok(w) => w
+        .Err(e) => return e
+    }
+    defer wd_safe_release_watched_unlocked(manager)
+    profile_save_with_objects_unlocked(
+        sess, registered, manager, entries.len(), selected.view_of(), payloads.view_of(),
+    )
+}
+
+priv fn cprivate_profile_cache_save_unlocked() -> WinstorageDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageDStateLease.put(move st)
+        return .Fallback
+    }
+    if st.profile_saving || !WinstorageDHost.explorer_server_mode() {
+        WinstorageDStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    st.profile_saving = true
+    profile_apply_pending(mut st)
+    let entries = disk_snapshots(mut st)
+    if entries.is_empty() {
+        st.profile_saving = false
+        WinstorageDStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    WinstorageDStateLease.put(move st)
+    let _ = profile_save_entries_unlocked(entries.view_of())
+    let .Some(st2) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    st2.profile_saving = false
+    WinstorageDStateLease.put(move st2)
+    .Handled(0u64)
+}

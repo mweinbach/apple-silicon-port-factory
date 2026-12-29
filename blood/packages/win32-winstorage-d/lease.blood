@@ -12,6 +12,7 @@
 /// callbacks (`#41` `zero_element226`).
 namespace win32_winstorage_d
 
+priv const EXPORT_ID_CPRIVATE_PROFILE_CACHE_SAVE: u32 = 4u32
 priv const EXPORT_ID_DATA_ACCESS_CACHES_INVALIDATE_FOR_LIBRARY: u32 = 10u32
 priv const EXPORT_ID_GET_CACHED_FILE_UPDATE_INFO: u32 = 11u32
 priv const SLOT_ELEM_SET_SOURCE: u64 = VT_ELEM_OWQS_BASE + 3u64
@@ -967,10 +968,11 @@ priv fn data_access_caches_invalidate_for_library_unlocked(
     .Handled(0u64)
 }
 
-/// Dispatch `DataAccessCaches_InvalidateForLibrary`,
-/// `GetCachedFileUpdateInformation`, `IObjectWithQuerySource::SetSource`,
-/// and `IAssociationElement::QueryString` (`AQ_DIRECT`/`AQ_INDIRECT`) without
-/// holding the `WinstorageDState` slot lease across guest COM callbacks.
+/// Dispatch `CPrivateProfileCache_Save`, `CheckSmartScreenWithAltFile`,
+/// `DataAccessCaches_InvalidateForLibrary`, `GetCachedFileUpdateInformation`,
+/// `IObjectWithQuerySource::SetSource`, and `IAssociationElement::QueryString`
+/// (`AQ_DIRECT`/`AQ_INDIRECT`) without holding the `WinstorageDState` slot
+/// lease across guest COM callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
@@ -985,6 +987,9 @@ pub fn try_dispatch_unlocked_io(
     a: Win64Args,
 ) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(eid) {
+        if eid == EXPORT_ID_CPRIVATE_PROFILE_CACHE_SAVE {
+            return cprivate_profile_cache_save_unlocked()
+        }
         if eid == EXPORT_ID_CHECK_SMART_SCREEN_WITH_ALT_FILE {
             return check_smart_screen_with_alt_file_unlocked(a)
         }
