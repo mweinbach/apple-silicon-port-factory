@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsta/sta98.rs and Wine 12.0-rc2
+// dlls/winsta/main.c (Copyright (C) 1993-2026 the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_os_admin_1` (slot `0xB5`), releasing `OsAdmin1State` across
+/// synchronous window-message delivery in `_WinStationNotifyLogoff`,
+/// `_WinStationNotifyLogon`, `WinStationBroadcastSystemMessage`, and
+/// `WinStationSendWindowMessage` so guest `WndProc` handlers can re-enter
+/// `0xB5` (e.g. `WinStationUnRegisterConsoleNotification`) without hitting
+/// shard `BUSY re-entrant`.
+namespace win32_t3_os_admin_1
+
+priv const EXPORT_ID_WINSTA_BROADCAST_SYSTEM_MESSAGE: u32 = 274u32
+priv const EXPORT_ID_WINSTA_SEND_WINDOW_MESSAGE: u32 = 306u32
+priv const EXPORT_ID_WINSTA_NOTIFY_LOGOFF: u32 = 317u32
+priv const EXPORT_ID_WINSTA_NOTIFY_LOGON: u32 = 318u32
+
+/// Ownership-transfer lease over `OsAdmin1State` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_t3_os_admin_1` contract).
+pub service OsAdmin1StateLease {
+    fn take() -> Option<OsAdmin1State>
+    fn put(move st: OsAdmin1State)
+}
+
+/// Outcome of `try_dispatch_unlocked_io`.
+@derive(Copy, Eq, Show)
+pub enum OsAdmin1UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn clone_wts_cfg(c: WtsConfigInfo) -> WtsConfigInfo {
+    WtsConfigInfo {
+        version: if c.version == 0u32 { 1u32 } else { c.version }
+        connect_client_drives_at_logon: c.connect_client_drives_at_logon
+        connect_printer_at_logon: c.connect_printer_at_logon
+        disable_printer_redirection: c.disable_printer_redirection
+        disable_default_main_client_printer: c.disable_default_main_client_printer
+        shadow_settings: c.shadow_settings
+        logon_user_name: c.logon_user_name.clone()
+        logon_domain: c.logon_domain.clone()
+        work_directory: c.work_directory.clone()
+        initial_program: c.initial_program.clone()
+        application_name: c.application_name.clone()
+    }
+}
+
+priv fn winsta_notify_console_windows_unlocked(
+    event_code: u64,
+    sid: u32,
+) -> bool needs { OsAdmin1Host, OsAdmin1StateLease } {
+    let .Some(st0) = OsAdmin1StateLease.take() else { return false }
+    let candidates: Vec<u64> = []
+    if !st0.destroyed {
+        for i in 0u64..st0.winsta.notifications.len() {
+            let n = st0.winsta.notifications[i]
+            if winsta_is_notif_local(st0, n.server) && !candidates.contains(n.hwnd) {
+                candidates.push(n.hwnd)
+            }
+        }
+    }
+    OsAdmin1StateLease.put(move st0)
+    candidates.sort()
+    let dead: Vec<u64> = []
+    for i in 0u64..candidates.len() {
+        let hwnd = candidates[i]
+        if !OsAdmin1Host.is_window(hwnd) {
+            dead.push(hwnd)
+            continue
+        }
+        let .Some(st1) = OsAdmin1StateLease.take() else { return false }
+        let still = if st1.destroyed {
+            false
+        } else {
+            for j in 0u64..st1.winsta.notifications.len() {
+                let n = st1.winsta.notifications[j]
+                if n.hwnd == hwnd && winsta_is_notif_local(st1, n.server) { break true }
+            } else {
+                false
+            }
+        }
+        OsAdmin1StateLease.put(move st1)
+        if !still { continue }
+        let _ = OsAdmin1Host.send_message_timeout(
+            hwnd,
+            WM_WTSSESSION_CHANGE,
+            event_code,
+            sid.to_u64(),
+            SMTO_ABORTIFHUNG,
+            5000u32,
+        )
+        if !OsAdmin1Host.is_window(hwnd) {
+            dead.push(hwnd)
+        }
+    }
+    if !dead.is_empty() {
+        if OsAdmin1StateLease.take() is .Some(st2) {
+            if !st2.destroyed {
+                let kept: Vec<WinStaNotif> = []
+                for i in 0u64..st2.winsta.notifications.len() {
+                    let n = st2.winsta.notifications[i]
+                    if !dead.contains(n.hwnd) { kept.push(n) }
+                }
+                st2.winsta.notifications = move kept
+            }
+            OsAdmin1StateLease.put(move st2)
+        }
+    }
+    true
+}
+
+priv fn winsta_notify_logoff_unlocked() -> OsAdmin1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host, OsAdmin1StateLease
+} {
+    let .Some(st0) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    let dead0 = st0.destroyed
+    OsAdmin1StateLease.put(move st0)
+    if dead0 { return .Fallback }
+
+    let sid = OsAdmin1Host.get_current_session_id()
+    let host_cfg = OsAdmin1Host.wts_query_config()
+    let .Some(st1) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    if st1.destroyed {
+        OsAdmin1StateLease.put(move st1)
+        return .Fallback
+    }
+    if st1.winsta.shadows.remove(sid) is .Some(entry) {
+        if entry.peer_session_id != sid {
+            if st1.winsta.shadows.remove(entry.peer_session_id) is .Some(peer) {
+                if peer.peer_session_id != sid {
+                    st1.winsta.shadows.insert(entry.peer_session_id, move peer)
+                }
+            }
+        }
+    }
+    let cfg = match move host_cfg {
+        .Some(c) => move c
+        .None => clone_wts_cfg(st1.winsta.local_wts_cfg)
+    }
+    cfg.logon_user_name = ""
+    cfg.logon_domain = ""
+    cfg.work_directory = ""
+    cfg.initial_program = ""
+    st1.winsta.local_wts_cfg = clone_wts_cfg(cfg)
+    OsAdmin1StateLease.put(move st1)
+
+    OsAdmin1Host.wts_set_config(cfg)
+    if !winsta_notify_console_windows_unlocked(WTS_SESSION_LOGOFF, sid) {
+        return .StateUnavailable
+    }
+    set_last_error(ERROR_SUCCESS)
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn winsta_notify_logon_unlocked(a: Win64Args) -> OsAdmin1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host, OsAdmin1StateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st0) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    let dead0 = st0.destroyed
+    OsAdmin1StateLease.put(move st0)
+    if dead0 { return .Fallback }
+
+    let h_token = a.arg(1u64)
+    let p_domain = a.arg(2u64)
+    let p_user = a.arg(3u64)
+    let p_pass = a.arg(4u64)
+    let p_ucfg = a.arg(6u64)
+    let pf_redir = a.arg(7u64)
+
+    if h_token == 0u64 { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))) }
+    let tok_err = OsAdmin1Host.validate_token(h_token)
+    if tok_err != ERROR_SUCCESS { return .Handled(bool_to_rax(fail_bool(tok_err))) }
+
+    let domain: str = if p_domain != 0u64 {
+        let .Some(s) = guest_text_checked(p_domain, false, 260u64) else {
+            return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+        }
+        move s
+    } else { "" }
+    let user: str = if p_user != 0u64 {
+        let .Some(s) = guest_text_checked(p_user, false, 260u64) else {
+            return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+        }
+        move s
+    } else { "" }
+    if p_pass != 0u64 && guest_text_checked(p_pass, false, 260u64).is_none() {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    if p_ucfg != 0u64 && !guest_accessible(p_ucfg, USERCONFIGW_LENGTH, false) {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    if pf_redir != 0u64 && !guest_accessible(pf_redir, 1u64, true) {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+
+    let has_ucfg = p_ucfg != 0u64
+    let flags0 = if has_ucfg { win32_rt_base.rd_u32_io(p_ucfg) ?? 0u32 } else { 0u32 }
+    let work_dir = if has_ucfg { read_wide_z(p_ucfg + USERCONFIG_OFF_WORKDIR, USERCONFIG_DIR_CHARS) } else { "" }
+    let init_prog = if has_ucfg { read_wide_z(p_ucfg + USERCONFIG_OFF_INITPROG, USERCONFIG_DIR_CHARS) } else { "" }
+    let shadow = if has_ucfg { win32_rt_base.rd_u32_io(p_ucfg + USERCONFIG_OFF_SHADOW) ?? 0u32 } else { 0u32 }
+
+    let host_cfg = OsAdmin1Host.wts_query_config()
+    let .Some(st1) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    if st1.destroyed {
+        OsAdmin1StateLease.put(move st1)
+        return .Fallback
+    }
+    let cfg = match move host_cfg {
+        .Some(c) => move c
+        .None => clone_wts_cfg(st1.winsta.local_wts_cfg)
+    }
+    if !domain.is_empty() { cfg.logon_domain = move domain }
+    if !user.is_empty() { cfg.logon_user_name = move user }
+    if has_ucfg {
+        if !work_dir.is_empty() { cfg.work_directory = move work_dir }
+        if !init_prog.is_empty() { cfg.initial_program = move init_prog }
+        if shadow != 0u32 { cfg.shadow_settings = shadow }
+        if (flags0 & USERCONFIG_BIT_AUTO_DRIVES) != 0u32 { cfg.connect_client_drives_at_logon = 1u32 }
+        if (flags0 & USERCONFIG_BIT_AUTO_LPTS) != 0u32 { cfg.connect_printer_at_logon = 1u32 }
+        if (flags0 & USERCONFIG_BIT_DISABLE_CPM) != 0u32 { cfg.disable_printer_redirection = 1u32 }
+    }
+    st1.winsta.local_wts_cfg = clone_wts_cfg(cfg)
+    OsAdmin1StateLease.put(move st1)
+
+    OsAdmin1Host.wts_set_config(cfg)
+    if pf_redir != 0u64 { let _ = guest_wr_u8(pf_redir, 0u8) }
+    let sid = OsAdmin1Host.get_current_session_id()
+    if !winsta_notify_console_windows_unlocked(WTS_SESSION_LOGON, sid) {
+        return .StateUnavailable
+    }
+    set_last_error(ERROR_SUCCESS)
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn winsta_broadcast_system_message_unlocked(a: Win64Args) -> OsAdmin1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host, OsAdmin1StateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st0) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    let dead0 = st0.destroyed
+    OsAdmin1StateLease.put(move st0)
+    if dead0 { return .Fallback }
+
+    let h_server = a.arg(0u64)
+    let all_sessions = a.u32(1u64)
+    let session_id = a.u32(2u64)
+    let flags = a.u32(4u64)
+    let p_recips = a.arg(5u64)
+    let msg = a.u32(6u64)
+    let wparam = a.arg(7u64)
+    let lparam = a.arg(8u64)
+    let p_resp = a.arg(9u64)
+
+    if p_recips != 0u64 && !guest_accessible(p_recips, 4u64, true) {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    if p_resp != 0u64 && !guest_accessible(p_resp, 4u64, true) {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let console_id = OsAdmin1Host.get_current_session_id()
+    let .Some(st1) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    if st1.destroyed {
+        OsAdmin1StateLease.put(move st1)
+        return .Fallback
+    }
+    let srv_res = winsta_validate_server(st1, h_server)
+    OsAdmin1StateLease.put(move st1)
+    if srv_res is .Err(e) { return .Handled(bool_to_rax(fail_bool(e))) }
+
+    let interactive: bool = if all_sessions != 0u32 {
+        true
+    } else {
+        let eff = if session_id == WINSTA_LOGONID_CURRENT { console_id } else { session_id }
+        if eff == console_id {
+            true
+        } else if eff == 0u32 {
+            false
+        } else {
+            return .Handled(bool_to_rax(fail_bool(ERROR_CTX_WINSTATION_NOT_FOUND)))
+        }
+    }
+    let recips = if p_recips != 0u64 { guest_rd_u32(p_recips) ?? 0u32 } else { 0u32 }
+    if !interactive {
+        if p_resp != 0u64 { let _ = guest_wr_u32(p_resp, 1u32) }
+        set_last_error(ERROR_SUCCESS)
+        return .Handled(bool_to_rax(WIN32_TRUE))
+    }
+    let (res, out_recips) = OsAdmin1Host.broadcast_system_message(flags, recips, msg, wparam, lparam)
+    if p_recips != 0u64 { let _ = guest_wr_u32(p_recips, out_recips) }
+    if p_resp != 0u64 { let _ = guest_wr_u32(p_resp, res.cast_unsigned()) }
+    if res < 0i32 { return .Handled(bool_to_rax(WIN32_FALSE)) }
+    set_last_error(ERROR_SUCCESS)
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn winsta_send_window_message_unlocked(a: Win64Args) -> OsAdmin1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host, OsAdmin1StateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st0) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    let dead0 = st0.destroyed
+    OsAdmin1StateLease.put(move st0)
+    if dead0 { return .Fallback }
+
+    let h_server = a.arg(0u64)
+    let session_id = a.u32(1u64)
+    let win_handle = a.u32(2u64)
+    let msg = a.u32(4u64)
+    let wparam = a.arg(5u64)
+    let lparam = a.arg(6u64)
+    let p_result = a.arg(7u64)
+
+    if p_result == 0u64 || !guest_accessible(p_result, 4u64, true) {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let _ = guest_wr_u32(p_result, 0u32)
+    let .Some(st1) = OsAdmin1StateLease.take() else { return .StateUnavailable }
+    if st1.destroyed {
+        OsAdmin1StateLease.put(move st1)
+        return .Fallback
+    }
+    let srv_res = winsta_validate_server(st1, h_server)
+    OsAdmin1StateLease.put(move st1)
+    if srv_res is .Err(e) { return .Handled(bool_to_rax(fail_bool(e))) }
+
+    let console_id = OsAdmin1Host.get_current_session_id()
+    let eff = if session_id == WINSTA_LOGONID_CURRENT { console_id } else { session_id }
+    let sid: u32 = if eff == console_id {
+        console_id
+    } else if eff == 0u32 {
+        0u32
+    } else {
+        return .Handled(bool_to_rax(fail_bool(ERROR_CTX_WINSTATION_NOT_FOUND)))
+    }
+    if sid != console_id || win_handle == 0u32 {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_WINDOW_HANDLE)))
+    }
+    let hwnd = win_handle.to_u64()
+    if !OsAdmin1Host.is_window(hwnd) {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_WINDOW_HANDLE)))
+    }
+    if lparam != 0u64 {
+        if msg == 26u32 || msg == 27u32 {
+            let .Some(s) = guest_text_checked(lparam, false, 2048u64) else {
+                return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+            }
+            if (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64 >= 4096u64 {
+                return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+            }
+        } else if msg != 256u32 && msg != 257u32 && msg != 536u32 && msg != 537u32 && msg != 793u32 {
+            return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+        }
+    }
+    let .Some(lres) = OsAdmin1Host.send_message_timeout(hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, 5000u32) else {
+        return .Handled(bool_to_rax(WIN32_FALSE))
+    }
+    let _ = guest_wr_u32(p_result, low_u32(lres))
+    set_last_error(ERROR_SUCCESS)
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+/// Dispatch unlocked `win32_t3_os_admin_1` exports without holding
+/// `OsAdmin1State` across synchronous `winsta.dll` window-message callbacks.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> OsAdmin1UnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    OsAdmin1Host,
+    OsAdmin1StateLease,
+    win32_rt_base.GuestIo,
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == EXPORT_ID_WINSTA_NOTIFY_LOGOFF {
+        return winsta_notify_logoff_unlocked()
+    }
+    if id == EXPORT_ID_WINSTA_NOTIFY_LOGON {
+        return winsta_notify_logon_unlocked(a)
+    }
+    if id == EXPORT_ID_WINSTA_BROADCAST_SYSTEM_MESSAGE {
+        return winsta_broadcast_system_message_unlocked(a)
+    }
+    if id == EXPORT_ID_WINSTA_SEND_WINDOW_MESSAGE {
+        return winsta_send_window_message_unlocked(a)
+    }
+    .Fallback
+}

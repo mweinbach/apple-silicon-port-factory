@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/driver.rs and
+// crates/win32-rt/src/misc/imm32/driver/dictionary.rs (Wine 12.0-rc2
+// dlls/imm32/tests/imm32.c).
+// Copyright (C) 1993-2026 the Wine project authors; 2002, 2003, 2007
+// CodeWeavers, Aric Stewart; 2022 Jacek Caban and 2023 Rémi Bernon for
+// CodeWeavers. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Re-entrant unit tests for `Imm32ExtStateLease` and `try_dispatch_unlocked_io`
+/// (slot `0x69`), covering `ImmEnumRegisterWord{A,W}`, `ImmLoadIME`, and
+/// `ImmFreeLayout`.
+namespace win32_imm32_ext
+
+priv struct ImmLeaseRec {
+    module_live: bool = false
+    provider_wide: bool = true
+    end_unload: bool = false
+    reenter_on_inquire: bool = false
+    reenter_on_enum: bool = false
+    reenter_on_destroy: bool = false
+    inquire_reenter_free_ret: u64 = 99u64
+    inquire_reenter_free_le: u32 = 0u32
+    inquire_reenter_load_ret: u64 = 99u64
+    inquire_reenter_load_le: u32 = 0u32
+    enum_lease_was_free: bool = false
+    enum_active_calls_seen: u32 = 0u32
+    enum_reenter_free_ret: u64 = 99u64
+    enum_reenter_free_le: u32 = 0u32
+    enum_set_le: u32 = 0u32
+    destroy_lease_was_free: bool = false
+    destroy_reenter_free_ret: u64 = 99u64
+    destroy_reenter_free_le: u32 = 0u32
+    destroy_calls: u32 = 0u32
+    free_lib_calls: u32 = 0u32
+}
+
+priv fn lt_imm_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<Imm32ExtState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn lt_imm_release_host(
+    move rec: std.sync.Shared<std.sync.Mutex<ImmLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<Imm32ExtState>>>,
+) {
+    std.sync.Shared.release_mutex(move rec)
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv layer TestImm32Lease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<Imm32ExtState>>>,
+): Imm32ExtStateLease {
+    defer lt_imm_release_slot(move slot)
+
+    fn take() -> Option<Imm32ExtState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: Imm32ExtState) {
+        let staged = std.sync.Mutex.new<Vec<Imm32ExtState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+priv fn lt_imm_call_unlocked(
+    move rec: std.sync.Shared<std.sync.Mutex<ImmLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<Imm32ExtState>>>,
+    va: u64,
+    a: Win64Args,
+) -> Imm32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Imm32ExtStateLease, win32_rt_base.GuestIo } {
+    provide { LeaseImmHost(move rec, move slot) } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+priv layer LeaseImmHost(
+    move rec: std.sync.Shared<std.sync.Mutex<ImmLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<Imm32ExtState>>>,
+): Imm32ExtHost needs { port_guest_mem.GuestMemSys, Imm32ExtStateLease, win32_rt_base.GuestIo } {
+    defer lt_imm_release_host(move rec, move slot)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_lock(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_unlock(_hmem: u64) -> HostBoolResult { .Unavailable }
+    fn global_realloc(_hmem: u64, _bytes: u64, _flags: u32) -> HostPtrResult { .Unavailable }
+    fn global_flags(_hmem: u64) -> HostU32Result { .Unavailable }
+    fn global_size(_hmem: u64) -> HostU64Result { .Unavailable }
+    fn local_view_new(_bytes: u64) -> HostLocalViewResult { .Unavailable }
+    fn local_view_drop(_handle: u64) {}
+
+    fn current_thread_id() -> Option<u32> { .Some(101u32) }
+    fn thread_exists(tid: u32) -> bool { tid == 101u32 }
+    fn get_locale_ansi_cp(_lang: u16) -> HostU32Result { .Unavailable }
+    fn current_exe_leaf() -> Option<str> { .Some("game.exe") }
+    fn is_winlogon_thread() -> bool { false }
+    fn is_local_system() -> bool { false }
+    fn is_process_immersive() -> bool { false }
+    fn is_extension_point_disabled() -> bool { false }
+    fn is_explicit_mta_apartment() -> bool { false }
+    fn co_uninitialize() {}
+
+    fn reg_open_key(_hkey: u64, _subkey: str, _access: u32) -> HostRegKeyResult { .Ok(0x9000u64) }
+    fn reg_create_key(_hkey: u64, _subkey: str, _access: u32) -> HostRegCreateResult {
+        .Err(ERROR_ACCESS_DENIED)
+    }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_delete_key(_hkey: u64, _subkey: str) -> u32 { 0u32 }
+    fn reg_query_value(hkey: u64, value_name: str) -> HostRegValResult {
+        if hkey == 0x9000u64 && eq_ascii_ci(value_name, "Ime File") {
+            return .Ok { reg_type: REG_SZ, data: win32_rt_base.utf8_to_utf16le_z("mockime.ime") }
+        }
+        .Err(2u32)
+    }
+    fn reg_set_value(_hkey: u64, _value_name: str, _reg_type: u32, _data: [u8]) -> u32 { 0u32 }
+
+    fn open_file_mapping_w(_access: u32, _name: str) -> u64 { 0u64 }
+    fn map_view_of_file(_mapping: u64, _access: u32) -> u64 { 0u64 }
+    fn unmap_view_of_file(_view: u64) {}
+    fn close_handle(_handle: u64) {}
+    fn read_staged_system_file(_win_path: str, _max_bytes: u64) -> HostFileResult { .NotFound }
+
+    fn can_invoke_guest_hooks() -> bool { true }
+    fn load_library_ex(win_path: str, _flags: u32) -> u64 {
+        if eq_ascii_ci(win_path, MOCK_IME_PATH) {
+            rec.with { m => m.with { mut r => r.module_live = true } }
+            return MOCK_MOD
+        }
+        0u64
+    }
+    fn free_library(module: u64) -> bool {
+        if module == MOCK_MOD {
+            rec.with { m =>
+                m.with { mut r =>
+                    r.module_live = false
+                    r.free_lib_calls += 1u32
+                }
+            }
+            return true
+        }
+        false
+    }
+    fn is_module_live(module: u64) -> bool {
+        module == MOCK_MOD && rec.with { m => m.with { r => r.module_live } }
+    }
+    fn is_builtin_module(_module: u64) -> bool { false }
+    fn module_path(module: u64) -> Option<str> {
+        if module == MOCK_MOD { .Some(MOCK_IME_PATH) } else { .None }
+    }
+    fn get_proc_address(module: u64, name: str) -> Option<u64> {
+        if module != MOCK_MOD { return .None }
+        for i in 0u64..16u64 {
+            if REQUIRED_IME_EXPORTS[i] == name { return .Some(MOCK_CB_BASE + i * 0x10u64) }
+        }
+        .None
+    }
+    fn module_from_address(addr: u64) -> Option<u64> {
+        if addr >= MOCK_MOD && addr < MOCK_MOD + 0x10000u64 { .Some(MOCK_MOD) } else { .None }
+    }
+    fn is_guest_pe_code(addr: u64) -> bool { addr >= MOCK_MOD && addr < MOCK_MOD + 0x10000u64 }
+    fn is_validated_guest_wndproc(addr: u64) -> bool { addr == MOCK_ENUM_WORD_CB }
+    fn call_guest8(
+        entry: u64, a0: u64, a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if entry < MOCK_CB_BASE || entry >= MOCK_CB_BASE + 16u64 * 0x10u64 { return .None }
+        let idx = (entry - MOCK_CB_BASE) / 0x10u64
+        let free_va = DISPATCH_BASE + EXPORT_ID_IMM_FREE_LAYOUT.to_u64() * DISPATCH_STRIDE
+        let load_va = DISPATCH_BASE + EXPORT_ID_IMM_LOAD_IME.to_u64() * DISPATCH_STRIDE
+        if idx == API_INQUIRE {
+            let (wide, end_unload, do_re) = rec.with { m =>
+                m.with { mut r =>
+                    let f = r.reenter_on_inquire
+                    r.reenter_on_inquire = false
+                    (r.provider_wide, r.end_unload, f)
+                }
+            }
+            let prop = (if wide { IME_PROP_UNICODE } else { 0u32 })
+                | (if end_unload { IME_PROP_END_UNLOAD } else { 0u32 })
+            let _ = guest_wr_u32(a0, 32u32)
+            let _ = guest_wr_u32(a0 + 4u64, prop)
+            if wide { t_wr_wide_z(a1, "MockUI") } else { t_wr_ansi_z(a1, "MockUI") }
+            if do_re {
+                set_last_error(0u32)
+                let rf = lt_imm_call_unlocked(rec.share(), slot.share(), free_va, t_args1(MOCK_HKL_JP))
+                let fle = get_last_error()
+                set_last_error(0u32)
+                let rl = lt_imm_call_unlocked(rec.share(), slot.share(), load_va, t_args1(MOCK_HKL_JP))
+                let lle = get_last_error()
+                let fv = match rf { .Handled(v) => v, _ => 0xDEADu64 }
+                let lv = match rl { .Handled(v) => v, _ => 0xDEADu64 }
+                rec.with { m =>
+                    m.with { mut r =>
+                        r.inquire_reenter_free_ret = fv
+                        r.inquire_reenter_free_le = fle
+                        r.inquire_reenter_load_ret = lv
+                        r.inquire_reenter_load_le = lle
+                    }
+                }
+            }
+            return .Some(1u64)
+        }
+        if idx == API_ENUM {
+            let is_free = slot.with { m => m.with { v => !v.is_empty() } }
+            let ac = slot.with { m =>
+                m.with { v =>
+                    if v.is_empty() {
+                        0u32
+                    } else if get_provider(v[0u64], MOCK_HKL_JP & 0xFFFF_FFFFu64) is .Some(p) {
+                        p.active_calls
+                    } else {
+                        0u32
+                    }
+                }
+            }
+            let (do_re, set_le) = rec.with { m =>
+                m.with { mut r =>
+                    r.enum_lease_was_free = is_free
+                    r.enum_active_calls_seen = ac
+                    (r.reenter_on_enum, r.enum_set_le)
+                }
+            }
+            if do_re {
+                set_last_error(0u32)
+                let rf = lt_imm_call_unlocked(rec.share(), slot.share(), free_va, t_args1(MOCK_HKL_JP))
+                let fle = get_last_error()
+                let fv = match rf { .Handled(v) => v, _ => 0xDEADu64 }
+                rec.with { m =>
+                    m.with { mut r =>
+                        r.enum_reenter_free_ret = fv
+                        r.enum_reenter_free_le = fle
+                    }
+                }
+            }
+            if set_le != 0u32 { set_last_error(set_le) }
+            return .Some(77u64)
+        }
+        if idx == API_DESTROY {
+            let is_free = slot.with { m => m.with { v => !v.is_empty() } }
+            let do_re = rec.with { m =>
+                m.with { mut r =>
+                    r.destroy_calls += 1u32
+                    r.destroy_lease_was_free = is_free
+                    let f = r.reenter_on_destroy
+                    r.reenter_on_destroy = false
+                    f
+                }
+            }
+            if do_re {
+                set_last_error(0u32)
+                let rf = lt_imm_call_unlocked(rec.share(), slot.share(), free_va, t_args1(MOCK_HKL_JP))
+                let fle = get_last_error()
+                let fv = match rf { .Handled(v) => v, _ => 0xDEADu64 }
+                rec.with { m =>
+                    m.with { mut r =>
+                        r.destroy_reenter_free_ret = fv
+                        r.destroy_reenter_free_le = fle
+                    }
+                }
+            }
+            return .Some(1u64)
+        }
+        .Some(0u64)
+    }
+
+    fn window_info(_hwnd: u64) -> Option<WindowInfo> { .None }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_child_of(_child: u64, _parent: u64) -> bool { false }
+    fn window_children(_hwnd: u64) -> Vec<u64> { [] }
+    fn get_focus() -> u64 { 0u64 }
+    fn send_message_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn def_window_proc_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn get_keyboard_layout() -> u64 { DEFAULT_LAYOUT }
+    fn get_keyboard_layout_name() -> Option<str> { .None }
+    fn activate_keyboard_layout(_hkl: u64, _flags: u32) -> u64 { 0u64 }
+    fn layout_in_use(_hkl: u64) -> bool { false }
+    fn get_keyboard_state() -> Option<Vec<u8>> { .None }
+    fn map_virtual_key_w(_code: u32, _map_type: u32) -> u32 { 0u32 }
+    fn to_unicode_ex(_vk: u32, _scan: u32, _kbd: [u8], _hkl: u64) -> Option<u16> { .None }
+    fn to_ascii(_vk: u32, _scan: u32, _kbd: [u8]) -> Option<u16> { .None }
+    fn soft_key_blocked() -> bool { false }
+    fn post_input_key(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) {}
+    fn screen_to_client(_hwnd: u64, _x: i32, _y: i32) -> Option<(i32, i32)> { .None }
+    fn get_window_rect(_hwnd: u64) -> Option<(i32, i32, i32, i32)> { .None }
+    fn set_window_pos(_hwnd: u64, _x: i32, _y: i32, _flags: u32) -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32) -> bool { false }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn set_window_text_w(_hwnd: u64, _text: str) {}
+    fn enable_window(_hwnd: u64, _enable: bool) {}
+    fn get_dpi_for_system() -> u32 { 96u32 }
+    fn ensure_soft_kbd_class(_name: str, _wndproc: u64) -> u16 { 0u16 }
+    fn create_window_ex_w(
+        _ex: u32, _cls: str, _atom: u16, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, _parent: u64, _id: u64,
+    ) -> u64 { 0u64 }
+    fn get_stock_logfont_w(_stock_id: i32) -> Option<Vec<u8>> { .None }
+    fn create_font_indirect_w(_logfont_w: [u8]) -> u64 { 0u64 }
+    fn delete_gdi_object(_obj: u64) {}
+    fn is_imm_enabled() -> bool { true }
+    fn notify_ime_status(_hwnd: u64, _status: u32) {}
+    fn get_ime_info_ex(_search_type: u32, _hkl: u64, _file_name: str) -> Option<Vec<u8>> { .None }
+    fn has_msctf() -> bool { false }
+    fn msctf_text_services_started() -> bool { false }
+    fn msctf_activate_text_services(_flags: u32) -> HostI32Result { .Unavailable }
+    fn msctf_deactivate_text_services() {}
+    fn msctf_hide_language_bar() -> u32 { 0u32 }
+    fn msctf_restore_language_bar(_flags: u32) {}
+    fn msctf_active_keyboard_tip(_langid: u16) -> Option<ActiveKeyboardTip> { .None }
+    fn msctf_apply_tsf_focus_event(_hwnd: u64, _gained: bool) {}
+    fn get_thread_tsf_event_state(_tid: u32) -> u32 { 0u32 }
+    fn imp_get_ime(_hwnd: u64, _wide: bool) -> HostImpProfileResult { .Unavailable }
+    fn imp_query_ime(_wanted_name: str) -> HostImpProfileResult { .Unavailable }
+    fn imp_set_ime(_profile: Option<StoredImeProfile>) -> HostBoolResult { .Unavailable }
+}
+
+test "imm32_ext_lease_fallback_unavailable_and_destroyed" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, Imm32ExtHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<Imm32ExtState>>([]))
+        let z = t_args0()
+        let enum_a_va = DISPATCH_BASE + EXPORT_ID_IMM_ENUM_REGISTER_WORD_A.to_u64() * DISPATCH_STRIDE
+        let enum_w_va = DISPATCH_BASE + EXPORT_ID_IMM_ENUM_REGISTER_WORD_W.to_u64() * DISPATCH_STRIDE
+        let free_va = DISPATCH_BASE + EXPORT_ID_IMM_FREE_LAYOUT.to_u64() * DISPATCH_STRIDE
+        let load_va = DISPATCH_BASE + EXPORT_ID_IMM_LOAD_IME.to_u64() * DISPATCH_STRIDE
+        assert free_va == 0xFFFF_4000_6900_0240u64
+        provide { TestImm32Lease(slot.share()) } {
+            assert try_dispatch_unlocked_io(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked_io(SOFT_KBD_WNDPROC_VA, z) is .Fallback
+            assert try_dispatch_unlocked_io(enum_a_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked_io(enum_w_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked_io(free_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked_io(load_va, z) is .StateUnavailable
+            let .Ok(st) = (try Imm32ExtState.new()) else { assert false; return }
+            Imm32ExtStateLease.put(move st)
+            assert try_dispatch_unlocked_io(enum_w_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked_io(free_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked_io(load_va, z) == .Handled(0u64)
+            let .Some(back) = Imm32ExtStateLease.take() else { assert false; return }
+            back.destroy()
+            Imm32ExtStateLease.put(move back)
+            assert try_dispatch_unlocked_io(enum_a_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(enum_w_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(free_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(load_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) { rem.destroy() }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}
+
+test "imm32_ext_lease_reentrant_enum_word_load_free_and_end_unload" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let .Ok(st) = (try Imm32ExtState.new()) else { assert false; return }
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<Imm32ExtState>>([move st]))
+        let rec = std.sync.Shared.new(std.sync.Mutex.new<ImmLeaseRec>(ImmLeaseRec {
+            reenter_on_inquire: true
+            reenter_on_enum: true
+            reenter_on_destroy: true
+        }))
+        let buf = t_alloc()
+        let enum_a_va = DISPATCH_BASE + EXPORT_ID_IMM_ENUM_REGISTER_WORD_A.to_u64() * DISPATCH_STRIDE
+        let enum_w_va = DISPATCH_BASE + EXPORT_ID_IMM_ENUM_REGISTER_WORD_W.to_u64() * DISPATCH_STRIDE
+        let free_va = DISPATCH_BASE + EXPORT_ID_IMM_FREE_LAYOUT.to_u64() * DISPATCH_STRIDE
+        let load_va = DISPATCH_BASE + EXPORT_ID_IMM_LOAD_IME.to_u64() * DISPATCH_STRIDE
+        t_wr_wide_z(buf, "read")
+        let stk = buf + 256u64
+        let _ = guest_wr_u64(stk, 0u64)
+        let _ = guest_wr_u64(stk + 8u64, 0x1234u64)
+
+        provide { TestImm32Lease(slot.share()), LeaseImmHost(rec.share(), slot.share()) } {
+            assert try_dispatch_unlocked_io(load_va, t_args1(MOCK_HKL_JP)) == .Handled(1u64)
+            let (ifr, ifle, ilr, ille) = rec.with { m =>
+                m.with { r => (r.inquire_reenter_free_ret, r.inquire_reenter_free_le, r.inquire_reenter_load_ret, r.inquire_reenter_load_le) }
+            }
+            assert ifr == 0u64 && ifle == ERROR_BUSY
+            assert ilr == 0u64 && ille == ERROR_BUSY
+
+            // `ImmEnumRegisterWordW` drops lease and pins `active_calls == 1` so
+            // re-entrant `ImmFreeLayout` returns `FALSE` (`ERROR_BUSY`) without BUSY stall.
+            let ew_args = Win64Args.from_regs(MOCK_HKL_JP, MOCK_ENUM_WORD_CB, buf, 0u64, stk)
+            assert try_dispatch_unlocked_io(enum_w_va, ew_args) == .Handled(77u64)
+            let (efree, eac, efr, efle) = rec.with { m =>
+                m.with { r => (r.enum_lease_was_free, r.enum_active_calls_seen, r.enum_reenter_free_ret, r.enum_reenter_free_le) }
+            }
+            assert efree && eac == 1u32 && efr == 0u64 && efle == ERROR_BUSY
+            let ac_after = slot.with { m =>
+                m.with { v =>
+                    match get_provider(v[0u64], MOCK_HKL_JP & 0xFFFF_FFFFu64) {
+                        .Some(p) => p.active_calls
+                        .None => 99u32
+                    }
+                }
+            }
+            assert ac_after == 0u32
+
+            // ANSI mismatch against wide provider returns 0 (`ERROR_NOT_SUPPORTED`) and unpins.
+            set_last_error(0u32)
+            assert try_dispatch_unlocked_io(enum_a_va, Win64Args.from_regs(MOCK_HKL_JP, MOCK_ENUM_WORD_CB, 0u64, 0u64, stk)) == .Handled(0u64)
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+
+            // `ImmFreeLayout` succeeds once enum finishes and keeps `providers_changing` armed across `ImeDestroy`.
+            assert try_dispatch_unlocked_io(free_va, t_args1(MOCK_HKL_JP)) == .Handled(1u64)
+            let (dfree, dfr, dfle, dcalls, fcalls) = rec.with { m =>
+                m.with { r => (r.destroy_lease_was_free, r.destroy_reenter_free_ret, r.destroy_reenter_free_le, r.destroy_calls, r.free_lib_calls) }
+            }
+            assert dfree && dfr == 0u64 && dfle == ERROR_BUSY && dcalls == 1u32 && fcalls == 1u32
+
+            // `IME_PROP_END_UNLOAD` unloads after enum and preserves caller's `LastError`.
+            rec.with { m =>
+                m.with { mut r =>
+                    r.end_unload = true
+                    r.reenter_on_enum = false
+                    r.enum_set_le = 0x55AAu32
+                }
+            }
+            set_last_error(0u32)
+            assert try_dispatch_unlocked_io(enum_w_va, Win64Args.from_regs(MOCK_HKL_JP, MOCK_ENUM_WORD_CB, 0u64, 0u64, stk)) == .Handled(77u64)
+            assert get_last_error() == 0x55AAu32
+            let (d2, f2) = rec.with { m => m.with { r => (r.destroy_calls, r.free_lib_calls) } }
+            assert d2 == 2u32 && f2 == 2u32
+        }
+        t_free(buf)
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) { rem.destroy() }
+        std.sync.Shared.release_mutex(move slot)
+        std.sync.Shared.release_mutex(move rec)
+    }
+}

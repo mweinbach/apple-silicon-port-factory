@@ -54,11 +54,11 @@ priv fn d3d12_create_fence(
     if hr < 0i32 { .Err(hr) } else if fence == 0u64 { .Err(E_FAIL) } else { .Ok(fence) }
 }
 
-priv fn d3d12_sync_release_finished(
+priv fn d3d12_sync_release_finished_detach(
     mut state: MfplatCoreState, bidx: u32, lost: bool
-) needs { MfplatCoreHost } {
+) -> (u64, u64) {
     let i = bidx.to_u64()
-    if i >= state.d3d12_syncs.len() || !state.d3d12_syncs[i].alive { return }
+    if i >= state.d3d12_syncs.len() || !state.d3d12_syncs[i].alive { return (0u64, 0u64) }
     let body = state.d3d12_syncs[i]
     if body.pending > 0u64 { body.pending -= 1u64 }
     if lost { body.lost_wait = true }
@@ -76,21 +76,37 @@ priv fn d3d12_sync_release_finished(
         body.final_event_id = 0u64
     }
     state.d3d12_syncs[i] = body
+    (fire_handle, fire_id)
+}
+
+priv fn d3d12_sync_release_finished(
+    mut state: MfplatCoreState, bidx: u32, lost: bool
+) needs { MfplatCoreHost } {
+    let (fire_handle, fire_id) = d3d12_sync_release_finished_detach(mut state, bidx, lost)
     if fire_handle != 0u64 {
         let _ = MfplatCoreHost.event_set_if_same(fire_handle, fire_id)
     }
 }
 
+priv fn d3d12_cb_finish_detach(
+    mut state: MfplatCoreState, cb_bidx: u32, lost: bool
+) -> (u64, u64) {
+    let i = cb_bidx.to_u64()
+    if i >= state.d3d12_cbs.len() { return (0u64, 0u64) }
+    let cb = state.d3d12_cbs[i]
+    if cb.finished { return (0u64, 0u64) }
+    cb.finished = true
+    state.d3d12_cbs[i] = cb
+    d3d12_sync_release_finished_detach(mut state, cb.owner_body_idx, lost)
+}
+
 priv fn d3d12_cb_finish(
     mut state: MfplatCoreState, cb_bidx: u32, lost: bool
 ) needs { MfplatCoreHost } {
-    let i = cb_bidx.to_u64()
-    if i >= state.d3d12_cbs.len() { return }
-    let cb = state.d3d12_cbs[i]
-    if cb.finished { return }
-    cb.finished = true
-    state.d3d12_cbs[i] = cb
-    d3d12_sync_release_finished(mut state, cb.owner_body_idx, lost)
+    let (fire_handle, fire_id) = d3d12_cb_finish_detach(mut state, cb_bidx, lost)
+    if fire_handle != 0u64 {
+        let _ = MfplatCoreHost.event_set_if_same(fire_handle, fire_id)
+    }
 }
 
 priv fn d3d12_sync_body_destroy(

@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsta/sta98.rs and Wine 12.0-rc2
+// dlls/winsta/main.c (Copyright (C) 1993-2026 the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Re-entrant unit tests for `OsAdmin1StateLease` and `try_dispatch_unlocked_io`
+/// (slot `0xB5`), verifying `_WinStationNotifyLogon`, `_WinStationNotifyLogoff`,
+/// `WinStationBroadcastSystemMessage`, and `WinStationSendWindowMessage` release
+/// `OsAdmin1State` across synchronous window-message delivery.
+namespace win32_t3_os_admin_1
+
+priv const LT_HWND_A: u64 = 0x2001u64
+priv const LT_HWND_B: u64 = 0x2002u64
+priv const LT_ID_REG_NOTIF: u32 = 300u32
+priv const LT_ID_UNREG_NOTIF: u32 = 314u32
+
+@derive(Copy)
+priv struct OsAdminLeaseRec {
+    alive_a: bool = true
+    alive_b: bool = true
+    unreg_sibling_on_logoff: bool = false
+    reenter_on_broadcast: bool = false
+    reenter_on_send: bool = false
+    broadcast_fail: bool = false
+    logon_hits: u32 = 0u32
+    logoff_hits: u32 = 0u32
+    bad_sid_hits: u32 = 0u32
+    all_callbacks_saw_free_lease: bool = true
+    reenter_unreg_ret: u64 = 99u64
+    broadcast_ping_ret: u64 = 99u64
+    send_ping_ret: u64 = 99u64
+    wts_set_calls: u32 = 0u32
+}
+
+priv fn lt_oa_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<OsAdmin1State>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn lt_oa_release_host(
+    move rec: std.sync.Shared<std.sync.Mutex<OsAdminLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<OsAdmin1State>>>,
+) {
+    std.sync.Shared.release_mutex(move rec)
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv layer TestOsAdmin1Lease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<OsAdmin1State>>>,
+): OsAdmin1StateLease {
+    defer lt_oa_release_slot(move slot)
+
+    fn take() -> Option<OsAdmin1State> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: OsAdmin1State) {
+        let staged = std.sync.Mutex.new<Vec<OsAdmin1State>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+priv fn lt_oa_reenter_locked_id(
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1StateLease, win32_rt_base.GuestIo } {
+    let .Some(st) = OsAdmin1StateLease.take() else { return 0xDEADu64 }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    let res = provide { OsAdmin1Host.Unavailable } {
+        dispatch_va_with_host_io(mut st, va, a) ?? 0xDEADu64
+    }
+    OsAdmin1StateLease.put(move st)
+    res
+}
+
+priv layer LeaseOsAdminHost(
+    move rec: std.sync.Shared<std.sync.Mutex<OsAdminLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<OsAdmin1State>>>,
+): OsAdmin1Host needs { port_guest_mem.GuestMemSys, OsAdmin1StateLease, win32_rt_base.GuestIo } {
+    defer lt_oa_release_host(move rec, move slot)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string(_text: str) -> HostPtrResult { .Unavailable }
+    fn get_computer_name() -> Option<str> { .Some("TESTBOX") }
+    fn get_user_name() -> Option<str> { .Some("player") }
+    fn get_process_basename() -> Option<str> { .Some("game.exe") }
+    fn get_current_process_id() -> u32 { 4242u32 }
+    fn get_current_session_id() -> u32 { 1u32 }
+    fn get_current_thread_id() -> u32 { 77u32 }
+    fn resolve_thread_id(_thread_handle: u64) -> Option<u32> { .Some(77u32) }
+    fn current_filetime() -> u64 { 0u64 }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn list_env() -> Vec<(str, str)> { [] }
+    fn yield_thread() {}
+    fn flush_instruction_cache(_addr: u64, _size: u64) {}
+    fn is_processor_feature_present(_feature: u32) -> bool { false }
+    fn suspend_thread(_thread_handle: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn nt_get_context_thread(_thread_handle: u64, _ctx_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn format_system_message(_code: u32) -> Option<str> { .None }
+    fn get_current_user_sid() -> Option<Vec<u8>> { .None }
+    fn get_token_user_sid() -> Option<Vec<u8>> { .None }
+    fn token_user_sid(_token_handle: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn token_is_filtered(_token_handle: u64) -> Result<bool, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn validate_token(token_handle: u64) -> u32 {
+        if token_handle == 0x777u64 { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+    fn duplicate_current_user_primary_token() -> Result<u64, u32> { .Err(ERROR_NO_TOKEN) }
+    fn get_user_profile_dir(_token_handle: u64) -> Result<str, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn is_valid_event(_event_handle: u64) -> bool { false }
+    fn set_event(_event_handle: u64) {}
+    fn acquire_policy_mutex(_machine: bool, _timeout_ms: u32) -> PolicyMutexWait { .TimedOut }
+    fn release_policy_mutex(_handle: u64) -> bool { false }
+    fn close_handle(_handle: u64) {}
+    fn reg_read_wide(_root: u32, _subkey: str, _value_name: str) -> Option<str> { .None }
+    fn reg_read_dword(_root: u32, _subkey: str, _value_name: str) -> Option<u32> { .None }
+    fn reg_open_current_user(_access: u32) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn policy_subtree_digest(_machine: bool) -> Option<u64> { .None }
+    fn vfs_create_dir_all(_win_path: str) -> bool { false }
+    fn vfs_file_exists(_win_path: str) -> bool { false }
+    fn vfs_read_file(_win_path: str) -> Option<Vec<u8>> { .None }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> bool { false }
+    fn vfs_write_file_create_new(_win_path: str, _data: [u8]) -> u32 { ERROR_ACCESS_DENIED }
+    fn vfs_remove_file(_win_path: str) -> bool { false }
+    fn sh_get_folder_path_and_subdir(_csidl: i32, _subdir: str) -> Result<str, i32> { .Err(E_FAIL) }
+
+    fn is_window(hwnd: u64) -> bool {
+        rec.with { m =>
+            m.with { r => (hwnd == LT_HWND_A && r.alive_a) || (hwnd == LT_HWND_B && r.alive_b) }
+        }
+    }
+    fn send_message_timeout(
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        _flags: u32,
+        _timeout_ms: u32,
+    ) -> Option<u64> {
+        let is_free = slot.with { m => m.with { v => !v.is_empty() } }
+        let (do_unreg, do_send_re) = rec.with { m =>
+            m.with { mut r =>
+                if !is_free { r.all_callbacks_saw_free_lease = false }
+                if msg == WM_WTSSESSION_CHANGE {
+                    if lparam != 1u64 { r.bad_sid_hits += 1u32 }
+                    if wparam == WTS_SESSION_LOGON { r.logon_hits += 1u32 }
+                    if wparam == WTS_SESSION_LOGOFF { r.logoff_hits += 1u32 }
+                }
+                (msg == WM_WTSSESSION_CHANGE && wparam == WTS_SESSION_LOGOFF && r.unreg_sibling_on_logoff && hwnd == LT_HWND_A,
+                 msg == 256u32 && r.reenter_on_send)
+            }
+        }
+        if do_unreg {
+            // Re-enter `WinStationUnRegisterConsoleNotification(NULL, LT_HWND_B)`.
+            let rv = lt_oa_reenter_locked_id(LT_ID_UNREG_NOTIF, Win64Args.from_regs(0u64, LT_HWND_B, 0u64, 0u64, 0u64))
+            rec.with { m =>
+                m.with { mut r =>
+                    r.reenter_unreg_ret = rv
+                    r.alive_b = false
+                }
+            }
+        }
+        if do_send_re {
+            let rv = lt_oa_reenter_locked_id(307u32, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))
+            rec.with { m => m.with { mut r => r.send_ping_ret = rv } }
+        }
+        .Some(0x1234u64)
+    }
+    fn broadcast_system_message(
+        _flags: u32,
+        recipients: u32,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+    ) -> (i32, u32) {
+        let is_free = slot.with { m => m.with { v => !v.is_empty() } }
+        let (do_re, should_fail) = rec.with { m =>
+            m.with { mut r =>
+                if !is_free { r.all_callbacks_saw_free_lease = false }
+                (r.reenter_on_broadcast, r.broadcast_fail)
+            }
+        }
+        if do_re {
+            let rv = lt_oa_reenter_locked_id(307u32, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))
+            rec.with { m => m.with { mut r => r.broadcast_ping_ret = rv } }
+        }
+        if should_fail {
+            set_last_error(ERROR_ACCESS_DENIED)
+            return (-1i32, recipients)
+        }
+        (1i32, recipients | 0x8u32)
+    }
+    fn get_foreground_window() -> u64 { LT_HWND_A }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 0i32 }
+    fn gdi_delete_object(_hobj: u64) -> i32 { 0i32 }
+    fn nt_user_call_no_param(_code: u32) -> i32 { 0i32 }
+    fn nt_user_call_one_param(_arg: u64, _code: u32) -> i32 { 0i32 }
+    fn get_system_metrics(_metric: i32) -> i32 { 0i32 }
+    fn nt_gdi_flush() {}
+    fn list_lan_adapter_names() -> Vec<str> { [] }
+    fn net_get_any_dc_name(_server: u64, _domain: u64, _pp_buf: u64) -> u32 { ERROR_NO_SUCH_DOMAIN }
+    fn wts_query_config() -> Option<WtsConfigInfo> { .None }
+    fn wts_set_config(_cfg: WtsConfigInfo) {
+        rec.with { m => m.with { mut r => r.wts_set_calls += 1u32 } }
+    }
+}
+
+test "os_admin_1_lease_fallback_unavailable_and_destroyed" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, OsAdmin1Host.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<OsAdmin1State>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let unreg_va = DISPATCH_BASE + LT_ID_UNREG_NOTIF.to_u64() * DISPATCH_STRIDE
+        let logoff_va = DISPATCH_BASE + EXPORT_ID_WINSTA_NOTIFY_LOGOFF.to_u64() * DISPATCH_STRIDE
+        let logon_va = DISPATCH_BASE + EXPORT_ID_WINSTA_NOTIFY_LOGON.to_u64() * DISPATCH_STRIDE
+        let bcast_va = DISPATCH_BASE + EXPORT_ID_WINSTA_BROADCAST_SYSTEM_MESSAGE.to_u64() * DISPATCH_STRIDE
+        let send_va = DISPATCH_BASE + EXPORT_ID_WINSTA_SEND_WINDOW_MESSAGE.to_u64() * DISPATCH_STRIDE
+        assert unreg_va == 0xFFFF_4000_B500_13A0u64
+        provide { TestOsAdmin1Lease(slot.share()) } {
+            assert try_dispatch_unlocked_io(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked_io(unreg_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(logoff_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked_io(logon_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked_io(bcast_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked_io(send_va, z) is .StateUnavailable
+            let st = OsAdmin1State.new()
+            OsAdmin1StateLease.put(move st)
+            assert try_dispatch_unlocked_io(logon_va, z) == .Handled(0u64)
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            let .Some(back) = OsAdmin1StateLease.take() else { assert false; return }
+            back.destroy()
+            OsAdmin1StateLease.put(move back)
+            assert try_dispatch_unlocked_io(logoff_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(logon_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(bcast_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(send_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) { rem.destroy() }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}
+
+test "os_admin_1_lease_notify_logon_logoff_and_broadcast_reentry" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<OsAdmin1State>>([OsAdmin1State.new()]))
+        let rec = std.sync.Shared.new(std.sync.Mutex.new<OsAdminLeaseRec>(OsAdminLeaseRec {}))
+        let logoff_va = DISPATCH_BASE + EXPORT_ID_WINSTA_NOTIFY_LOGOFF.to_u64() * DISPATCH_STRIDE
+        let logon_va = DISPATCH_BASE + EXPORT_ID_WINSTA_NOTIFY_LOGON.to_u64() * DISPATCH_STRIDE
+        let bcast_va = DISPATCH_BASE + EXPORT_ID_WINSTA_BROADCAST_SYSTEM_MESSAGE.to_u64() * DISPATCH_STRIDE
+        let send_va = DISPATCH_BASE + EXPORT_ID_WINSTA_SEND_WINDOW_MESSAGE.to_u64() * DISPATCH_STRIDE
+
+        let dom_va = t_wstr(mut heap, "STA98DOM")
+        let usr_va = t_wstr(mut heap, "sta98usr")
+        let redir_va = t_alloc(mut heap, 4u64)
+        let _ = guest_wr_u8(redir_va, 0xFBu8)
+        let logon_stk = t_stack(mut heap, [0u64, 0u64, 0u64, redir_va])
+
+        provide { TestOsAdmin1Lease(slot.share()), LeaseOsAdminHost(rec.share(), slot.share()) } {
+            assert lt_oa_reenter_locked_id(LT_ID_REG_NOTIF, Win64Args.from_regs(0u64, LT_HWND_A, 0u64, 0u64, 0u64)) == 1u64
+            assert lt_oa_reenter_locked_id(LT_ID_REG_NOTIF, Win64Args.from_regs(0u64, LT_HWND_B, 1u64, 0u64, 0u64)) == 1u64
+
+            set_last_error(999u32)
+            let logon_args = Win64Args.from_regs(1u64, 0x777u64, dom_va, usr_va, logon_stk)
+            assert try_dispatch_unlocked_io(logon_va, logon_args) == .Handled(1u64)
+            assert get_last_error() == ERROR_SUCCESS
+            assert (win32_rt_base.rd_u8_io(redir_va) ?? 1u8) == 0u8
+            assert rec.with({ m => m.with { r => r.logon_hits == 2u32 && r.bad_sid_hits == 0u32 && r.wts_set_calls == 1u32 } })
+
+            // `_WinStationNotifyLogoff`: `LT_HWND_A` unregisters + destroys `LT_HWND_B` re-entrantly.
+            rec.with { m => m.with { mut r => r.unreg_sibling_on_logoff = true } }
+            set_last_error(888u32)
+            assert try_dispatch_unlocked_io(logoff_va, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Handled(1u64)
+            assert get_last_error() == ERROR_SUCCESS
+            let (lhits, uret, free_ok, wsets) = rec.with { m =>
+                m.with { r => (r.logoff_hits, r.reenter_unreg_ret, r.all_callbacks_saw_free_lease, r.wts_set_calls) }
+            }
+            assert lhits == 1u32 && uret == 1u64 && free_ok && wsets == 2u32
+            let rem_notifs = slot.with { m => m.with { v => v[0u64].winsta.notifications.len() } }
+            assert rem_notifs == 1u64
+
+            // `WinStationBroadcastSystemMessage` releases lease and preserves failure `LastError`.
+            let p_recips = t_alloc(mut heap, 4u64)
+            let p_resp = t_alloc(mut heap, 4u64)
+            let _ = guest_wr_u32(p_recips, 0x2u32)
+            let b_stk = t_stack(mut heap, [0u64, p_recips, 256u64, 0u64, 0u64, p_resp])
+            rec.with { m => m.with { mut r => r.reenter_on_broadcast = true } }
+            assert try_dispatch_unlocked_io(bcast_va, Win64Args.from_regs(0u64, 1u64, 0u64, 0u64, b_stk)) == .Handled(1u64)
+            assert get_last_error() == ERROR_SUCCESS
+            assert rec.with({ m => m.with { r => r.broadcast_ping_ret == 1u64 } })
+            assert (guest_rd_u32(p_recips) ?? 0u32) == 0xAu32
+
+            rec.with { m => m.with { mut r => r.broadcast_fail = true } }
+            assert try_dispatch_unlocked_io(bcast_va, Win64Args.from_regs(0u64, 1u64, 0u64, 0u64, b_stk)) == .Handled(0u64)
+            assert get_last_error() == ERROR_ACCESS_DENIED
+
+            // `WinStationSendWindowMessage` releases lease across `send_message_timeout`.
+            let p_res = t_alloc(mut heap, 4u64)
+            let s_stk = t_stack(mut heap, [256u64, 0u64, 0u64, p_res])
+            rec.with { m => m.with { mut r => r.reenter_on_send = true } }
+            assert try_dispatch_unlocked_io(send_va, Win64Args.from_regs(0u64, WINSTA_LOGONID_CURRENT.to_u64(), LT_HWND_A, 0u64, s_stk)) == .Handled(1u64)
+            assert get_last_error() == ERROR_SUCCESS
+            assert (guest_rd_u32(p_res) ?? 0u32) == 0x1234u32
+            assert rec.with({ m => m.with { r => r.send_ping_ret == 1u64 && r.all_callbacks_saw_free_lease } })
+        }
+        t_free_heap(mut heap)
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) { rem.destroy() }
+        std.sync.Shared.release_mutex(move slot)
+        std.sync.Shared.release_mutex(move rec)
+    }
+}

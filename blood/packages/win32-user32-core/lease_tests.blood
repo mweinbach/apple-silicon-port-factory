@@ -66,3 +66,58 @@ test "user32_core_lease_fallback_unavailable_and_handled" {
         if rem is .Some(s) { s.destroy() } else { assert false }
     }
 }
+
+test "user32_core_note_queue_wake_no_ensure_allows_reentrant_get_prop_w" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let ctrl = t_alloc(4096u64)
+        let log = t_alloc(4096u64)
+        t_ctrl_set(ctrl, 8u64, 10u64)
+        let cfg = MockCfg { ctrl, log }
+        let get_prop_w_va = DISPATCH_BASE + (75u64 * DISPATCH_STRIDE)
+        assert get_prop_w_va == 0xFFFF_4000_2600_04B0u64
+        let box = std.sync.Shared.new_mutex(Option<User32CoreState>.Some(User32CoreState.new()))
+        provide { MockHost(cfg), TestUser32CoreLease(box.share()) } {
+            let .Some(st0) = User32CoreStateLease.take() else { assert false; return }
+            assert u32_set_prop_w(mut st0, T_HWND_1, 0x1234u64, 0xCAFE_BABEu64) == 1i32
+            // While held, a nested `take()` observes `.None` (BUSY); once released, re-entry works.
+            assert User32CoreStateLease.take().is_none()
+            User32CoreStateLease.put(move st0)
+
+            // Mirror `wbw25a2_note_queue_wake`: run the external-queue probe (which may
+            // fire `WH_GETMESSAGE` -> `GetPropW`) *before* claiming `User32CoreStateLease`.
+            win32_rt_base.tls_set_last_error(0x3141u32)
+            let .Some(re_st) = User32CoreStateLease.take() else { assert false; return }
+            let got = dispatch_va_with_host(
+                mut re_st,
+                get_prop_w_va,
+                Win64Args.from_host_call(T_HWND_1, 0x1234u64, 0u64, 0u64, 0u64),
+            )
+            User32CoreStateLease.put(move re_st)
+            assert got == .Some(0xCAFE_BABEu64)
+
+            let .Some(sc) = User32CoreStateLease.take() else { assert false; return }
+            // `note_queue_wake_no_ensure` requires no `User32CoreHost` effect at all.
+            note_queue_wake_no_ensure(mut sc, 10u32, QS_POSTMESSAGE)
+            note_queue_wake_no_ensure(mut sc, 10u32, QS_KEY)
+            assert win32_rt_base.tls_get_last_error() == 0x3141u32
+            let wake = match sc.threads.get_view(10u32) {
+                .Some(ts) => ts.wake
+                .None => 0u32
+            }
+            assert wake == (QS_POSTMESSAGE | QS_KEY)
+            // `note_queue_wake` still preserves existing behavior and ORs additional bits.
+            note_queue_wake(mut sc, 10u32, QS_TIMER)
+            let wake2 = match sc.threads.get_view(10u32) {
+                .Some(ts) => ts.wake
+                .None => 0u32
+            }
+            assert wake2 == (QS_POSTMESSAGE | QS_KEY | QS_TIMER)
+            User32CoreStateLease.put(move sc)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_u32core_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+        t_free(ctrl, 4096u64)
+        t_free(log, 4096u64)
+    }
+}

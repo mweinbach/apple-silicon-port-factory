@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/d3d12_sync.rs (Wine 12.0-rc2
+// dlls/mfplat/main.c, include/mfd3d12.idl, include/mfidl.idl,
+// dlls/mfplat/tests/mfplat.c).
+// Copyright 2014 Austin English, 2015 Michael Müller, 2019-2020 Nikolay Sivov
+// for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_mfplat_core` (slot `0x37`), releasing `MfplatCoreState` across
+/// `MFPutWaitingWorkItem` / `MFCancelWorkItem` and guest D3D12 COM calls in
+/// `IMFD3D12SynchronizationObject*` so waiting-work-item retention (`AddRef` on
+/// the `IMFAsyncResult` and D3D12 release-wait `IMFAsyncCallback`) and guest
+/// D3D12 callbacks can re-enter `0x37` without hitting shard `BUSY re-entrant`.
+namespace win32_mfplat_core
+
+priv const EXPORT_ID_MF_CREATE_D3D12_SYNC: u32 = 18u32
+priv const SLOT_ASYNC_RES_RELEASE: u64 = VT_ASYNC_RES_BASE + 2u64
+priv const SLOT_D3D12_SYNC_RELEASE: u64 = VT_D3D12_SYNC_BASE + 2u64
+priv const SLOT_D3D12_CMD_RELEASE: u64 = VT_D3D12_CMD_BASE + 2u64
+priv const SLOT_D3D12_CMD_ENQUEUE_READY: u64 = VT_D3D12_CMD_BASE + 3u64
+priv const SLOT_D3D12_CMD_ENQUEUE_READY_WAIT: u64 = VT_D3D12_CMD_BASE + 4u64
+priv const SLOT_D3D12_CMD_SIGNAL_ON_READY: u64 = VT_D3D12_CMD_BASE + 5u64
+priv const SLOT_D3D12_CMD_ENQUEUE_RELEASE: u64 = VT_D3D12_CMD_BASE + 6u64
+priv const SLOT_D3D12_CB_RELEASE: u64 = VT_D3D12_CB_BASE + 2u64
+priv const SLOT_D3D12_CB_INVOKE: u64 = VT_D3D12_CB_BASE + 4u64
+
+/// Ownership-transfer lease over `MfplatCoreState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_mfplat_core` contract).
+pub service MfplatCoreStateLease {
+    fn take() -> Option<MfplatCoreState>
+    fn put(move st: MfplatCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked_io`.
+@derive(Copy, Eq, Show)
+pub enum MfplatCoreUnlockedResult {
+    Handled(MfplatCoreOutcome)
+    StateUnavailable
+    Fallback
+}
+
+priv fn is_d3d12_release_slot(slot: u64) -> bool {
+    slot == SLOT_ASYNC_RES_RELEASE
+        || slot == SLOT_D3D12_SYNC_RELEASE
+        || slot == SLOT_D3D12_CMD_RELEASE
+        || slot == SLOT_D3D12_CB_RELEASE
+}
+
+priv fn release_local_oid_unlocked(
+    oid: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    MfplatCoreHost,
+    MfplatCoreStateLease,
+    win32_rt_base.GuestIo,
+} {
+    let .Some(st) = MfplatCoreStateLease.take() else { return 0u32 }
+    let idx = oid.to_u64()
+    if st.destroyed || idx >= st.objects.len() || !st.objects[idx].alive {
+        MfplatCoreStateLease.put(move st)
+        return 0u32
+    }
+    let cur = st.objects[idx].refcount
+    if cur > 1u32 {
+        st.objects[idx].refcount = cur - 1u32
+        MfplatCoreStateLease.put(move st)
+        return cur - 1u32
+    }
+    let kind = st.objects[idx].kind
+    let body_idx = st.objects[idx].body_idx
+    let attr_idx = st.objects[idx].attr_idx
+    if kind == OBJ_TRACKED_SAMPLE {
+        let rc = own_release(mut st, oid)
+        MfplatCoreStateLease.put(move st)
+        return rc
+    }
+    st.objects[idx].alive = false
+    st.objects[idx].refcount = 0u32
+    let faces: Vec<u64> = []
+    for i in 0u64..st.objects[idx].face_vas.len() { faces.push(st.objects[idx].face_vas[i]) }
+    st.objects[idx].face_vas.clear()
+    for i in 0u64..faces.len() {
+        let fva = faces[i]
+        let _ = st.va_to_face.remove(fva)
+        let _ = guest_zero(fva, COM_HEADER_SIZE)
+        st.retired_vas.push(fva)
+    }
+    if st.live_objects > 0u32 { st.live_objects -= 1u32 }
+
+    let fire_handle: u64 = 0u64
+    let fire_id: u64 = 0u64
+    let close_ev: u64 = 0u64
+    let children: Vec<u64> = []
+    let bi = body_idx.to_u64()
+    if kind == OBJ_ASYNC_RES {
+        if bi < st.async_results.len() && st.async_results[bi].alive {
+            st.async_results[bi].alive = false
+            let o = st.async_results[bi].object_va
+            let c = st.async_results[bi].callback_va
+            let s = st.async_results[bi].state_va
+            let ek = st.async_results[bi].ext_kind
+            let ei = st.async_results[bi].ext_idx
+            if ek == 1u32 { async_file_op_drop(mut st, ei) }
+            if o != 0u64 { children.push(o) }
+            if c != 0u64 { children.push(c) }
+            if s != 0u64 { children.push(s) }
+        }
+    } else if kind == OBJ_D3D12_SYNC {
+        if bi < st.d3d12_syncs.len() && st.d3d12_syncs[bi].alive {
+            let body = st.d3d12_syncs[bi]
+            body.alive = false
+            st.d3d12_syncs[bi] = body
+            if body.ready_fence_va != 0u64 { children.push(body.ready_fence_va) }
+            if body.device_va != 0u64 { children.push(body.device_va) }
+        }
+    } else if kind == OBJ_D3D12_CB {
+        if bi < st.d3d12_cbs.len() && st.d3d12_cbs[bi].alive {
+            let (fh, fid) = d3d12_cb_finish_detach(mut st, body_idx, true)
+            fire_handle = fh
+            fire_id = fid
+            let cb = st.d3d12_cbs[bi]
+            cb.alive = false
+            st.d3d12_cbs[bi] = cb
+            close_ev = cb.event_handle
+            if cb.fence_va != 0u64 { children.push(cb.fence_va) }
+            if cb.owner_va != 0u64 { children.push(cb.owner_va) }
+        }
+    } else {
+        teardown_object_body(mut st, kind, attr_idx, body_idx)
+    }
+    MfplatCoreStateLease.put(move st)
+
+    if fire_handle != 0u64 {
+        let _ = MfplatCoreHost.event_set_if_same(fire_handle, fire_id)
+    }
+    if close_ev != 0u64 {
+        MfplatCoreHost.event_close(close_ev)
+    }
+    for i in 0u64..children.len() {
+        com_release_unlocked(children[i])
+    }
+    0u32
+}
+
+priv fn call_com_raw_unlocked(
+    obj_va: u64,
+    slot: u64,
+    params: [u64],
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    MfplatCoreHost,
+    MfplatCoreStateLease,
+    win32_rt_base.GuestIo,
+} {
+    if obj_va == 0u64 { return .None }
+    let .Some(st) = MfplatCoreStateLease.take() else { return .None }
+    if st.destroyed || st.call_depth >= MAX_COM_CALL_DEPTH || !can_read(st, obj_va, 8u64) {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    let .Some(vtbl_va) = win32_rt_base.rd_u64_io(obj_va) else {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    if vtbl_va == 0u64 {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    let .Some(off) = checked_mul64(slot, 8u64) else {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    let .Some(entry_va) = checked_add64(vtbl_va, off) else {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    if !can_read(st, entry_va, 8u64) {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    let .Some(fn_va) = win32_rt_base.rd_u64_io(entry_va) else {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    if fn_va == 0u64 {
+        MfplatCoreStateLease.put(move st)
+        return .None
+    }
+    if is_com_vtable_va(fn_va) {
+        let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if is_d3d12_release_slot(s_idx) {
+            let oid_opt: Option<u32> = match lookup_face(st, obj_va) {
+                .Some(fe) => .Some(fe.obj_id)
+                .None => .None
+            }
+            MfplatCoreStateLease.put(move st)
+            return match oid_opt {
+                .Some(oid) => .Some(release_local_oid_unlocked(oid).to_u64())
+                .None => .Some(E_INVALIDARG.cast_unsigned().to_u64())
+            }
+        }
+        let rdx = if params.len() > 0u64 { params[0u64] } else { 0u64 }
+        let r8 = if params.len() > 1u64 { params[1u64] } else { 0u64 }
+        let r9 = if params.len() > 2u64 { params[2u64] } else { 0u64 }
+        let sva: u64 = 0u64
+        if params.len() > 3u64 {
+            let extra = (params.len() - 3u64) * 8u64
+            sva = alloc_scratch(mut st, extra)
+            if sva == 0u64 {
+                MfplatCoreStateLease.put(move st)
+                return .None
+            }
+            for i in 3u64..params.len() {
+                let _ = guest_wr_u64(sva + (i - 3u64) * 8u64, params[i])
+            }
+        }
+        st.call_depth += 1u32
+        let wa = Win64Args {
+            rcx: obj_va, rdx, r8, r9, stack_args_va: sva
+            xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64
+        }
+        let out = dispatch_com_vtable(mut st, s_idx, wa)
+        st.call_depth -= 1u32
+        if sva != 0u64 { free_scratch(mut st, sva) }
+        MfplatCoreStateLease.put(move st)
+        return out.to_rax()
+    }
+    st.call_depth += 1u32
+    MfplatCoreStateLease.put(move st)
+    let args: Vec<u64> = Vec.with_capacity(1u64 + params.len())
+    args.push(obj_va)
+    for i in 0u64..params.len() { args.push(params[i]) }
+    let res = MfplatCoreHost.call_guest_xmm(fn_va, args.view_of(), 0u64)
+    if MfplatCoreStateLease.take() is .Some(st2) {
+        if st2.call_depth > 0u32 { st2.call_depth -= 1u32 }
+        MfplatCoreStateLease.put(move st2)
+    }
+    res
+}
+
+priv fn call_com0_unlocked(obj: u64, slot: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let p: [u64; 0] = []
+    match call_com_raw_unlocked(obj, slot, p) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn call_com2_unlocked(obj: u64, slot: u64, a0: u64, a1: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let p: [u64; 2] = [a0, a1]
+    match call_com_raw_unlocked(obj, slot, p) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn call_com4_unlocked(obj: u64, slot: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let p: [u64; 4] = [a0, a1, a2, a3]
+    match call_com_raw_unlocked(obj, slot, p) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn com_add_ref_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    if obj == 0u64 { return }
+    let p: [u64; 0] = []
+    let _ = call_com_raw_unlocked(obj, 1u64, p)
+}
+
+priv fn com_release_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    if obj == 0u64 { return }
+    let p: [u64; 0] = []
+    let _ = call_com_raw_unlocked(obj, 2u64, p)
+}
+
+priv fn d3d12_create_fence_unlocked(device_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st0) = MfplatCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let sc = alloc_scratch(mut st0, 24u64)
+    if sc == 0u64 {
+        MfplatCoreStateLease.put(move st0)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = checked_write_guid(st0, sc, IID_ID3D12_FENCE)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    MfplatCoreStateLease.put(move st0)
+
+    let hr = call_com4_unlocked(device_va, D3D12_CREATE_FENCE, 0u64, D3D12_FENCE_FLAG_SHARED, sc, sc + 16u64)
+    let fence = guest_rd_u64(sc + 16u64) ?? 0u64
+    if MfplatCoreStateLease.take() is .Some(st1) {
+        free_scratch(mut st1, sc)
+        MfplatCoreStateLease.put(move st1)
+    }
+    if hr < 0i32 { .Err(hr) } else if fence == 0u64 { .Err(E_FAIL) } else { .Ok(fence) }
+}
+
+priv fn d3d12_cb_finish_unlocked(cb_bidx: u32, lost: bool) needs {
+    MfplatCoreHost, MfplatCoreStateLease
+} {
+    let fire_handle: u64 = 0u64
+    let fire_id: u64 = 0u64
+    if MfplatCoreStateLease.take() is .Some(st) {
+        let (fh, fid) = d3d12_cb_finish_detach(mut st, cb_bidx, lost)
+        fire_handle = fh
+        fire_id = fid
+        MfplatCoreStateLease.put(move st)
+    }
+    if fire_handle != 0u64 {
+        let _ = MfplatCoreHost.event_set_if_same(fire_handle, fire_id)
+    }
+}
+
+priv fn d3d12_release_face_unlocked(
+    this_va: u64,
+    expected_face: u32,
+    not_found: MfplatCoreOutcome,
+) -> MfplatCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfplatCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        MfplatCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(fe) = lookup_face(st, this_va) else {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(not_found)
+    }
+    if fe.face_kind != expected_face {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let oid = fe.obj_id
+    MfplatCoreStateLease.put(move st)
+    .Handled(res_u32(release_local_oid_unlocked(oid)))
+}
+
+priv fn d3d12_sync_ready_cmd_unlocked(
+    this_va: u64,
+    queue_va: u64,
+    slot: u64,
+) -> MfplatCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfplatCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        MfplatCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(fe) = lookup_face(st, this_va) else {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if fe.face_kind != FACE_D3D12_CMD || queue_va == 0u64 {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let oid = fe.obj_id
+    let bidx = st.objects[oid.to_u64()].body_idx.to_u64()
+    let body = st.d3d12_syncs[bidx]
+    if body.lost_wait {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let _ = own_add_ref(mut st, oid)
+    let ready_fence_va = body.ready_fence_va
+    let gen = body.generation
+    MfplatCoreStateLease.put(move st)
+    let hr = call_com2_unlocked(queue_va, slot, ready_fence_va, gen)
+    let _ = release_local_oid_unlocked(oid)
+    .Handled(res_i32(hr))
+}
+
+priv fn d3d12_sync_signal_ready_unlocked(
+    this_va: u64,
+    ev_handle: u64,
+) -> MfplatCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfplatCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        MfplatCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(fe) = lookup_face(st, this_va) else {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if fe.face_kind != FACE_D3D12_CMD {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let oid = fe.obj_id
+    let bidx = st.objects[oid.to_u64()].body_idx.to_u64()
+    let body = st.d3d12_syncs[bidx]
+    if body.lost_wait {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let _ = own_add_ref(mut st, oid)
+    let ready_fence_va = body.ready_fence_va
+    let gen = body.generation
+    MfplatCoreStateLease.put(move st)
+    let hr = call_com2_unlocked(ready_fence_va, D3D12_FENCE_SET_EVENT, gen, ev_handle)
+    let _ = release_local_oid_unlocked(oid)
+    .Handled(res_i32(hr))
+}
+
+priv fn d3d12_sync_enqueue_release_unlocked(
+    this_va: u64,
+    queue_va: u64,
+) -> MfplatCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st0) = MfplatCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        MfplatCoreStateLease.put(move st0)
+        return .Fallback
+    }
+    let .Some(fe) = lookup_face(st0, this_va) else {
+        MfplatCoreStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if fe.face_kind != FACE_D3D12_CMD || queue_va == 0u64 {
+        MfplatCoreStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let oid = fe.obj_id
+    let bidx = st0.objects[oid.to_u64()].body_idx
+    let _ = own_add_ref(mut st0, oid)
+    MfplatCoreStateLease.put(move st0)
+
+    if !MfplatCoreHost.is_platform_active() {
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let .Some(st1) = MfplatCoreStateLease.take() else { return .StateUnavailable }
+    if st1.destroyed || bidx.to_u64() >= st1.d3d12_syncs.len() || !st1.d3d12_syncs[bidx.to_u64()].alive {
+        MfplatCoreStateLease.put(move st1)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let body = st1.d3d12_syncs[bidx.to_u64()]
+    if body.lost_wait {
+        MfplatCoreStateLease.put(move st1)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let device_va = body.device_va
+    MfplatCoreStateLease.put(move st1)
+
+    let fence_va = match d3d12_create_fence_unlocked(device_va) {
+        .Ok(f) => f
+        .Err(hr) => {
+            let _ = release_local_oid_unlocked(oid)
+            return .Handled(res_i32(hr))
+        }
+    }
+    let .Some(ev) = MfplatCoreHost.event_create_auto() else {
+        com_release_unlocked(fence_va)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+
+    let .Some(st2) = MfplatCoreStateLease.take() else {
+        MfplatCoreHost.event_close(ev)
+        com_release_unlocked(fence_va)
+        let _ = release_local_oid_unlocked(oid)
+        return .StateUnavailable
+    }
+    if st2.destroyed || bidx.to_u64() >= st2.d3d12_syncs.len() || !st2.d3d12_syncs[bidx.to_u64()].alive {
+        MfplatCoreStateLease.put(move st2)
+        MfplatCoreHost.event_close(ev)
+        com_release_unlocked(fence_va)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let cur = st2.d3d12_syncs[bidx.to_u64()]
+    if cur.lost_wait {
+        MfplatCoreStateLease.put(move st2)
+        MfplatCoreHost.event_close(ev)
+        com_release_unlocked(fence_va)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let .Some(next_pending) = checked_add64(cur.pending, 1u64) else {
+        MfplatCoreStateLease.put(move st2)
+        MfplatCoreHost.event_close(ev)
+        com_release_unlocked(fence_va)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    cur.pending = next_pending
+    let gen = cur.generation
+    st2.d3d12_syncs[bidx.to_u64()] = cur
+
+    let owner_va = st2.objects[oid.to_u64()].primary_va
+    let _ = own_add_ref(mut st2, oid)
+    let cb_bidx = st2.d3d12_cbs.len().to_u32()
+    st2.d3d12_cbs.push(D3d12ReleaseCbBody {
+        alive: true, owner_va, owner_body_idx: bidx, fence_va, event_handle: ev, finished: false
+    })
+    let cb_opt = create_com_object(mut st2, OBJ_D3D12_CB, FACE_D3D12_CB, 0u32, cb_bidx)
+    let .Some((_, cb_va)) = cb_opt else {
+        let (fh, fid) = d3d12_sync_release_finished_detach(mut st2, bidx, false)
+        st2.d3d12_cbs[cb_bidx.to_u64()].alive = false
+        MfplatCoreStateLease.put(move st2)
+        if fh != 0u64 { let _ = MfplatCoreHost.event_set_if_same(fh, fid) }
+        MfplatCoreHost.event_close(ev)
+        com_release_unlocked(fence_va)
+        let _ = release_local_oid_unlocked(oid)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    // `cb_va` is a local `OBJ_D3D12_CB` so `create_async_result_local` only
+    // bumps `cb_va`'s local refcount (`1 -> 2`) without invoking guest code.
+    let ar_opt = create_async_result_local(mut st2, 0u64, cb_va, 0u64)
+    MfplatCoreStateLease.put(move st2)
+
+    let key: u64 = 0u64
+    let ar_va: u64 = 0u64
+    let hr: i32 = match ar_opt {
+        .None => E_OUTOFMEMORY
+        .Some((_, ava)) => {
+            ar_va = ava
+            // `SLOT_MFPLAT_CORE` is released here, so `wmf_put_waiting_work_item`
+            // observes `owned == 0` and `wm_retain_async_refs` `AddRef`s both
+            // `ar_va` and `cb_va` for the worker thread (and rolls both back on
+            // failure). Release our local `ar_va` ref unconditionally below.
+            match MfplatCoreHost.put_waiting_work_item(ev, 0i32, ava) {
+                .Err(e) => e
+                .Ok(k) => {
+                    key = k
+                    let h1 = call_com2_unlocked(queue_va, D3D12_QUEUE_SIGNAL, fence_va, gen)
+                    if h1 < 0i32 {
+                        h1
+                    } else {
+                        call_com2_unlocked(fence_va, D3D12_FENCE_SET_EVENT, gen, ev)
+                    }
+                }
+            }
+        }
+    }
+    if hr < 0i32 {
+        d3d12_cb_finish_unlocked(cb_bidx, false)
+        if key != 0u64 { let _ = MfplatCoreHost.cancel_work_item(key) }
+    }
+    if ar_va != 0u64 { com_release_unlocked(ar_va) }
+    com_release_unlocked(cb_va)
+    let _ = release_local_oid_unlocked(oid)
+    .Handled(res_i32(hr))
+}
+
+priv fn d3d12_cb_invoke_unlocked(
+    this_va: u64,
+    ar_va: u64,
+) -> MfplatCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfplatCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        MfplatCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(fe) = lookup_face(st, this_va) else {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_POINTER))
+    }
+    if fe.face_kind != FACE_D3D12_CB {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if ar_va == 0u64 {
+        MfplatCoreStateLease.put(move st)
+        return .Handled(res_i32(E_POINTER))
+    }
+    let oid = fe.obj_id
+    let bidx = st.objects[oid.to_u64()].body_idx
+    let _ = own_add_ref(mut st, oid)
+    MfplatCoreStateLease.put(move st)
+    let status = call_com0_unlocked(ar_va, 4u64)
+    d3d12_cb_finish_unlocked(bidx, status < 0i32)
+    let _ = release_local_oid_unlocked(oid)
+    .Handled(res_i32(S_OK))
+}
+
+priv fn mf_create_d3d12_sync_unlocked(
+    device_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> MfplatCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st0) = MfplatCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        MfplatCoreStateLease.put(move st0)
+        return .Fallback
+    }
+    if out_va == 0u64 {
+        MfplatCoreStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if !can_write(st0, out_va, 8u64) {
+        MfplatCoreStateLease.put(move st0)
+        return .Handled(res_i32(E_POINTER))
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if device_va == 0u64 || iid_va == 0u64 {
+        MfplatCoreStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if !can_read(st0, iid_va, 16u64) {
+        MfplatCoreStateLease.put(move st0)
+        return .Handled(res_i32(E_POINTER))
+    }
+    MfplatCoreStateLease.put(move st0)
+
+    com_add_ref_unlocked(device_va)
+    let ready_fence_va = match d3d12_create_fence_unlocked(device_va) {
+        .Ok(f) => f
+        .Err(hr) => {
+            com_release_unlocked(device_va)
+            return .Handled(res_i32(hr))
+        }
+    }
+
+    let .Some(st1) = MfplatCoreStateLease.take() else {
+        com_release_unlocked(ready_fence_va)
+        com_release_unlocked(device_va)
+        return .StateUnavailable
+    }
+    if st1.destroyed {
+        MfplatCoreStateLease.put(move st1)
+        com_release_unlocked(ready_fence_va)
+        com_release_unlocked(device_va)
+        return .Fallback
+    }
+    let bidx = st1.d3d12_syncs.len().to_u32()
+    st1.d3d12_syncs.push(D3d12SyncBody {
+        alive: true, cmd_face_va: 0u64, device_va, ready_fence_va,
+        generation: 1u64, pending: 0u64, has_final_release: false,
+        final_event_handle: 0u64, final_event_id: 0u64, lost_wait: false
+    })
+    let .Some((oid, _)) = create_com_object(mut st1, OBJ_D3D12_SYNC, FACE_D3D12_SYNC, 0u32, bidx) else {
+        st1.d3d12_syncs[bidx.to_u64()].alive = false
+        MfplatCoreStateLease.put(move st1)
+        com_release_unlocked(ready_fence_va)
+        com_release_unlocked(device_va)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    let .Some(cmd_va) = attach_com_face(mut st1, oid, FACE_D3D12_CMD, 0u32) else {
+        MfplatCoreStateLease.put(move st1)
+        let _ = release_local_oid_unlocked(oid)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    st1.d3d12_syncs[bidx.to_u64()].cmd_face_va = cmd_va
+    let hr = d3d12_sync_qi(mut st1, oid, iid_va, out_va)
+    MfplatCoreStateLease.put(move st1)
+    let _ = release_local_oid_unlocked(oid)
+    .Handled(res_i32(hr))
+}
+
+/// Dispatch unlocked `win32_mfplat_core` D3D12 synchronization exports and COM
+/// slots without holding `MfplatCoreState` across waiting-work-item submission
+/// or guest D3D12 COM calls.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> MfplatCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    MfplatCoreHost,
+    MfplatCoreStateLease,
+    win32_rt_base.GuestIo,
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == EXPORT_ID_MF_CREATE_D3D12_SYNC {
+            return mf_create_d3d12_sync_unlocked(a.rcx, a.rdx, a.r8)
+        }
+        return .Fallback
+    }
+    if !is_com_vtable_va(va) { return .Fallback }
+    let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot == SLOT_ASYNC_RES_RELEASE { return d3d12_release_face_unlocked(a.rcx, FACE_ASYNC_RES, res_u64(0u64)) }
+    if slot == SLOT_D3D12_SYNC_RELEASE { return d3d12_release_face_unlocked(a.rcx, FACE_D3D12_SYNC, res_i32(E_INVALIDARG)) }
+    if slot == SLOT_D3D12_CMD_RELEASE { return d3d12_release_face_unlocked(a.rcx, FACE_D3D12_CMD, res_i32(E_INVALIDARG)) }
+    if slot == SLOT_D3D12_CMD_ENQUEUE_READY { return d3d12_sync_ready_cmd_unlocked(a.rcx, a.rdx, D3D12_QUEUE_SIGNAL) }
+    if slot == SLOT_D3D12_CMD_ENQUEUE_READY_WAIT { return d3d12_sync_ready_cmd_unlocked(a.rcx, a.rdx, D3D12_QUEUE_WAIT) }
+    if slot == SLOT_D3D12_CMD_SIGNAL_ON_READY { return d3d12_sync_signal_ready_unlocked(a.rcx, a.rdx) }
+    if slot == SLOT_D3D12_CMD_ENQUEUE_RELEASE { return d3d12_sync_enqueue_release_unlocked(a.rcx, a.rdx) }
+    if slot == SLOT_D3D12_CB_RELEASE { return d3d12_release_face_unlocked(a.rcx, FACE_D3D12_CB, res_i32(E_POINTER)) }
+    if slot == SLOT_D3D12_CB_INVOKE { return d3d12_cb_invoke_unlocked(a.rcx, a.rdx) }
+    .Fallback
+}

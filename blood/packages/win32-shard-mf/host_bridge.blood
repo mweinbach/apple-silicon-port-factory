@@ -67,6 +67,31 @@ priv fn bridge_mf_d(
     }
 }
 
+priv fn try_bridge_unlocked_mfplat_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
+    win32_mfplat_core.MfplatCoreStateLease,
+} {
+    let a = win32_mfplat_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    a.xmm0 = req.xmm0_lo
+    a.xmm1 = req.xmm1_lo
+    a.xmm2 = req.xmm2_lo
+    a.xmm3 = req.xmm3_lo
+    let h = sh.share()
+    let res = provide { WaveMfplatCoreHost(move h) } {
+        win32_mfplat_core.try_dispatch_unlocked_io(req.va, a)
+    }
+    match res {
+        .Handled(oc) => .Replied(reply_opt_u64(oc.to_rax()))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_mfplat_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_mfplat_core.MfplatCoreState,

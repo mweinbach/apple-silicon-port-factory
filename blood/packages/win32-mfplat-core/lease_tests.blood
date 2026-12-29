@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/d3d12_sync.rs (Wine 12.0-rc2
+// dlls/mfplat/tests/mfplat.c).
+// Copyright 2014 Austin English, 2015 Michael Müller, 2019-2020 Nikolay Sivov
+// for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Re-entrant unit tests for `MfplatCoreStateLease` and
+/// `try_dispatch_unlocked_io` (slot `0x37`), verifying `EnqueueResourceRelease`
+/// drops the lease across `MFPutWaitingWorkItem` and guest D3D12 COM calls and
+/// preserves exact `IMFAsyncResult` / `IMFAsyncCallback` / `ID3D12Fence` /
+/// `ID3D12Device` refcount balance.
+namespace win32_mfplat_core
+
+priv struct MfLeaseRec {
+    arena: u64 = 0u64
+    dev_va: u64 = 0u64
+    dev_refs: u32 = 1u32
+    fence_vas: [u64; 4] = [0u64; 4]
+    fence_refs: [u32; 4] = [0u32; 4]
+    fences_issued: u32 = 0u32
+    fail_wait: bool = false
+    fail_signal: bool = false
+    next_ev: u64 = 0x5000u64
+    next_key: u64 = 41u64
+    events_open: u32 = 0u32
+    final_ev_sets: u32 = 0u32
+    cancel_calls: u32 = 0u32
+    last_cancel_key: u64 = 0u64
+    create_fence_lease_free: bool = false
+    wait_lease_free: bool = false
+    signal_lease_free: bool = false
+    set_ev_lease_free: bool = false
+    ar_addref_ret: u64 = 0u64
+    cb_addref_ret: u64 = 0u64
+    queued_ar: u64 = 0u64
+    queued_cb: u64 = 0u64
+}
+
+priv fn lt_mf_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<MfplatCoreState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn lt_mf_release_host(
+    move rec: std.sync.Shared<std.sync.Mutex<MfLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<MfplatCoreState>>>,
+) {
+    std.sync.Shared.release_mutex(move rec)
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv layer TestMfplatCoreLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<MfplatCoreState>>>,
+): MfplatCoreStateLease {
+    defer lt_mf_release_slot(move slot)
+
+    fn take() -> Option<MfplatCoreState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: MfplatCoreState) {
+        let staged = std.sync.Mutex.new<Vec<MfplatCoreState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+priv fn lt_mf_dispatch_token(
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, MfplatCoreStateLease, win32_rt_base.GuestIo } {
+    match try_dispatch_unlocked_io(va, a) {
+        .Handled(oc) => oc.to_rax()
+        .StateUnavailable => .None
+        .Fallback => {
+            let .Some(st) = MfplatCoreStateLease.take() else { return .None }
+            let oc = dispatch_va_with_host_io(mut st, va, a)
+            MfplatCoreStateLease.put(move st)
+            match oc { .Some(o) => o.to_rax(), .None => .None }
+        }
+    }
+}
+
+priv fn lt_mf_dispatch_token_reenter(
+    move rec: std.sync.Shared<std.sync.Mutex<MfLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<MfplatCoreState>>>,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfplatCoreStateLease, win32_rt_base.GuestIo } {
+    provide { LeaseMfHost(move rec, move slot) } {
+        lt_mf_dispatch_token(va, a)
+    }
+}
+
+priv layer LeaseMfHost(
+    move rec: std.sync.Shared<std.sync.Mutex<MfLeaseRec>>,
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<MfplatCoreState>>>,
+): MfplatCoreHost needs { port_guest_mem.GuestMemSys, MfplatCoreStateLease, win32_rt_base.GuestIo } {
+    defer lt_mf_release_host(move rec, move slot)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr == 0u64 { return false }
+        let base = rec.with { m => m.with { r => r.arena } }
+        let .Some(end) = checked_add64(addr, len) else { return false }
+        addr >= base && end <= base + ARENA_BYTES
+    }
+    fn is_callable(fn_va: u64) -> bool { fn_va >= 0x0010_0000u64 && fn_va < 0x0011_0000u64 }
+    fn call_guest_xmm(fn_va: u64, args: [u64], _xmm2_bits: u64) -> Option<u64> {
+        let is_free = slot.with { m => m.with { v => !v.is_empty() } }
+        let self_va = if !args.is_empty() { args[0u64] } else { 0u64 }
+        if fn_va == MFN_ADDREF {
+            let n = rec.with { m =>
+                m.with { mut r =>
+                    if self_va == r.dev_va {
+                        r.dev_refs += 1u32
+                        return r.dev_refs
+                    }
+                    for i in 0u64..4u64 {
+                        if self_va == r.fence_vas[i] {
+                            r.fence_refs[i] += 1u32
+                            return r.fence_refs[i]
+                        }
+                    }
+                    0u32
+                }
+            }
+            return .Some(n.to_u64())
+        }
+        if fn_va == MFN_RELEASE {
+            let n = rec.with { m =>
+                m.with { mut r =>
+                    if self_va == r.dev_va {
+                        if r.dev_refs > 0u32 { r.dev_refs -= 1u32 }
+                        return r.dev_refs
+                    }
+                    for i in 0u64..4u64 {
+                        if self_va == r.fence_vas[i] {
+                            if r.fence_refs[i] > 0u32 { r.fence_refs[i] -= 1u32 }
+                            return r.fence_refs[i]
+                        }
+                    }
+                    0u32
+                }
+            }
+            return .Some(n.to_u64())
+        }
+        if fn_va == MFN_DEV_CREATE_FENCE {
+            let fva = rec.with { m =>
+                m.with { mut r =>
+                    r.create_fence_lease_free = is_free
+                    let idx = r.fences_issued.to_u64()
+                    if idx >= 4u64 { return 0u64 }
+                    r.fences_issued += 1u32
+                    r.fence_refs[idx] = 1u32
+                    r.fence_vas[idx]
+                }
+            }
+            if fva == 0u64 || args.len() < 5u64 { return .Some(E_OUTOFMEMORY.cast_unsigned().to_u64()) }
+            t_wr64(args[4u64], fva)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_Q_SIGNAL {
+            let should_fail = rec.with { m =>
+                m.with { mut r =>
+                    r.signal_lease_free = is_free
+                    r.fail_signal
+                }
+            }
+            return .Some(if should_fail { E_INVALIDARG.cast_unsigned().to_u64() } else { 0u64 })
+        }
+        if fn_va == MFN_FENCE_SET_EV {
+            rec.with { m => m.with { mut r => r.set_ev_lease_free = is_free } }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn heap_alloc(_bytes: u64, _flags: u32) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn sys_alloc_string_len(_units: [u16]) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+
+    fn is_platform_active() -> bool { true }
+    fn platform_version() -> Option<u32> { .Some(0x0002_0070u32) }
+    fn system_time_100ns() -> Option<i64> { .Some(1000i64) }
+    fn now_filetime_100ns() -> Option<u64> { .Some(1000u64) }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn is_queue_thread(_queue_id: u32) -> Option<bool> { .Some(false) }
+    fn block_queue_thread() -> HostHrResult { .Handled(S_OK) }
+    fn unblock_queue_thread() -> HostHrResult { .Handled(S_OK) }
+    fn work_queue_exists(_queue_id: u32) -> Option<bool> { .None }
+    fn alloc_work_queue(_kind: u32) -> HostHrU32Result { .Unavailable }
+    fn lock_work_queue(_queue_id: u32) -> HostHrResult { .Unavailable }
+    fn unlock_work_queue(_queue_id: u32) -> HostHrResult { .Unavailable }
+    fn put_work_item_ex2(_queue_id: u32, _priority: i32, _result_va: u64) -> HostHrResult { .Unavailable }
+    fn schedule_work_item_ex(_result_va: u64, _timeout_ms: i64) -> HostHrPtrResult { .Unavailable }
+    fn invoke_callback(_result_va: u64) -> HostHrResult { .Unavailable }
+    fn schedule_async_pump() {}
+    fn put_waiting_work_item(_event_handle: u64, _priority: i32, result_va: u64) -> Result<u64, i32> {
+        // Mirror `wmf_put_waiting_work_item` + `wm_retain_async_refs` with `owned == 0`.
+        let is_free = slot.with { m => m.with { v => !v.is_empty() } }
+        let should_fail = rec.with { m =>
+            m.with { mut r =>
+                r.wait_lease_free = is_free
+                r.fail_wait
+            }
+        }
+        if should_fail { return .Err(E_OUTOFMEMORY) }
+        let ar_vt = t_rd64(result_va)
+        let ar_add = t_rd64(ar_vt + 8u64)
+        let cb_va = t_rd64(result_va + 0x28u64)
+        let cb_vt = t_rd64(cb_va)
+        let cb_add = t_rd64(cb_vt + 8u64)
+        assert cb_add == 0xFFFF_4000_3701_10B0u64
+        let ar_rc = lt_mf_dispatch_token_reenter(rec.share(), slot.share(), ar_add, Win64Args.from_regs(result_va, 0u64, 0u64, 0u64, 0u64)) ?? 0u64
+        let cb_rc = lt_mf_dispatch_token_reenter(rec.share(), slot.share(), cb_add, Win64Args.from_regs(cb_va, 0u64, 0u64, 0u64, 0u64)) ?? 0u64
+        let key = rec.with { m =>
+            m.with { mut r =>
+                r.ar_addref_ret = ar_rc
+                r.cb_addref_ret = cb_rc
+                r.queued_ar = result_va
+                r.queued_cb = cb_va
+                r.next_key += 1u64
+                r.next_key
+            }
+        }
+        .Ok(key)
+    }
+    fn cancel_work_item(key: u64) -> i32 {
+        rec.with { m =>
+            m.with { mut r =>
+                r.cancel_calls += 1u32
+                r.last_cancel_key = key
+            }
+        }
+        S_OK
+    }
+    fn bind_completion_tap(_file_handle: u64, _queue_id: u32) -> Result<u64, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn unbind_completion_tap(_tap_id: u64) {}
+
+    fn event_create_auto() -> Option<u64> {
+        .Some(rec.with { m =>
+            m.with { mut r =>
+                r.next_ev += 4u64
+                r.events_open += 1u32
+                r.next_ev
+            }
+        })
+    }
+    fn event_close(_handle: u64) {
+        rec.with { m => m.with { mut r => if r.events_open > 0u32 { r.events_open -= 1u32 } } }
+    }
+    fn event_is_valid(handle: u64) -> Option<u64> {
+        if handle == 0x7777u64 { .Some(1u64) } else { .None }
+    }
+    fn event_set_if_same(handle: u64, identity: u64) -> bool {
+        if handle == 0x7777u64 && identity == 1u64 {
+            rec.with { m => m.with { mut r => r.final_ev_sets += 1u32 } }
+            true
+        } else { false }
+    }
+    fn event_set(handle: u64) -> bool {
+        if handle == 0x7777u64 {
+            rec.with { m => m.with { mut r => r.final_ev_sets += 1u32 } }
+            true
+        } else { false }
+    }
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: str) -> HostRegValueResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_get_value(_hkey: u64, _name: str, _flags: u32) -> HostRegValueResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn reg_delete_key(_hkey: u64, _name: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn reg_query_info(_hkey: u64) -> Result<HostRegKeyInfo, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_enum_key(_hkey: u64, _index: u32) -> Result<str, u32> { .Err(ERROR_NO_MORE_ITEMS) }
+    fn reg_enum_value(_hkey: u64, _index: u32) -> Result<str, u32> { .Err(ERROR_NO_MORE_ITEMS) }
+
+    fn file_temp_dir() -> Option<str> { .None }
+    fn file_open(
+        _path: str, _desired_access: u32, _share_mode: u32, _disposition: u32,
+        _delete_on_close: bool, _no_buffering: bool
+    ) -> Result<HostFileOpenOk, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn file_close(_handle: u64) {}
+    fn file_len(_handle: u64) -> Result<u64, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn file_set_len(_handle: u64, _len: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn file_read_at(_handle: u64, _pos: u64, _dst_va: u64, _len: u32) -> Result<u32, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn file_write_at(_handle: u64, _pos: u64, _src_va: u64, _len: u32) -> Result<u32, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn file_flush(_handle: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn get_adapters_addresses(_family: u32, _flags: u32, _buf_va: u64, _buf_len: u32) -> (u32, u32) {
+        (ERROR_FILE_NOT_FOUND, 0u32)
+    }
+    fn co_create_guid() -> Option<Guid> { .None }
+    fn co_marshal_interface(_stream_va: u64, _iid: Guid, _punk_va: u64, _mshctx: u32, _mshlflags: u32) -> i32 { E_NOTIMPL }
+    fn co_unmarshal_interface(_stream_va: u64, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_mem_stream(_initial: [u8]) -> Option<u64> { .None }
+    fn variant_change_type(_pv_dst_va: u64, _pv_src_va: u64, _flags: u16, _vt_target: u16) -> i32 { E_NOTIMPL }
+    fn multi_byte_to_wide(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn is_external_media_event(_ptr_va: u64) -> bool { false }
+    fn create_external_media_event(_met: u32, _ext_guid: Guid, _hr_status: i32, _pv_va: u64) -> HostHrPtrResult { .Unavailable }
+    fn create_external_dxgi_manager() -> Result<(u32, u64), HostHrResult> { .Err(.Unavailable) }
+    fn create_external_property_store() -> HostHrPtrResult { .Unavailable }
+    fn create_external_tracked_sample() -> HostHrPtrResult { .Unavailable }
+    fn stream_over_ras(_unk_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn protect_stream_descriptor(_sd_va: u64, _major: Guid, _subtype: Guid) -> i32 { E_NOTIMPL }
+    fn sd_snapshot_media_types(_sd_va: u64) -> Result<Vec<u64>, i32> { .Err(E_NOTIMPL) }
+    fn sd_replace_media_types(_sd_va: u64, _expected: [u64], _replacements: [u64]) -> Result<Vec<u64>, i32> { .Err(E_NOTIMPL) }
+    fn is_native_media_type(_mt_va: u64) -> bool { false }
+    fn url_create_from_path(_path: [u16]) -> Option<Result<(i32, Vec<u16>), i32>> { .None }
+    fn path_create_from_url(_url: [u16]) -> Option<Result<Vec<u16>, i32>> { .None }
+    fn register_local_scheme_handler(_scheme: str, _activate_va: u64) -> HostHrResult { .Unavailable }
+    fn register_local_byte_stream_handler(_ext: Option<str>, _mime: Option<str>, _activate_va: u64) -> HostHrResult { .Unavailable }
+}
+
+priv fn lt_mf_obj_refs(
+    slot: std.sync.Shared<std.sync.Mutex<Vec<MfplatCoreState>>>,
+    face_va: u64,
+) -> u32 {
+    slot.with { m =>
+        m.with { v =>
+            if v.is_empty() { return 0u32 }
+            match lookup_face(v[0u64], face_va) {
+                .Some(fe) => v[0u64].objects[fe.obj_id.to_u64()].refcount
+                .None => 0u32
+            }
+        }
+    }
+}
+
+priv fn lt_mf_live_count(slot: std.sync.Shared<std.sync.Mutex<Vec<MfplatCoreState>>>) -> u32 {
+    slot.with { m => m.with { v => if v.is_empty() { 0u32 } else { v[0u64].live_objects } } }
+}
+
+test "mfplat_core_lease_fallback_unavailable_and_destroyed" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MfplatCoreHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<MfplatCoreState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let create_va = DISPATCH_BASE + EXPORT_ID_MF_CREATE_D3D12_SYNC.to_u64() * DISPATCH_STRIDE
+        let enq_va = COM_VTABLE_BASE + SLOT_D3D12_CMD_ENQUEUE_RELEASE * DISPATCH_STRIDE
+        let cb_add_va = COM_VTABLE_BASE + (VT_D3D12_CB_BASE + 1u64) * DISPATCH_STRIDE
+        assert enq_va == 0xFFFF_4000_3701_1090u64
+        assert cb_add_va == 0xFFFF_4000_3701_10B0u64
+        provide { TestMfplatCoreLease(slot.share()) } {
+            assert try_dispatch_unlocked_io(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked_io(cb_add_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(create_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked_io(enq_va, z) is .StateUnavailable
+            let st = MfplatCoreState.new()
+            MfplatCoreStateLease.put(move st)
+            assert try_dispatch_unlocked_io(create_va, z) == .Handled(res_i32(E_INVALIDARG))
+            assert try_dispatch_unlocked_io(enq_va, z) == .Handled(res_i32(E_INVALIDARG))
+            let .Some(back) = MfplatCoreStateLease.take() else { assert false; return }
+            back.destroy()
+            MfplatCoreStateLease.put(move back)
+            assert try_dispatch_unlocked_io(create_va, z) is .Fallback
+            assert try_dispatch_unlocked_io(enq_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) { rem.destroy() }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}
+
+test "mfplat_core_lease_enqueue_release_reentrant_addref_and_balance" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let arena = t_alloc_arena()
+        let dev_vt = arena + VTBL_OFF
+        let q_vt = dev_vt + 512u64
+        let f_vt = q_vt + 512u64
+        t_wr64(dev_vt + 8u64, MFN_ADDREF)
+        t_wr64(dev_vt + 16u64, MFN_RELEASE)
+        t_wr64(dev_vt + D3D12_CREATE_FENCE * 8u64, MFN_DEV_CREATE_FENCE)
+        t_wr64(q_vt + D3D12_QUEUE_SIGNAL * 8u64, MFN_Q_SIGNAL)
+        t_wr64(f_vt + 8u64, MFN_ADDREF)
+        t_wr64(f_vt + 16u64, MFN_RELEASE)
+        t_wr64(f_vt + D3D12_FENCE_SET_EVENT * 8u64, MFN_FENCE_SET_EV)
+
+        let dev = arena + SCRATCH_OFF
+        let q = dev + 16u64
+        let f0 = q + 16u64
+        let f1 = f0 + 16u64
+        let f2 = f1 + 16u64
+        let f3 = f2 + 16u64
+        t_wr64(dev, dev_vt)
+        t_wr64(q, q_vt)
+        t_wr64(f0, f_vt)
+        t_wr64(f1, f_vt)
+        t_wr64(f2, f_vt)
+        t_wr64(f3, f_vt)
+
+        let iid_va = f3 + 32u64
+        let out_va = iid_va + 32u64
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<MfplatCoreState>>([MfplatCoreState.new()]))
+        let rec = std.sync.Shared.new(std.sync.Mutex.new<MfLeaseRec>(MfLeaseRec {
+            arena
+            dev_va: dev
+            fence_vas: [f0, f1, f2, f3]
+        }))
+        let create_va = DISPATCH_BASE + EXPORT_ID_MF_CREATE_D3D12_SYNC.to_u64() * DISPATCH_STRIDE
+        let enq_va = COM_VTABLE_BASE + SLOT_D3D12_CMD_ENQUEUE_RELEASE * DISPATCH_STRIDE
+        let cb_inv_va = COM_VTABLE_BASE + SLOT_D3D12_CB_INVOKE * DISPATCH_STRIDE
+        let cb_rel_va = COM_VTABLE_BASE + SLOT_D3D12_CB_RELEASE * DISPATCH_STRIDE
+        let ar_rel_va = COM_VTABLE_BASE + SLOT_ASYNC_RES_RELEASE * DISPATCH_STRIDE
+        let ar_set_status_va = COM_VTABLE_BASE + (VT_ASYNC_RES_BASE + 5u64) * DISPATCH_STRIDE
+        let cmd_rel_va = COM_VTABLE_BASE + SLOT_D3D12_CMD_RELEASE * DISPATCH_STRIDE
+        let sync_rel_va = COM_VTABLE_BASE + SLOT_D3D12_SYNC_RELEASE * DISPATCH_STRIDE
+        let sync_sig_final_va = COM_VTABLE_BASE + (VT_D3D12_SYNC_BASE + 3u64) * DISPATCH_STRIDE
+        let cmd_qi_va = COM_VTABLE_BASE + VT_D3D12_CMD_BASE * DISPATCH_STRIDE
+
+        provide { TestMfplatCoreLease(slot.share()), LeaseMfHost(rec.share(), slot.share()) } {
+            win32_rt_base.tls_set_last_error(0x2468u32)
+            t_write_guid(iid_va, IID_IMF_D3D12_SYNC_COMMANDS)
+            assert try_dispatch_unlocked_io(create_va, Win64Args.from_regs(dev, iid_va, out_va, 0u64, 0u64)) == .Handled(res_i32(S_OK))
+            let cmd = t_rd64(out_va)
+            assert cmd != 0u64
+            t_write_guid(iid_va, IID_IMF_D3D12_SYNC)
+            assert lt_mf_dispatch_token(cmd_qi_va, Win64Args.from_regs(cmd, iid_va, out_va + 8u64, 0u64, 0u64)) == .Some(0u64)
+            let sync = t_rd64(out_va + 8u64)
+            assert rec.with({ m => m.with { r => r.create_fence_lease_free && r.dev_refs == 2u32 && r.fence_refs[0u64] == 1u32 } })
+
+            // 1. Successful enqueue: `put_waiting_work_item` re-enters `ar->AddRef()` (2) and `cb->AddRef()` (3).
+            assert try_dispatch_unlocked_io(enq_va, Win64Args.from_regs(cmd, q, 0u64, 0u64, 0u64)) == .Handled(res_i32(S_OK))
+            assert win32_rt_base.tls_get_last_error() == 0x2468u32
+            let (wlf, slf, self_, ar_rc, cb_rc, ar1, cb1) = rec.with { m =>
+                m.with { r => (r.wait_lease_free, r.signal_lease_free, r.set_ev_lease_free, r.ar_addref_ret, r.cb_addref_ret, r.queued_ar, r.queued_cb) }
+            }
+            assert wlf && slf && self_ && ar_rc == 2u64 && cb_rc == 3u64
+            assert lt_mf_obj_refs(slot, ar1) == 1u32
+            assert lt_mf_obj_refs(slot, cb1) == 2u32
+            assert lt_mf_live_count(slot) == 3u32
+
+            // 2. `put_waiting_work_item` failure rolls back `pending`, closes event, releases `f2`.
+            rec.with { m => m.with { mut r => r.fail_wait = true } }
+            assert try_dispatch_unlocked_io(enq_va, Win64Args.from_regs(cmd, q, 0u64, 0u64, 0u64)) == .Handled(res_i32(E_OUTOFMEMORY))
+            rec.with { m => m.with { mut r => r.fail_wait = false } }
+            assert rec.with({ m => m.with { r => r.fence_refs[2u64] == 0u32 && r.events_open == 1u32 } })
+            assert lt_mf_live_count(slot) == 3u32
+
+            // 3. `queue->Signal` failure after wait submit cancels key without poisoning `lost_wait`
+            //    and keeps `ar2`/`cb2` alive until the cancelled worker releases its refs.
+            rec.with { m => m.with { mut r => r.fail_signal = true } }
+            assert try_dispatch_unlocked_io(enq_va, Win64Args.from_regs(cmd, q, 0u64, 0u64, 0u64)) == .Handled(res_i32(E_INVALIDARG))
+            rec.with { m => m.with { mut r => r.fail_signal = false } }
+            let (cc, ar2, cb2) = rec.with { m => m.with { r => (r.cancel_calls, r.queued_ar, r.queued_cb) } }
+            assert cc == 1u32 && lt_mf_obj_refs(slot, ar2) == 1u32 && lt_mf_obj_refs(slot, cb2) == 2u32
+            assert lt_mf_dispatch_token(ar_set_status_va, Win64Args.from_regs(ar2, 0xC00D_36EDu64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert try_dispatch_unlocked_io(cb_inv_va, Win64Args.from_regs(cb2, ar2, 0u64, 0u64, 0u64)) == .Handled(res_i32(S_OK))
+            assert try_dispatch_unlocked_io(cb_rel_va, Win64Args.from_regs(cb2, 0u64, 0u64, 0u64, 0u64)) == .Handled(res_u32(1u32))
+            assert try_dispatch_unlocked_io(ar_rel_va, Win64Args.from_regs(ar2, 0u64, 0u64, 0u64, 0u64)) == .Handled(res_u32(0u32))
+            assert rec.with({ m => m.with { r => r.fence_refs[3u64] == 0u32 && r.events_open == 1u32 } })
+            assert !slot.with({ m => m.with { v => v[0u64].d3d12_syncs[0u64].lost_wait } })
+
+            // 4. Arm final release event and complete the first queued item.
+            assert lt_mf_dispatch_token(sync_sig_final_va, Win64Args.from_regs(sync, 0x7777u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert try_dispatch_unlocked_io(cb_inv_va, Win64Args.from_regs(cb1, ar1, 0u64, 0u64, 0u64)) == .Handled(res_i32(S_OK))
+            assert rec.with({ m => m.with { r => r.final_ev_sets == 1u32 } })
+            assert try_dispatch_unlocked_io(cb_rel_va, Win64Args.from_regs(cb1, 0u64, 0u64, 0u64, 0u64)) == .Handled(res_u32(1u32))
+            assert try_dispatch_unlocked_io(ar_rel_va, Win64Args.from_regs(ar1, 0u64, 0u64, 0u64, 0u64)) == .Handled(res_u32(0u32))
+            assert rec.with({ m => m.with { r => r.fence_refs[1u64] == 0u32 && r.events_open == 0u32 } })
+            assert lt_mf_live_count(slot) == 1u32
+
+            // 5. Release caller's `cmd` and `sync` -> `ready_fence` and `device` refs return to baseline.
+            assert try_dispatch_unlocked_io(cmd_rel_va, Win64Args.from_regs(cmd, 0u64, 0u64, 0u64, 0u64)) == .Handled(res_u32(1u32))
+            assert try_dispatch_unlocked_io(sync_rel_va, Win64Args.from_regs(sync, 0u64, 0u64, 0u64, 0u64)) == .Handled(res_u32(0u32))
+            assert rec.with({ m => m.with { r => r.dev_refs == 1u32 && r.fence_refs[0u64] == 0u32 } })
+            assert lt_mf_live_count(slot) == 0u32
+        }
+        t_free_arena(arena)
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) { rem.destroy() }
+        std.sync.Shared.release_mutex(move slot)
+        std.sync.Shared.release_mutex(move rec)
+    }
+}

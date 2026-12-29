@@ -113,11 +113,19 @@ pub fn pop_active_reply(mut state: User32CoreState, tid: u32) -> Option<ActiveRe
     out
 }
 
-/// Add `bits` to `tid`'s pending `QS_*` wake mask.
-pub fn note_queue_wake(mut state: User32CoreState, tid: u32, bits: u32) needs { User32CoreHost } {
-    let ts = take_thread_state(mut state, tid)
+/// Add `bits` to `tid`'s pending `QS_*` wake mask without invoking
+/// `User32CoreHost.ensure_external_queue` (caller ensures the queue unlocked
+/// so internal peeks cannot re-enter `SLOT_USER32_CORE` while it is held).
+pub fn note_queue_wake_no_ensure(mut state: User32CoreState, tid: u32, bits: u32) {
+    let ts = (move state.threads.remove(tid)) ?? ThreadMsgState.empty()
     ts.wake = ts.wake | bits
     state.threads.insert(tid, move ts)
+}
+
+/// Add `bits` to `tid`'s pending `QS_*` wake mask.
+pub fn note_queue_wake(mut state: User32CoreState, tid: u32, bits: u32) needs { User32CoreHost } {
+    User32CoreHost.ensure_external_queue(tid)
+    note_queue_wake_no_ensure(mut state, tid, bits)
 }
 
 /// Signal the manual-reset process-wide input-idle flag (matches `idle::before_wait`).
