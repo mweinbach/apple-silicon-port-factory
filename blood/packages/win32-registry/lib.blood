@@ -387,6 +387,43 @@ pub fn RegistryState.is_destroyed(state: RegistryState) -> bool {
     state.destroyed
 }
 
+/// True iff non-volatile `HKEY_CURRENT_USER` keys/values have changed since
+/// initialization or the last successful save/clean mark.
+pub fn RegistryState.is_hkcu_dirty(state: RegistryState) -> bool {
+    !state.destroyed && state.hive.is_hkcu_dirty()
+}
+
+/// Clear the `HKEY_CURRENT_USER` dirty flag.
+pub fn RegistryState.mark_hkcu_clean(mut state: RegistryState) {
+    state.hive.mark_hkcu_clean()
+}
+
+/// Load a persisted `.reg` v5 `HKCU` hive from `path` (if present), merging
+/// only non-volatile `HKEY_CURRENT_USER` entries over existing keys without
+/// marking an initially clean hive dirty. Returns `false` if missing or destroyed.
+pub fn RegistryState.load_hkcu_file(mut state: RegistryState, path: str) -> bool needs { std.sys.Fs } fails { RegFileError } {
+    if state.destroyed {
+        return false
+    }
+    let was_dirty = state.hive.is_hkcu_dirty()
+    let loaded = load_root_file_into(mut state.hive, .CurrentUser, path)?
+    if !was_dirty {
+        state.hive.mark_hkcu_clean()
+    }
+    loaded
+}
+
+/// Atomically persist non-volatile `HKEY_CURRENT_USER` keys to `path` only when
+/// dirty, refusing symlinks. Returns `true` iff a file was written.
+pub fn RegistryState.save_hkcu_if_dirty(mut state: RegistryState, path: str) -> bool needs { std.sys.Fs } fails { RegFileError } {
+    if state.destroyed || !state.hive.is_hkcu_dirty() {
+        return false
+    }
+    save_root_file(state.hive, .CurrentUser, path)?
+    state.hive.mark_hkcu_clean()
+    true
+}
+
 /// Invalidate all open `HKEY` handles and release the in-memory registry tree.
 /// Safe to call more than once.
 pub fn RegistryState.destroy(mut state: RegistryState) {
@@ -505,10 +542,16 @@ pub fn RegistryState.rename_key(
         return ERROR_ACCESS_DENIED
     }
     let parent_idx = state.hive.nodes[idx].parent.to_u64()
+    let old_name = state.hive.nodes[idx].name.clone()
     let old_lower = state.hive.nodes[idx].name_lower.clone()
+    let node_root = state.hive.nodes[idx].root
+    let node_vol = state.hive.nodes[idx].volatile
     let new_lower = ascii_to_lower(new_name)
     if new_lower == old_lower {
         state.hive.nodes[idx].name = new_name.clone()
+        if new_name != old_name {
+            mark_hkcu_dirty(mut state.hive, node_root, node_vol)
+        }
         return ERROR_SUCCESS
     }
     if state.hive.nodes[parent_idx].children.contains(new_lower) {
@@ -518,6 +561,7 @@ pub fn RegistryState.rename_key(
     state.hive.nodes[parent_idx].children.insert(new_lower.clone(), nid)
     state.hive.nodes[idx].name = new_name.clone()
     state.hive.nodes[idx].name_lower = move new_lower
+    mark_hkcu_dirty(mut state.hive, node_root, node_vol)
     ERROR_SUCCESS
 }
 

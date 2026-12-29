@@ -1214,6 +1214,14 @@ priv struct HeldKeyEntry {
 priv struct HeldButtonEntry {
     button: ControlMouseButton
     rem_frames: u32
+    just_pressed: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct PendingClickEntry {
+    button: ControlMouseButton
+    frames: u32
+    wait_ticks: u32
 }
 
 /// Pure, caller-owned state machine driving multi-frame keyboard/mouse/gamepad
@@ -1227,6 +1235,8 @@ pub struct LiveCtlState {
     priv pad_connected: bool
     priv held_keys: Vec<HeldKeyEntry>
     priv held_buttons: Vec<HeldButtonEntry>
+    priv pending_clicks: Vec<PendingClickEntry> = []
+    priv moved_since_tick: bool = false
     priv cursor_x: i32
     priv cursor_y: i32
     priv mouse_dx_per_frame: f64
@@ -1285,6 +1295,8 @@ pub fn LiveCtlState.release_all(mut st: LiveCtlState, mut actions: Vec<LiveCtlAc
         actions.push(.MouseButton { button: hb.button, down: false, x: st.cursor_x, y: st.cursor_y })
     }
     st.held_buttons.clear()
+    st.pending_clicks.clear()
+    st.moved_since_tick = false
     st.mouse_dx_per_frame = 0.0
     st.mouse_dy_per_frame = 0.0
     st.mouse_rem_frames = 0u32
@@ -1414,6 +1426,7 @@ pub fn LiveCtlState.apply_command(
         .MouseMoveTo { x, y } => {
             st.cursor_x = x
             st.cursor_y = y
+            st.moved_since_tick = true
             actions.push(.MouseMoveAbs { x, y })
         }
         .Click { button, frames } => {
@@ -1421,14 +1434,31 @@ pub fn LiveCtlState.apply_command(
             let found = for i in 0u64..st.held_buttons.len() {
                 if st.held_buttons[i].button == button {
                     st.held_buttons[i].rem_frames = f
+                    st.held_buttons[i].just_pressed = true
                     break true
                 }
             } else {
                 false
             }
             if !found {
-                st.held_buttons.push(HeldButtonEntry { button, rem_frames: f })
-                actions.push(.MouseButton { button, down: true, x: st.cursor_x, y: st.cursor_y })
+                if st.moved_since_tick {
+                    // Defer button-down to the next presented frame so UIs that
+                    // update hover/hit-test state once per frame see the move first.
+                    let queued = for i in 0u64..st.pending_clicks.len() {
+                        if st.pending_clicks[i].button == button {
+                            st.pending_clicks[i].frames = f
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !queued {
+                        st.pending_clicks.push(PendingClickEntry { button, frames: f, wait_ticks: 1u32 })
+                    }
+                } else {
+                    st.held_buttons.push(HeldButtonEntry { button, rem_frames: f, just_pressed: true })
+                    actions.push(.MouseButton { button, down: true, x: st.cursor_x, y: st.cursor_y })
+                }
             }
         }
         .Wheel { delta, frames } => {
@@ -1507,16 +1537,42 @@ pub fn LiveCtlState.tick_frame(mut st: LiveCtlState, frame: u64, mut actions: Ve
     }
     st.held_keys = next_keys
 
+    st.moved_since_tick = false
     let next_btns: Vec<HeldButtonEntry> = []
     for i in 0u64..st.held_buttons.len() {
         let hb = st.held_buttons[i]
-        if hb.rem_frames <= 1u32 {
+        if hb.just_pressed {
+            // Preserve the press across this frame's tick so `click <btn> 1`
+            // never collapses down+up into a single frame and `<btn> N` holds N frames.
+            next_btns.push(HeldButtonEntry { button: hb.button, rem_frames: hb.rem_frames, just_pressed: false })
+        } else if hb.rem_frames <= 1u32 {
             actions.push(.MouseButton { button: hb.button, down: false, x: st.cursor_x, y: st.cursor_y })
         } else {
-            next_btns.push(HeldButtonEntry { button: hb.button, rem_frames: hb.rem_frames - 1u32 })
+            next_btns.push(HeldButtonEntry { button: hb.button, rem_frames: hb.rem_frames - 1u32, just_pressed: false })
+        }
+    }
+    let next_pending: Vec<PendingClickEntry> = []
+    for i in 0u64..st.pending_clicks.len() {
+        let pc = st.pending_clicks[i]
+        if pc.wait_ticks > 0u32 {
+            next_pending.push(PendingClickEntry { button: pc.button, frames: pc.frames, wait_ticks: pc.wait_ticks - 1u32 })
+        } else {
+            let already = for j in 0u64..next_btns.len() {
+                if next_btns[j].button == pc.button {
+                    next_btns[j].rem_frames = pc.frames
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already {
+                next_btns.push(HeldButtonEntry { button: pc.button, rem_frames: pc.frames, just_pressed: false })
+                actions.push(.MouseButton { button: pc.button, down: true, x: st.cursor_x, y: st.cursor_y })
+            }
         }
     }
     st.held_buttons = next_btns
+    st.pending_clicks = next_pending
 
     if st.mouse_rem_frames > 0u32 {
         actions.push(.MouseMoveRel { dx: st.mouse_dx_per_frame, dy: st.mouse_dy_per_frame })
@@ -1619,9 +1675,9 @@ pub fn LiveCtlState.active_key_count(st: LiveCtlState) -> u64 {
     st.held_keys.len()
 }
 
-/// Number of currently held mouse buttons.
+/// Number of currently held or pending-after-move mouse buttons.
 pub fn LiveCtlState.active_button_count(st: LiveCtlState) -> u64 {
-    st.held_buttons.len()
+    st.held_buttons.len() + st.pending_clicks.len()
 }
 
 /// Remaining frames of the active relative mouse ramp (`0` if idle).

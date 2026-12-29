@@ -955,3 +955,207 @@ test "odd +1 unaligned buffers and Win64 dispatch registration" {
         port_guest_mem.vm_free(buf, len)?
     }
 }
+
+test "hkcu persistence dirty tracking volatile exclusion merge and symlink refusal" {
+    // 1. Fresh RegistryState starts clean; HKLM, volatile HKCU, and identical overwrites stay clean.
+    let st = RegistryState.new()
+    assert !st.is_hkcu_dirty()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pfx")?
+        assert !st.load_hkcu_file("/pfx/user.reg")?
+        assert !st.load_hkcu_file("/no_such_dir/user.reg")?
+        assert !st.save_hkcu_if_dirty("/pfx/user.reg")?
+        assert !std.sys.Fs.exists("/pfx/user.reg")?
+    }
+
+    let lm_root = st.hive.root_ref(.LocalMachine)
+    let cu_root = st.hive.root_ref(.CurrentUser)
+    let lm_k = st.hive.create_subkey(lm_root, false, "Software\\Vendor", "", .NonVolatile, 0)?.node
+    st.hive.set_value(lm_k, "MachineOnly", RegValue.dword(1u32))?
+    assert !st.is_hkcu_dirty()
+
+    let vol_k = st.hive.create_subkey(cu_root, false, "Software\\Ephemeral", "", .Volatile, 0)?.node
+    st.hive.set_value(vol_k, "Session", RegValue.sz("tmp"))?
+    assert (try st.hive.create_subkey(vol_k, false, "Sub", "", .NonVolatile, 0)) == .Err(.ChildMustBeVolatile)
+    let vol_child = st.hive.create_subkey(vol_k, false, "Sub", "", .Volatile, 0)?.node
+    st.hive.set_value(vol_child, "Nested", RegValue.dword(9u32))?
+    assert !st.is_hkcu_dirty()
+
+    // Deleting a volatile key stays clean.
+    st.hive.delete_subkey_tree(cu_root, false, "Software\\Ephemeral")?
+    assert !st.is_hkcu_dirty()
+    let vol_k2 = st.hive.create_subkey(cu_root, false, "Software\\Ephemeral", "", .Volatile, 0)?.node
+    st.hive.set_value(vol_k2, "Session", RegValue.sz("tmp2"))?
+    assert !st.is_hkcu_dirty()
+
+    // Non-volatile HKCU mutations mark dirty; identical overwrite stays clean.
+    let app_k = st.hive.create_subkey(cu_root, false, "Software\\ExampleApp", "", .NonVolatile, 0)?.node
+    assert st.is_hkcu_dirty()
+    st.mark_hkcu_clean()
+    assert !st.is_hkcu_dirty()
+
+    st.hive.set_value(app_k, "Quality", RegValue.dword(2u32))?
+    assert st.is_hkcu_dirty()
+    st.mark_hkcu_clean()
+    st.hive.set_value(app_k, "Quality", RegValue.dword(2u32))?
+    assert !st.is_hkcu_dirty()
+    st.hive.set_value(app_k, "Quality", RegValue.dword(3u32))?
+    assert st.is_hkcu_dirty()
+    st.mark_hkcu_clean()
+
+    st.hive.set_value(app_k, "DropMe", RegValue.sz("x"))?
+    st.mark_hkcu_clean()
+    assert st.hive.delete_value(app_k, "DropMe")?
+    assert st.is_hkcu_dirty()
+    st.mark_hkcu_clean()
+    assert !st.hive.delete_value(app_k, "DropMe")?
+    assert !st.is_hkcu_dirty()
+
+    let _ = st.hive.create_subkey(app_k, false, "ChildA", "", .NonVolatile, 0)?
+    st.mark_hkcu_clean()
+    st.hive.delete_subkey(app_k, false, "ChildA", 0)?
+    assert st.is_hkcu_dirty()
+    st.mark_hkcu_clean()
+
+    let tree_k = st.hive.create_subkey(app_k, false, "Tree", "", .NonVolatile, 0)?.node
+    let _ = st.hive.create_subkey(tree_k, false, "Leaf", "", .NonVolatile, 0)?
+    st.mark_hkcu_clean()
+    st.hive.delete_subkey_tree(tree_k, false, "")?
+    assert st.is_hkcu_dirty()
+    st.mark_hkcu_clean()
+    st.hive.delete_subkey_tree(app_k, false, "Tree")?
+    assert st.is_hkcu_dirty()
+    st.mark_hkcu_clean()
+
+    // Empty delete_subkey_tree on an already-empty key stays clean.
+    let empty_k = st.hive.create_subkey(app_k, false, "EmptyTree", "", .NonVolatile, 0)?.node
+    st.mark_hkcu_clean()
+    st.hive.delete_subkey_tree(empty_k, false, "")?
+    assert !st.is_hkcu_dirty()
+
+    // rename_key marks dirty on non-volatile HKCU (including case-only renames), skips volatile/HKLM.
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        defer { let _ = (try port_guest_mem.vm_free(buf, len)).is_ok() }
+        let p_sub = buf + 0x10
+        let p_hk = buf + 0x100
+        put_a(p_sub, "Software\\ExampleApp\\EmptyTree")
+        assert reg_create_key_ex_a(mut st, HKEY_CURRENT_USER, p_sub, 0, 0, REG_OPTION_NON_VOLATILE, 0, 0, p_hk, 0) == ERROR_SUCCESS
+        let hk_nv = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        st.mark_hkcu_clean()
+        assert st.rename_key(hk_nv, "EmptyTree") == ERROR_SUCCESS
+        assert !st.is_hkcu_dirty()
+        assert st.rename_key(hk_nv, "emptytree") == ERROR_SUCCESS
+        assert st.is_hkcu_dirty()
+        st.mark_hkcu_clean()
+        assert st.rename_key(hk_nv, "RenamedTree") == ERROR_SUCCESS
+        assert st.is_hkcu_dirty()
+        st.mark_hkcu_clean()
+        assert reg_close_key(mut st, hk_nv) == ERROR_SUCCESS
+
+        put_a(p_sub, "Software\\Ephemeral")
+        assert reg_create_key_ex_a(mut st, HKEY_CURRENT_USER, p_sub, 0, 0, REG_OPTION_VOLATILE, 0, 0, p_hk, 0) == ERROR_SUCCESS
+        let hk_vol = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert st.rename_key(hk_vol, "Ephemeral2") == ERROR_SUCCESS
+        assert !st.is_hkcu_dirty()
+        assert reg_close_key(mut st, hk_vol) == ERROR_SUCCESS
+
+        put_a(p_sub, "Software\\Vendor")
+        assert reg_create_key_ex_a(mut st, HKEY_LOCAL_MACHINE, p_sub, 0, 0, REG_OPTION_NON_VOLATILE, 0, 0, p_hk, 0) == ERROR_SUCCESS
+        let hk_lm = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert st.rename_key(hk_lm, "Vendor2") == ERROR_SUCCESS
+        assert !st.is_hkcu_dirty()
+        assert reg_close_key(mut st, hk_lm) == ERROR_SUCCESS
+    }
+
+    // Override a seeded HKCU value and verify save excludes HKLM and volatile keys.
+    let env_k = st.hive.open_subkey(cu_root, false, "Environment", 0)?.node
+    st.hive.set_value(env_k, "TEMP", RegValue.expand_sz("D:\\CustomTemp"))?
+    assert st.is_hkcu_dirty()
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pfx")?
+        assert st.save_hkcu_if_dirty("/pfx/user.reg")?
+        assert !st.is_hkcu_dirty()
+        assert !st.save_hkcu_if_dirty("/pfx/user.reg")?
+
+        let raw = std.sys.Fs.read_text("/pfx/user.reg")?
+        assert raw.contains("[HKEY_CURRENT_USER\\Software\\ExampleApp]")
+        assert raw.contains("[HKEY_CURRENT_USER\\Software\\ExampleApp\\RenamedTree]")
+        assert !raw.contains("HKEY_LOCAL_MACHINE")
+        assert !raw.contains("Ephemeral")
+
+        // Fresh RegistryState loads user values over seeded defaults, preserves TMP & HKLM, stays clean.
+        let fresh = RegistryState.new()
+        assert fresh.load_hkcu_file("/pfx/user.reg")?
+        assert !fresh.is_hkcu_dirty()
+        let f_cu = fresh.hive.root_ref(.CurrentUser)
+        let f_app = fresh.hive.open_subkey(f_cu, false, "Software\\ExampleApp", 0)?.node
+        assert fresh.hive.get_value(f_app, "Quality")? == .Some(RegValue.dword(3u32))
+        let f_env = fresh.hive.open_subkey(f_cu, false, "Environment", 0)?.node
+        assert fresh.hive.get_value(f_env, "TEMP")? == .Some(RegValue.expand_sz("D:\\CustomTemp"))
+        assert fresh.hive.get_value(f_env, "TMP")? == .Some(RegValue.expand_sz("C:\\Users\\User\\AppData\\Local\\Temp"))
+        let f_cv = fresh.hive.open_subkey(fresh.hive.root_ref(.LocalMachine), false, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0)?.node
+        assert fresh.hive.get_value(f_cv, "ProductName")? == .Some(RegValue.sz("Windows 10 Pro"))
+        assert (try fresh.hive.open_subkey(f_cu, false, "Software\\Ephemeral2", 0)) == .Err(.NotFound)
+
+        // Crafted HKLM entries inside user.reg are ignored.
+        std.sys.write_text(
+            "/pfx/crafted.reg",
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\Software\\Injected]\r\n\"Bad\"=dword:00000001\r\n[HKEY_CURRENT_USER\\Software\\Allowed]\r\n\"Ok\"=dword:00000002\r\n",
+        )?
+        assert fresh.load_hkcu_file("/pfx/crafted.reg")?
+        assert (try fresh.hive.open_subkey(fresh.hive.root_ref(.LocalMachine), false, "Software\\Injected", 0)) == .Err(.NotFound)
+        let f_ok = fresh.hive.open_subkey(f_cu, false, "Software\\Allowed", 0)?.node
+        assert fresh.hive.get_value(f_ok, "Ok")? == .Some(RegValue.dword(2u32))
+
+        // Corrupt file fails with .Parse and leaves existing hive untouched.
+        std.sys.write_text(
+            "/pfx/bad.reg",
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Partial]\r\n\"X\"=dword:1\r\n[UNCLOSED\r\n",
+        )?
+        let bad_res = try fresh.load_hkcu_file("/pfx/bad.reg")
+        assert bad_res is .Err(.Parse { .. })
+        if bad_res is .Err(e) {
+            assert !e.message().is_empty()
+        }
+        assert (try fresh.hive.open_subkey(f_cu, false, "Software\\Partial", 0)) == .Err(.NotFound)
+    }
+
+    // 2. SystemFs refuses symlink target, symlink parent dir, and directory target on load and save.
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "win32_reg_hkcu_")?
+        defer { tmp.close_quiet() }
+        let victim = std.path.join(tmp.path(), "victim.txt")
+        std.sys.write_text(victim, "keep-me")?
+        let link_file = std.path.join(tmp.path(), "link_user.reg")
+        std.sys.Fs.symlink(victim, link_file)?
+
+        let real_dir = std.path.join(tmp.path(), "real_dir")
+        std.sys.Fs.make_dir_all(real_dir)?
+        let real_inside = std.path.join(real_dir, "user.reg")
+        std.sys.write_text(real_inside, "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Outside]\r\n\"V\"=dword:00000007\r\n")?
+        let link_dir = std.path.join(tmp.path(), "link_dir")
+        std.sys.Fs.symlink(real_dir, link_dir)?
+        let through_link_dir = std.path.join(link_dir, "user.reg")
+
+        let dir_target = std.path.join(tmp.path(), "dir_as_file.reg")
+        std.sys.Fs.make_dir_all(dir_target)?
+
+        let s = RegistryState.new()
+        let sk = s.hive.create_subkey(s.hive.root_ref(.CurrentUser), false, "Software\\Dirty", "", .NonVolatile, 0)?.node
+        s.hive.set_value(sk, "K", RegValue.dword(42u32))?
+
+        assert (try s.save_hkcu_if_dirty(link_file)) is .Err(.Io { .. })
+        assert s.is_hkcu_dirty()
+        assert std.sys.Fs.read_text(victim)? == "keep-me"
+        assert (try s.load_hkcu_file(link_file)) is .Err(.Io { .. })
+
+        assert (try s.save_hkcu_if_dirty(through_link_dir)) is .Err(.Io { .. })
+        assert (try s.load_hkcu_file(through_link_dir)) is .Err(.Io { .. })
+        assert std.sys.Fs.read_text(real_inside)?.contains("Outside")
+
+        assert (try s.save_hkcu_if_dirty(dir_target)) is .Err(.Io { .. })
+        assert (try s.load_hkcu_file(dir_target)) is .Err(.Io { .. })
+    }
+}

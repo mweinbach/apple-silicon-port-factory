@@ -762,7 +762,7 @@ pub fn Hive.delete_subkey_tree(
         if !hive.is_node_live(base) {
             fail .KeyDeleted
         }
-        let child_ids: Vec<u32> = match hive.nodes.get_view(base.id.to_u64()) {
+        let (base_root, base_vol, had_values, child_ids): (RootKey, bool, bool, Vec<u32>) = match hive.nodes.get_view(base.id.to_u64()) {
             .Some(entry) => {
                 if !entry.alive { fail .KeyDeleted }
                 if entry.is_root { fail .AccessDenied }
@@ -770,13 +770,23 @@ pub fn Hive.delete_subkey_tree(
                 for cid in entry.children.values_view() {
                     ids.push(cid)
                 }
-                move ids
+                (entry.root, entry.volatile, !entry.values.is_empty(), move ids)
             }
             .None => fail .KeyDeleted
+        }
+        let has_nv_child = for cid in child_ids.view_of() {
+            if hive.nodes.get_view(cid.to_u64()) is .Some(c) && !c.volatile {
+                break true
+            }
+        } else {
+            false
         }
         let idx = base.id.to_u64()
         hive.nodes[idx].children = Map.new()
         hive.nodes[idx].values = Map.new()
+        if had_values || has_nv_child {
+            mark_hkcu_dirty(mut hive, base_root, base_vol)
+        }
         for cid in move child_ids {
             retire_key_subtree(mut hive, cid)
         }
@@ -784,14 +794,15 @@ pub fn Hive.delete_subkey_tree(
     }
     let outcome = hive.open_subkey(base, base_wow32, sub_path, 0)?
     let target_id = outcome.node.id
-    let (parent_id, lower_key) = match hive.nodes.get_view(target_id.to_u64()) {
+    let (parent_id, lower_key, target_root, target_vol) = match hive.nodes.get_view(target_id.to_u64()) {
         .Some(entry) => {
             if entry.is_root { fail .AccessDenied }
-            (entry.parent, entry.name_lower.clone())
+            (entry.parent, entry.name_lower.clone(), entry.root, entry.volatile)
         }
         .None => fail .NotFound
     }
     let _ = hive.nodes[parent_id.to_u64()].children.remove(lower_key)
+    mark_hkcu_dirty(mut hive, target_root, target_vol)
     retire_key_subtree(mut hive, target_id)
 }
 

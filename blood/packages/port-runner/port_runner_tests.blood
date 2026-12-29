@@ -6722,3 +6722,133 @@ test "w34c dlss45 summary line formats only when attempted or evaluated" {
     assert format_dlss45_summary_line(42u64, true) == .Some("[dlss45] summary evals=42")
     assert format_dlss45_summary_line(3u64, false) == .Some("[dlss45] summary evals=3")
 }
+
+test "w36 hkcu user.reg persistence resolve flush clean skip volatile and symlink" {
+    let empty_env = RunnerEnv {}
+    let env_th = RunnerEnv { translator_home: .Some("/t-home/") }
+    let env_leg = RunnerEnv { legacy_drive_c: .Some("/legacy") }
+    let env_home = RunnerEnv { home: .Some("/home") }
+
+    assert resolve_user_reg_path(.None, empty_env, "/exe_dir", false, false).is_none()
+    assert resolve_user_reg_path(.Some("   "), empty_env, "/exe_dir", false, false).is_none()
+    assert resolve_user_reg_path(.Some("/cli"), empty_env, "/cli", true, false).is_none()
+    assert resolve_user_reg_path(.Some("/cli"), empty_env, "/cli", false, true).is_none()
+    assert resolve_user_reg_path(.Some("/cli///"), empty_env, "/cli///", false, false) == .Some("/cli/user.reg")
+    assert resolve_user_reg_path(.Some("/"), empty_env, "/", false, false) == .Some("/user.reg")
+    assert resolve_user_reg_path(.None, env_th, "/t-home/", false, false) == .Some("/t-home/user.reg")
+    assert resolve_user_reg_path(.None, env_leg, "/legacy", false, false) == .Some("/legacy/user.reg")
+    assert resolve_user_reg_path(.None, env_home, "/home/Translator", false, false) == .Some("/home/Translator/user.reg")
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        bink2_vt.VideoToolbox,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w36-reg-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let pfx = std.path.join(tmp.path(), "pfx")
+        std.sys.Fs.make_dir_all(pfx)?
+        let user_reg = std.path.join(pfx, "user.reg")
+
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(pfx, 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        // Synthetic harness defaults to strictly in-memory (.None) even when HKCU is dirty.
+        assert with_meta(h) { mut m => m.reg_persist_path.is_none() }
+        assert with_reg_slot_mut_mt(h) { mut reg =>
+            reg.hive_mut { mut hive =>
+                if (try hive.create_subkey(hive.root_ref(.CurrentUser), false, "Software\\App", "", .NonVolatile, 0u32)) is .Ok(out) {
+                    let _ = (try hive.set_value(out.node, "Mode", win32_registry.RegValue.dword(1u32))).is_ok()
+                }
+            }
+            reg.is_hkcu_dirty()
+        } == .Some(true)
+        assert flush_runner_hkcu_registry(h, false, false)
+        assert !std.sys.Fs.exists(user_reg)?
+
+        // Configure persistence path; clean and volatile-only flushes do not create a file.
+        with_meta(h) { mut m => m.reg_persist_path = .Some(user_reg.clone()) }
+        let _ = with_reg_slot_mut_mt(h) { mut reg =>
+            reg.mark_hkcu_clean()
+            reg.hive_mut { mut hive =>
+                if (try hive.create_subkey(hive.root_ref(.CurrentUser), false, "Software\\VolOnly", "", .Volatile, 0u32)) is .Ok(out) {
+                    let _ = (try hive.set_value(out.node, "Tmp", win32_registry.RegValue.sz("nope"))).is_ok()
+                }
+            }
+            reg.is_hkcu_dirty()
+        }
+        assert flush_runner_hkcu_registry(h, false, false)
+        assert !std.sys.Fs.exists(user_reg)?
+
+        // Dirty non-volatile HKCU write saves via blocking flush and round-trips into a fresh RegistryState.
+        let _ = with_reg_slot_mut_mt(h) { mut reg =>
+            reg.hive_mut { mut hive =>
+                if (try hive.create_subkey(hive.root_ref(.CurrentUser), false, "Software\\App", "", .NonVolatile, 0u32)) is .Ok(out) {
+                    let _ = (try hive.set_value(out.node, "Mode", win32_registry.RegValue.dword(2u32))).is_ok()
+                }
+            }
+        }
+        assert flush_runner_hkcu_registry(h, false, false)
+        assert std.sys.Fs.exists(user_reg)?
+        assert with_reg_slot_mut_mt(h) { mut reg => reg.is_hkcu_dirty() } == .Some(false)
+
+        let fresh = win32_registry.RegistryState.new()
+        load_runner_hkcu_registry(mut fresh, .Some(user_reg.clone()), false)
+        assert !fresh.is_hkcu_dirty()
+        let fk = fresh.hive().open_subkey(fresh.hive().root_ref(.CurrentUser), false, "Software\\App", 0u32)?.node
+        assert fresh.hive().get_value(fk, "Mode")? == .Some(win32_registry.RegValue.dword(2u32))
+        assert (try fresh.hive().open_subkey(fresh.hive().root_ref(.CurrentUser), false, "Software\\VolOnly", 0u32)).is_err()
+
+        // Nonblocking flush persists dirty updates as well.
+        let _ = with_reg_slot_mut_mt(h) { mut reg =>
+            reg.hive_mut { mut hive =>
+                if (try hive.open_subkey(hive.root_ref(.CurrentUser), false, "Software\\App", 0u32)) is .Ok(out) {
+                    let _ = (try hive.set_value(out.node, "Mode", win32_registry.RegValue.dword(3u32))).is_ok()
+                }
+            }
+        }
+        assert flush_runner_hkcu_registry(h, true, false)
+        let fresh2 = win32_registry.RegistryState.new()
+        load_runner_hkcu_registry(mut fresh2, .Some(user_reg.clone()), false)
+        let fk2 = fresh2.hive().open_subkey(fresh2.hive().root_ref(.CurrentUser), false, "Software\\App", 0u32)?.node
+        assert fresh2.hive().get_value(fk2, "Mode")? == .Some(win32_registry.RegValue.dword(3u32))
+
+        // Symlinked user.reg and symlinked prefix root are refused without modifying the victim file.
+        let victim = std.path.join(tmp.path(), "victim.reg")
+        std.sys.write_text(victim, "untouched")?
+        let sym_reg = std.path.join(pfx, "sym_user.reg")
+        std.sys.Fs.symlink(victim, sym_reg)?
+        with_meta(h) { mut m => m.reg_persist_path = .Some(sym_reg.clone()) }
+        let _ = with_reg_slot_mut_mt(h) { mut reg =>
+            reg.hive_mut { mut hive =>
+                if (try hive.open_subkey(hive.root_ref(.CurrentUser), false, "Software\\App", 0u32)) is .Ok(out) {
+                    let _ = (try hive.set_value(out.node, "Mode", win32_registry.RegValue.dword(99u32))).is_ok()
+                }
+            }
+        }
+        assert !flush_runner_hkcu_registry(h, false, false)
+        assert std.sys.Fs.read_text(victim)? == "untouched"
+
+        let link_pfx = std.path.join(tmp.path(), "link_pfx")
+        std.sys.Fs.symlink(pfx, link_pfx)?
+        let resolved_link = resolve_user_reg_path(.Some(link_pfx.clone()), empty_env, link_pfx, false, false)
+        assert resolved_link == .Some(std.path.join(link_pfx, "user.reg"))
+        with_meta(h) { mut m => m.reg_persist_path = resolved_link.clone() }
+        assert !flush_runner_hkcu_registry(h, false, false)
+    }
+}

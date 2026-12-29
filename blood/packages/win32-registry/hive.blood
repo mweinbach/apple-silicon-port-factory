@@ -194,6 +194,15 @@ pub enum RegFileError {
     Parse { pub path: str, pub cause: RegParseError }
 }
 
+/// Human-readable description of `err`.
+pub fn RegFileError.message(err: RegFileError) -> str {
+    match err {
+        .Io { detail, .. } => detail.clone()
+        .InvalidUtf8 { .. } => "invalid UTF-8"
+        .Parse { cause, .. } => "parse error at line ${cause.line}: ${cause.message}"
+    }
+}
+
 /// Result returned by `Hive.create_subkey`.
 @derive(Copy, Eq, Show)
 pub struct CreateKeyOutcome {
@@ -226,6 +235,24 @@ pub struct Hive {
     priv nodes: Vec<KeyNode>
     priv free_nodes: Vec<u32>
     priv next_write_ft: u64
+    priv hkcu_dirty: bool
+}
+
+priv fn mark_hkcu_dirty(mut hive: Hive, root: RootKey, volatile: bool) {
+    if root == .CurrentUser && !volatile {
+        hive.hkcu_dirty = true
+    }
+}
+
+/// True iff any non-volatile key or value under `HKEY_CURRENT_USER` has changed
+/// since construction or the last `mark_hkcu_clean` call.
+pub fn Hive.is_hkcu_dirty(hive: Hive) -> bool {
+    hive.hkcu_dirty
+}
+
+/// Clear the `HKEY_CURRENT_USER` dirty flag (e.g. after persisting `user.reg`).
+pub fn Hive.mark_hkcu_clean(mut hive: Hive) {
+    hive.hkcu_dirty = false
 }
 
 /// Create an empty `Hive` containing only the five predefined root keys.
@@ -234,13 +261,14 @@ pub fn Hive.empty() -> Hive {
     for root in ALL_ROOT_KEYS {
         nodes.push(make_root_node(root))
     }
-    Hive { nodes: move nodes, free_nodes: Vec.new(), next_write_ft: INITIAL_KEY_FILETIME + 1 }
+    Hive { nodes: move nodes, free_nodes: Vec.new(), next_write_ft: INITIAL_KEY_FILETIME + 1, hkcu_dirty: false }
 }
 
 /// Create a `Hive` seeded with strictly game-agnostic Windows baseline keys.
 pub fn Hive.new() -> Hive {
     let hive = Hive.empty()
     seed_baseline_keys(mut hive)
+    hive.hkcu_dirty = false
     hive
 }
 
@@ -661,6 +689,7 @@ pub fn Hive.create_subkey(
             let cls = if is_leaf { class_name.clone() } else { "" }
             let child_id = alloc_child_node(mut hive, root, cur, move seg, lower.clone(), move cls, volatile)?
             hive.nodes[cur.to_u64()].children.insert(move lower, child_id)
+            mark_hkcu_dirty(mut hive, root, volatile)
             cur = child_id
             if is_leaf {
                 created_leaf = true
@@ -689,13 +718,15 @@ pub fn Hive.delete_subkey(
     }
     let outcome = hive.open_subkey(base, base_wow32, sub_path, sam_desired)?
     let target_id = outcome.node.id
-    let (is_root, has_children, parent_id, lower_key, old_gen) = match hive.nodes.get_view(target_id.to_u64()) {
+    let (is_root, has_children, parent_id, lower_key, old_gen, node_root, node_vol) = match hive.nodes.get_view(target_id.to_u64()) {
         .Some(entry) => (
             entry.is_root,
             !entry.children.is_empty(),
             entry.parent,
             entry.name_lower.clone(),
             entry.generation,
+            entry.root,
+            entry.volatile,
         )
         .None => fail .NotFound
     }
@@ -703,6 +734,7 @@ pub fn Hive.delete_subkey(
         fail .AccessDenied
     }
     let _ = hive.nodes[parent_id.to_u64()].children.remove(lower_key)
+    mark_hkcu_dirty(mut hive, node_root, node_vol)
     let can_recycle = old_gen < std.u32.MAX
     let next_gen = if can_recycle { old_gen + 1 } else { std.u32.MAX }
     let _ = try {
@@ -723,14 +755,15 @@ pub fn Hive.delete_tree(mut hive: Hive, root: RootKey, sub_path: str) fails { Hi
     let base = hive.root_ref(root)
     let outcome = hive.open_subkey(base, false, sub_path, 0)?
     let target_id = outcome.node.id
-    let (parent_id, lower_key) = match hive.nodes.get_view(target_id.to_u64()) {
+    let (parent_id, lower_key, node_vol) = match hive.nodes.get_view(target_id.to_u64()) {
         .Some(entry) => {
             if entry.is_root { fail .AccessDenied }
-            (entry.parent, entry.name_lower.clone())
+            (entry.parent, entry.name_lower.clone(), entry.volatile)
         }
         .None => fail .NotFound
     }
     let _ = hive.nodes[parent_id.to_u64()].children.remove(lower_key)
+    mark_hkcu_dirty(mut hive, root, node_vol)
     let stack: Vec<u32> = Vec.new()
     stack.push(target_id)
     while stack.try_pop() is .Some(nid) {
@@ -777,14 +810,20 @@ pub fn Hive.set_value(mut hive: Hive, node: NodeRef, name: str, move value: RegV
         fail .NameTooLong
     }
     let lower = ascii_to_lower(name)
-    let display = match hive.nodes[node.id.to_u64()].values.get_view_str(lower) {
-        .Some(existing) => existing.name.clone()
-        .None => name.clone()
+    let (display, changed) = match hive.nodes[node.id.to_u64()].values.get_view_str(lower) {
+        .Some(existing) => (existing.name.clone(), existing.value != value)
+        .None => (name.clone(), true)
     }
+    if !changed {
+        return
+    }
+    let node_root = hive.nodes[node.id.to_u64()].root
+    let node_vol = hive.nodes[node.id.to_u64()].volatile
     hive.nodes[node.id.to_u64()].values.insert(
         move lower,
         RegValueEntry { name: move display, value: move value },
     )
+    mark_hkcu_dirty(mut hive, node_root, node_vol)
 }
 
 /// Delete a value on `node` (ASCII case-insensitive). Returns `true` if removed.
@@ -796,7 +835,13 @@ pub fn Hive.delete_value(mut hive: Hive, node: NodeRef, name: str) -> bool fails
         fail .InvalidPath
     }
     let lower = ascii_to_lower(name)
-    hive.nodes[node.id.to_u64()].values.remove(lower).is_some()
+    let removed = hive.nodes[node.id.to_u64()].values.remove(lower).is_some()
+    if removed {
+        let node_root = hive.nodes[node.id.to_u64()].root
+        let node_vol = hive.nodes[node.id.to_u64()].volatile
+        mark_hkcu_dirty(mut hive, node_root, node_vol)
+    }
+    removed
 }
 
 /// Return the canonical display path of `node` (e.g. `HKEY_LOCAL_MACHINE\SOFTWARE\...`).
@@ -1210,6 +1255,16 @@ priv fn emit_node_v5(hive: Hive, node_id: u32, path: str, mut out: std.bytes.Byt
     }
 }
 
+/// Serialize all non-volatile keys and values beneath `root` in `hive` into
+/// deterministic Windows Registry Editor Version 5.00 text.
+pub fn format_reg_v5_root(hive: Hive, root: RootKey) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(REG_V5_HEADER)
+    out.push_byte('\n')
+    emit_node_v5(hive, root_node_id(root), root.name(), mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// Serialize all non-volatile keys and values in `hive` into deterministic
 /// Windows Registry Editor Version 5.00 text.
 pub fn format_reg_v5(hive: Hive) -> str {
@@ -1574,15 +1629,146 @@ pub fn parse_reg_v5_into(mut hive: Hive, input: str) fails { RegParseError } {
 
 priv const MAX_REG_FILE_BYTES: u64 = 64 * 1024 * 1024
 
-/// Read a regular `.reg` v5 file from `path` via `std.sys.Fs` (bounded to
-/// `MAX_REG_FILE_BYTES`, refusing a final-component symlink) and parse it into a `Hive`.
-pub fn load_file(path: str) -> Hive needs { std.sys.Fs } fails { RegFileError } {
-    let raw = try {
+priv fn merge_node_into(mut dst: Hive, src: Hive, src_id: u32, dst_ref: NodeRef) {
+    let .Some(entry) = src.nodes.get_view(src_id.to_u64()) else { return }
+    if !entry.alive || entry.volatile {
+        return
+    }
+    let vals: Vec<RegValueEntry> = Vec.with_capacity(entry.values.len())
+    for ve in entry.values.values_view() {
+        vals.push(ve.clone())
+    }
+    let children: Vec<(str, str, u32)> = Vec.with_capacity(entry.children.len())
+    for cid in entry.children.values_view() {
+        if src.nodes.get_view(cid.to_u64()) is .Some(c) && c.alive && !c.volatile {
+            children.push((c.name.clone(), c.class_name.clone(), cid))
+        }
+    }
+    for ve in move vals {
+        let _ = (try dst.set_value(dst_ref, ve.name, move ve.value)).is_ok()
+    }
+    for ch in move children {
+        if (try dst.create_subkey(dst_ref, false, ch.0, ch.1, .NonVolatile, KEY_WOW64_64KEY)) is .Ok(out) {
+            merge_node_into(mut dst, src, ch.2, out.node)
+        }
+    }
+}
+
+/// Merge all non-volatile keys and values under `root` from `src` into `dst`,
+/// overwriting matching values while leaving other roots and untouched keys intact.
+pub fn merge_root_into(mut dst: Hive, src: Hive, root: RootKey) {
+    merge_node_into(mut dst, src, root_node_id(root), dst.root_ref(root))
+}
+
+priv fn trim_trailing_posix_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+priv fn check_reg_path_valid(path: str) fails { RegFileError } {
+    if path.is_empty() || contains_nul(path) || path.ends_with("/") {
+        fail .Io { path: path.clone(), detail: "invalid registry file path" }
+    }
+}
+
+priv fn check_reg_parent_dir_nofollow(path: str, allow_missing: bool) -> bool needs { std.sys.Fs } fails { RegFileError } {
+    let raw_parent = match (try std.path.parent(path)) {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+    let parent = if raw_parent.is_empty() { "." } else { trim_trailing_posix_slashes(raw_parent) }
+    match (try std.sys.Fs.lstat(parent)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .Io { path: path.clone(), detail: "refusing symlink parent directory" }
+            }
+            if st.kind != .Dir {
+                fail .Io { path: path.clone(), detail: "parent path is not a directory" }
+            }
+            true
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if allow_missing && kind is .NotFound {
+                false
+            } else {
+                fail .Io { path: path.clone(), detail: "$kind" }
+            }
+        }
+    }
+}
+
+priv fn read_reg_text_nofollow(path: str, allow_missing: bool) -> Option<str> needs { std.sys.Fs } fails { RegFileError } {
+    check_reg_path_valid(path)?
+    if !check_reg_parent_dir_nofollow(path, allow_missing)? {
+        return .None
+    }
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .Io { path: path.clone(), detail: "refusing symlink" }
+            }
+            if st.kind != .File {
+                fail .Io { path: path.clone(), detail: "refusing non-regular file" }
+            }
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if allow_missing && kind is .NotFound {
+                return .None
+            }
+            fail .Io { path: path.clone(), detail: "$kind" }
+        }
+    }
+    try {
         let buf = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_REG_FILE_BYTES)?
-        std.bytes.Bytes.into_str(move buf)?
+        .Some(std.bytes.Bytes.into_str(move buf)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if allow_missing && kind is .NotFound {
+                .None
+            } else {
+                fail .Io { path: path.clone(), detail: "$kind" }
+            }
+        }
+        std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone() }
+    }
+}
+
+/// Atomically write `.reg` v5 `text` to `path` via `std.sys.Fs`, refusing
+/// symlinked parent directories and symlink or non-regular target files.
+pub fn write_reg_text_atomic(text: str, path: str) needs { std.sys.Fs } fails { RegFileError } {
+    check_reg_path_valid(path)?
+    let _ = check_reg_parent_dir_nofollow(path, false)?
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .Io { path: path.clone(), detail: "refusing symlink" }
+            }
+            if st.kind != .File {
+                fail .Io { path: path.clone(), detail: "refusing non-regular file" }
+            }
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) {
+                fail .Io { path: path.clone(), detail: "$kind" }
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, text)?
     } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), detail: "$kind" }
-        std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone() }
+    }
+}
+
+/// Read a regular `.reg` v5 file from `path` via `std.sys.Fs` (bounded to
+/// `MAX_REG_FILE_BYTES`, refusing symlinked parents and final-component symlinks)
+/// and parse it into a `Hive`.
+pub fn load_file(path: str) -> Hive needs { std.sys.Fs } fails { RegFileError } {
+    let .Some(raw) = read_reg_text_nofollow(path, false)? else {
+        fail .Io { path: path.clone(), detail: "not found" }
     }
     try {
         parse_reg_v5(raw)?
@@ -1591,12 +1777,30 @@ pub fn load_file(path: str) -> Hive needs { std.sys.Fs } fails { RegFileError } 
     }
 }
 
-/// Serialize `hive` as `.reg` v5 text and atomically replace `path` via `std.sys.Fs`.
-pub fn save_file(hive: Hive, path: str) needs { std.sys.Fs } fails { RegFileError } {
-    let text = format_reg_v5(hive)
-    try {
-        std.sys.Fs.write_atomic(path, text)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), detail: "$kind" }
+/// Load a regular `.reg` v5 file from `path` (if present) and atomically merge
+/// only its non-volatile `root` subtree into `hive`. Returns `false` when the
+/// file or its parent directory does not exist, and refuses symlinks.
+pub fn load_root_file_into(mut hive: Hive, root: RootKey, path: str) -> bool needs { std.sys.Fs } fails { RegFileError } {
+    let .Some(raw) = read_reg_text_nofollow(path, true)? else {
+        return false
     }
+    let parsed = try {
+        parse_reg_v5(raw)?
+    } catch {
+        cause => fail .Parse { path: path.clone(), cause }
+    }
+    merge_root_into(mut hive, parsed, root)
+    true
+}
+
+/// Serialize `hive` as `.reg` v5 text and atomically replace `path` via `std.sys.Fs`,
+/// refusing symlinked parents and symlink or non-regular targets.
+pub fn save_file(hive: Hive, path: str) needs { std.sys.Fs } fails { RegFileError } {
+    write_reg_text_atomic(format_reg_v5(hive), path)?
+}
+
+/// Serialize only non-volatile `root` keys in `hive` as `.reg` v5 text and
+/// atomically replace `path` via `std.sys.Fs`, refusing symlinks.
+pub fn save_root_file(hive: Hive, root: RootKey, path: str) needs { std.sys.Fs } fails { RegFileError } {
+    write_reg_text_atomic(format_reg_v5_root(hive, root), path)?
 }

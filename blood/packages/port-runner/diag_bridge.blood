@@ -449,15 +449,38 @@ priv fn apply_live_ctl_actions_for_extent(
                     )
                 }
                 if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-                    win32_user_gdi_advapi.record_key_event(mut uga[0], vk, down)
                     let (coord_hwnd, target) = live_ctl_pointer_targets(uga[0], hwnd)
+                    let (prev_sx, prev_sy) = win32_user_gdi_advapi.t4_get_cursor_pos(uga[0])
                     let (sx, sy, tx, ty) = live_ctl_resolve_mouse_point(uga[0], coord_hwnd, target, present_w, present_h, x, y)
                     let allow = target != 0u64 || hwnd == 0u64
+                    let dx = std.i32.wrapping_sub(sx, prev_sx)
+                    let dy = std.i32.wrapping_sub(sy, prev_sy)
+                    let act_posted = false
                     if allow {
+                        win32_user_gdi_advapi.record_key_event(mut uga[0], vk, down)
                         win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], sx, sy)
+                        if down && target != 0u64 && target == coord_hwnd {
+                            let prev_fg = win32_user_gdi_advapi.t4_get_fg_hwnd(uga[0])
+                            if prev_fg != coord_hwnd {
+                                win32_user_gdi_advapi.t4_set_fg_focus(mut uga[0], coord_hwnd)
+                                let tid = win32_user_gdi_advapi.current_tid()
+                                let ts = win32_user_gdi_advapi.monotonic_time_ms()
+                                if prev_fg == 0u64 {
+                                    act_posted = win32_user_gdi_advapi.post_message_with_time_for_tid(
+                                        mut uga[0].user32, tid, coord_hwnd, 0x001Cu32, 1u64, 0u64, ts, sx, sy,
+                                    ) != 0i32 || act_posted
+                                }
+                                act_posted = win32_user_gdi_advapi.post_message_with_time_for_tid(
+                                    mut uga[0].user32, tid, coord_hwnd, 0x0006u32, 2u64, prev_fg, ts, sx, sy,
+                                ) != 0i32 || act_posted
+                                act_posted = win32_user_gdi_advapi.post_message_with_time_for_tid(
+                                    mut uga[0].user32, tid, coord_hwnd, 0x0007u32, 0u64, 0u64, ts, sx, sy,
+                                ) != 0i32 || act_posted
+                            }
+                        }
                     }
                     let raw_posted = if allow {
-                        win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, 0i32, 0i32, raw_flag, 0u16) != 0u64
+                        win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, dx, dy, raw_flag, 0u16) != 0u64
                     } else {
                         false
                     }
@@ -479,7 +502,7 @@ priv fn apply_live_ctl_actions_for_extent(
                         false
                     }
                     put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
-                    if raw_posted || msg_posted {
+                    if act_posted || raw_posted || msg_posted {
                         notify_uga_msg_wake(h)
                     }
                 }

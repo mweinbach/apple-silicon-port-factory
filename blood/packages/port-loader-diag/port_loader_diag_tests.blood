@@ -1802,3 +1802,71 @@ test "pspc sdk commoncrypto sha256 helper matches nist vectors" {
         assert pspc_sdk_sha256_hex_cc(b"sdk-bin") == pspc_sdk_sha256_hex(b"sdk-bin")
     }
 }
+
+test "w36 live ctl click defers after same frame moveto and holds full frame count" {
+    let pipe = RunnerPresentPipeline.new(PresentPipelineConfig { app_name: "click_test" })
+    let ev = PresentEvent { api: .D3d12, width: 1920u32, height: 1080u32 }
+
+    // 1. Same-frame moveto + click left 4: move on frame 1, down on frame 2, hold 4 frames, up on frame 6.
+    let o1 = pipe.on_present_pure(ev, [
+        .MouseMoveTo { x: 790i32, y: 695i32 },
+        .Click { button: .Left, frames: 4u32 },
+    ])
+    assert o1.actions.len() == 1 && o1.actions[0] is .MouseMoveAbs { x: 790i32, y: 695i32 }
+    assert pipe.live_ctl.active_button_count() == 1
+
+    let o2 = pipe.on_present_pure(ev, [])
+    assert o2.actions.len() == 1 && o2.actions[0] is .MouseButton { button: .Left, down: true, x: 790i32, y: 695i32 }
+    assert pipe.live_ctl.active_button_count() == 1
+
+    assert pipe.on_present_pure(ev, []).actions.is_empty()
+    assert pipe.on_present_pure(ev, []).actions.is_empty()
+    assert pipe.on_present_pure(ev, []).actions.is_empty()
+    assert pipe.live_ctl.active_button_count() == 1
+
+    let o6 = pipe.on_present_pure(ev, [])
+    assert o6.actions.len() == 1 && o6.actions[0] is .MouseButton { button: .Left, down: false, x: 790i32, y: 695i32 }
+    assert pipe.live_ctl.active_button_count() == 0
+
+    // 2. Separate-frame moveto then click presses immediately on the click frame.
+    let s1 = pipe.on_present_pure(ev, [.MouseMoveTo { x: 100i32, y: 200i32 }])
+    assert s1.actions.len() == 1 && s1.actions[0] is .MouseMoveAbs { x: 100i32, y: 200i32 }
+    let s2 = pipe.on_present_pure(ev, [.Click { button: .Right, frames: 2u32 }])
+    assert s2.actions.len() == 1 && s2.actions[0] is .MouseButton { button: .Right, down: true, x: 100i32, y: 200i32 }
+    assert pipe.on_present_pure(ev, []).actions.is_empty()
+    let s4 = pipe.on_present_pure(ev, [])
+    // Frame 10 also triggers the one-time default live-ctl gamepad connect before mouse release.
+    assert s4.actions.len() == 2
+        && s4.actions[0] is .GamepadUpdate { connected: true, .. }
+        && s4.actions[1] is .MouseButton { button: .Right, down: false, x: 100i32, y: 200i32 }
+
+    // 3. click left 1 emits down on frame N and up on frame N+1 (never same frame).
+    let c1 = pipe.on_present_pure(ev, [.Click { button: .Left, frames: 1u32 }])
+    assert c1.actions.len() == 1 && c1.actions[0] is .MouseButton { button: .Left, down: true, x: 100i32, y: 200i32 }
+    let c2 = pipe.on_present_pure(ev, [])
+    assert c2.actions.len() == 1 && c2.actions[0] is .MouseButton { button: .Left, down: false, x: 100i32, y: 200i32 }
+
+    // 4. Duplicate click after moveto refreshes frames without queuing a second press.
+    let d1 = pipe.on_present_pure(ev, [
+        .MouseMoveTo { x: 50i32, y: 60i32 },
+        .Click { button: .Left, frames: 5u32 },
+        .Click { button: .Left, frames: 1u32 },
+    ])
+    assert d1.actions.len() == 1 && d1.actions[0] is .MouseMoveAbs { x: 50i32, y: 60i32 }
+    assert pipe.live_ctl.active_button_count() == 1
+    let d2 = pipe.on_present_pure(ev, [])
+    assert d2.actions.len() == 1 && d2.actions[0] is .MouseButton { button: .Left, down: true, x: 50i32, y: 60i32 }
+    let d3 = pipe.on_present_pure(ev, [])
+    assert d3.actions.len() == 1 && d3.actions[0] is .MouseButton { button: .Left, down: false, x: 50i32, y: 60i32 }
+
+    // 5. release clears pending deferred clicks with no stray actions.
+    let _ = pipe.on_present_pure(ev, [
+        .MouseMoveTo { x: 12i32, y: 34i32 },
+        .Click { button: .Middle, frames: 3u32 },
+    ])
+    assert pipe.live_ctl.active_button_count() == 1
+    let r1 = pipe.on_present_pure(ev, [.Release])
+    assert r1.actions.is_empty()
+    assert pipe.live_ctl.active_button_count() == 0
+    assert pipe.on_present_pure(ev, []).actions.is_empty()
+}

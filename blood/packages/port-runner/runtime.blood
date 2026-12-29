@@ -50,6 +50,11 @@ priv const W45_NT_WAIT_FOR_KEYED_EVENT_VA: u64 = 0xFFFF_4000_1F00_05F0u64
 priv const W45_GET_PROCESS_ID_VA: u64 = 0xFFFF_4000_2300_05D0u64
 priv const W45_GET_PROCESS_ID_OF_THREAD_VA: u64 = 0xFFFF_4000_2300_05E0u64
 priv const W45_QUERY_FULL_PROCESS_IMAGE_NAME_W_VA: u64 = 0xFFFF_4000_2300_0A30u64
+priv const USER_REG_FILENAME: str = "user.reg"
+priv const W45_REG_FLUSH_KEY_VA: u64 = 0xFFFF_4000_0602_0000u64
+priv const W45_NT_FLUSH_KEY_VA: u64 = 0xFFFF_4000_1F00_02B0u64
+priv const REG_ERR_WRITE_FAULT: u64 = 29u64
+priv const NT_STATUS_REGISTRY_IO_FAILED: u64 = 0xC000_014Du64
 
 priv const PKT_MODE_BURST: u64 = 0u64
 priv const PKT_MODE_SETUP_FRAME: u64 = 1u64
@@ -1293,6 +1298,7 @@ priv struct SharedMeta {
     runner_drive_c: str = ""
     runner_game_dir: str = ""
     runner_aot_dir: str = ""
+    reg_persist_path: Option<str> = .None
     runner_has_fail_on_unimpl: bool = false
     child_exit_code_u32: Option<u32> = .None
     gpu_vendor: Option<win32_dxgi.GpuVendorOverride> = .None
@@ -1973,6 +1979,109 @@ priv fn with_reg_slot_mut_mt<R: ?Discard>(
             return .None
         }
         wait_slot_wake(h, SLOT_REG, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+priv fn opt_str_nonempty(opt: Option<str>) -> bool {
+    opt is .Some(s) && !s.trim().is_empty()
+}
+
+/// Resolve `<drive_c>/user.reg` when a live run has an explicit or configured
+/// virtual Windows root (`--drive-c`, `TRANSLATOR_HOME`, `AW2_DRIVE_C`, or
+/// `HOME`). Returns `.None` in offline AOT / `--no-run` modes or when `drive_c`
+/// fell back to the executable directory, and intentionally preserves symlinks
+/// so `win32_registry` can refuse symlinked prefix roots.
+priv fn resolve_user_reg_path(
+    cfg_drive_c: Option<str>,
+    env: RunnerEnv,
+    drive_c: str,
+    offline_aot_mode: bool,
+    no_run: bool,
+) -> Option<str> {
+    if offline_aot_mode || no_run {
+        return .None
+    }
+    let has_configured = opt_str_nonempty(cfg_drive_c)
+        || opt_str_nonempty(env.translator_home)
+        || opt_str_nonempty(env.legacy_drive_c)
+        || opt_str_nonempty(env.home)
+    if !has_configured {
+        return .None
+    }
+    let trimmed = drive_c.trim()
+    if trimmed.is_empty() || str_contains_nul(trimmed) {
+        return .None
+    }
+    let base = trim_trailing_posix_slashes(trimmed)
+    if base == "/" {
+        .Some("/$USER_REG_FILENAME")
+    } else {
+        .Some("$base/$USER_REG_FILENAME")
+    }
+}
+
+priv fn load_runner_hkcu_registry(
+    mut reg: win32_registry.RegistryState,
+    reg_path_opt: Option<str>,
+    verbose: bool,
+) needs { std.sys.Fs, OutputSink } {
+    let .Some(reg_path) = reg_path_opt else { return }
+    match (try reg.load_hkcu_file(reg_path)) {
+        .Ok(true) => log_verbose(verbose, "loaded HKCU registry from $reg_path")
+        .Ok(false) => {}
+        .Err(err) => emit_stderr_line("warning: ignoring HKCU registry $reg_path: ${err.message()}")
+    }
+}
+
+/// Atomically persist dirty non-volatile `HKCU` entries to `meta.reg_persist_path`.
+/// Acquires and drops `meta` before touching `SLOT_REG`. Returns `true` when no
+/// persistence path is configured, `HKCU` is clean, or the save succeeded.
+priv fn flush_runner_hkcu_registry(
+    h: RunnerHandle,
+    nonblocking: bool,
+    verbose: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs, OutputSink } {
+    let reg_path_opt: Option<str> = if nonblocking {
+        std.sync.Shared.with(h.inner) { ri =>
+            ri.meta.try_with { mut m => m.reg_persist_path.clone() } ?? .None
+        }
+    } else {
+        with_meta(h) { mut m => m.reg_persist_path.clone() }
+    }
+    let .Some(reg_path) = reg_path_opt else { return true }
+    let res_opt: Option<Result<bool, win32_registry.RegFileError>> = if nonblocking {
+        let taken = std.sync.Shared.with(h.inner) { ri =>
+            ri.reg_state.try_with { mut slot =>
+                std.mem.take(mut slot)
+            } ?? .None
+        }
+        if move taken is .Some(reg) {
+            store_slot_owner(h, SLOT_REG, current_nt_tid_u64())
+            let r: Result<bool, win32_registry.RegFileError> = try reg.save_hkcu_if_dirty(reg_path)
+            put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+            .Some(move r)
+        } else {
+            .None
+        }
+    } else {
+        let .Some(reg) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_REG, ri_h.reg_state) } else {
+            return false
+        }
+        let r: Result<bool, win32_registry.RegFileError> = try reg.save_hkcu_if_dirty(reg_path)
+        put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+        .Some(move r)
+    }
+    match move res_opt {
+        .Some(.Ok(true)) => {
+            log_verbose(verbose, "saved HKCU registry to $reg_path")
+            true
+        }
+        .Some(.Ok(false)) => true
+        .Some(.Err(err)) => {
+            emit_stderr_line("warning: failed to save HKCU registry $reg_path: ${err.message()}")
+            false
+        }
+        .None => false
     }
 }
 
@@ -12173,6 +12282,21 @@ priv fn dispatch_host_call(
                         .Some(act) => act
                         .None => {
                             let act = dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                            if sid == WSHARD_NTDLL
+                                && (va == W45_REG_FLUSH_KEY_VA || va == W45_NT_FLUSH_KEY_VA)
+                                && act is .Continue { rax }
+                                && rax == 0u64
+                            {
+                                if !flush_runner_hkcu_registry(h, false, verbose) {
+                                    return .Continue {
+                                        rax: if va == W45_NT_FLUSH_KEY_VA {
+                                            NT_STATUS_REGISTRY_IO_FAILED
+                                        } else {
+                                            REG_ERR_WRITE_FAULT
+                                        }
+                                    }
+                                }
+                            }
                             if verbose && sid == WSHARD_NTDLL && ((va >> 24u64) & 0xFFu64) == 0x61u64 && act is .Continue { rax } {
                                 if wave_resolve_export_va(h, "wintrust.dll", "WTHelperGetProvSignerFromChain") == .Some(va) {
                                     let sgn: [u8; 64] = [0u8; 64]
@@ -17129,7 +17253,9 @@ priv fn run_config_inner(
     let winmm_state = win32_winmm.WinmmState.new()
     let uga_state = win32_user_gdi_advapi.UserGdiAdvapiState.new()
     let ws2_state = win32_ws2.Ws2State.with_extension_thunks(reg_summary.ws2_thunks)
+    let reg_persist_path = resolve_user_reg_path(cfg.drive_c, env, drive_c, offline_aot_mode, cfg.no_run)
     let registry_state = win32_registry.RegistryState.new()
+    load_runner_hkcu_registry(mut registry_state, reg_persist_path, verbose)
 
     // Register all mapped guest and builtin PEs as `MEM_IMAGE` in `nt_state.vm`
     // and in Toolhelp32's snapshot catalog (plus the main thread).
@@ -17187,6 +17313,7 @@ priv fn run_config_inner(
             meta.runner_aot_dir = (try std.sys.Fs.resolve(trimmed_ad)).ok() ?? trimmed_ad
         }
     }
+    meta.reg_persist_path = move reg_persist_path
     meta.runner_has_fail_on_unimpl = cfg.fail_on_unimpl_op.is_some()
     meta.fast_thunks_enabled = resolve_fast_thunks_enabled(env.fast_thunks, verbose)
     meta.guest_pid = guest_pid
@@ -17644,6 +17771,9 @@ priv fn run_config_inner(
                     emit_timeout_fast_exit_reports(
                         handle, ext_handle, report_json_path, pe_path, main_res.0, main_res.1, mod_count, cfg.json_out,
                     )
+                    if main_res.0 != EXIT_FAULT {
+                        let _ = flush_runner_hkcu_registry(handle, true, verbose)
+                    }
                     RunnerFastExit.exit_now(main_res.0)
                 }
             }
@@ -17666,6 +17796,9 @@ priv fn run_config_inner(
                     emit_timeout_fast_exit_reports(
                         handle, ext_handle, report_json_path, pe_path, main_res.0, main_res.1, mod_count, cfg.json_out,
                     )
+                    if main_res.0 != EXIT_FAULT {
+                        let _ = flush_runner_hkcu_registry(handle, true, verbose)
+                    }
                     RunnerFastExit.exit_now(main_res.0)
                 }
             }
@@ -17684,6 +17817,7 @@ priv fn run_config_inner(
         mark_timeout_exit(handle)
     }
     if final_code != EXIT_FAULT {
+        let _ = flush_runner_hkcu_registry(handle, false, verbose)
         finalize_aot_session_clean(handle)
     }
     if aot_enabled && finalize_aot_strict_report(handle) && final_code != EXIT_AOT_STRICT {
