@@ -132,6 +132,14 @@ priv fn icb_is_bridge<T>(res: Result<T, ExtrasError>, expected: str) -> bool {
     }
 }
 
+priv fn icb_is_sv_inherit_unsupported<T>(res: Result<T, ExtrasError>) -> bool {
+    match res {
+        .Err(.Unsupported { message }) =>
+            message == "Metal Shader Validation requires inheritBuffers = true on MTLIndirectCommandBuffer"
+        _ => false
+    }
+}
+
 priv fn icb_rgba(buf: [u8], pitch: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
     let off = y.to_u64() * pitch.to_u64() + x.to_u64() * 4u64
     (buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64])
@@ -351,6 +359,7 @@ test "live metal4 icb default heap multi arg dispatch and count clamp" {
             psos.destroy()
             dev.destroy()
         }
+        let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
 
         let rs_desc = dxbc_core.RootSignatureDesc {
             version: .V1_1
@@ -546,10 +555,21 @@ kernel void cs_icb_multi(constant Root &r [[buffer(2)]], uint tid [[thread_posit
             rt.set_compute_root_signature(psos, cmd, rs_id)?
             rt.set_pipeline_state_compute(cmd, cpso)?
         } catch { e => fail err_from_cmd(e) }
-        let _ = execute_indirect_gpu_icb(
-            mut icb_pool, mut rt, dev, psos, cmd, sig_const, 1u32, cc_def, 0u64,
-            .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 8u64 }), bind_base,
-        )?
+        if sv {
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_gpu_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_const, 1u32, cc_def, 0u64,
+                .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 8u64 }), bind_base,
+            ))
+            let _ = execute_indirect_with_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_const, 1u32, cc_def, 0u64,
+                .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 8u64 }), bind_base,
+            )?
+        } else {
+            let _ = execute_indirect_gpu_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_const, 1u32, cc_def, 0u64,
+                .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 8u64 }), bind_base,
+            )?
+        }
         try {
             rt.resource_barrier(mut dev, cmd, [d3d12_cmdlist.ResourceBarrier.transition_all(uav_id, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE)])?
             rt.copy_buffer_region(dev, cmd, rb, 0u64, uav_id, 0u64, 16u64)?
@@ -576,6 +596,7 @@ test "live metal4 icb default heap multi arg draw and draw indexed" {
             psos.destroy()
             dev.destroy()
         }
+        let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
 
         let rs_desc = dxbc_core.RootSignatureDesc {
             version: .V1_1
@@ -707,7 +728,19 @@ fragment float4 ps_icb_solid(constant float4 &c [[buffer(2)]]) { return c; }
         let q = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "icb-dq")? } catch { e => fail err_from_cmd(e) }
         let alloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
         let cmd = try { rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
-        let gbind = IcbBindingSnapshot.for_graphics(true, port_metal4.PRIMITIVE_TRIANGLE, .Some(plan), [])
+        let gbind = IcbBindingSnapshot.for_graphics(true, port_metal4.PRIMITIVE_TRIANGLE, .Some(plan.clone()), [])
+        if sv {
+            // `sig_draw` (root constants + VBV) and `sig_idx` (root constants + VBV + IBV) require
+            // per-command buffer binds (`inheritBuffers = false`), which Metal Shader Validation
+            // rejects and which cannot safely fall back to `execute_indirect_gpu_expanded`.
+            let gbind_no_icb = IcbBindingSnapshot.for_graphics(false, port_metal4.PRIMITIVE_TRIANGLE, .Some(plan), [])
+            assert icb_is_bridge(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_draw, 3u32, d_def, 0u64, .None, gbind_no_icb), BRIDGE_PSO_SUPPORT_ICB)
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_draw, 3u32, d_def, 0u64, .None, gbind))
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_idx, 2u32, i_def, 0u64, .None, gbind))
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_gpu_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_draw, 3u32, d_def, 0u64, .None, gbind))
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_gpu_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_idx, 2u32, i_def, 0u64, .None, gbind))
+            return
+        }
 
         // A. Non-indexed Draw with IncrementingConstant and zero-instance skip.
         icb_copy_to_default(mut rt, mut dev, cmd, d_def, d_up, 132u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
@@ -811,6 +844,7 @@ test "live metal4 icb chunking pool reuse and support_icb fallback" {
             psos.destroy()
             dev.destroy()
         }
+        let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
 
         let rs_desc = dxbc_core.RootSignatureDesc {
             version: .V1_1
@@ -903,9 +937,13 @@ kernel void cs_inc(constant Root &r [[buffer(2)]]) {
         let bind_single_no_icb = IcbBindingSnapshot.for_compute(false, [1u32, 1u32, 1u32], .None, [])
         let bind_single_icb = IcbBindingSnapshot.for_compute(true, [1u32, 1u32, 1u32], .None, [])
 
-        // Honest UnsupportedBridge when pipeline lacks support_icb.
+        // Honest UnsupportedBridge when pipeline lacks support_icb. Under Metal Shader Validation,
+        // `execute_indirect_with_icb` expands non-VBV/IBV multi-arg signatures on the GPU without an
+        // ICB (so `support_icb` is not required there, exercised below after binding a compute PSO).
         assert icb_is_bridge(try execute_indirect_gpu_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 1u32, args_def, 0u64, .None, bind_no_icb), BRIDGE_PSO_SUPPORT_ICB)
-        assert icb_is_bridge(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 1u32, args_def, 0u64, .None, bind_no_icb), BRIDGE_PSO_SUPPORT_ICB)
+        if !sv {
+            assert icb_is_bridge(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 1u32, args_def, 0u64, .None, bind_no_icb), BRIDGE_PSO_SUPPORT_ICB)
+        }
         let sig_rays = CommandSignature.validate(CommandSignatureDesc { byte_stride: 104u32, arguments: [IndirectArgumentDesc.of(.DispatchRays)] })?
         assert icb_is_bridge(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_rays, 1u32, args_def, 0u64, .None, bind_icb), BRIDGE_CMDLIST_DISPATCH_RAYS)
 
@@ -921,12 +959,24 @@ kernel void cs_inc(constant Root &r [[buffer(2)]]) {
 
         // 5 commands chunked at 2 -> 3 chunks, clamped to 3 by DEFAULT-heap count_buffer.
         icb_pool.set_epoch(1u64)
-        let _ = execute_indirect_gpu_icb(
-            mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64,
-            .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }), bind_icb,
-        )?
-        assert icb_pool.stats().total_chunks_executed == 3u64
-        assert icb_pool.stats().total_icb_allocs == 1u64
+        if sv {
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_gpu_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64,
+                .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }), bind_icb,
+            ))
+            let _ = execute_indirect_with_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64,
+                .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }), bind_no_icb,
+            )?
+            assert icb_pool.stats().total_icb_allocs == 0u64
+        } else {
+            let _ = execute_indirect_gpu_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64,
+                .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }), bind_icb,
+            )?
+            assert icb_pool.stats().total_chunks_executed == 3u64
+            assert icb_pool.stats().total_icb_allocs == 1u64
+        }
 
         // Single-arg fallback without support_icb runs native indirect (+2 to out[6]).
         try { rt.set_pipeline_state_compute(cmd, cpso_no_icb)? } catch { e => fail err_from_cmd(e) }
@@ -958,8 +1008,9 @@ kernel void cs_inc(constant Root &r [[buffer(2)]]) {
         let allocs_before = icb_pool.stats().total_icb_allocs
         icb_pool.reclaim_through(0u64)
         assert icb_pool.stats().free_chunks == 0u64
+        let expect_chunks = if sv { 1u64 } else { 2u64 }
         icb_pool.reclaim_through(1u64)
-        assert icb_pool.stats().free_chunks == 2u64
+        assert icb_pool.stats().free_chunks == expect_chunks
         try {
             rt.reset_command_allocator(dev, alloc)?
             rt.reset_command_list(dev, cmd, alloc, .None)?
@@ -970,7 +1021,20 @@ kernel void cs_inc(constant Root &r [[buffer(2)]]) {
             rt.set_compute_root_signature(psos, cmd, rs_id)?
             rt.set_pipeline_state_compute(cmd, cpso_icb)?
         } catch { e => fail err_from_cmd(e) }
-        let _ = execute_indirect_gpu_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64, .None, bind_icb)?
+        if sv {
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_gpu_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64, .None, bind_icb))
+            let _ = execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64, .None, bind_no_icb)?
+            try {
+                rt.set_compute_root_uav(cmd, 1u32, uav_va)?
+                rt.set_pipeline_state_compute(cmd, cpso_inc_icb)?
+            } catch { e => fail err_from_cmd(e) }
+            let _ = execute_indirect_with_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_single, 2u32, sargs_def, 0u64,
+                .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 4u64 }), bind_single_icb,
+            )?
+        } else {
+            let _ = execute_indirect_gpu_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 5u32, args_def, 0u64, .None, bind_icb)?
+        }
         assert icb_pool.stats().total_icb_allocs == allocs_before
         assert icb_pool.stats().total_icb_reuses >= 1u64
         try {
@@ -983,7 +1047,7 @@ kernel void cs_inc(constant Root &r [[buffer(2)]]) {
 
         icb_pool.reclaim_all()
         let freed = icb_pool.trim()
-        assert freed == 2u64 && icb_pool.stats().free_chunks == 0u64
+        assert freed == expect_chunks && icb_pool.stats().free_chunks == 0u64
     }
 }
 
@@ -1004,6 +1068,7 @@ test "live metal4 dispatch mesh indirect cpu and raw encoder" {
             dev.destroy()
         }
         let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
 
         let rs_desc = dxbc_core.RootSignatureDesc {
             version: .V1_1
@@ -1122,10 +1187,20 @@ fragment float4 fs_ms_ind(VOut in [[stage_in]]) { return in.c; }
             .Some(IndirectCountBuffer { resource: mcnt_def, byte_offset: 0u64 }),
         )?
         assert rep_def_cnt.used_native_indirect && rep_def_cnt.commands_executed == 1u32
-        let rep_def_icb = execute_indirect_gpu_icb(
-            mut icb_pool, mut rt, dev, psos, cmd, sig_mesh_multi, 2u32, margs_def, 0u64, .None, mbind,
-        )?
-        assert rep_def_icb.used_native_indirect && rep_def_icb.commands_executed == 2u32
+        if sv {
+            assert icb_is_sv_inherit_unsupported(try execute_indirect_gpu_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_mesh_multi, 2u32, margs_def, 0u64, .None, mbind,
+            ))
+            let rep_def_exp = execute_indirect_with_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_mesh_multi, 2u32, margs_def, 0u64, .None, mbind,
+            )?
+            assert rep_def_exp.used_native_indirect && rep_def_exp.commands_executed == 2u32
+        } else {
+            let rep_def_icb = execute_indirect_gpu_icb(
+                mut icb_pool, mut rt, dev, psos, cmd, sig_mesh_multi, 2u32, margs_def, 0u64, .None, mbind,
+            )?
+            assert rep_def_icb.used_native_indirect && rep_def_icb.commands_executed == 2u32
+        }
 
         let rep = execute_indirect(
             mut rt, dev, psos, cmd, sig_mesh_multi, 3u32, margs_up, 0u64,
@@ -1197,6 +1272,16 @@ fragment float4 fs_ms_ind(VOut in [[stage_in]]) { return in.c; }
         malloc.reset()
         mcb.begin(malloc)
         let ce = try { mcb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        if sv {
+            assert icb_is_sv_inherit_unsupported(try encode_indirect_mesh_icb_on_compute_encoder(
+                mut icb_pool, dev, mcb, ce, sig_mesh_multi, 3u32, margs_def, 0u64,
+                .Some(IndirectCountBuffer { resource: mcnt_def, byte_offset: 0u64 }), mbind,
+            ))
+            ce.end()
+            port_metal4.release(ce.handle())
+            mcb.end()
+            return
+        }
         let .Some(enc_r) = encode_indirect_mesh_icb_on_compute_encoder(
             mut icb_pool, dev, mcb, ce, sig_mesh_multi, 3u32, margs_def, 0u64,
             .Some(IndirectCountBuffer { resource: mcnt_def, byte_offset: 0u64 }), mbind,
