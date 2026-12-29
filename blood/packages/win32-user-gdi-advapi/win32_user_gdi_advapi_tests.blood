@@ -2339,6 +2339,33 @@ test "raw keyboard 40-byte layout, ring eviction, app-scoped foreground, and key
             let sy = (guest_read_u32(pt_va + 4u64) ?? 0u32).cast_signed()
             assert t4_client_to_screen_pt(st, hwnd_a, 15i32, 25i32) == (sx, sy)
             assert t4_client_to_screen_pt(st, 0xDEAD_BEEFu64, 15i32, 25i32) == (15i32, 25i32)
+
+            // t4_screen_to_client_pt, t4_client_size, and t4_clamp_cursor_pt match ScreenToClient/GetClientRect/ClipCursor.
+            assert dispatch_export(mut st, DLL_USER32, "ScreenToClient", Win64Args.from_regs(hwnd_a, pt_va, 0, 0, rsp)) == .Some(1u64)
+            let rcx_pt = (guest_read_u32(pt_va + 0u64) ?? 0u32).cast_signed()
+            let rcy_pt = (guest_read_u32(pt_va + 4u64) ?? 0u32).cast_signed()
+            assert t4_screen_to_client_pt(st, hwnd_a, sx, sy) == (rcx_pt, rcy_pt)
+            assert (rcx_pt, rcy_pt) == (15i32, 25i32)
+            assert t4_screen_to_client_pt(st, 0xDEAD_BEEFu64, sx, sy) == (sx, sy)
+
+            let rc_va = page + 0x820u64
+            assert dispatch_export(mut st, DLL_USER32, "GetClientRect", Win64Args.from_regs(hwnd_a, rc_va, 0, 0, rsp)) == .Some(1u64)
+            let cw = (guest_read_u32(rc_va + 8u64) ?? 0u32)
+            let ch = (guest_read_u32(rc_va + 12u64) ?? 0u32)
+            assert t4_client_size(st, hwnd_a) == .Some((cw, ch))
+            assert t4_client_size(st, 0xDEAD_BEEFu64).is_none()
+
+            assert t4_clamp_cursor_pt(st, -50i32, 9999i32) == (-50i32, 9999i32)
+            let clip_va = page + 0x840u64
+            assert guest_write_u32(clip_va + 0u64, 10u32)
+            assert guest_write_u32(clip_va + 4u64, 20u32)
+            assert guest_write_u32(clip_va + 8u64, 100u32)
+            assert guest_write_u32(clip_va + 12u64, 80u32)
+            assert dispatch_export(mut st, DLL_USER32, "ClipCursor", Win64Args.from_regs(clip_va, 0, 0, 0, rsp)) == .Some(1u64)
+            assert t4_clamp_cursor_pt(st, 2i32, 95i32) == (10i32, 79i32)
+            assert t4_clamp_cursor_pt(st, 50i32, 40i32) == (50i32, 40i32)
+            assert dispatch_export(mut st, DLL_USER32, "ClipCursor", Win64Args.from_regs(0u64, 0, 0, 0, rsp)) == .Some(1u64)
+            assert t4_clamp_cursor_pt(st, 2i32, 95i32) == (2i32, 95i32)
         }
     }
 }

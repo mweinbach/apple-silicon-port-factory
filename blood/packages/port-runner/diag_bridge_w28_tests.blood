@@ -285,10 +285,11 @@ test "diag_bridge_w28_live_ctl_mouse_wheel_and_raw_input" {
         let _ = w28_drain_msgs(h, tid)
         apply_live_ctl_actions(h, hwnd, [.MouseMoveAbs { x: 12i32, y: 34i32 }])
         let m7 = w28_drain_msgs(h, tid)
-        assert m7.len() == 1u64
-        assert m7[0].message == 0x0200u32
-        assert m7[0].lparam == (12u64 | (34u64 << 16u32))
-        assert m7[0].pt_x == 162i32 && m7[0].pt_y == 114i32
+        assert m7.len() == 2u64
+        assert m7[0].message == win32_user_gdi_advapi.WM_INPUT
+        assert m7[1].message == 0x0200u32
+        assert m7[1].lparam == (12u64 | (34u64 << 16u32))
+        assert m7[1].pt_x == 162i32 && m7[1].pt_y == 114i32
         let cb7 = w28_cursor_and_btns(h)
         assert cb7.x == 162i32 && cb7.y == 114i32
     }
@@ -407,5 +408,230 @@ test "diag_bridge_w28_live_ctl_gamepad_and_control_dir_gate" {
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dinput, sg_h) }
         }
         assert !w28_disconnect_dinput_slot0(h)
+    }
+}
+
+priv fn w35_make_window(
+    h: RunnerHandle,
+    page: u64,
+    owner_tid: u64,
+    cls_name: str,
+    width: i32,
+    height: i32,
+    style: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cls_va = page + 0x10u64
+    let cls_bytes = std.bytes.of_str(cls_name)
+    for i in 0u64..cls_bytes.len() {
+        port_guest_mem.GuestMemSys.wr_u8(cls_va + i, cls_bytes[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u8(cls_va + cls_bytes.len(), 0u8)
+    let wc_va = page + 0x40u64
+    for i in 0u64..72u64 {
+        port_guest_mem.GuestMemSys.wr_u8(wc_va + i, 0u8)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, 0x14000_2000u64)
+    port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+    let .Some(uga) = std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) else {
+        return 0u64
+    }
+    let atom = win32_user_gdi_advapi.register_class_a(mut uga[0].user32, wc_va)
+    let hwnd = if atom != 0u16 {
+        win32_user_gdi_advapi.create_window_ex_a_for_tid(
+            mut uga[0].user32,
+            owner_tid,
+            win32_user_gdi_advapi.CreateWindowExArgs {
+                class_name: cls_va
+                style
+                width
+                height
+            },
+        )
+    } else {
+        0u64
+    }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    hwnd
+}
+
+test "diag_bridge_w35_moveto_raw_capture_clip_and_scale" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        win32_user_gdi_advapi.GuestWndProc.Zero,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w35-move-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+        let rsp = page + 0x800u64
+        let tid = 1u64
+        let hwnd = w35_make_window(h, page, tid, "DiagW35Main", 1280i32, 720i32, 0x8000_0000u32)
+        let cap_hwnd = w35_make_window(h, page, tid, "DiagW35Cap", 400i32, 300i32, 0x8000_0000u32)
+        assert hwnd != 0u64 && cap_hwnd != 0u64
+
+        // Place cap_hwnd at (100, 50) and register raw mouse input.
+        assert win32_user_gdi_advapi.write_win64_stack_arg(rsp, 0u64, 300u64)
+        assert win32_user_gdi_advapi.write_win64_stack_arg(rsp, 1u64, 0u64)
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let _ = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "MoveWindow",
+                win32_user_gdi_advapi.Win64Args.from_regs(cap_hwnd, 100u64, 50u64, 400u64, rsp),
+            )
+            win32_user_gdi_advapi.t4_register_raw_mouse(mut uga[0], hwnd)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        let _ = w28_drain_msgs(h, tid)
+
+        // 1. Scale 1920x1080 present coords -> 1280x720 client coords; emit WM_INPUT (dx, dy) + WM_MOUSEMOVE.
+        assert live_ctl_scale_axis(1321i32, 1920u32, 1280u32) == 881i32
+        assert live_ctl_scale_axis(912i32, 1080u32, 720u32) == 608i32
+        apply_live_ctl_actions_for_extent(h, hwnd, 1920u32, 1080u32, [.MouseMoveAbs { x: 960i32, y: 540i32 }])
+        let m0 = w28_drain_msgs(h, tid)
+        assert m0.len() == 2u64
+        assert m0[0].message == win32_user_gdi_advapi.WM_INPUT
+        assert m0[1].message == 0x0200u32 && m0[1].hwnd == hwnd
+        assert m0[1].lparam == (640u64 | (360u64 << 16u32))
+        assert m0[1].pt_x == 640i32 && m0[1].pt_y == 360i32
+        let cb0 = w28_cursor_and_btns(h)
+        assert cb0.x == 640i32 && cb0.y == 360i32
+
+        let sz_va = page + 0x300u64
+        let raw_va = page + 0x320u64
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 48u32)
+        assert win32_user_gdi_advapi.write_win64_stack_arg(rsp, 0u64, 24u64)
+        let (rdx, rdy) = if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let r = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "GetRawInputData",
+                win32_user_gdi_advapi.Win64Args.from_regs(m0[0].lparam, win32_user_gdi_advapi.RID_INPUT.to_u64(), raw_va, sz_va, rsp),
+            )
+            assert r == .Some(48u64)
+            let dx = port_guest_mem.GuestMemSys.rd_u32(raw_va + 36u64).cast_signed()
+            let dy = port_guest_mem.GuestMemSys.rd_u32(raw_va + 40u64).cast_signed()
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            (dx, dy)
+        } else {
+            (0i32, 0i32)
+        }
+        assert rdx == 640i32 && rdy == 360i32
+
+        // 2. Repeated moveto at the same point emits WM_MOUSEMOVE only (no zero-delta WM_INPUT).
+        apply_live_ctl_actions_for_extent(h, hwnd, 1920u32, 1080u32, [.MouseMoveAbs { x: 960i32, y: 540i32 }])
+        let m1 = w28_drain_msgs(h, tid)
+        assert m1.len() == 1u64 && m1[0].message == 0x0200u32
+
+        // 3. RIDEV_NOLEGACY suppresses WM_MOUSEMOVE while still delivering WM_INPUT and updating cursor pos.
+        let rid_va = page + 0x200u64
+        port_guest_mem.GuestMemSys.wr_u16(rid_va + 0u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(rid_va + 2u64, 2u16)
+        port_guest_mem.GuestMemSys.wr_u32(rid_va + 4u64, win32_user_gdi_advapi.RIDEV_NOLEGACY)
+        port_guest_mem.GuestMemSys.wr_u64(rid_va + 8u64, hwnd)
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let r = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "RegisterRawInputDevices",
+                win32_user_gdi_advapi.Win64Args.from_regs(rid_va, 1u64, 16u64, 0u64, rsp),
+            )
+            assert r == .Some(1u64)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        apply_live_ctl_actions(h, hwnd, [.MouseMoveAbs { x: 650i32, y: 350i32 }])
+        let m2 = w28_drain_msgs(h, tid)
+        assert m2.len() == 1u64 && m2[0].message == win32_user_gdi_advapi.WM_INPUT
+        let cb2 = w28_cursor_and_btns(h)
+        assert cb2.x == 650i32 && cb2.y == 350i32
+
+        // 4. Re-enable legacy; SetCapture redirects move/button into cap_hwnd client space, not Key; ClipCursor clamps.
+        port_guest_mem.GuestMemSys.wr_u32(rid_va + 4u64, 0u32)
+        let clip_va = page + 0x240u64
+        port_guest_mem.GuestMemSys.wr_u32(clip_va + 0u64, 120u32)
+        port_guest_mem.GuestMemSys.wr_u32(clip_va + 4u64, 70u32)
+        port_guest_mem.GuestMemSys.wr_u32(clip_va + 8u64, 300u32)
+        port_guest_mem.GuestMemSys.wr_u32(clip_va + 12u64, 200u32)
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let _ = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "RegisterRawInputDevices",
+                win32_user_gdi_advapi.Win64Args.from_regs(rid_va, 1u64, 16u64, 0u64, rsp),
+            )
+            let _ = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "SetCapture",
+                win32_user_gdi_advapi.Win64Args.from_regs(cap_hwnd, 0u64, 0u64, 0u64, rsp),
+            )
+            let _ = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "ClipCursor",
+                win32_user_gdi_advapi.Win64Args.from_regs(clip_va, 0u64, 0u64, 0u64, rsp),
+            )
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        // Raw (500, 50) in hwnd clamps to screen (299, 70) -> cap_hwnd client (199, 20).
+        apply_live_ctl_actions(h, hwnd, [
+            .MouseMoveAbs { x: 500i32, y: 50i32 },
+            .MouseButton { button: .Left, down: true, x: 500i32, y: 50i32 },
+            .Key { vk: 0x20u32, mac_code: .None, down: true, ch: 0u16 },
+        ])
+        let m3 = w28_drain_msgs(h, tid)
+        assert m3.len() == 5u64
+        assert m3[0].message == win32_user_gdi_advapi.WM_INPUT
+        assert m3[1].message == 0x0200u32 && m3[1].hwnd == cap_hwnd
+        assert m3[1].pt_x == 299i32 && m3[1].pt_y == 70i32
+        assert m3[1].lparam == (199u64 | (20u64 << 16u32))
+        assert m3[2].message == win32_user_gdi_advapi.WM_INPUT
+        assert m3[3].message == 0x0201u32 && m3[3].hwnd == cap_hwnd
+        assert m3[3].lparam == (199u64 | (20u64 << 16u32))
+        assert m3[4].message == 0x0100u32 && m3[4].hwnd == hwnd
+        let cb3 = w28_cursor_and_btns(h)
+        assert cb3.x == 299i32 && cb3.y == 70i32 && cb3.lb
+
+        // 5. Stale hwnd drops both move and raw delta without moving cursor.
+        apply_live_ctl_actions(h, 0xDEAD_BEEFu64, [
+            .MouseMoveAbs { x: 200i32, y: 100i32 },
+            .MouseMoveRel { dx: 5.0, dy: -5.0 },
+        ])
+        assert w28_drain_msgs(h, tid).is_empty()
+        let cb4 = w28_cursor_and_btns(h)
+        assert cb4.x == 299i32 && cb4.y == 70i32
     }
 }

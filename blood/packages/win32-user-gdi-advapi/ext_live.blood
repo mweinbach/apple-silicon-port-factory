@@ -802,6 +802,28 @@ pub fn t4_client_to_screen_pt(state: UserGdiAdvapiState, hwnd: u64, x: i32, y: i
     (x + r.left + bx, y + r.top + top_pad)
 }
 
+/// Convert virtual screen coordinates `(x, y)` to window client coordinates
+/// (inverse of `t4_client_to_screen_pt`, matching Win32 `ScreenToClient`).
+pub fn t4_screen_to_client_pt(state: UserGdiAdvapiState, hwnd: u64, x: i32, y: i32) -> (i32, i32) {
+    let .Some(r) = effective_window_rect(state, hwnd) else { return (x, y) }
+    let (bx, top_pad) = window_chrome_padding(effective_window_style(state, hwnd))
+    (x - (r.left + bx), y - (r.top + top_pad))
+}
+
+/// Return the client-area `(width, height)` of `hwnd`, matching Win32 `GetClientRect`.
+pub fn t4_client_size(state: UserGdiAdvapiState, hwnd: u64) -> Option<(u32, u32)> {
+    let r = effective_window_rect(state, hwnd)?
+    let (bx, top_pad) = window_chrome_padding(effective_window_style(state, hwnd))
+    let cw = std.num.max(0i32, (r.right - r.left) - bx * 2i32).cast_unsigned()
+    let ch = std.num.max(0i32, (r.bottom - r.top) - (top_pad + bx)).cast_unsigned()
+    .Some((cw, ch))
+}
+
+/// Clamp virtual screen coordinates `(x, y)` to the active `ClipCursor` rect, if any.
+pub fn t4_clamp_cursor_pt(state: UserGdiAdvapiState, x: i32, y: i32) -> (i32, i32) {
+    clamp_point_to_clip(state.ext, x, y)
+}
+
 /// Enqueue a raw keyboard event (`RIM_TYPEKEYBOARD`) and post `WM_INPUT` (`0x00FF`)
 /// when raw keyboard input `(usage_page=1, usage=6)` is registered.
 pub fn push_raw_keyboard(

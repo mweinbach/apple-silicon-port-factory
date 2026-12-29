@@ -6662,6 +6662,60 @@ test "w34b pso build stats accumulate and format lib_w and lib_c" {
     assert line == "[gpu-pso] #7 kind=gfx 175ms (lo=3 lib=150 pso=20 sh=1/2 arc=0) bytes=4096 ok=true lib_w=100 lib_c=50"
 }
 
+test "w35 shader_pso_opt_v2 knob alias precedence and snapshot" {
+    let empty: Vec<(str, str)> = []
+    let env = provide { SteamSnapshotEnv(empty) } {
+        RunnerEnv.from_host()
+    }
+    assert env.shader_pso_opt_v2.is_none()
+    let snap0 = build_knobs_env_snapshot(env)
+    assert !dcb_has_pair(snap0.view_of(), "PORT_SHADER_PSO_OPT_V2", "0")
+    assert !dcb_has_pair(snap0.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+
+    // game.toml applies only when env is unset (supports canonical and AW2_ alias).
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "true", mut env)
+    assert env.shader_pso_opt_v2 == .Some(true)
+    let snap1 = build_knobs_env_snapshot(env)
+    assert dcb_has_pair(snap1.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "false", mut env)
+    assert env.shader_pso_opt_v2 == .Some(true)
+
+    let empty2: Vec<(str, str)> = []
+    let env_alias_knob = provide { SteamSnapshotEnv(empty2) } {
+        RunnerEnv.from_host()
+    }
+    apply_single_knob_to_env("AW2_SHADER_PSO_OPT_V2", "1", mut env_alias_knob)
+    assert env_alias_knob.shader_pso_opt_v2 == .Some(true)
+
+    // AW2_SHADER_PSO_OPT_V2 env applies when PORT_SHADER_PSO_OPT_V2 is absent and beats game.toml.
+    let env_aw2 = provide { SteamSnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "1")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_aw2.shader_pso_opt_v2 == .Some(true)
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "0", mut env_aw2)
+    assert env_aw2.shader_pso_opt_v2 == .Some(true)
+    let snap_aw2 = build_knobs_env_snapshot(env_aw2)
+    assert dcb_has_pair(snap_aw2.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+
+    // PORT_SHADER_PSO_OPT_V2 beats AW2_SHADER_PSO_OPT_V2 in both directions and beats game.toml.
+    let env_off = provide { SteamSnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "1"), ("PORT_SHADER_PSO_OPT_V2", "0")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_off.shader_pso_opt_v2 == .Some(false)
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "1", mut env_off)
+    assert env_off.shader_pso_opt_v2 == .Some(false)
+    let snap_off = build_knobs_env_snapshot(env_off)
+    assert dcb_has_pair(snap_off.view_of(), "PORT_SHADER_PSO_OPT_V2", "0")
+    assert !dcb_has_pair(snap_off.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+
+    let env_on = provide { SteamSnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "0"), ("PORT_SHADER_PSO_OPT_V2", "on")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_on.shader_pso_opt_v2 == .Some(true)
+    apply_single_knob_to_env("AW2_SHADER_PSO_OPT_V2", "0", mut env_on)
+    assert env_on.shader_pso_opt_v2 == .Some(true)
+}
+
 test "w34c dlss45 summary line formats only when attempted or evaluated" {
     assert format_dlss45_summary_line(0u64, false).is_none()
     assert format_dlss45_summary_line(0u64, true) == .Some("[dlss45] summary evals=0")

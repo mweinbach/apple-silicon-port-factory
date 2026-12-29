@@ -743,6 +743,7 @@ pub struct D3d12ComState {
     pub dxr_enabled: bool = false
     pub cs_implicit_uav_barrier: bool = false
     pub vsync: bool = true
+    pub pso_opt_v2: bool = false
     pub next_state_object_id: u64
     pub rt_accels: d3d12_extras.RtAccelRegistry
     /// Instance-owned execution-time DXR fault-status slot pool.
@@ -1060,6 +1061,7 @@ pub fn D3d12ComState.new_at(
         dxr_enabled: false
         cs_implicit_uav_barrier: false
         vsync: true
+        pso_opt_v2: false
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
         rt_faults: d3d12_extras.RtFaultTracker.new()
@@ -1258,6 +1260,15 @@ pub fn D3d12ComState.set_vsync(mut st: D3d12ComState, enabled: bool) {
     let _ = with_backend_mut(mut st.backend, { mut be =>
         be.dev.set_vsync_enabled(enabled)
     })
+}
+
+/// Enable or disable graphics-PSO effective no-op blend elision
+/// (`PORT_SHADER_PSO_OPT_V2` -> `GraphicsPipelineDesc.pso_opt_v2`).
+pub fn D3d12ComState.set_pso_opt_v2(mut st: D3d12ComState, enabled: bool) {
+    if st.destroyed {
+        return
+    }
+    st.pso_opt_v2 = enabled
 }
 
 /// Enable or disable recording UAV metadata inside `CreateUnorderedAccessView`.
@@ -2260,6 +2271,7 @@ pub fn D3d12ComState.destroy(
     st.uav_track_enabled = false
     st.cs_implicit_uav_barrier = false
     st.vsync = true
+    st.pso_opt_v2 = false
     st.uav_records = Map.new()
     st.pending_pso_rs = Map.new()
     st.fence_poll.reset_all()

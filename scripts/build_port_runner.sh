@@ -117,6 +117,81 @@ validate_lto() {
     esac
 }
 
+clang_has_sibling_liblto() {
+    local bin="$1"
+    local dir real_bin real_dir
+    dir="$(cd "$(dirname "$bin")" 2>/dev/null && pwd -P)" || return 1
+    if [ -e "$dir/../lib/libLTO.dylib" ]; then
+        return 0
+    fi
+    if [ -L "$bin" ] && command -v readlink >/dev/null 2>&1; then
+        real_bin="$(readlink -f "$bin" 2>/dev/null || true)"
+        if [ -n "$real_bin" ]; then
+            real_dir="$(cd "$(dirname "$real_bin")" 2>/dev/null && pwd -P)" || return 1
+            [ -e "$real_dir/../lib/libLTO.dylib" ] && return 0
+        fi
+    fi
+    return 1
+}
+
+ensure_darwin_clang_lto() {
+    [ "$(uname -s)" = "Darwin" ] || return 0
+    # Respect explicit caller compiler overrides.
+    if [ -n "${CC:-}" ] || [ -n "${BLOOD_CC:-}" ]; then
+        return 0
+    fi
+    local cur_clang
+    cur_clang="$(command -v clang 2>/dev/null || true)"
+    [ -n "$cur_clang" ] || return 0
+    # /usr/bin/clang is Apple's xcrun shim (injects SDKROOT and resolves Xcode/CLT libLTO.dylib).
+    if [ "$cur_clang" = "/usr/bin/clang" ] || clang_has_sibling_liblto "$cur_clang"; then
+        return 0
+    fi
+    local xcrun_clang="" fallback_clang=""
+    xcrun_clang="$(xcrun -f clang 2>/dev/null || true)"
+    # Prefer /usr/bin/clang when xcrun resolves a toolchain clang with libLTO.dylib so
+    # callers without SDKROOT still find macOS SDK headers automatically.
+    if [ -x /usr/bin/clang ] && [ -n "$xcrun_clang" ] && clang_has_sibling_liblto "$xcrun_clang"; then
+        fallback_clang="/usr/bin/clang"
+    elif [ -n "$xcrun_clang" ] && [ -x "$xcrun_clang" ] && clang_has_sibling_liblto "$xcrun_clang"; then
+        fallback_clang="$xcrun_clang"
+    elif [ -x /usr/bin/clang ]; then
+        fallback_clang="/usr/bin/clang"
+    else
+        return 0
+    fi
+    local cur_dir fallback_dir new_path="" entry entry_norm inserted=0
+    cur_dir="$(dirname "$cur_clang")"
+    cur_dir="${cur_dir%/}"
+    fallback_dir="$(dirname "$fallback_clang")"
+    fallback_dir="${fallback_dir%/}"
+    local -a path_entries=()
+    IFS=':' read -r -a path_entries <<< "${PATH:-}"
+    for entry in "${path_entries[@]}"; do
+        entry_norm="${entry%/}"
+        if [ "$inserted" -eq 0 ] && [ "$entry_norm" = "$cur_dir" ]; then
+            new_path="${new_path:+$new_path:}$fallback_dir"
+            inserted=1
+        fi
+        if [ "$inserted" -eq 1 ] && [ "$entry_norm" = "$fallback_dir" ]; then
+            continue
+        fi
+        if [ -z "$new_path" ]; then
+            new_path="$entry"
+        else
+            new_path="$new_path:$entry"
+        fi
+    done
+    if [ "$inserted" -eq 0 ]; then
+        new_path="$fallback_dir${PATH:+:$PATH}"
+    fi
+    export PATH="$new_path"
+    export CC="$fallback_clang"
+    export BLOOD_CC="$fallback_clang"
+    hash -r 2>/dev/null || true
+    echo "[build_port_runner] note: '$cur_clang' lacks sibling ../lib/libLTO.dylib; using '$fallback_clang' (set CC or BLOOD_CC to override)" >&2
+}
+
 build_stub_shard() {
     local pfx="$1"
     local out_a="$2"
@@ -443,7 +518,9 @@ if [ -n "$DB_DIR" ] && [ -f "$DB_DIR/k2-cache/checkout-root.${STORE_BRANCH}" ]; 
         if [ -d "$recorded_root" ]; then
             recorded_root="$(cd "$recorded_root" && pwd -P)"
         fi
-        actual_root="$(cd "$BLOOD_DIR" && pwd -P)"
+        actual_root="$(ensure_darwin_clang_lto
+
+cd "$BLOOD_DIR" && pwd -P)"
         if [ "$recorded_root" != "$actual_root" ]; then
             echo "error: Blood store '$DB_DIR' is bound to checkout '$recorded_root', not '$actual_root' (use a distinct --db / BLOOD_DB per checkout path)" >&2
             exit 2
@@ -458,6 +535,8 @@ fi
 if [ "$SELF_PROFILE" -eq 1 ]; then
     GLOBAL_FLAGS+=(--self-profile)
 fi
+
+ensure_darwin_clang_lto
 
 cd "$BLOOD_DIR"
 

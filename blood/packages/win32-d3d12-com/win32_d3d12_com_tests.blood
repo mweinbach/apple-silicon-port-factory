@@ -1779,6 +1779,77 @@ test "set_vsync propagates pre and post create_device and resets on destroy" {
     }
 }
 
+test "set_pso_opt_v2 populates graphics and stream graphics PSO desc and resets on destroy" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200u64
+
+        let st = D3d12ComState.new()?
+        assert !st.pso_opt_v2
+        st.set_pso_opt_v2(true)
+        assert st.pso_opt_v2
+        let dev = create_test_device(mut st, base, rsp)
+        assert dev != 0u64
+        assert st.pso_opt_v2
+
+        let vs_va = base + 0x400u64
+        port_guest_mem.GuestMemSys.wr_u64(vs_va, 0x0000_0001_4342_5844u64)
+        let gdesc_va = base + 0x500u64
+        port_guest_mem.GuestMemSys.zero(gdesc_va, 1024u64)
+        port_guest_mem.GuestMemSys.wr_u64(gdesc_va + 8u64, vs_va)
+        port_guest_mem.GuestMemSys.wr_u64(gdesc_va + 16u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(gdesc_va + 572u64, 3u32)
+
+        let stream_va = base + 0x900u64
+        port_guest_mem.GuestMemSys.zero(stream_va, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(stream_va, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(stream_va + 8u64, vs_va)
+        port_guest_mem.GuestMemSys.wr_u64(stream_va + 16u64, 8u64)
+        let sdesc_va = base + 0x940u64
+        port_guest_mem.GuestMemSys.wr_u64(sdesc_va, 24u64)
+        port_guest_mem.GuestMemSys.wr_u64(sdesc_va + 8u64, stream_va)
+
+        let iid_va = base + 0x980u64
+        let out_va = base + 0x9A0u64
+        let (k_on, on_flag) = match device_prepare_graphics_pso(mut st, dev, gdesc_va, iid_va, out_va) {
+            .CompileGraphics { key, desc } => (key, desc.pso_opt_v2)
+            _ => fail port_guest_mem.MemError.InvalidArgument
+        }
+        device_drop_pending_pso(mut st, k_on, out_va)
+        assert on_flag
+
+        let (sk_on, son_flag) = match device_prepare_stream_pso_async(mut st, dev, sdesc_va, iid_va, out_va) {
+            .CompileGraphics { key, desc } => (key, desc.pso_opt_v2)
+            _ => fail port_guest_mem.MemError.InvalidArgument
+        }
+        device_drop_pending_pso(mut st, sk_on, out_va)
+        assert son_flag
+
+        st.set_pso_opt_v2(false)
+        assert !st.pso_opt_v2
+        let (k_off, off_flag) = match device_prepare_graphics_pso(mut st, dev, gdesc_va, iid_va, out_va) {
+            .CompileGraphics { key, desc } => (key, desc.pso_opt_v2)
+            _ => fail port_guest_mem.MemError.InvalidArgument
+        }
+        device_drop_pending_pso(mut st, k_off, out_va)
+        assert !off_flag && k_off != k_on
+
+        let (sk_off, soff_flag) = match device_prepare_stream_pso_async(mut st, dev, sdesc_va, iid_va, out_va) {
+            .CompileGraphics { key, desc } => (key, desc.pso_opt_v2)
+            _ => fail port_guest_mem.MemError.InvalidArgument
+        }
+        device_drop_pending_pso(mut st, sk_off, out_va)
+        assert !soff_flag && sk_off != sk_on
+
+        st.set_pso_opt_v2(true)
+        st.destroy()
+        assert !st.pso_opt_v2
+        st.set_pso_opt_v2(true)
+        assert !st.pso_opt_v2
+    }
+}
+
 test "cmdlist_close records backend error message when empty and preserves existing message" {
     provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?

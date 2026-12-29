@@ -199,6 +199,68 @@ priv fn live_ctl_mouse_target(uga: win32_user_gdi_advapi.UserGdiAdvapiState, hwn
     if target != 0u64 && uga.user32.is_live_window(target) { target } else { 0u64 }
 }
 
+priv fn live_ctl_pointer_targets(
+    uga: win32_user_gdi_advapi.UserGdiAdvapiState,
+    hwnd: u64,
+) -> (u64, u64) {
+    if hwnd != 0u64 && !uga.user32.is_live_window(hwnd) {
+        return (0u64, 0u64)
+    }
+    let base = live_ctl_mouse_target(uga, hwnd)
+    let cap = win32_user_gdi_advapi.t4_get_capture_hwnd(uga)
+    let target = if cap != 0u64 && uga.user32.is_live_window(cap) { cap } else { base }
+    let coord_hwnd = if base != 0u64 { base } else { target }
+    (coord_hwnd, target)
+}
+
+priv fn live_ctl_scale_axis(coord: i32, src_extent: u32, dst_extent: u32) -> i32 {
+    if src_extent == 0u32 || dst_extent == 0u32 || src_extent == dst_extent {
+        return coord
+    }
+    let s = src_extent.to_i64()
+    let num = coord.to_i64() * dst_extent.to_i64()
+    let scaled = if num >= 0i64 { (num + s / 2i64) / s } else { (num - s / 2i64) / s }
+    std.num.clamp(scaled, -2_147_483_648i64, 2_147_483_647i64).to_i32()
+}
+
+priv fn live_ctl_resolve_mouse_point(
+    uga: win32_user_gdi_advapi.UserGdiAdvapiState,
+    coord_hwnd: u64,
+    target: u64,
+    present_w: u32,
+    present_h: u32,
+    x: i32,
+    y: i32,
+) -> (i32, i32, i32, i32) {
+    let (cx, cy) = if coord_hwnd != 0u64 && present_w > 0u32 && present_h > 0u32 {
+        match win32_user_gdi_advapi.t4_client_size(uga, coord_hwnd) {
+            .Some((cw, ch)) if cw > 0u32 && ch > 0u32 => (
+                live_ctl_scale_axis(x, present_w, cw),
+                live_ctl_scale_axis(y, present_h, ch),
+            )
+            _ => (x, y)
+        }
+    } else {
+        (x, y)
+    }
+    let (raw_sx, raw_sy) = if coord_hwnd != 0u64 {
+        win32_user_gdi_advapi.t4_client_to_screen_pt(uga, coord_hwnd, cx, cy)
+    } else {
+        (cx, cy)
+    }
+    let (sx, sy) = win32_user_gdi_advapi.t4_clamp_cursor_pt(uga, raw_sx, raw_sy)
+    let (tx, ty) = if target != 0u64 {
+        if target == coord_hwnd && sx == raw_sx && sy == raw_sy {
+            (cx, cy)
+        } else {
+            win32_user_gdi_advapi.t4_screen_to_client_pt(uga, target, sx, sy)
+        }
+    } else {
+        (cx, cy)
+    }
+    (sx, sy, tx, ty)
+}
+
 priv fn set_live_ctl_gamepad(
     h: RunnerHandle,
     connected: bool,
@@ -278,6 +340,16 @@ priv fn apply_live_ctl_actions(
     hwnd: u64,
     actions: [port_loader_diag.LiveCtlAction],
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    apply_live_ctl_actions_for_extent(h, hwnd, 0u32, 0u32, actions)
+}
+
+priv fn apply_live_ctl_actions_for_extent(
+    h: RunnerHandle,
+    hwnd: u64,
+    present_w: u32,
+    present_h: u32,
+    actions: [port_loader_diag.LiveCtlAction],
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     if actions.is_empty() { return }
     let saved_le = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved_le)
@@ -307,23 +379,37 @@ priv fn apply_live_ctl_actions(
             }
             .MouseMoveRel { dx, dy } => {
                 if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-                    let _ = win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], hwnd, dx.to_i32(), dy.to_i32(), 0u16, 0u16)
+                    let (_, target) = live_ctl_pointer_targets(uga[0], hwnd)
+                    let raw_posted = if target != 0u64 || hwnd == 0u64 {
+                        win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, dx.to_i32(), dy.to_i32(), 0u16, 0u16) != 0u64
+                    } else {
+                        false
+                    }
                     put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
-                    notify_uga_msg_wake(h)
+                    if raw_posted {
+                        notify_uga_msg_wake(h)
+                    }
                 }
             }
             .MouseMoveAbs { x, y } => {
                 if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-                    let target = live_ctl_mouse_target(uga[0], hwnd)
-                    let (sx, sy) = if target != 0u64 {
-                        win32_user_gdi_advapi.t4_client_to_screen_pt(uga[0], target, x, y)
-                    } else {
-                        (x, y)
+                    let (coord_hwnd, target) = live_ctl_pointer_targets(uga[0], hwnd)
+                    let (prev_sx, prev_sy) = win32_user_gdi_advapi.t4_get_cursor_pos(uga[0])
+                    let (sx, sy, tx, ty) = live_ctl_resolve_mouse_point(uga[0], coord_hwnd, target, present_w, present_h, x, y)
+                    let allow = target != 0u64 || hwnd == 0u64
+                    if allow {
+                        win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], sx, sy)
                     }
-                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], sx, sy)
-                    let posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
+                    let dx = std.i32.wrapping_sub(sx, prev_sx)
+                    let dy = std.i32.wrapping_sub(sy, prev_sy)
+                    let raw_posted = if allow && (dx != 0i32 || dy != 0i32) {
+                        win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, dx, dy, 0u16, 0u16) != 0u64
+                    } else {
+                        false
+                    }
+                    let msg_posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
                         let wp = live_ctl_mouse_wparam(uga[0])
-                        let lp = live_ctl_pack_point_lparam(x, y)
+                        let lp = live_ctl_pack_point_lparam(tx, ty)
                         win32_user_gdi_advapi.post_message_with_time_for_tid(
                             mut uga[0].user32,
                             win32_user_gdi_advapi.current_tid(),
@@ -339,7 +425,7 @@ priv fn apply_live_ctl_actions(
                         false
                     }
                     put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
-                    if posted {
+                    if raw_posted || msg_posted {
                         notify_uga_msg_wake(h)
                     }
                 }
@@ -364,17 +450,20 @@ priv fn apply_live_ctl_actions(
                 }
                 if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
                     win32_user_gdi_advapi.record_key_event(mut uga[0], vk, down)
-                    let target = live_ctl_mouse_target(uga[0], hwnd)
-                    let (sx, sy) = if target != 0u64 {
-                        win32_user_gdi_advapi.t4_client_to_screen_pt(uga[0], target, x, y)
-                    } else {
-                        (x, y)
+                    let (coord_hwnd, target) = live_ctl_pointer_targets(uga[0], hwnd)
+                    let (sx, sy, tx, ty) = live_ctl_resolve_mouse_point(uga[0], coord_hwnd, target, present_w, present_h, x, y)
+                    let allow = target != 0u64 || hwnd == 0u64
+                    if allow {
+                        win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], sx, sy)
                     }
-                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], sx, sy)
-                    let raw_posted = win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, 0i32, 0i32, raw_flag, 0u16) != 0u64
+                    let raw_posted = if allow {
+                        win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, 0i32, 0i32, raw_flag, 0u16) != 0u64
+                    } else {
+                        false
+                    }
                     let msg_posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
                         let wp = live_ctl_mouse_wparam(uga[0])
-                        let lp = live_ctl_pack_point_lparam(x, y)
+                        let lp = live_ctl_pack_point_lparam(tx, ty)
                         win32_user_gdi_advapi.post_message_with_time_for_tid(
                             mut uga[0].user32,
                             win32_user_gdi_advapi.current_tid(),
@@ -937,7 +1026,7 @@ priv fn record_runner_present_ex(
             (ex, move cap, ctl_active, move out.actions)
         }
     if has_ctl {
-        apply_live_ctl_actions(h, hwnd, actions.view_of())
+        apply_live_ctl_actions_for_extent(h, hwnd, width, height, actions.view_of())
     }
     if exit_opt.is_some() {
         mark_process_exiting(h)
