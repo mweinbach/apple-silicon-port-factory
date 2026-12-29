@@ -1949,14 +1949,12 @@ priv layer RunnerShellSubclassCallback(
 
 priv layer RunnerShellProcessQueryHook(
     move h: RunnerHandle,
-): win32_shell_misc.ProcessQueryHook {
+): win32_shell_misc.ProcessQueryHook needs { port_guest_mem.GuestMemSys } {
     defer close_runner_handle(move h)
 
     fn query_memory(_process_handle: u64) -> Option<win32_shell_misc.ProcessMemorySnapshot> { .None }
     fn enum_processes() -> Option<Vec<u32>> {
-        let pid: u32 = with_k32_slot(h) { mut slot =>
-            if slot is .Some(k32) { k32.config.pid } else { 0u32 }
-        }
+        let pid: u32 = with_k32_slot_mt(h) { k32 => k32.config.pid } ?? 0u32
         if pid != 0u32 { .Some([pid]) } else { .None }
     }
     fn enum_modules(process_handle: u64, filter_flag: u32) -> Option<Vec<win32_shell_misc.ModuleSnapshot>> {
@@ -1991,12 +1989,7 @@ priv layer RunnerShellProcessQueryHook(
         .Some(process_handle == win32_abi_core.CURRENT_PROCESS_HANDLE)
     }
     fn snapshot_env() -> Vec<(str, str)> {
-        with_k32_slot(h) { mut slot =>
-            if slot is .Some(k32) {
-                return k32.env.clone()
-            }
-            []
-        }
+        with_k32_slot_mt(h) { k32 => k32.env.clone() } ?? []
     }
 }
 

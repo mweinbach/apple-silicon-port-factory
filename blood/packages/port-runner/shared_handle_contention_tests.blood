@@ -1325,3 +1325,182 @@ test "shared_handle_contention_nt_slot_wait_and_notify_dir" {
         }
     }
 }
+
+priv fn shc_env_has(pairs: [(str, str)], key: str, val: str) -> bool {
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key && pairs[i].1 == val {
+            return true
+        }
+    }
+    false
+}
+
+test "shared_handle_contention_k32_slot_wait" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-shc-k32-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let tl = new_thread_local_state(0u64, 0u64, 0u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        thread_local_set_wave_ctx(tl, ctx_h)
+
+        provide {
+            RunnerShellProcessQueryHook(share_runner_handle(h)),
+        } {
+            let mod_base: u64 = 0x7FFF_1234_0000u64
+            let missing_base: u64 = 0x7FFF_DEAD_0000u64
+            let contended_base: u64 = 0x7FFF_5678_0000u64
+
+            // 1. Uncontended fast path distinguishes present/missing entries and supports in-place mut.
+            let .Some(expected_pid) = with_k32_slot_mt(h) { k32 => k32.config.pid } else {
+                assert false
+                return
+            }
+            assert expected_pid != 0u32
+            assert with_k32_slot_mt(h) { k32 => k32.pinned_modules.contains(missing_base) } == .Some(false)
+            assert with_k32_slot_mt(h) { k32 => k32.pinned_modules.contains(mod_base) } == .Some(false)
+            assert with_k32_slot_mut_mt(h) { mut k32 =>
+                k32.env.push(("SHC_K32_KEY", "ok"))
+                k32.pinned_modules.insert(mod_base)
+            } == .Some(true)
+            assert with_k32_slot_mt(h) { k32 => k32.pinned_modules.contains(mod_base) } == .Some(true)
+            assert win32_shell_misc.ProcessQueryHook.enum_processes() == .Some([expected_pid])
+            let env_uncont = win32_shell_misc.ProcessQueryHook.snapshot_env()
+            assert shc_env_has(env_uncont.view_of(), "SHC_K32_KEY", "ok")
+
+            // 2. Same-thread re-entrancy returns `.None` immediately (no self-deadlock).
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+                let t0 = std.sys.Clock.now()
+                assert with_k32_slot_mt(h) { k => k.pinned_modules.contains(mod_base) }.is_none()
+                assert with_k32_slot_mut_mt(h) { mut k => k.pinned_modules.insert(missing_base) }.is_none()
+                assert win32_shell_misc.ProcessQueryHook.enum_processes().is_none()
+                assert win32_shell_misc.ProcessQueryHook.snapshot_env().is_empty()
+                assert std.u64.saturating_sub(std.sys.Clock.now(), t0) < 1_000_000_000u64
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            } else {
+                assert false
+            }
+            assert with_k32_slot_mt(h) { k => k.pinned_modules.contains(missing_base) } == .Some(false)
+
+            // 3. Cross-thread `SLOT_K32` hold: callers wait instead of returning `.None`/`false`.
+            let main_tid = current_nt_tid_u64()
+            let ch_held = std.sync.Channel.new<u8>(1u64)
+            let ch_done = std.sync.Channel.new<u8>(1u64)
+            let holder_tid = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Channel.release(move ch_held)
+            defer std.sync.Channel.release(move ch_done)
+            defer std.sync.Shared.release_atomic(move holder_tid)
+
+            for step in 0u64..5u64 {
+                std.sync.Shared.with(holder_tid) { a => a.store(0u64, .Release) }
+                scope {
+                    let holder = fork {
+                        let ht = current_nt_tid_u64()
+                        std.sync.Shared.with(holder_tid) { a => a.store(ht, .Release) }
+                        if wave_host_ctx_clone(ctx_h) is .Some(cw) {
+                            let ok: u8 = if std.sync.Shared.with(cw.h.inner, { ri_h => take_slot_mt(cw.h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+                                let _ = ch_held.try_send(1u8)
+                                sleep_brief_ns(SHC_HOLD_NS)
+                                put_slot_with(cw.h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                                1u8
+                            } else {
+                                let _ = ch_held.try_send(0u8)
+                                0u8
+                            }
+                            close_wave_host_ctx(move cw)
+                            let _ = ch_done.try_send(ok)
+                        } else {
+                            let _ = ch_held.try_send(0u8)
+                            let _ = ch_done.try_send(0u8)
+                        }
+                    }
+                    assert (try ch_held.recv()).ok() == .Some(1u8)
+                    assert with_k32_slot(h) { mut s => s.is_none() }
+                    match step {
+                        0u64 => {
+                            assert with_k32_slot_mt(h) { k => k.pinned_modules.contains(mod_base) } == .Some(true)
+                        }
+                        1u64 => {
+                            assert with_k32_slot_mut_mt(h) { mut k => k.pinned_modules.insert(contended_base) } == .Some(true)
+                        }
+                        2u64 => {
+                            assert with_k32_slot_mt(h) { k => k.pinned_modules.contains(contended_base) } == .Some(true)
+                        }
+                        3u64 => {
+                            assert win32_shell_misc.ProcessQueryHook.enum_processes() == .Some([expected_pid])
+                        }
+                        _ => {
+                            let env_cont = win32_shell_misc.ProcessQueryHook.snapshot_env()
+                            assert shc_env_has(env_cont.view_of(), "SHC_K32_KEY", "ok")
+                        }
+                    }
+                    assert (try ch_done.recv()).ok() == .Some(1u8)
+                    std.tasks.Task.join_ok(move holder)
+                }
+                let ht_seen = std.sync.Shared.with(holder_tid) { a => a.load(.Acquire) }
+                assert ht_seen != 0u64 && ht_seen != main_tid
+            }
+
+            // 4. Teardown (`mark_destroying`) returns `.None` immediately instead of blocking.
+            mark_destroying(h)
+            let .Some(k32_end) = with_k32_slot(h) { mut s => std.mem.take(mut s) } else { assert false; return }
+            let t_d = std.sys.Clock.now()
+            assert with_k32_slot_mt(h) { k => k.config.pid }.is_none()
+            assert with_k32_slot_mut_mt(h) { mut k => k.pinned_modules.remove(mod_base) }.is_none()
+            put_slot_with(h, SLOT_K32, move k32_end) { ri, sg => put_slot_staged(ri.k32, sg) }
+            assert std.u64.saturating_sub(std.sys.Clock.now(), t_d) < 1_000_000_000u64
+        }
+    }
+}

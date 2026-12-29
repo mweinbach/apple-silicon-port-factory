@@ -1024,13 +1024,9 @@ priv layer RunnerUcrtSysHost(
     fn free_library(handle: u64) fails { win32_ucrt_sys.HostError } {
         let base = handle & (std.u64.MAX ^ 3u64)
         if base == 0u64 { fail .Unsupported }
-        let pinned = with_k32_slot(ctx.h) { mut slot =>
-            if slot is .Some(st) {
-                st.pinned_modules.contains(handle) || st.pinned_modules.contains(base)
-            } else {
-                false
-            }
-        }
+        let pinned = with_k32_slot_mt(ctx.h) { st =>
+            st.pinned_modules.contains(handle) || st.pinned_modules.contains(base)
+        } ?? false
         if pinned { return }
         let res = provide { RunnerLoaderHooks(ctx.h) } {
             try win32_ntdll.LoaderHooks.unload_dll(base)

@@ -1691,6 +1691,68 @@ priv fn with_k32_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_kernel3
     std.sync.Shared.with(h.inner) { ri => ri.k32.with(f) }
 }
 
+/// Borrow `Kernel32State` in place inside `ri.k32`, waiting on `SLOT_K32` when
+/// another thread transiently holds `SLOT_K32` via `take_slot_mt`.
+///
+/// Keeps the zero-move fast path (no `Kernel32State` pop, no `thr_self_id`) when
+/// uncontended, and returns `.None` immediately on runner teardown or
+/// same-thread `SLOT_K32` re-entrancy (avoiding self-deadlock). Callers must
+/// never invoke guest callbacks, blocking waits, or nested `ri.k32`/`SLOT_K32`
+/// operations inside `f`, and must not hold `SLOT_NT`, `h.mapper`, or `h.meta`
+/// across the call (canonical order: `SLOT_WS2`/`SLOT_UGA`/`SLOT_CRT`/`SLOT_COM`
+/// -> `SLOT_K32` -> `SLOT_NT` -> `h.mapper` -> `h.meta`).
+priv fn with_k32_slot_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |win32_kernel32.Kernel32State| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_K32)
+        let got: Option<R> = with_k32_slot(h) { mut slot =>
+            if slot is .Some(k32) { .Some(f(k32)) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_K32) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_K32, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+/// Mutably access `Kernel32State` inside `ri.k32` without releasing the mutex or
+/// leaving `ri.k32` empty to other threads, waiting on `SLOT_K32` when another
+/// thread transiently holds it via `take_slot_mt`. Same safety and lock-order
+/// rules as `with_k32_slot_mt`.
+priv fn with_k32_slot_mut_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |mut win32_kernel32.Kernel32State| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_K32)
+        let got: Option<R> = with_k32_slot(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(k32) {
+                let res = f(mut k32)
+                slot = .Some(move k32)
+                .Some(move res)
+            } else {
+                .None
+            }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_K32) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_K32, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
 priv fn with_crt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_crt.CrtState>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.crt.with(f) }
 }
@@ -2794,13 +2856,11 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
     }
 
     if !new_snap_mods.is_empty() {
-        with_k32_slot(h) { mut slot =>
-            if std.mem.take(mut slot) is .Some(k32) {
-                for sm in new_snap_mods {
-                    win32_kernel32.register_snapshot_module(mut k32, sm.0, sm.1, sm.2, sm.3)
-                }
-                slot = .Some(move k32)
+        let _ = with_k32_slot_mut_mt(h) { mut k32 =>
+            for sm in new_snap_mods {
+                win32_kernel32.register_snapshot_module(mut k32, sm.0, sm.1, sm.2, sm.3)
             }
+            true
         }
         with_crt_slot(h) { mut slot =>
             if std.mem.take(mut slot) is .Some(crt) {
@@ -8493,13 +8553,9 @@ priv fn dispatch_kernel32_call_body(
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
             return .Continue { rax: 0u64 }
         }
-        let pinned = with_k32_slot(h) { mut slot =>
-            if slot is .Some(st) {
-                st.pinned_modules.contains(hmod) || st.pinned_modules.contains(base)
-            } else {
-                false
-            }
-        }
+        let pinned = with_k32_slot_mt(h) { st =>
+            st.pinned_modules.contains(hmod) || st.pinned_modules.contains(base)
+        } ?? false
         if pinned {
             return .Continue { rax: 1u64 }
         }
