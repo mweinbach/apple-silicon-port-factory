@@ -28,6 +28,9 @@ test "comctl32_ext_lease_dispatch_fallback_busy_and_put" {
         let st = Comctl32ExtState.new()
         let master_va = internal_cb_va(st, CB_SLOT_SUBCLASS_MASTER)
         let common_va = internal_cb_va(st, CB_SLOT_COMMON_WNDPROC)
+        let tab_va = internal_cb_va(st, CB_SLOT_TAB_WNDPROC)
+        let sheet_va = internal_cb_va(st, CB_SLOT_SHEET_DLGPROC)
+        assert tab_va == 0xFFFF_4000_0200_2040u64
         let box = std.sync.Shared.new_mutex(Option<Comctl32ExtState>.Some(move st))
         let def_va = DISPATCH_BASE + 48u64 * DISPATCH_STRIDE
         let psh_a_va = DISPATCH_BASE + 133u64 * DISPATCH_STRIDE
@@ -40,14 +43,221 @@ test "comctl32_ext_lease_dispatch_fallback_busy_and_put" {
             let .Some(held) = Comctl32ExtStateLease.take() else { assert false; return }
             assert try_dispatch_unlocked(def_va, a_hwnd) is .StateUnavailable
             assert try_dispatch_unlocked(master_va, a_hwnd) is .StateUnavailable
+            assert try_dispatch_unlocked(tab_va, a_hwnd) is .StateUnavailable
+            assert try_dispatch_unlocked(sheet_va, a_hwnd) is .StateUnavailable
             assert try_dispatch_unlocked(psh_a_va, a_hwnd) is .StateUnavailable
             assert try_dispatch_unlocked(psh_w_va, a_hwnd) is .StateUnavailable
             Comctl32ExtStateLease.put(move held)
             assert try_dispatch_unlocked(def_va, a_hwnd) == .Handled(0u64)
             assert try_dispatch_unlocked(master_va, a_hwnd) == .Handled(0u64)
+            assert try_dispatch_unlocked(tab_va, a_hwnd) == .Handled(0u64)
+            assert try_dispatch_unlocked(sheet_va, a_hwnd) == .Handled(0u64)
             assert try_dispatch_unlocked(psh_a_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Handled(0xFFFF_FFFF_FFFF_FFFFu64)
             assert try_dispatch_unlocked(psh_w_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Handled(0xFFFF_FFFF_FFFF_FFFFu64)
         }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_cctl_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}
+
+@derive(Copy)
+priv struct CctlReentProbe {
+    paint_reentered: u64 = 0u64
+    destroy_reentered: u64 = 0u64
+    host_reentered: u64 = 0u64
+}
+
+priv fn drop_cctl_probe(move m: std.sync.Shared<std.sync.Mutex<CctlReentProbe>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer ReentCctlHost(
+    move probe: std.sync.Shared<std.sync.Mutex<CctlReentProbe>>,
+): Comctl32ExtHost needs { port_guest_mem.GuestMemSys, Comctl32ExtStateLease, win32_rt_base.GuestIo } {
+    defer drop_cctl_probe(move probe)
+    fn can_invoke_guest() -> bool { false }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn is_valid_dialog_proc(_va: u64) -> bool { false }
+    fn call_guest(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn heap_alloc(_h_heap: u64, _flags: u32, _size: u64) -> u64 { 0u64 }
+    fn heap_free(_h_heap: u64, _flags: u32, _ptr: u64) -> bool { false }
+    fn get_tick_count() -> u32 { 0u32 }
+    fn get_locale_thousand_sep() -> Option<u16> { .None }
+    fn register_native_va(_va: u64) {}
+    fn register_class_w(_style: u32, _wndproc: u64, _cls_extra: i32, _wnd_extra: i32, _name: str) -> u16 { 0u16 }
+    fn class_exists(_name: str) -> bool { false }
+    fn create_window_ex_w(_class_name: str, _args: CreateWindowArgs) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_dlg_item(_hwnd: u64, id: i32) -> u64 { id.cast_unsigned().to_u64() + 0x1000u64 }
+    fn get_dlg_ctrl_id(_hwnd: u64) -> i32 { 0 }
+    fn get_window_thread_id(_hwnd: u64) -> u32 { 0u32 }
+    fn get_window_long_ptr_w(_hwnd: u64, _index: i32) -> i64 { 0 }
+    fn set_window_long_ptr_w(_hwnd: u64, _index: i32, _value: i64) -> i64 {
+        if Comctl32ExtStateLease.take() is .Some(st) {
+            Comctl32ExtStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.host_reentered += 1u64 }
+        }
+        0i64
+    }
+    fn get_window_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn get_client_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn map_window_points(_from: u64, _to: u64, _pts_va: u64, _count: u32) -> i32 { 0 }
+    fn screen_to_client(_hwnd: u64, _pt_va: u64) -> bool { false }
+    fn client_to_screen(_hwnd: u64, _pt_va: u64) -> bool { false }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> bool { false }
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32) -> bool { false }
+    fn enable_window(_hwnd: u64, _enable: bool) -> bool {
+        if Comctl32ExtStateLease.take() is .Some(st) {
+            Comctl32ExtStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.host_reentered += 1u64 }
+        }
+        true
+    }
+    fn invalidate_rect(_hwnd: u64, _rect_va: u64, _erase: bool) -> bool { false }
+    fn redraw_window(_hwnd: u64, _rect_va: u64, _hrgn: u64, _flags: u32) -> bool { false }
+    fn get_window_text_w(_hwnd: u64, _buf_va: u64, _max_count: i32) -> i32 { -1 }
+    fn set_window_text_w(_hwnd: u64, _text_va: u64) -> bool {
+        if Comctl32ExtStateLease.take() is .Some(st) {
+            Comctl32ExtStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.host_reentered += 1u64 }
+        }
+        true
+    }
+    fn get_class_name_w(_hwnd: u64) -> Option<str> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn send_message_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { false }
+    fn peek_message_w(_msg_va: u64, _hwnd: u64, _min_msg: u32, _max_msg: u32, _remove: u32) -> bool { false }
+    fn translate_message(_msg_va: u64) -> bool { false }
+    fn dispatch_message_w(_msg_va: u64) -> u64 { 0u64 }
+    fn post_quit_message(_exit_code: i32) {}
+    fn def_window_proc_w(hwnd: u64, msg: u32, _wp: u64, _lp: u64) -> u64 {
+        if msg == 0x000Fu32 {
+            let tab_va = INTERNAL_CB_BASE + CB_SLOT_TAB_WNDPROC.to_u64() * DISPATCH_STRIDE
+            let ok = provide { Comctl32ExtHost.Unavailable } {
+                try_dispatch_unlocked_io(tab_va, Win64Args.from_host_call(hwnd, 0x0014u64, 0u64, 0u64, 0u64)) == .Handled(0u64)
+                    && try_dispatch_unlocked_io(tab_va, Win64Args.from_host_call(hwnd, TCM_GETITEMCOUNT.to_u64(), 0u64, 0u64, 0u64)) == .Handled(1u64)
+            }
+            if ok {
+                std.sync.Shared.with_mutex(probe) { mut p => p.paint_reentered += 1u64 }
+            }
+            return 0x42u64
+        }
+        if msg == WM_NCDESTROY {
+            if Comctl32ExtStateLease.take() is .Some(st) {
+                let gone = st.tab_titles.get_view(hwnd).is_none()
+                Comctl32ExtStateLease.put(move st)
+                if gone { std.sync.Shared.with_mutex(probe) { mut p => p.destroy_reentered += 1u64 } }
+            }
+        }
+        0u64
+    }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn set_timer(_hwnd: u64, _id: u64, _elapse: u32) -> u64 { 0u64 }
+    fn kill_timer(_hwnd: u64, _id: u64) -> bool { false }
+    fn set_capture(_hwnd: u64) -> u64 { 0u64 }
+    fn get_capture() -> u64 { 0u64 }
+    fn release_capture() -> bool { false }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_cursor_pos(_pt_va: u64) -> bool { false }
+    fn get_menu_state(_hmenu: u64, _id: u32, _flags: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn check_menu_item(_hmenu: u64, _id: u32, _check: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn get_system_metrics(_index: i32) -> i32 { 0 }
+    fn draw_text_w(_hdc: u64, _text_va: u64, _cch: i32, _rect_va: u64, _flags: u32) -> i32 { 0 }
+    fn load_string_w(_hinst: u64, _id: u32, _buf_va: u64, _max_chars: i32) -> i32 { 0 }
+    fn load_cursor_w(_hinst: u64, _name_va: u64) -> u64 { 0u64 }
+    fn set_cursor(_hcur: u64) -> u64 { 0u64 }
+    fn load_bitmap_w(_hinst: u64, _name_va: u64) -> u64 { 0u64 }
+    fn load_image_w(_hinst: u64, _name_va: u64, _img_type: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0u64 }
+    fn get_icon_info(_hicon: u64, _info_va: u64) -> bool { false }
+    fn create_icon_indirect(_info_va: u64) -> u64 { 0u64 }
+    fn destroy_icon(_hicon: u64) -> bool { false }
+    fn destroy_cursor(_hcur: u64) -> bool { false }
+    fn mirror_icon(_hicon: u64) -> Option<u64> { .None }
+    fn get_module_handle_w(_name: str) -> u64 { 0u64 }
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn get_window_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 0 }
+    fn read_disk_file_bytes(_path_w_va: u64, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn find_load_resource(_hinst: u64, _name_va: u64, _res_type: u32, _unicode: bool) -> Option<(u64, u64)> { .None }
+    fn is_interactive() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn dialog_box_indirect_param(_hinst: u64, _tmpl_va: u64, _parent: u64, _dlg_proc: u64, _init_param: u64, _unicode: bool) -> i64 { -1 }
+    fn create_dialog_indirect_param(_hinst: u64, _tmpl_va: u64, _parent: u64, _dlg_proc: u64, _init_param: u64, _unicode: bool) -> u64 { 0u64 }
+    fn end_dialog(_hwnd: u64, _result: i64) -> bool { false }
+    fn map_dialog_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn track_mouse_event(_tme_va: u64) -> Option<bool> { .None }
+    fn present_task_dialog_indirect(_cfg_va: u64, _pn_btn: u64, _pn_radio: u64, _pf_ver: u64) -> Option<i32> { .None }
+    fn get_object_type(_hobj: u64) -> u32 { 0u32 }
+    fn get_object_w(_hobj: u64, _size: i32, _buf_va: u64) -> i32 { 0 }
+    fn create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn delete_dc(_hdc: u64) -> bool { false }
+    fn create_compatible_bitmap(_hdc: u64, _cx: i32, _cy: i32) -> u64 { 0u64 }
+    fn create_bitmap(_cx: i32, _cy: i32, _planes: u32, _bpp: u32, _bits_va: u64) -> u64 { 0u64 }
+    fn delete_object(_hobj: u64) -> bool { false }
+    fn select_object(_hdc: u64, _hobj: u64) -> u64 { 0u64 }
+    fn get_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn get_bitmap_bits(_hbm: u64, _count: i32, _bits_va: u64) -> i32 { 0 }
+    fn set_bitmap_bits(_hbm: u64, _count: u32, _bits_va: u64) -> i32 { 0 }
+    fn get_di_bits(_args: DiBitsArgs) -> i32 { 0 }
+    fn set_di_bits(_args: DiBitsArgs) -> i32 { 0 }
+    fn bit_blt(_args: BlitArgs) -> bool { false }
+    fn gdi_alpha_blend(_args: BlitArgs) -> bool { false }
+    fn set_bk_mode(_hdc: u64, _mode: i32) -> i32 { 0 }
+    fn get_text_color(_hdc: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_text_color(_hdc: u64, _color: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_pixel(_hdc: u64, _x: i32, _y: i32, _color: u32) -> u32 { 0xFFFF_FFFFu32 }
+}
+
+test "comctl32_tab_ctrl_and_sheet_proc_release_lease" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = Comctl32ExtState.new()
+        let tab_va = internal_cb_va(st, CB_SLOT_TAB_WNDPROC)
+        let sheet_va = internal_cb_va(st, CB_SLOT_SHEET_DLGPROC)
+        let tab_hwnd = 0x200u64
+        let sheet_hwnd = 0x201u64
+        st.tab_titles.insert(tab_hwnd, [0x54u16, 0x61u16, 0x62u16])
+        let title_va = heap_alloc_wstr_z(mut st, "Updated")
+        assert title_va != 0u64
+        st.active_sheets.push(SheetSession {
+            token: 1u64, hwnd: sheet_hwnd, page_hwnd: 0x202u64, h_instance: 0u64,
+            no_apply: false, page_unicode: true, sheet_callback: 0u64,
+            page_h_instance: 0u64, page_dlg_proc: 0u64, page_callback: 0u64,
+            page_psp_va: 0u64, page_tmpl_va: 0u64, page_title_units: [],
+            page_area: Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 },
+            busy: false, ended: false, failed: false,
+            restart_result: 0i64, result: 0i64, error: 0u32,
+        })
+        let box = std.sync.Shared.new_mutex(Option<Comctl32ExtState>.Some(move st))
+        let probe = std.sync.Shared.new_mutex(CctlReentProbe {})
+        win32_rt_base.tls_set_last_error(0x3131u32)
+        provide { TestCctlLease(box.share()) } {
+            provide { ReentCctlHost(probe.share()) } {
+                assert try_dispatch_unlocked_io(tab_va, Win64Args.from_host_call(tab_hwnd, 0x000Fu64, 0u64, 0u64, 0u64)) == .Handled(0x42u64)
+                assert win32_rt_base.tls_get_last_error() == 0x3131u32
+                assert try_dispatch_unlocked_io(tab_va, Win64Args.from_host_call(tab_hwnd, WM_NCDESTROY.to_u64(), 0u64, 0u64, 0u64)) == .Handled(0u64)
+                assert try_dispatch_unlocked_io(sheet_va, Win64Args.from_host_call(sheet_hwnd, PSM_GETCURRENTPAGEHWND.to_u64(), 0u64, 0u64, 0u64)) == .Handled(1u64)
+                assert try_dispatch_unlocked_io(sheet_va, Win64Args.from_host_call(sheet_hwnd, PSM_CANCELTOCLOSE.to_u64(), 0u64, 0u64, 0u64)) == .Handled(1u64)
+                assert try_dispatch_unlocked_io(sheet_va, Win64Args.from_host_call(sheet_hwnd, PSM_SETTITLEW.to_u64(), 0u64, title_va, 0u64)) == .Handled(1u64)
+                assert try_dispatch_unlocked_io(sheet_va, Win64Args.from_host_call(sheet_hwnd, 0x8000u64, 0u64, 0u64, 0u64)) == .Handled(0u64)
+            }
+        }
+        let (pr, dr, hr) = std.sync.Shared.with_mutex(probe) { p => (p.paint_reentered, p.destroy_reentered, p.host_reentered) }
+        drop_cctl_probe(move probe)
+        assert pr == 1u64 && dr == 1u64 && hr >= 6u64
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_cctl_lease_box(move box)
         if rem is .Some(s) { s.destroy() } else { assert false }

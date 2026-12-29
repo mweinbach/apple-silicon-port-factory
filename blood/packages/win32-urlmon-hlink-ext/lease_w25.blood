@@ -1127,13 +1127,155 @@ priv fn uh_download_a(pcaller: u64, url_va: u64, cb_va: u64) -> i32 needs {
     hr
 }
 
+priv fn uh_software_install_location(url_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
+} {
+    if url_va == 0u64 { return E_INVALIDARG }
+    let text = read_wide_z(url_va)
+    let .Ok(uri) = (try parse_uri(text, 0u32)) else { return INET_E_INVALID_URL }
+    if uri.user_info.is_some() || has_control_char(text) { return INET_E_INVALID_URL }
+    if uri.scheme == URL_SCHEME_HTTP || uri.scheme == URL_SCHEME_HTTPS {
+        let has_host = if uri.host is .Some(h) { !h.is_empty() } else { false }
+        if !has_host { return INET_E_INVALID_URL }
+    } else if uri.scheme == URL_SCHEME_FILE {
+        if (try local_file_path(uri)).is_err() { return INET_E_INVALID_URL }
+    } else {
+        return INET_E_INVALID_URL
+    }
+    let zone_opt = (try security_map_zone(uri)).ok()
+    let .Some(st) = UrlmonHlinkStateLease.take() else { return E_FAIL }
+    let hr = if urlmon_is_feature_enabled(mut st, 10u32, FEATURE_ON_PROCESS) == S_OK {
+        E_ACCESSDENIED
+    } else if zone_opt is .Some(zone) {
+        if (try zone_action_policy(st, zone, 0x1004u32, 0u32)) is .Ok(val) && (val & 0xFu32) == 3u32 {
+            E_ACCESSDENIED
+        } else {
+            INET_E_CODE_INSTALL_SUPPRESSED
+        }
+    } else {
+        INET_E_CODE_INSTALL_SUPPRESSED
+    }
+    UrlmonHlinkStateLease.put(move st)
+    hr
+}
+
+priv fn uh_co_install(
+    ctx_va: u64,
+    flags: u32,
+    spec_va: u64,
+    query_va: u64,
+    code_base_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease, win32_rt_base.GuestIo } {
+    if ctx_va != 0u64 || flags != 0u32 || code_base_va != 0u64 || spec_va == 0u64 || query_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if rd_u32(spec_va) != 0u32 { return CS_E_PACKAGE_NOTFOUND }
+    let clsctx = rd_u32(query_va)
+    let class = rd_guid(spec_va + 8u64)
+    if clsctx == 0u32 || class == GUID_ZERO { return E_INVALIDARG }
+    let .Some(factory) = UrlmonHlinkHost.find_registered_class_object(class, clsctx) else {
+        return CS_E_PACKAGE_NOTFOUND
+    }
+    let req_ms = rd_u32(query_va + 24u64)
+    let req_ls = rd_u32(query_va + 28u64)
+    if req_ms != 0u32 || req_ls != 0u32 {
+        let ok = match try software_active_component(class) {
+            .Ok(.Installed(hi, lo)) => version_ge(hi, lo, req_ms, req_ls)
+            .Err(HrError.Hr(hr)) => {
+                uh_call_com_release_unlocked(factory)
+                return hr
+            }
+            _ => false
+        }
+        if !ok {
+            uh_call_com_release_unlocked(factory)
+            return CS_E_PACKAGE_NOTFOUND
+        }
+    }
+    let qres = uh_call_com_qi_hr_unlocked(factory, IID_ICLASSFACTORY)
+    uh_call_com_release_unlocked(factory)
+    match qres {
+        .Ok(iface) => {
+            uh_call_com_release_unlocked(iface)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn uh_async_get_class_bits(
+    rclsid_va: u64,
+    type_va: u64,
+    ext_va: u64,
+    ver_ms: u32,
+    ver_ls: u32,
+    code_base_va: u64,
+    pbc_va: u64,
+    clsctx: u32,
+    riid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease, win32_rt_base.GuestIo } {
+    let .Some(iid) = rd_guid_opt(riid_va) else { return E_INVALIDARG }
+    let class = rd_guid_opt(rclsid_va) ?? GUID_ZERO
+    if class == GUID_ZERO {
+        if type_va == 0u64 && ext_va == 0u64 { return E_INVALIDARG }
+        let scratch = uh_alloc_unlocked(16u64, true)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hr = uh_get_class_file_or_mime(pbc_va, ext_va, 0u64, 0u32, type_va, 0u32, scratch)
+        let resolved = rd_guid(scratch)
+        uh_free_unlocked(scratch)
+        if hr == S_OK {
+            class = resolved
+        } else if hr == E_INVALIDARG {
+            return E_INVALIDARG
+        }
+    }
+    if class != GUID_ZERO && clsctx != 0u32 {
+        if UrlmonHlinkHost.find_registered_class_object(class, clsctx) is .Some(factory) {
+            let ver_ok = if ver_ms == 0u32 && ver_ls == 0u32 {
+                true
+            } else {
+                match try software_active_component(class) {
+                    .Ok(.Installed(hi, lo)) => version_ge(hi, lo, ver_ms, ver_ls)
+                    .Err(HrError.Hr(hr)) => {
+                        uh_call_com_release_unlocked(factory)
+                        return hr
+                    }
+                    _ => false
+                }
+            }
+            if ver_ok {
+                let qres = uh_call_com_qi_hr_unlocked(factory, iid)
+                uh_call_com_release_unlocked(factory)
+                return match qres {
+                    .Ok(iface) => {
+                        uh_call_com_release_unlocked(iface)
+                        S_OK
+                    }
+                    .Err(hr) => hr
+                }
+            }
+            uh_call_com_release_unlocked(factory)
+        }
+    }
+    if code_base_va == 0u64 { return CS_E_PACKAGE_NOTFOUND }
+    uh_software_install_location(code_base_va)
+}
+
 priv fn uh_try_dispatch_w25(id: u32, a: Win64Args) -> UrlmonHlinkUnlockedResult needs {
     port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
     win32_rt_base.GuestIo
 } {
     match id {
         133u32 => .Handled(ret_u32(urlmon_build_version()))
+        63u32 => {
+            if !uh_probe_lease() { return .StateUnavailable }
+            .Handled(ret_i32(uh_async_get_class_bits(
+                a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64),
+            )))
+        }
         68u32 => { if !uh_probe_lease() { return .StateUnavailable }; .Handled(ret_i32(uh_co_get_class_object_from_url(a))) }
+        69u32 => { if !uh_probe_lease() { return .StateUnavailable }; .Handled(ret_i32(uh_co_install(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))) }
         85u32 => {
             if a.r9 == 0u64 || a.rdx == 0u64 { return .Handled(ret_i32(E_INVALIDARG)) }
             if !uh_probe_lease() { return .StateUnavailable }

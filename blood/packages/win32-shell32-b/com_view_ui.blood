@@ -34,16 +34,23 @@ priv fn view_draw_label(mut state: Shell32BState, dc: u64, text: [u16], cell: Re
     heap_free_raw(mut state, tva)
 }
 
-priv fn view_paint(mut state: Shell32BState, id: u32, hwnd: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
-} {
-    let ps = heap_alloc_raw(mut state, 72u64, true)
-    if ps == 0u64 { return }
-    let dc = Shell32BHost.begin_paint(hwnd, ps)
-    if dc == 0u64 {
-        heap_free_raw(mut state, ps)
-        return
-    }
+priv struct ViewPaintSnap {
+    start: u64
+    header: i32
+    width: i32
+    height: i32
+    has_sort: bool
+    sort_col: u32
+    sort_desc: bool
+    focus: Option<u64>
+    cols_w: Vec<i32>
+    cols_h: Vec<Vec<u16>>
+    vis_sel: Vec<bool>
+    vis_chk: Vec<Option<u32>>
+    vis_cells: Vec<Vec<Vec<u16>>>
+}
+
+priv fn view_paint_snapshot(state: Shell32BState, id: u32) -> ViewPaintSnap {
     let start: u64 = 0u64
     let header: i32 = 0i32
     let width: i32 = 0i32
@@ -83,54 +90,72 @@ priv fn view_paint(mut state: Shell32BState, id: u32, hwnd: u64) needs {
             i += 1u64
         }
     }
-    let area = Rect { left: 0i32, top: 0i32, right: width, bottom: height }
+    ViewPaintSnap {
+        start, header, width, height, has_sort, sort_col, sort_desc, focus,
+        cols_w: move cols_w, cols_h: move cols_h, vis_sel: move vis_sel,
+        vis_chk: move vis_chk, vis_cells: move vis_cells,
+    }
+}
+
+priv fn view_paint(mut state: Shell32BState, id: u32, hwnd: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let ps = heap_alloc_raw(mut state, 72u64, true)
+    if ps == 0u64 { return }
+    let dc = Shell32BHost.begin_paint(hwnd, ps)
+    if dc == 0u64 {
+        heap_free_raw(mut state, ps)
+        return
+    }
+    let snap = view_paint_snapshot(state, id)
+    let area = Rect { left: 0i32, top: 0i32, right: snap.width, bottom: snap.height }
     let _ = Shell32BHost.fill_rect(dc, area, Shell32BHost.get_sys_color_brush(5i32))
     let old_mode = Shell32BHost.set_bk_mode(dc, 1i32)
     let old_color = Shell32BHost.set_text_color(dc, Shell32BHost.get_sys_color(8i32))
-    if header > 0i32 {
-        let hrect = Rect { left: 0i32, top: 0i32, right: width, bottom: header }
+    if snap.header > 0i32 {
+        let hrect = Rect { left: 0i32, top: 0i32, right: snap.width, bottom: snap.header }
         let _ = Shell32BHost.fill_rect(dc, hrect, Shell32BHost.get_sys_color_brush(15i32))
         let x: i32 = 0i32
-        for ci in 0u64..cols_w.len() {
-            let right = std.num.min(sat_add_i32(x, cols_w[ci]), width)
-            let cr = Rect { left: x, top: 0i32, right, bottom: header }
-            if has_sort && sort_col.to_u64() == ci {
-                let h = clone_u16s(cols_h[ci].view_of())
+        for ci in 0u64..snap.cols_w.len() {
+            let right = std.num.min(sat_add_i32(x, snap.cols_w[ci]), snap.width)
+            let cr = Rect { left: x, top: 0i32, right, bottom: snap.header }
+            if snap.has_sort && snap.sort_col.to_u64() == ci {
+                let h = clone_u16s(snap.cols_h[ci].view_of())
                 h.push(0x20u16)
-                h.push(if sort_desc { 0x25BCu16 } else { 0x25B2u16 })
+                h.push(if snap.sort_desc { 0x25BCu16 } else { 0x25B2u16 })
                 view_draw_label(mut state, dc, h.view_of(), cr)
             } else {
-                view_draw_label(mut state, dc, cols_h[ci].view_of(), cr)
+                view_draw_label(mut state, dc, snap.cols_h[ci].view_of(), cr)
             }
-            if right >= width { break }
+            if right >= snap.width { break }
             x = right
         }
     }
     let focused = Shell32BHost.get_focus() == hwnd
-    for off in 0u64..vis_sel.len() {
-        let row_i = start + off
-        let y = header + low_u32(off).cast_signed() * VIEW_ROW_HEIGHT
-        if y >= height { break }
-        let rect = Rect { left: 0i32, top: y, right: width, bottom: y + VIEW_ROW_HEIGHT }
-        let sel = vis_sel[off]
+    for off in 0u64..snap.vis_sel.len() {
+        let row_i = snap.start + off
+        let y = snap.header + low_u32(off).cast_signed() * VIEW_ROW_HEIGHT
+        if y >= snap.height { break }
+        let rect = Rect { left: 0i32, top: y, right: snap.width, bottom: y + VIEW_ROW_HEIGHT }
+        let sel = snap.vis_sel[off]
         if sel { let _ = Shell32BHost.fill_rect(dc, rect, Shell32BHost.get_sys_color_brush(13i32)) }
         let _ = Shell32BHost.set_text_color(dc, Shell32BHost.get_sys_color(if sel { 14i32 } else { 8i32 }))
-        let chk = vis_chk[off]
+        let chk = snap.vis_chk[off]
         if chk is .Some(ck) {
             let br = Rect { left: 3i32, top: y + 3i32, right: VIEW_ROW_HEIGHT - 3i32, bottom: y + VIEW_ROW_HEIGHT - 3i32 }
             let st = if ck == SVSI_CHECK { 0x400u32 } else if ck == SVSI_CHECK2 { 0x408u32 } else { 0u32 }
             let _ = Shell32BHost.draw_frame_control(dc, br, 4u32, st)
         }
         let x: i32 = 0i32
-        for j in 0u64..vis_cells[off].len() {
-            let right = if j < cols_w.len() { std.num.min(sat_add_i32(x, cols_w[j]), width) } else { width }
+        for j in 0u64..snap.vis_cells[off].len() {
+            let right = if j < snap.cols_w.len() { std.num.min(sat_add_i32(x, snap.cols_w[j]), snap.width) } else { snap.width }
             let left = if j == 0u64 && chk.is_some() { VIEW_ROW_HEIGHT } else { x }
-            view_draw_label(mut state, dc, vis_cells[off][j].view_of(), Rect { left, top: y, right, bottom: y + VIEW_ROW_HEIGHT })
-            if right >= width { break }
+            view_draw_label(mut state, dc, snap.vis_cells[off][j].view_of(), Rect { left, top: y, right, bottom: y + VIEW_ROW_HEIGHT })
+            if right >= snap.width { break }
             x = right
         }
         if focused {
-            if focus is .Some(fi) && fi == row_i { let _ = Shell32BHost.draw_focus_rect(dc, rect) }
+            if snap.focus is .Some(fi) && fi == row_i { let _ = Shell32BHost.draw_focus_rect(dc, rect) }
         }
     }
     let _ = Shell32BHost.set_text_color(dc, old_color)

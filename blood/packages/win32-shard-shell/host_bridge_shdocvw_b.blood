@@ -63,18 +63,16 @@ priv layer WaveShdocvwExtHost(
         win32_shdocvw_core.is_ie_default_browser_with_host()
     }
     fn assoc_install_browser_associations() -> i32 {
-        provide { port_wave_abi.WaveGuestIo } {
-            sh.with { tbl =>
-                match tbl.claim<Vec<win32_shdocvw_core.ShdocvwCoreState>>(SLOT_SHDOCVW_CORE, 0u64) {
-                    .Claimed { lease, value } => {
-                        if value.is_empty() { value.push(win32_shdocvw_core.ShdocvwCoreState.new()) }
-                        let ok = win32_shdocvw_core.install_browser_associations_with_host_io(mut value[0])
-                        tbl.release<Vec<win32_shdocvw_core.ShdocvwCoreState>>(SLOT_SHDOCVW_CORE, move lease, move value)
-                        if ok { WB_S_OK } else { WB_E_FAIL }
-                    }
-                    .Reentrant | .Contended | .Invalid => WB_E_NOTIMPL
-                }
-            }
+        let lease_meta = new_lease_meta()
+        let lease_ctx = LeaseCtx_shdocvw_core { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+        let res = provide { SlotLease_shdocvw_core(move lease_ctx), port_wave_abi.WaveGuestIo } {
+            win32_shdocvw_core.install_browser_associations_unlocked_io()
+        }
+        std.sync.Shared.release(move lease_meta)
+        match res {
+            .Some(true) => WB_S_OK
+            .Some(false) => WB_E_FAIL
+            .None => WB_E_NOTIMPL
         }
     }
 

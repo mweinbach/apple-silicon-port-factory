@@ -328,6 +328,47 @@ priv fn shd_assoc_dlg_proc_u(
     }
 }
 
+priv fn install_reg_assoc_u(
+    platform: u32,
+    f_no_clobber: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
+    let ok0 = install_reg_set_by_id(0u8, f_no_clobber)
+    let ok1 = install_reg_set_by_id(1u8, f_no_clobber)
+    let plat = if platform == 0u32 { host_platform() } else { platform }
+    let ok_plat = match plat {
+        1u32 => install_reg_set_by_id(2u8, f_no_clobber)
+        2u32 => install_reg_set_by_id(3u8, f_no_clobber)
+        _ => true
+    }
+    let ftp = ShdocvwCoreHost.co_create_instance(CLSID_FTP_INSTALLER, 0u64, CLSCTX_INPROC_SERVER, CLSID_FTP_INSTALLER)
+    if ftp.hr >= 0i32 && ftp.ptr != 0u64 {
+        if shd_method_target_u(ftp.ptr, 2u64).is_some() {
+            let _ = shd_com_call6_u(ftp.ptr, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            shd_com_release_u(ftp.ptr)
+        }
+    }
+    ShdocvwCoreHost.sh_change_notify(SHCNE_ASSOCCHANGED, 0u32)
+    ok0 && ok1 && ok_plat
+}
+
+/// Unlocked `ShdocvwCoreStateLease` variant of
+/// `install_browser_associations_with_host_io` for `win32-shdocvw-ext`
+/// (`#223` `ResetWebSettings`), keeping `SLOT_SHDOCVW_CORE` released across
+/// `CoCreateInstance`, guest COM calls, and `SHChangeNotify`.
+pub fn install_browser_associations_unlocked_io() -> Option<bool> needs {
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = ShdocvwCoreStateLease.take() else { return .None }
+    let destroyed = st.destroyed
+    ShdocvwCoreStateLease.put(move st)
+    if destroyed { return .Some(false) }
+    let plat = host_platform()
+    let a = install_reg_assoc_u(plat, false)
+    let c = install_after_confirmation()
+    .Some(a && c)
+}
+
 priv fn shd_detect_and_fix_associations_u() -> ShdocvwCoreUnlockedResult needs {
     port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
     win32_rt_base.GuestIo
@@ -385,10 +426,9 @@ priv fn shd_detect_and_fix_associations_u() -> ShdocvwCoreUnlockedResult needs {
     match outcome {
         .Accepted => {
             if ended && dlg_ret == IDYES.to_i64() {
-                if ShdocvwCoreStateLease.take() is .Some(st3) {
+                if shd_check_alive_u() is .Handled(_) {
                     let plat = host_platform()
-                    let _ = install_reg_assoc(mut st3, plat, false)
-                    ShdocvwCoreStateLease.put(move st3)
+                    let _ = install_reg_assoc_u(plat, false)
                     let _ = install_after_confirmation()
                 }
             } else {

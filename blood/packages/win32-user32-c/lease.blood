@@ -54,6 +54,344 @@ priv fn u32c_lease_free_va(va: u64) needs { port_guest_mem.GuestMemSys, User32CS
     }
 }
 
+priv fn u32c_alloc_wstr_z_unlocked(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease, win32_rt_base.GuestIo } {
+    if User32CStateLease.take() is .Some(s) {
+        let va = alloc_guest_wstr_z(mut s, units)
+        User32CStateLease.put(move s)
+        va
+    } else {
+        0u64
+    }
+}
+
+priv fn u32c_alloc_str_as_wstr_z_unlocked(t: str) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease, win32_rt_base.GuestIo } {
+    if User32CStateLease.take() is .Some(s) {
+        let va = alloc_guest_str_as_wstr_z(mut s, t)
+        User32CStateLease.put(move s)
+        va
+    } else {
+        0u64
+    }
+}
+
+priv fn u32c_mdi_defer_scroll_unlocked(h: u64) needs { User32CHost, User32CStateLease } {
+    let was = true
+    if User32CStateLease.take() is .Some(s) {
+        if s.mdi_clients.remove(h) is .Some(c0) {
+            let c = move c0
+            was = c.pending
+            c.pending = true
+            s.mdi_clients.insert(h, move c)
+        }
+        User32CStateLease.put(move s)
+    }
+    if !was {
+        User32CHost.post_message(h, WM_MDICALCCHILDSCROLL, 0u64, 0i64)
+    }
+}
+
+priv fn u32c_mdi_update_title_unlocked(h: u64) needs { User32CHost, User32CStateLease } {
+    let .Some(c) = u32c_mdi_get_unlocked(h) else { return }
+    if c.frame == 0u64 { return }
+    let text = c.frame_title.clone()
+    if c.zoomed != 0u64 {
+        if User32CHost.internal_text(c.zoomed) is .Some(ct) && !ct.is_empty() {
+            text.push(0x20u16)
+            text.push(0x2Du16)
+            text.push(0x20u16)
+            text.push(0x5Bu16)
+            for u in ct.view_of() { text.push(u) }
+            text.push(0x5Du16)
+        }
+    }
+    User32CHost.set_internal_text(c.frame, text.view_of())
+}
+
+priv fn u32c_mdi_frame_menu_sync_unlocked(h: u64) needs { User32CHost, User32CStateLease } {
+    let .Some(c) = u32c_mdi_get_unlocked(h) else { return }
+    let menu = User32CHost.get_menu(c.frame)
+    let system = if c.zoomed != 0u64 && menu != 0u64 { User32CHost.get_system_menu(c.zoomed, false) } else { 0u64 }
+    let had_old = c.decorations.active
+    if had_old {
+        if c.decorations.menu == menu && c.decorations.child == c.zoomed && c.decorations.system == system { return }
+        if User32CStateLease.take() is .Some(s) {
+            if s.mdi_clients.remove(h) is .Some(c0) {
+                let cm = move c0
+                cm.decorations = MdiDecorations {}
+                s.mdi_clients.insert(h, move cm)
+            }
+            User32CStateLease.put(move s)
+        }
+        mdi_frame_menu_remove(c.decorations)
+    }
+    let has_next = false
+    if system != 0u64 {
+        if mdi_frame_menu_add(menu, c.zoomed, system) is .Some(nd) {
+            let stored = false
+            if User32CStateLease.take() is .Some(s) {
+                if s.mdi_clients.remove(h) is .Some(c0) {
+                    let cm = move c0
+                    cm.decorations = nd.clone()
+                    s.mdi_clients.insert(h, move cm)
+                    stored = true
+                }
+                User32CStateLease.put(move s)
+            }
+            if stored {
+                has_next = true
+            } else {
+                mdi_frame_menu_remove(nd)
+                return
+            }
+        }
+    }
+    if (had_old || has_next) && User32CHost.window_exists(c.frame) {
+        User32CHost.draw_menu_bar(c.frame)
+    }
+}
+
+priv fn u32c_mdi_refresh_unlocked(h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    let .Some(c) = u32c_mdi_get_unlocked(h) else { return 0i64 }
+    if c.window_menu == 0u64 || !User32CHost.is_menu(c.window_menu) { return 0i64 }
+    mdi_remove_entries(c)
+    let count: u64 = 0u64
+    for child in c.children.view_of() {
+        let .Some(w) = User32CHost.window_snapshot(child) else { continue }
+        if !w.visible { continue }
+        let id = std.u32.wrapping_add(c.first_id, low_u32(count))
+        if count == MDI_MENU_LIMIT {
+            let va = u32c_alloc_str_as_wstr_z_unlocked("&More Windows...")
+            if va != 0u64 {
+                if User32CHost.append_menu_w(c.window_menu, 0u32, id.to_u64(), va) { count += 1u64 }
+                u32c_lease_free_va(va)
+            }
+            break
+        }
+        User32CHost.set_window_id(child, id.to_u64())
+        let title: Vec<u16> = [0x26u16, 0x31u16 + (count & 0xFu64).to_u16(), 0x20u16]
+        if User32CHost.internal_text(child) is .Some(ct) {
+            let take_n = min_u64(ct.len(), MDI_TITLE_CAP - 3u64)
+            for k in 0u64..take_n { title.push(ct[k]) }
+        }
+        if count == 0u64 && !User32CHost.append_menu_w(c.window_menu, 0x800u32, 0u64, 0u64) { break }
+        let va = u32c_alloc_wstr_z_unlocked(title.view_of())
+        if va == 0u64 { break }
+        let fl: u32 = if child == c.active { 8u32 } else { 0u32 }
+        let ok = User32CHost.append_menu_w(c.window_menu, fl, id.to_u64(), va)
+        u32c_lease_free_va(va)
+        if !ok { break }
+        count += 1u64
+    }
+    if User32CStateLease.take() is .Some(s) {
+        if s.mdi_clients.remove(h) is .Some(c0) {
+            let cm = move c0
+            cm.menu_count = count
+            s.mdi_clients.insert(h, move cm)
+        }
+        User32CStateLease.put(move s)
+    }
+    c.frame_menu.cast_signed()
+}
+
+priv fn u32c_mdi_set_menu_unlocked(h: u64, c: MdiClient, frame_menu: u64, window_menu: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    if (frame_menu != 0u64 && !User32CHost.is_menu(frame_menu)) || (window_menu != 0u64 && !User32CHost.is_menu(window_menu)) {
+        set_last_error(ERR_INVALID_MENU_HANDLE)
+        return 0i64
+    }
+    if frame_menu != 0u64 && frame_menu != c.frame_menu && !User32CHost.set_menu(c.frame, frame_menu) {
+        return 0i64
+    }
+    if window_menu != 0u64 && c.window_menu != window_menu {
+        mdi_remove_entries(c)
+        if User32CStateLease.take() is .Some(s) {
+            if s.mdi_clients.remove(h) is .Some(c0) {
+                let cm = move c0
+                cm.window_menu = window_menu
+                cm.menu_count = 0u64
+                s.mdi_clients.insert(h, move cm)
+            }
+            User32CStateLease.put(move s)
+        }
+    }
+    if frame_menu != 0u64 {
+        if User32CStateLease.take() is .Some(s) {
+            if s.mdi_clients.remove(h) is .Some(c0) {
+                let cm = move c0
+                cm.frame_menu = frame_menu
+                s.mdi_clients.insert(h, move cm)
+            }
+            User32CStateLease.put(move s)
+        }
+    }
+    u32c_mdi_frame_menu_sync_unlocked(h)
+    let _ = u32c_mdi_refresh_unlocked(h)
+    if frame_menu != 0u64 && c.frame_menu != frame_menu { c.frame_menu.cast_signed() } else { 0i64 }
+}
+
+priv fn u32c_calc_child_scroll_inner_unlocked(hwnd: u64, which: i32) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    let .Some((cx, cy)) = User32CHost.client_size(hwnd) else { return }
+    let bl = 0i32
+    let bt = 0i32
+    let br = cx
+    let bb = cy
+    for child in User32CHost.children_of(hwnd).view_of() {
+        let .Some(w) = User32CHost.window_snapshot(child) else { continue }
+        if (w.style & WS_MAXIMIZE) != 0u32 {
+            let _ = u32_show_scroll_bar_u(hwnd, SB_BOTH, WIN32_FALSE)
+            return
+        }
+        if (w.style & WS_VISIBLE) == 0u32 || w.rect.right <= w.rect.left || w.rect.bottom <= w.rect.top { continue }
+        bl = min_i32(bl, w.rect.left)
+        bt = min_i32(bt, w.rect.top)
+        br = max_i32(br, w.rect.right)
+        bb = max_i32(bb, w.rect.bottom)
+    }
+    let .Some(hw) = User32CHost.window_snapshot(hwnd) else { return }
+    if (hw.style & (WS_HSCROLL | WS_VSCROLL)) == 0u32 { return }
+    if which == 0i32 || which == 3i32 {
+        let neg_bl = sat_sub_i32(0i32, bl)
+        let _ = scroll_set_info_words_u(hwnd, SB_HORZ, SIF_RANGE | SIF_POS, bl, sat_sub_i32(br, cx), 0i32, neg_bl, WIN32_TRUE)
+    }
+    if which == 1i32 || which == 3i32 {
+        let neg_bt = sat_sub_i32(0i32, bt)
+        let _ = scroll_set_info_words_u(hwnd, SB_VERT, SIF_RANGE | SIF_POS, bt, sat_sub_i32(bb, cy), 0i32, neg_bt, WIN32_TRUE)
+    }
+}
+
+priv fn u32c_calc_child_scroll_unlocked(hwnd: u64, bar: i32) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    let ctx = User32CHost.get_window_dpi_context(hwnd)
+    if ctx == 0i64 { return }
+    let prev = User32CHost.set_thread_dpi_context(ctx)
+    u32c_calc_child_scroll_inner_unlocked(hwnd, bar)
+    if prev != 0i64 { let _ = User32CHost.set_thread_dpi_context(prev) }
+}
+
+priv fn u32c_scroll_children_inner_unlocked(hwnd: u64, msg: u32, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    let .Some((cx, cy)) = User32CHost.client_size(hwnd) else { return }
+    let bar = if msg == WM_HSCROLL { SB_HORZ } else if msg == WM_VSCROLL { SB_VERT } else { return }
+    let line = if bar == SB_HORZ { User32CHost.get_system_metrics(3i32) } else { User32CHost.get_system_metrics(2i32) }
+    let page = if bar == SB_HORZ { cx / 2i32 } else { cy / 2i32 }
+    let .Some((min, max)) = scroll_get_range_pair_u(hwnd, bar) else { return }
+    let old = u32_get_scroll_pos_u(hwnd, bar)
+    let code = low_u16(wp)
+    let target = if code == 0u16 { sat_sub_i32(old, line) }
+        else if code == 1u16 { sat_add_i32(old, line) }
+        else if code == 2u16 { sat_sub_i32(old, page) }
+        else if code == 3u16 { sat_add_i32(old, page) }
+        else if code == 4u16 {
+            let tracked: Option<i32> = if User32CStateLease.take() is .Some(s) {
+                let tp = scroll_tracked_position(s, hwnd, bar, wp)
+                User32CStateLease.put(move s)
+                tp
+            } else { .None }
+            tracked ?? (if (wp >> 16u64) != 0u64 { hi_u16(wp).to_i32() } else { low_u16(lp.cast_unsigned()).to_i32() })
+        }
+        else if code == 5u16 { return }
+        else if code == 6u16 { min }
+        else if code == 7u16 { max }
+        else if code == 8u16 {
+            u32c_calc_child_scroll_unlocked(hwnd, bar)
+            return
+        }
+        else { return }
+    let pos = clamp_i32(target, min, max)
+    let _ = u32_set_scroll_pos_u(hwnd, bar, pos, WIN32_TRUE)
+    let shift = sat_sub_i32(old, u32_get_scroll_pos_u(hwnd, bar))
+    if shift != 0i32 && User32CHost.window_exists(hwnd) {
+        let dx = if bar == SB_VERT { 0i32 } else { shift }
+        let dy = if bar == SB_VERT { shift } else { 0i32 }
+        User32CHost.scroll_window_ex(hwnd, dx, dy, 7u32)
+    }
+}
+
+priv fn u32c_scroll_children_unlocked(hwnd: u64, msg: u32, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    let ctx = User32CHost.get_window_dpi_context(hwnd)
+    if ctx == 0i64 { return }
+    let prev = User32CHost.set_thread_dpi_context(ctx)
+    u32c_scroll_children_inner_unlocked(hwnd, msg, wp, lp)
+    if prev != 0i64 { let _ = User32CHost.set_thread_dpi_context(prev) }
+}
+
+priv fn u32c_mdi_child_created_unlocked(child: u64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    let .Some(h) = mdi_parent(child) else { return }
+    let added = false
+    if User32CStateLease.take() is .Some(s) {
+        if s.mdi_clients.remove(h) is .Some(c0) {
+            let c = move c0
+            if vec_u64_index_of(c.children.view_of(), child).is_none() {
+                c.children.push(child)
+                c.total = std.u32.wrapping_add(c.total, 1u32)
+                added = true
+            }
+            s.mdi_clients.insert(h, move c)
+        }
+        User32CStateLease.put(move s)
+    }
+    if !added { return }
+    if mdi_eligible(child, false) {
+        u32c_mdi_activate_unlocked(h, child)
+        if User32CHost.is_zoomed(child) { u32c_mdi_zoom_changed_unlocked(h, child, true) }
+    } else {
+        let _ = u32c_mdi_refresh_unlocked(h)
+    }
+    u32c_mdi_defer_scroll_unlocked(h)
+}
+
+priv fn u32c_translate_mdi_sys_accel_unlocked(hwnd: u64, ptr: u64) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
+    let live = u32c_lease_check_live()
+    if live < 0i32 { return .StateUnavailable }
+    if live == 0i32 { return .Handled(0u64) }
+    if !guest_valid(ptr, 48u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return .Handled(i32_to_rax(WIN32_FALSE))
+    }
+    let m = rd_msg(ptr)
+    if m.message != WM_KEYDOWN && m.message != WM_SYSKEYDOWN { return .Handled(i32_to_rax(WIN32_FALSE)) }
+    let .Some(c) = u32c_mdi_get_unlocked(hwnd) else { return .Handled(i32_to_rax(WIN32_FALSE)) }
+    if c.active == 0u64 || !User32CHost.is_window_enabled(c.active) || User32CHost.get_key_state(0x11i32) >= 0i16 || User32CHost.get_key_state(0x12i32) < 0i16 {
+        return .Handled(i32_to_rax(WIN32_FALSE))
+    }
+    let cmd: u64 = if m.wparam == 0x75u64 || m.wparam == 9u64 {
+        if User32CHost.get_key_state(0x10i32) < 0i16 { SC_NEXTWINDOW } else { SC_PREVWINDOW }
+    } else if (m.wparam == 0x73u64 || m.wparam == 2u64) && mdi_close_enabled(c.active) {
+        SC_CLOSE
+    } else {
+        return .Handled(i32_to_rax(WIN32_FALSE))
+    }
+    let _ = User32CHost.send_message(c.active, WM_SYSCOMMAND, cmd, m.wparam.cast_signed())
+    .Handled(i32_to_rax(WIN32_TRUE))
+}
+
+priv fn switcher_window_proc_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> User32CUnlockedResult needs { User32CHost, User32CStateLease } {
+    if msg == WM_PAINT {
+        let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
+        if s.destroyed {
+            User32CStateLease.put(move s)
+            return .Handled(0u64)
+        }
+        let list_opt = switcher_by_handle(s, hwnd)
+        User32CStateLease.put(move s)
+        if list_opt is .Some(list) {
+            let dc = User32CHost.begin_paint(hwnd)
+            if dc != 0u64 {
+                switcher_draw(list, dc)
+                User32CHost.end_paint(hwnd)
+            }
+            return .Handled(0u64)
+        }
+    } else {
+        let live = u32c_lease_check_live()
+        if live < 0i32 { return .StateUnavailable }
+        if live == 0i32 { return .Handled(0u64) }
+    }
+    .Handled(User32CHost.def_window_proc_w(hwnd, msg, wp, lp).cast_unsigned())
+}
+
 priv fn u32c_create_mdi_unlocked(
     args: MdiCreate,
     parent_h: u64,
@@ -140,10 +478,10 @@ priv fn u32c_create_mdi_unlocked(
                 c.active = hwnd
                 did_act = prev_act != hwnd
                 s2.mdi_clients.insert(parent_h, move c)
-                let _ = mdi_refresh(mut s2, parent_h)
             }
             User32CStateLease.put(move s2)
         }
+        let _ = u32c_mdi_refresh_unlocked(parent_h)
         if did_act {
             if prev_act != 0u64 {
                 let _ = User32CHost.send_message(prev_act, WM_MDIACTIVATE, prev_act, hwnd.cast_signed())
@@ -248,9 +586,9 @@ priv fn u32c_mdi_zoom_changed_unlocked(h: u64, child: u64, zoomed: bool) needs {
                 }
                 s.mdi_clients.insert(h, move cm)
             }
-            mdi_update_title(s, h)
-            mdi_defer_scroll(mut s, h)
             User32CStateLease.put(move s)
+            u32c_mdi_update_title_unlocked(h)
+            u32c_mdi_defer_scroll_unlocked(h)
         } else if nd_opt is .Some(nd) {
             mdi_frame_menu_remove(nd)
         }
@@ -291,10 +629,7 @@ priv fn u32c_mdi_activate_unlocked(h: u64, child: u64) needs { port_guest_mem.Gu
         let _ = User32CHost.set_window_pos(child, 0u64, 0i32, 0i32, 0i32, 0i32, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     }
     if !u32c_mdi_active_is_unlocked(h, child) { return }
-    if User32CStateLease.take() is .Some(s) {
-        let _ = mdi_refresh(mut s, h)
-        User32CStateLease.put(move s)
-    }
+    let _ = u32c_mdi_refresh_unlocked(h)
     if child != 0u64 {
         if frame != 0u64 && User32CHost.active_window() == frame {
             let _ = User32CHost.send_message(child, WM_NCACTIVATE, 1u64, 0i64)
@@ -314,17 +649,55 @@ priv fn u32c_mdi_wndproc_unlocked(
     wp: u64,
     lp: i64,
 ) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
-    if msg == WM_MDICREATE {
-        return try_create_mdi_unlocked(hwnd, lp.cast_unsigned(), false)
+    let live = u32c_lease_check_live()
+    if live < 0i32 { return .StateUnavailable }
+    if live == 0i32 { return .Handled(0u64) }
+    if msg == WM_CREATE {
+        if !guest_valid(lp.cast_unsigned(), 80u64, false) {
+            set_last_error(ERR_NOACCESS)
+            return .Handled((-1i64).cast_unsigned())
+        }
+        let cs = rd_createstruct(lp.cast_unsigned())
+        if !guest_valid(cs.create_params, 12u64, false) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return .Handled((-1i64).cast_unsigned())
+        }
+        let window_menu = rd_u64(cs.create_params) ?? 0u64
+        let first_id = rd_u32(cs.create_params + 8u64) ?? 0u32
+        let frame_menu = User32CHost.get_menu(cs.parent)
+        let frame_title = User32CHost.internal_text(cs.parent) ?? []
+        let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
+        s.mdi_clients.insert(hwnd, MdiClient {
+            frame: cs.parent,
+            window_menu,
+            first_id,
+            frame_menu,
+            frame_title: move frame_title,
+        })
+        User32CStateLease.put(move s)
+        return .Handled(0u64)
     }
-    if msg == WM_MDIACTIVATE {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) && vec_u64_index_of(c.children.view_of(), wp).is_some() {
-            u32c_mdi_activate_unlocked(hwnd, wp)
+    let .Some(c) = u32c_mdi_get_unlocked(hwnd) else {
+        return .Handled(User32CHost.def_window_proc_w(hwnd, msg, wp, lp).cast_unsigned())
+    }
+    if msg == WM_DESTROY {
+        let rem_opt: Option<MdiClient> = if User32CStateLease.take() is .Some(s) {
+            let v = s.mdi_clients.remove(hwnd)
+            User32CStateLease.put(move s)
+            move v
+        } else { .None }
+        if rem_opt is .Some(rc) {
+            mdi_frame_menu_remove(rc.decorations)
+            mdi_remove_entries(rc)
+            if rc.zoomed != 0u64 { User32CHost.set_internal_text(rc.frame, rc.frame_title.view_of()) }
         }
         return .Handled(0u64)
     }
+    if msg == WM_MDICREATE {
+        return try_create_mdi_unlocked(hwnd, lp.cast_unsigned(), false)
+    }
     if msg == WM_MDIDESTROY {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) && vec_u64_index_of(c.children.view_of(), wp).is_some() {
+        if vec_u64_index_of(c.children.view_of(), wp).is_some() {
             if c.active == wp {
                 let nxt = mdi_next(c, wp, false, true)
                 u32c_mdi_activate_unlocked(hwnd, nxt)
@@ -333,20 +706,36 @@ priv fn u32c_mdi_wndproc_unlocked(
         }
         return .Handled(0u64)
     }
-    if msg == WM_MDINEXT {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) {
-            let from = if wp != 0u64 { wp } else { c.active }
-            let target = mdi_next(c, from, lp != 0i64, true)
-            let has_from = from != 0u64 && vec_u64_index_of(c.children.view_of(), from).is_some()
-            if target != 0u64 { u32c_mdi_activate_unlocked(hwnd, target) }
-            if lp == 0i64 && has_from {
-                let _ = User32CHost.set_window_pos(from, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    if msg == WM_MDIGETACTIVE {
+        if lp != 0i64 {
+            let lpu = lp.cast_unsigned()
+            if !guest_valid(lpu, 4u64, true) {
+                set_last_error(ERR_NOACCESS)
+                return .Handled(0u64)
             }
+            let z = if c.active != 0u64 && User32CHost.is_zoomed(c.active) { 1i32 } else { 0i32 }
+            let _ = wr_i32(lpu, z)
+        }
+        return .Handled(c.active)
+    }
+    if msg == WM_MDIACTIVATE {
+        if vec_u64_index_of(c.children.view_of(), wp).is_some() {
+            u32c_mdi_activate_unlocked(hwnd, wp)
+        }
+        return .Handled(0u64)
+    }
+    if msg == WM_MDINEXT {
+        let from = if wp != 0u64 { wp } else { c.active }
+        let target = mdi_next(c, from, lp != 0i64, true)
+        let has_from = from != 0u64 && vec_u64_index_of(c.children.view_of(), from).is_some()
+        if target != 0u64 { u32c_mdi_activate_unlocked(hwnd, target) }
+        if lp == 0i64 && has_from {
+            let _ = User32CHost.set_window_pos(from, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
         }
         return .Handled(0u64)
     }
     if msg == WM_MDIMAXIMIZE || msg == WM_MDIRESTORE {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) && vec_u64_index_of(c.children.view_of(), wp).is_some() {
+        if vec_u64_index_of(c.children.view_of(), wp).is_some() {
             let max = msg == WM_MDIMAXIMIZE
             let _ = User32CHost.show_window(wp, if max { SW_MAXIMIZE } else { SW_SHOWNORMAL })
             u32c_mdi_activate_unlocked(hwnd, wp)
@@ -354,63 +743,74 @@ priv fn u32c_mdi_wndproc_unlocked(
         }
         return .Handled(0u64)
     }
-    if msg == WM_SETFOCUS {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) && c.active != 0u64 && mdi_eligible(c.active, false) {
-            let _ = User32CHost.set_focus(c.active)
-        }
+    if msg == WM_MDIICONARRANGE {
+        let _ = u32_arrange_iconic_windows(hwnd)
+        u32c_calc_child_scroll_unlocked(hwnd, 3i32)
         return .Handled(0u64)
     }
-    if msg == WM_NCACTIVATE {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) && c.active != 0u64 {
-            let _ = User32CHost.send_message(c.active, msg, wp, lp)
-        }
-        return .Handled(User32CHost.def_window_proc_w(hwnd, msg, wp, lp).cast_unsigned())
-    }
     if msg == WM_MDITILE || msg == WM_MDICASCADE {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) && c.zoomed != 0u64 {
+        if c.zoomed != 0u64 {
             let _ = User32CHost.send_message(hwnd, WM_MDIRESTORE, c.zoomed, 0i64)
         }
         if msg == WM_MDITILE {
             let _ = u32_show_scroll_bar_u(hwnd, 3i32, WIN32_FALSE)
+            let _ = u32_tile_windows_u(hwnd, low_u32(wp), 0u64, 0u32, 0u64)
+        } else {
+            let _ = u32_cascade_windows_u(hwnd, low_u32(wp), 0u64, 0u32, 0u64)
         }
+        u32c_mdi_defer_scroll_unlocked(hwnd)
+        return .Handled(0u64)
+    }
+    if msg == WM_MDIREFRESHMENU {
+        return .Handled(u32c_mdi_refresh_unlocked(hwnd).cast_unsigned())
+    }
+    if msg == WM_MDISETMENU {
+        return .Handled(u32c_mdi_set_menu_unlocked(hwnd, c, wp, lp.cast_unsigned()).cast_unsigned())
+    }
+    if msg == WM_HSCROLL || msg == WM_VSCROLL {
+        u32c_scroll_children_unlocked(hwnd, msg, wp, lp)
+        return .Handled(0u64)
+    }
+    if msg == WM_MDICALCCHILDSCROLL {
+        let was = false
         if User32CStateLease.take() is .Some(s) {
-            if msg == WM_MDITILE {
-                let _ = u32_tile_child_windows(mut s, hwnd, low_u32(wp))
-            } else {
-                let _ = u32_cascade_child_windows(mut s, hwnd, low_u32(wp))
+            if s.mdi_clients.remove(hwnd) is .Some(c0) {
+                let cm = move c0
+                was = cm.pending
+                cm.pending = false
+                s.mdi_clients.insert(hwnd, move cm)
             }
-            mdi_defer_scroll(mut s, hwnd)
             User32CStateLease.put(move s)
+        }
+        if was { u32c_calc_child_scroll_unlocked(hwnd, 3i32) }
+        return .Handled(0u64)
+    }
+    if msg == WM_PARENTNOTIFY {
+        if low_u16(wp) == (WM_CREATE & 0xFFFFu32).to_u16() {
+            if mdi_parent(lp.cast_unsigned()) is .Some(ph) && ph == hwnd {
+                u32c_mdi_child_created_unlocked(lp.cast_unsigned())
+            }
         }
         return .Handled(0u64)
     }
-    if msg == WM_SIZE {
-        if u32c_mdi_get_unlocked(hwnd) is .Some(c) {
-            if c.zoomed != 0u64 {
-                if mdi_max_rect(hwnd, c.zoomed) is .Some(r) {
-                    let _ = User32CHost.move_window(c.zoomed, r.left, r.top, Rect.width(r), Rect.height(r), true)
-                }
-            } else if User32CStateLease.take() is .Some(s) {
-                mdi_defer_scroll(mut s, hwnd)
-                User32CStateLease.put(move s)
-            }
-        }
-        return .Handled(User32CHost.def_window_proc_w(hwnd, msg, wp, lp).cast_unsigned())
-    }
-    if msg == WM_DESTROY {
-        let c_opt: Option<MdiClient> = if User32CStateLease.take() is .Some(s) {
-            let v = s.mdi_clients.remove(hwnd)
-            User32CStateLease.put(move s)
-            move v
-        } else { .None }
-        if c_opt is .Some(c) {
-            mdi_frame_menu_remove(c.decorations)
-            mdi_remove_entries(c)
-            if c.zoomed != 0u64 { User32CHost.set_internal_text(c.frame, c.frame_title.view_of()) }
+    if msg == WM_SETFOCUS {
+        if c.active != 0u64 && mdi_eligible(c.active, false) {
+            let _ = User32CHost.set_focus(c.active)
         }
         return .Handled(0u64)
     }
-    .Fallback
+    if msg == WM_NCACTIVATE && c.active != 0u64 {
+        let _ = User32CHost.send_message(c.active, msg, wp, lp)
+    } else if msg == WM_SIZE {
+        if c.zoomed != 0u64 {
+            if mdi_max_rect(hwnd, c.zoomed) is .Some(r) {
+                let _ = User32CHost.move_window(c.zoomed, r.left, r.top, Rect.width(r), Rect.height(r), true)
+            }
+        } else {
+            u32c_mdi_defer_scroll_unlocked(hwnd)
+        }
+    }
+    .Handled(User32CHost.def_window_proc_w(hwnd, msg, wp, lp).cast_unsigned())
 }
 
 priv fn u32c_mdi_frame_unlocked(
@@ -421,9 +821,9 @@ priv fn u32c_mdi_frame_unlocked(
     lp: i64,
     ansi: bool,
 ) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
-    if msg != WM_COMMAND && msg != WM_NCACTIVATE && msg != WM_SETFOCUS && msg != WM_SIZE {
-        return .Fallback
-    }
+    let live = u32c_lease_check_live()
+    if live < 0i32 { return .StateUnavailable }
+    if live == 0i32 { return .Handled(0u64) }
     let .Some(c) = u32c_mdi_get_unlocked(client) else {
         return .Handled(mdi_default_proc(hwnd, msg, wp, lp, ansi).cast_unsigned())
     }
@@ -449,11 +849,38 @@ priv fn u32c_mdi_frame_unlocked(
         }
     } else if msg == WM_NCACTIVATE {
         let _ = User32CHost.send_message(client, msg, wp, lp)
+    } else if msg == WM_SETTEXT {
+        let text = ""
+        if lp != 0i64 {
+            let .Some(t) = guest_text(lp.cast_unsigned(), ansi, 65536u64) else {
+                set_last_error(ERR_NOACCESS)
+                return .Handled(0u64)
+            }
+            text = move t
+        }
+        if User32CStateLease.take() is .Some(s) {
+            if s.mdi_clients.remove(client) is .Some(c0) {
+                let cm = move c0
+                cm.frame_title = str_to_utf16(text)
+                s.mdi_clients.insert(client, move cm)
+            }
+            User32CStateLease.put(move s)
+        }
+        u32c_mdi_update_title_unlocked(client)
+        return .Handled(1u64)
     } else if msg == WM_SETFOCUS {
         let _ = User32CHost.set_focus(client)
     } else if msg == WM_SIZE {
         let u = lp.cast_unsigned()
         let _ = User32CHost.move_window(client, 0i32, 0i32, low_u16(u).to_i32(), hi_u16(u).to_i32(), true)
+    } else if msg == WM_NEXTMENU && guest_valid(lp.cast_unsigned(), 24u64, true) {
+        let cur = rd_u64(lp.cast_unsigned()) ?? 0u64
+        if !User32CHost.is_iconic(hwnd) && c.active != 0u64 && !User32CHost.is_zoomed(c.active) {
+            if (wp == 0x25u64 && User32CHost.get_menu(hwnd) == cur) || (wp == 0x27u64 && User32CHost.get_system_menu(hwnd, false) == cur) {
+                mdi_write_next_menu(lp, User32CHost.get_system_menu(c.active, false), c.active)
+            }
+        }
+        return .Handled(0u64)
     }
     .Handled(mdi_default_proc(hwnd, msg, wp, lp, ansi).cast_unsigned())
 }
@@ -473,11 +900,8 @@ priv fn u32c_mdi_child_unlocked(
     }
     if msg == WM_SETTEXT {
         let res = mdi_default_proc(hwnd, msg, wp, lp, ansi)
-        if User32CStateLease.take() is .Some(s) {
-            if hwnd == c.zoomed { mdi_update_title(s, client) }
-            let _ = mdi_refresh(mut s, client)
-            User32CStateLease.put(move s)
-        }
+        if hwnd == c.zoomed { u32c_mdi_update_title_unlocked(client) }
+        let _ = u32c_mdi_refresh_unlocked(client)
         return .Handled(res.cast_unsigned())
     }
     if msg == WM_GETMINMAXINFO {
@@ -510,20 +934,14 @@ priv fn u32c_mdi_child_unlocked(
             return .Handled(User32CHost.send_message(c.frame, msg, wp, lp).cast_unsigned())
         }
     } else if msg == WM_SHOWWINDOW || msg == WM_MOVE {
-        if User32CStateLease.take() is .Some(s) {
-            mdi_defer_scroll(mut s, client)
-            User32CStateLease.put(move s)
-        }
+        u32c_mdi_defer_scroll_unlocked(client)
     } else if msg == WM_SIZE {
         u32c_mdi_zoom_changed_unlocked(client, hwnd, wp == SIZE_MAXIMIZED)
         if wp == SIZE_MINIMIZED {
             let target = mdi_next(c, hwnd, false, false)
             if target != 0u64 { u32c_mdi_activate_unlocked(client, target) }
         }
-        if User32CStateLease.take() is .Some(s) {
-            mdi_defer_scroll(mut s, client)
-            User32CStateLease.put(move s)
-        }
+        u32c_mdi_defer_scroll_unlocked(client)
     } else if msg == WM_NEXTMENU && guest_valid(lp.cast_unsigned(), 24u64, true) {
         if wp == 0x25u64 { mdi_write_next_menu(lp, User32CHost.get_system_menu(c.frame, false), c.frame) }
         if wp == 0x27u64 { mdi_write_next_menu(lp, User32CHost.get_menu(c.frame), c.frame) }
@@ -616,10 +1034,32 @@ pub fn try_dispatch_unlocked(
         if slot == INT_SLOT_MDI_WNDPROC {
             return u32c_mdi_wndproc_unlocked(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64))
         }
+        if slot == INT_SLOT_SWITCHER_WNDPROC {
+            return switcher_window_proc_unlocked(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64))
+        }
         return .Fallback
     }
     let .Some(id) = export_id_from_va(va) else { return .Fallback }
     match id {
+        3u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            u32c_calc_child_scroll_unlocked(a.arg(0u64), a.i32(1u64))
+            .Handled(0u64)
+        }
+        4u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(u32_cascade_windows_u(a.arg(0u64), a.u32(1u64), 0u64, 0u32, 0u64).to_u64())
+        }
+        5u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(u32_cascade_windows_u(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64)).to_u64())
+        }
         7u64 | 8u64 => {
             let args = MdiCreate {
                 class: a.arg(0u64), title: a.arg(1u64), style: a.u32(2u64),
@@ -668,6 +1108,13 @@ pub fn try_dispatch_unlocked(
             let r = User32CHost.send_message(a.arg(0u64), SBM_GETRANGE, a.arg(2u64), a.arg(3u64).cast_signed())
             .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
         }
+        36u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            u32c_scroll_children_unlocked(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64))
+            .Handled(0u64)
+        }
         39u64 => {
             let live = u32c_lease_check_live()
             if live < 0i32 { return .StateUnavailable }
@@ -692,6 +1139,19 @@ pub fn try_dispatch_unlocked(
             if live == 0i32 { return .Handled(0u64) }
             .Handled(i32_to_rax(u32_show_scroll_bar_u(a.arg(0u64), a.i32(1u64), a.i32(2u64))))
         }
+        45u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(u32_tile_windows_u(a.arg(0u64), a.u32(1u64), 0u64, 0u32, 0u64).to_u64())
+        }
+        46u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(u32_tile_windows_u(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64)).to_u64())
+        }
+        47u64 => u32c_translate_mdi_sys_accel_unlocked(a.arg(0u64), a.arg(1u64))
         _ => .Fallback
     }
 }

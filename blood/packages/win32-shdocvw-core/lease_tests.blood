@@ -63,3 +63,302 @@ test "shdocvw_core_lease_dispatch_fallback_busy_and_handled" {
         assert rem.is_some()
     }
 }
+
+priv struct ShdReentProbe {
+    clsid_va: u64 = 0u64
+    iid_va: u64 = 0u64
+    out_va: u64 = 0u64
+    ftp_obj_va: u64 = 0u64
+    expect_detect_busy: bool = false
+    co_reentered: u64 = 0u64
+    ftp_install_hits: u64 = 0u64
+    ftp_release_hits: u64 = 0u64
+    notify_reentered: u64 = 0u64
+    bcast_reentered: u64 = 0u64
+    detect_busy_ok: u64 = 0u64
+}
+
+priv fn drop_shd_probe(move m: std.sync.Shared<std.sync.Mutex<ShdReentProbe>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer ReentShdocvwHost(
+    move probe: std.sync.Shared<std.sync.Mutex<ShdReentProbe>>,
+): ShdocvwCoreHost needs { port_guest_mem.GuestMemSys, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
+    defer drop_shd_probe(move probe)
+    fn is_accessible(va: u64, bytes: u64, write: bool) -> bool {
+        probe_guest_span(va, bytes, write)
+    }
+    fn is_callable(fn_va: u64) -> bool { fn_va == 0x7100_0002u64 || fn_va == 0x7100_0005u64 }
+    fn heap_size(_va: u64) -> Option<u64> { .None }
+    fn alloc_extent(_va: u64) -> Option<u64> { .None }
+    fn capture_alloc_watch(_va: u64, _len: u64) -> Option<u64> { .None }
+    fn is_alloc_watch_live(_token: u64) -> bool { false }
+    fn release_alloc_watch(_token: u64) {}
+    fn capture_comctl_identity(_va: u64) -> Option<u64> { .None }
+    fn free_comctl_if_identity(_va: u64, _token: u64) {}
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_va: u64) {}
+    fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn local_free(_va: u64) {}
+    fn str_set_ptr_a(_text_z: [u8]) -> u64 { 0u64 }
+    fn comctl_free(_va: u64) {}
+    fn call_guest(fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64) -> Option<u64> {
+        if ShdocvwCoreStateLease.take() is .Some(st) {
+            ShdocvwCoreStateLease.put(move st)
+            if fn_va == 0x7100_0005u64 {
+                std.sync.Shared.with_mutex(probe) { mut p => p.ftp_install_hits += 1u64 }
+            } else if fn_va == 0x7100_0002u64 {
+                std.sync.Shared.with_mutex(probe) { mut p => p.ftp_release_hits += 1u64 }
+            }
+        }
+        .Some(0u64)
+    }
+    fn current_process_id() -> u32 { 0u32 }
+    fn current_thread_id() -> u32 { 0u32 }
+    fn startup_hotkey() -> u32 { 0u32 }
+    fn is_os(_feature: u32) -> bool { true }
+    fn get_system_default_lcid() -> u32 { 0u32 }
+    fn get_user_default_lcid() -> u32 { 0u32 }
+    fn get_thread_ui_language() -> u16 { 0u16 }
+    fn get_user_default_ui_language() -> u16 { 0u16 }
+    fn resource_language_order(_lang: u32) -> Vec<u16> { [] }
+    fn lcid_to_locale_name(_lcid: u32) -> Option<str> { .None }
+    fn resolve_locale_tag(_tag: str) -> bool { false }
+    fn lcid_to_rfc1766(_lcid: u32) -> Option<str> { .None }
+    fn mb_to_wide(_codepage: u32, _flags: u32, _data: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_codepage: u32, _flags: u32, _units: [u16]) -> Option<Vec<u8>> { .None }
+    fn get_windows_directory() -> Option<str> { .None }
+    fn get_system_directory() -> Option<str> { .None }
+    fn get_current_directory_a() -> Option<Vec<u8>> { .None }
+    fn get_short_path_name_a(_path: str) -> Option<str> { .None }
+    fn get_long_path_name_a(_path: str) -> Option<str> { .None }
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32, _wide: bool) -> HostHandleResult { HostHandleResult {} }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32, _wide: bool) -> HostHandleResult { HostHandleResult { status: ERROR_ACCESS_DENIED, handle: 0u64 } }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _value: Option<str>, _wide: bool) -> HostRegValue { HostRegValue {} }
+    fn reg_get_value(_root: u64, _subkey: str, _value: Option<str>, _flags: u32) -> HostRegValue { HostRegValue {} }
+    fn reg_query_default_len_w(_root: u64, _subkey_units: [u16]) -> Option<u32> { .None }
+    fn reg_set_value(_hkey: u64, _value: Option<str>, _reg_type: u32, _data: [u8], _wide: bool) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_value(_hkey: u64, _value: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_value_names(_hkey: u64, _max_count: u32) -> Vec<str> { [] }
+    fn sh_get_value(_root: u64, _subkey: str, _value: str, _wide: bool) -> HostRegValue { HostRegValue {} }
+    fn sh_query_value_ex_a(_hkey: u64, _value: str) -> HostRegValue { HostRegValue {} }
+    fn sh_set_value_a(_root: u64, _subkey: str, _value: str, _reg_type: u32, _data: [u8]) -> u32 { ERROR_ACCESS_DENIED }
+    fn sh_delete_value_w(_root: u64, _subkey: str, _value: Option<str>) -> u32 { ERROR_ACCESS_DENIED }
+    fn sh_delete_key_w(_root: u64, _subkey: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn sh_reg_get_bool_us_value_w(_subkey: str, _value: str, _ignore_hkcu: bool, _default_val: bool) -> Option<bool> { .None }
+    fn sh_reg_set_us_value_w(_subkey: str, _value: str, _reg_type: u32, _data: [u8], _flags: u32) -> u32 { ERROR_ACCESS_DENIED }
+    fn sh_open_reg_stream2_w(_hkey: u64, _subkey: str, _value: str, _grf_mode: u32) -> u64 { 0u64 }
+    fn has_loader() -> bool { false }
+    fn get_module_handle_w(_name: Option<str>) -> u64 { 0u64 }
+    fn is_live_non_builtin_module(_base: u64) -> bool { false }
+    fn get_module_file_name_w(_hmod: u64) -> Option<str> { .None }
+    fn load_string_w(_hinst: u64, _id: u32, _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn load_string_a(_hinst: u64, _id: u32, _max_bytes: u32) -> Option<Vec<u8>> { .None }
+    fn load_mui_string(_dll: str, _mui: str, _id: u32, _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn format_message_w(_from_module: u64, _msg_id: u32, _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn read_guest_file_bytes(_win_path: str, _min_bytes: u64, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn write_guest_file_create_always(_path_units: [u16], _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn get_file_attributes_w(_path: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn set_file_attributes_w(_path: str, _attrs: u32) -> bool { false }
+    fn path_file_exists_w(_path_units: [u16]) -> bool { false }
+    fn sh_get_ini_string_w(_section: str, _key: str, _max_cch: u32, _file_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn write_private_profile_string_w(_section: str, _key: str, _value: str, _file: str) -> bool { false }
+    fn explorerframe_get_class_object(_rclsid_va: u64, _riid_va: u64, _ppv_va: u64) -> i32 { CLASS_E_CLASSNOTAVAILABLE }
+    fn ole_initialize() -> i32 { E_NOTIMPL }
+    fn ole_uninitialize() {}
+    fn co_create_instance(clsid: [u8; 16], _outer_va: u64, _clsctx: u32, _iid: [u8; 16]) -> HostComResult {
+        if guid_eq(clsid, CLSID_FTP_INSTALLER) {
+            let (c_va, i_va, o_va, ftp_va) = std.sync.Shared.with_mutex(probe) { p =>
+                (p.clsid_va, p.iid_va, p.out_va, p.ftp_obj_va)
+            }
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                let dgc = DISPATCH_BASE + 2u64 * DISPATCH_STRIDE
+                let r = provide { ShdocvwCoreHost.Unavailable } {
+                    dispatch_va_with_host_io(mut st, dgc, Win64Args.from_host_call(c_va, i_va, o_va, 0u64, 0u64))
+                }
+                ShdocvwCoreStateLease.put(move st)
+                if r == .Some(ret_i32(CLASS_E_CLASSNOTAVAILABLE)) {
+                    std.sync.Shared.with_mutex(probe) { mut p => p.co_reentered += 1u64 }
+                }
+            }
+            if ftp_va != 0u64 {
+                return HostComResult { hr: S_OK, ptr: ftp_va }
+            }
+        }
+        HostComResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 }
+    }
+    fn sh_co_create_instance(_clsid: [u8; 16], _outer_va: u64, _iid: [u8; 16]) -> HostComResult { HostComResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 } }
+    fn co_internet_create_security_manager() -> HostComResult { HostComResult {} }
+    fn fault_in_ie_feature(_hwnd: u64, _clsid: [u8; 16], _flags: u32) -> i32 { E_NOTIMPL }
+    fn pstore_create_instance() -> HostComResult { HostComResult {} }
+    fn sys_alloc_string(_units_z: [u16]) -> u64 { 0u64 }
+    fn sys_free_string(_bstr_va: u64) {}
+    fn variant_change_type_ex(_pvar_va: u64, _lcid: u32, _flags: u16, _vt_new: u16) -> i32 { E_NOTIMPL }
+    fn variant_clear(_pvar_va: u64) -> i32 { E_NOTIMPL }
+    fn sh_restricted(_rest: u32) -> u32 { 0u32 }
+    fn sh_restricted_message_box(_hwnd: u64) {}
+    fn sh_get_cur_color_res() -> Option<u32> { .None }
+    fn get_ui_version() -> Option<u32> { .None }
+    fn shlwapi_which_platform() -> Option<u32> { .None }
+    fn il_create_from_path_w(_path_va: u64) -> u64 { 0u64 }
+    fn il_create_from_path_a(_path_z: [u8]) -> u64 { 0u64 }
+    fn il_clone(_pidl_va: u64) -> u64 { 0u64 }
+    fn il_free(_pidl_va: u64) {}
+    fn il_find_child(_parent_va: u64, _child_va: u64) -> u64 { 0u64 }
+    fn il_get_next(_pidl_va: u64) -> u64 { 0u64 }
+    fn sh_bind_to_parent(_pidl_va: u64, _iid: [u8; 16]) -> HostBindParent { HostBindParent {} }
+    fn sh_get_desktop_folder() -> HostComResult { HostComResult {} }
+    fn sh_get_special_folder_location(_hwnd: u64, _csidl: i32) -> HostComResult { HostComResult {} }
+    fn sh_get_folder_path_w(_csidl: i32) -> Option<str> { .None }
+    fn str_ret_to_buf_w(_strret_va: u64, _pidl_va: u64, _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn url_apply_scheme_w(_input_units: [u16], _flags: u32) -> HostUrlApply { HostUrlApply {} }
+    fn path_cleanup_spec(_dir_units: Option<Vec<u16>>, _name_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn path_combine_w(_dir_units: [u16], _file_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn path_combine_a(_dir_z: [u8], _file_z: Option<Vec<u8>>) -> Option<Vec<u8>> { .None }
+    fn path_is_url_a(_path_z: [u8]) -> bool { false }
+    fn path_create_from_url_w(_url_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn shell_get_cached_image_index_w(_path: str, _icon_index: i32, _flags: u32) -> i32 { -1i32 }
+    fn sh_get_file_info_sys_icon_index(_path: str, _attrs: u32, _flags: u32) -> i32 { -1i32 }
+    fn sh_map_pidl_to_system_image_list_index(_psf_va: u64, _pidl_va: u64, _pi_sel_va: u64) -> i32 { -1i32 }
+    fn sh_get_set_settings_sep_process() -> bool { false }
+    fn sh_alloc_shared(_data: [u8], _pid: u32) -> u64 { 0u64 }
+    fn sh_free_shared(_h: u64, _pid: u32) -> bool { false }
+    fn sh_change_notify(event_id: i32, _flags: u32) {
+        if event_id == SHCNE_ASSOCCHANGED {
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                ShdocvwCoreStateLease.put(move st)
+                std.sync.Shared.with_mutex(probe) { mut p => p.notify_reentered += 1u64 }
+            }
+            let check_reent = std.sync.Shared.with_mutex(probe) { p => p.expect_detect_busy }
+            if check_reent {
+                set_last_error(0u32)
+                let assoc_va = DISPATCH_BASE + 64u64 * DISPATCH_STRIDE
+                let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+                let r = provide { ShdocvwCoreHost.Unavailable } {
+                    try_dispatch_unlocked_io(assoc_va, z)
+                }
+                let err = get_last_error()
+                if r == .Handled(0u64) && err == ERROR_BUSY {
+                    std.sync.Shared.with_mutex(probe) { mut p => p.detect_busy_ok += 1u64 }
+                }
+            }
+        }
+    }
+    fn sh_send_message_broadcast_w(_msg: u32, _wp: u64, _text: str) {
+        if ShdocvwCoreStateLease.take() is .Some(st) {
+            ShdocvwCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.bcast_reentered += 1u64 }
+        }
+    }
+    fn shell_execute_open_w(_url: str, _n_show: i32) -> bool { false }
+    fn get_url_cache_entry_type_a(_url_z: [u8]) -> Option<u32> { .None }
+    fn internet_crack_scheme_w(_url: str) -> Option<i32> { .None }
+    fn inspect_window(_hwnd: u64) -> HostWindowInfo { HostWindowInfo {} }
+    fn top_level_windows() -> Vec<u64> { [] }
+    fn get_shell_window() -> u64 { 0u64 }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_progman_window() -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn set_shell_window_ex(_hwnd: u64, _hwnd_list: u64) -> bool { false }
+    fn set_progman_window(_hwnd: u64) -> u64 { 0u64 }
+    fn set_foreground_window(_hwnd: u64) -> bool { false }
+    fn allow_set_foreground_window(_pid: u32) -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32, _async_mode: bool) -> bool { false }
+    fn find_window_ex_w(_parent: u64, _after: u64, _class_name: str) -> u64 { 0u64 }
+    fn get_window_text_w(_hwnd: u64, _max_cch: u32) -> Option<str> { .None }
+    fn get_window_rect(_hwnd: u64) -> HostRect { HostRect {} }
+    fn set_window_pos(_hwnd: u64, _x: i32, _y: i32, _flags: u32) -> bool { false }
+    fn get_screen_caps_for_window(_hwnd: u64) -> HostSize { HostSize {} }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_async_key_state(_vk: i32) -> i16 { 0i16 }
+    fn get_class_cursor(_hwnd: u64) -> u64 { 0u64 }
+    fn find_class_identity(_class_name: str) -> Option<u64> { .None }
+    fn register_progman_class(_style: u32, _wndproc_va: u64, _wnd_extra: i32, _cursor: u64, _bg_brush: u64) -> Option<u64> { .None }
+    fn create_window_ex_w(_ex_style: u32, _class_name: str, _title: str, _style: u32, _x: i32, _y: i32, _cx: i32, _cy: i32, _param: u64) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn set_window_long_ptr_w(_hwnd: u64, _idx: i32, _val: u64) -> u64 { 0u64 }
+    fn get_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_prop_w(_hwnd: u64, _name: str, _val: u64) -> bool { false }
+    fn remove_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn get_dlg_item(_hdlg: u64, _id: i32) -> u64 { 0u64 }
+    fn end_dialog(_hdlg: u64, _result: i64) -> bool { false }
+    fn dialog_box_indirect_param_w(_template_bytes: [u8], _dlgproc_va: u64, init_param: u64) -> i64 {
+        if ShdocvwCoreStateLease.take() is .Some(st) {
+            if find_assoc_by_token(st, init_param) is .Some(ix) {
+                st.assoc_sessions[ix].ended_by_us = true
+                st.assoc_sessions[ix].outcome = .Accepted
+                st.assoc_sessions[ix].phase = .Closed
+            }
+            ShdocvwCoreStateLease.put(move st)
+            IDYES.to_i64()
+        } else {
+            -1i64
+        }
+    }
+    fn present_modal_dialog(_hwnd: u64, _caption: str, _body: str, _u_type: u32) -> i32 { 0i32 }
+    fn is_interactive_gui() -> bool { false }
+    fn has_modal_driver() -> bool { true }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn send_message_timeout_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _flags: u32, _timeout_ms: u32) -> Option<u64> { .None }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { false }
+    fn post_quit_message(_code: i32) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn peek_message_remove() -> HostMsg { HostMsg {} }
+    fn translate_and_dispatch_message(_hwnd: u64, _message: u32, _wp: u64, _lp: u64) {}
+    fn wait_message() -> bool { false }
+    fn ext_retail_is_ie_default_browser() -> bool { false }
+    fn ext_ie_create_from_path_cp_with_bc_w(_cp: u32, _path_units: [u16]) -> u64 { 0u64 }
+    fn ext_ie_get_name_and_flags(_pidl_va: u64, _flags: u32, _max_cch: u32) -> HostWideResult { HostWideResult {} }
+    fn ext_winlist_find_folder(_pidl_va: u64, _flags: u32) -> HostWinListFind { HostWinListFind {} }
+    fn register_desktop_exit_fls(_tid: u32) {}
+}
+
+test "shdocvw_core_assoc_install_releases_lease_across_com_and_notify" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = ShdocvwCoreState.new()
+        let buf = internal_alloc(mut st, 256u64, true)
+        assert buf != 0u64
+        for i in 0u64..16u64 {
+            port_guest_mem.GuestMemSys.wr_u8(buf + i, CLSID_FTP_INSTALLER[i])
+            port_guest_mem.GuestMemSys.wr_u8(buf + 16u64 + i, CLSID_FTP_INSTALLER[i])
+        }
+        let ftp_obj = buf + 64u64
+        let ftp_vt = buf + 80u64
+        port_guest_mem.GuestMemSys.wr_u64(ftp_obj, ftp_vt)
+        port_guest_mem.GuestMemSys.wr_u64(ftp_vt + 16u64, 0x7100_0002u64)
+        port_guest_mem.GuestMemSys.wr_u64(ftp_vt + 40u64, 0x7100_0005u64)
+        let box = std.sync.Shared.new_mutex(Option<ShdocvwCoreState>.Some(move st))
+        let probe = std.sync.Shared.new_mutex(ShdReentProbe {
+            clsid_va: buf, iid_va: buf + 16u64, out_va: buf + 32u64, ftp_obj_va: ftp_obj,
+        })
+        assert DISPATCH_BASE + 2u64 * DISPATCH_STRIDE == 0xFFFF_4000_7C00_0020u64
+        provide { TestShdocvwLease(box.share()) } {
+            provide { ReentShdocvwHost(probe.share()) } {
+                let .Some(held) = ShdocvwCoreStateLease.take() else { assert false; return }
+                assert install_browser_associations_unlocked_io().is_none()
+                ShdocvwCoreStateLease.put(move held)
+
+                assert install_browser_associations_unlocked_io().is_some()
+
+                std.sync.Shared.with_mutex(probe) { mut p => p.expect_detect_busy = true }
+                let assoc_va = DISPATCH_BASE + 64u64 * DISPATCH_STRIDE
+                assert try_dispatch_unlocked_io(assoc_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Handled(0u64)
+
+                let .Some(cur) = ShdocvwCoreStateLease.take() else { assert false; return }
+                cur.destroy()
+                ShdocvwCoreStateLease.put(move cur)
+                assert install_browser_associations_unlocked_io() == .Some(false)
+            }
+        }
+        let (cr, fi, fr, nr, br, db) = std.sync.Shared.with_mutex(probe) { p =>
+            (p.co_reentered, p.ftp_install_hits, p.ftp_release_hits, p.notify_reentered, p.bcast_reentered, p.detect_busy_ok)
+        }
+        drop_shd_probe(move probe)
+        assert cr == 2u64 && fi == 2u64 && fr == 2u64 && nr == 2u64 && br == 2u64 && db == 1u64
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_shd_lease_box(move box)
+        assert rem.is_some()
+    }
+}

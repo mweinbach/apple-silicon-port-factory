@@ -31,6 +31,8 @@ test "urlmon_hlink_lease_dispatch_fallback_busy_and_links" {
         provide { TestUrlmonLease(box.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, zero) is .Fallback
             let .Some(held) = UrlmonHlinkStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(DISPATCH_BASE + 63u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(DISPATCH_BASE + 69u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             assert try_dispatch_unlocked(DISPATCH_BASE + 104u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             assert try_dispatch_unlocked(DISPATCH_BASE + 108u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             UrlmonHlinkStateLease.put(move held)
@@ -38,6 +40,227 @@ test "urlmon_hlink_lease_dispatch_fallback_busy_and_links" {
                 assert try_dispatch_unlocked(DISPATCH_BASE + id * DISPATCH_STRIDE, zero) is .Handled(_)
             }
         }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}
+
+@derive(Copy)
+priv struct UrlReentProbe {
+    clsid_va: u64 = 0u64
+    iid_va: u64 = 0u64
+    out_va: u64 = 0u64
+    match_hi: u64 = 0u64
+    factory_va: u64 = 0u64
+    find_reentered: u64 = 0u64
+    qi_reentered: u64 = 0u64
+    rel_reentered: u64 = 0u64
+}
+
+priv fn drop_url_probe(move m: std.sync.Shared<std.sync.Mutex<UrlReentProbe>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer ReentUrlmonHost(
+    move probe: std.sync.Shared<std.sync.Mutex<UrlReentProbe>>,
+): UrlmonHlinkHost needs { port_guest_mem.GuestMemSys, UrlmonHlinkStateLease, win32_rt_base.GuestIo } {
+    defer drop_url_probe(move probe)
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
+    }
+    fn is_valid_com_method(addr: u64) -> bool { addr == 0x7200_0000u64 || addr == 0x7200_0002u64 }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if UrlmonHlinkStateLease.take() is .Some(st) {
+            UrlmonHlinkStateLease.put(move st)
+            if fn_va == 0x7200_0000u64 && args.len() >= 3u64 {
+                let fac_va = std.sync.Shared.with_mutex(probe) { mut p => p.qi_reentered += 1u64; p.factory_va }
+                wr_u64(args[2u64], fac_va)
+                return .Some(0u64)
+            }
+            if fn_va == 0x7200_0002u64 {
+                std.sync.Shared.with_mutex(probe) { mut p => p.rel_reentered += 1u64 }
+                return .Some(0u64)
+            }
+        }
+        .None
+    }
+    fn lookup_browser_override(_ordinal: u16) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_free(_handle: u64) -> bool { false }
+    fn global_size(_handle: u64) -> u64 { 0u64 }
+    fn global_lock(_handle: u64) -> u64 { 0u64 }
+    fn global_unlock(_handle: u64) -> bool { false }
+    fn sys_alloc_string_len(_units: [u16]) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn sys_string_len(_bstr: u64) -> Option<u32> { .None }
+    fn reg_open_key_w(_root: u64, _subkey: str, _access: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_create_key_w(_root: u64, _subkey: str, _access: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_get_value_w(_root: u64, _subkey: str, _name: str, _flags: u32) -> RegValue fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_set_value_w(_hkey: u64, _name: str, _ty: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_key_w(_hkey: u64, _index: u32) -> str fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_enum_value_name_w(_hkey: u64, _index: u32) -> str fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn sh_reg_get_us_dword_w(_subkey: str, _name: str, _ignore_hkcu: bool, _default_val: u32) -> u32 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn read_file_text_a(_raw_path: str) -> Option<str> { .None }
+    fn create_file_w(_path: str, _access: u32, _share: u32, _disposition: u32, _flags_and_attrs: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn get_file_size(_handle: u64) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn read_file(_handle: u64, _count: u32) -> Vec<u8> fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn sh_create_stream_on_file_w(_path: str, _mode: u32) -> u64 fails { HrError } {
+        fail .Hr(E_NOTIMPL)
+    }
+    fn get_long_path_name_w(_short_path: str) -> str fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn get_long_path_name_a(_short_path: [u8]) -> Vec<u8> fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn get_logical_drives() -> u32 { 0u32 }
+    fn get_drive_type_w(_drive_letter: u8) -> u32 { 1u32 }
+    fn module_exe_name() -> Option<str> { .None }
+    fn has_builtin_dll(_name: str) -> Option<str> { .None }
+    fn system_dir() -> str { r"C:\Windows\system32" }
+    fn find_registered_class_object(clsid: Guid, _clsctx: u32) -> Option<u64> {
+        let (c_va, i_va, o_va, match_hi, fac_va) = std.sync.Shared.with_mutex(probe) { p =>
+            (p.clsid_va, p.iid_va, p.out_va, p.match_hi, p.factory_va)
+        }
+        if UrlmonHlinkStateLease.take() is .Some(st) {
+            let dgc = DISPATCH_BASE + 94u64 * DISPATCH_STRIDE
+            let r = provide { UrlmonHlinkHost.Unavailable } {
+                dispatch_va_with_host_io(mut st, dgc, Win64Args.from_slice([c_va, i_va, o_va]))
+            }
+            UrlmonHlinkStateLease.put(move st)
+            if r == .Some(ret_i32(CLASS_E_CLASSNOTAVAILABLE)) {
+                std.sync.Shared.with_mutex(probe) { mut p => p.find_reentered += 1u64 }
+            }
+        }
+        if clsid.hi == match_hi { .Some(fac_va) } else { .None }
+    }
+    fn get_running_object_table() -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn mk_parse_display_name(_ctx_va: u64, _display_name: str) -> (u32, u64) fails { HrError } {
+        fail .Hr(E_NOTIMPL)
+    }
+    fn clsid_from_string(_text: str) -> Option<Guid> { .None }
+    fn release_stg_medium(_medium_va: u64) -> bool { false }
+    fn cabinet_extract(_session_va: u64, _cab_name_va: u64) -> i32 { HR_PROC_NOT_FOUND }
+    fn sh_is_global_offline() -> bool { false }
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn global_find_atom_w(_name: str) -> u16 { 0u16 }
+    fn register_clipboard_format_w(_name: str) -> u32 { 0u32 }
+    fn resolve_cp(cp: u32) -> u32 {
+        if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+    }
+    fn valid_cp(cp: u32) -> bool {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        eff == CP_UTF8 || eff == 1252u32 || eff == 28591u32 || eff == 437u32
+    }
+    fn decode_cp_to_utf16(cp: u32, bytes: [u8]) -> Vec<u16> fails { Win32Error } {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if eff == CP_UTF8 {
+            return str_to_wunits(bytes_to_str_lossy(bytes))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            let out: Vec<u16> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+            return move out
+        }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { Win32Error } {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if eff == CP_UTF8 {
+            return std.bytes.of_str(wunits_to_str_lossy(units))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            let out: Vec<u8> = Vec.with_capacity(units.len())
+            for i in 0u64..units.len() {
+                let u = units[i]
+                out.push(if u <= 0xFFu16 { u16_low_u8(u) } else { '?' })
+            }
+            return move out
+        }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn idn_to_ascii(_host: str) -> Option<str> { .None }
+    fn idn_to_unicode(_host: str) -> Option<str> { .None }
+    fn dns_resolve_ipv4(_host: str) -> Option<str> { .None }
+    fn my_ip_address() -> Option<str> { .None }
+    fn wpad_env_url() -> Option<str> { .None }
+    fn wpad_dns_exists() -> bool { false }
+    fn get_custom_user_agent() -> Option<str> { .None }
+    fn set_custom_user_agent(_ua: str) {}
+}
+
+test "urlmon_async_get_class_bits_and_co_install_release_lease" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let .Ok(st) = (try UrlmonHlinkState.new()) else { assert false; return }
+        let buf = state_heap_alloc(mut st, 384u64, true)
+        assert buf != 0u64
+        let miss_va = buf
+        let hit_va = buf + 16u64
+        let iid_va = buf + 32u64
+        let out_va = buf + 48u64
+        let fac_va = buf + 64u64
+        let fvt_va = buf + 80u64
+        let spec_va = buf + 128u64
+        let query_va = buf + 160u64
+        let url_va = buf + 208u64
+        let g_miss = Guid { lo: 0x4A12_3F2C_5D8D_7F3Cu64, hi: 0x5544_3322_1077_418Eu64 }
+        let g_hit = Guid { lo: 0x1111_2222_3333_4444u64, hi: 0x9999_8888_7777_6666u64 }
+        wr_guid(miss_va, g_miss)
+        wr_guid(hit_va, g_hit)
+        wr_guid(iid_va, IID_ICLASSFACTORY)
+        wr_u64(fac_va, fvt_va)
+        wr_u64(fvt_va + 0u64, 0x7200_0000u64)
+        wr_u64(fvt_va + 16u64, 0x7200_0002u64)
+        wr_u32(spec_va, 0u32)
+        wr_guid(spec_va + 8u64, g_hit)
+        wr_u32(query_va, CLSCTX_INPROC_SERVER)
+        let u_units = str_to_wunits("https://site.invalid/pkg.cab")
+        for i in 0u64..u_units.len() { wr_u16(url_va + i * 2u64, u_units[i]) }
+        wr_u16(url_va + u_units.len() * 2u64, 0u16)
+
+        assert DISPATCH_BASE + 94u64 * DISPATCH_STRIDE == 0xFFFF_4000_8A00_05E0u64
+        let async_va = DISPATCH_BASE + 63u64 * DISPATCH_STRIDE
+        let coinst_va = DISPATCH_BASE + 69u64 * DISPATCH_STRIDE
+        let box = std.sync.Shared.new_mutex(Option<UrlmonHlinkState>.Some(move st))
+        let probe = std.sync.Shared.new_mutex(UrlReentProbe {
+            clsid_va: miss_va, iid_va, out_va, match_hi: g_hit.hi, factory_va: fac_va,
+        })
+        provide { TestUrlmonLease(box.share()) } {
+            provide { ReentUrlmonHost(probe.share()) } {
+                assert try_dispatch_unlocked_io(async_va, Win64Args.from_slice([miss_va, 0u64, 0u64, 0u64, 0u64, url_va, 0u64, CLSCTX_INPROC_SERVER.to_u64(), 0u64, 0u64])) is .Handled(v) && v == ret_i32(E_INVALIDARG)
+                assert try_dispatch_unlocked_io(async_va, Win64Args.from_slice([miss_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, CLSCTX_INPROC_SERVER.to_u64(), iid_va, 0u64])) is .Handled(v) && v == ret_i32(CS_E_PACKAGE_NOTFOUND)
+                assert try_dispatch_unlocked_io(async_va, Win64Args.from_slice([miss_va, 0u64, 0u64, 0u64, 0u64, url_va, 0u64, CLSCTX_INPROC_SERVER.to_u64(), iid_va, 0u64])) is .Handled(v) && v == ret_i32(INET_E_CODE_INSTALL_SUPPRESSED)
+                assert try_dispatch_unlocked_io(async_va, Win64Args.from_slice([hit_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, CLSCTX_INPROC_SERVER.to_u64(), iid_va, 0u64])) is .Handled(v) && v == ret_i32(S_OK)
+                assert try_dispatch_unlocked_io(coinst_va, Win64Args.from_slice([0u64, 0u64, spec_va, query_va, 0u64])) is .Handled(v) && v == ret_i32(S_OK)
+            }
+        }
+        let (fr, qr, rr) = std.sync.Shared.with_mutex(probe) { p => (p.find_reentered, p.qi_reentered, p.rel_reentered) }
+        drop_url_probe(move probe)
+        assert fr == 4u64 && qr == 2u64 && rr == 4u64
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_lease_box(move box)
         if rem is .Some(s) { s.destroy() } else { assert false }

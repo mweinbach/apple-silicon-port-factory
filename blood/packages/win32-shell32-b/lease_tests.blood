@@ -46,6 +46,10 @@ test "shell32_b_lease_dispatch_fallback_busy_and_handled" {
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 73u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 54u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 65u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 67u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 68u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 70u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 75u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 71u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 77u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 81u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
@@ -69,6 +73,10 @@ test "shell32_b_lease_dispatch_fallback_busy_and_handled" {
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 4u64 * DISPATCH_STRIDE, zero) is .Handled(_)
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 54u64 * DISPATCH_STRIDE, zero) is .Handled(_)
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 65u64 * DISPATCH_STRIDE, zero) is .Handled(0u64)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 67u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 68u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 70u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 75u64 * DISPATCH_STRIDE, zero) is .Handled(_)
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 71u64 * DISPATCH_STRIDE, zero) is .Handled(_)
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 72u64 * DISPATCH_STRIDE, zero) is .Handled(_)
             assert try_dispatch_unlocked(COM_VTABLE_BASE + 73u64 * DISPATCH_STRIDE, zero) is .Handled(_)
@@ -84,5 +92,392 @@ test "shell32_b_lease_dispatch_fallback_busy_and_handled" {
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_lease_box(move box)
         if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}
+
+@derive(Copy)
+priv struct S32BReentProbe {
+    view_obj_va: u64 = 0u64
+    paint_reentered: u64 = 0u64
+    draw_reentered: u64 = 0u64
+    end_reentered: u64 = 0u64
+    focus_reentered: u64 = 0u64
+    help_reentered: u64 = 0u64
+}
+
+priv fn drop_s32b_probe(move m: std.sync.Shared<std.sync.Mutex<S32BReentProbe>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer ReentShell32BHost(
+    move probe: std.sync.Shared<std.sync.Mutex<S32BReentProbe>>,
+): Shell32BHost needs { port_guest_mem.GuestMemSys, Shell32BStateLease, win32_rt_base.GuestIo } {
+    defer drop_s32b_probe(move probe)
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 { return false }
+        if len == 0u64 { return true }
+        checked_add64(addr, len).is_some()
+    }
+    fn is_callable(fn_va: u64) -> bool { fn_va > 0xFFFFu64 }
+    fn is_bad_code_ptr(fn_va: u64) -> bool { fn_va <= 0xFFFFu64 }
+    fn heap_extent(_ptr: u64) -> Option<u64> { .None }
+    fn call_guest(fn_va: u64, _args: [u64]) -> Option<u64> {
+        if fn_va == 0x7000_1004u64 {
+            let vobj = std.sync.Shared.with_mutex(probe) { p => p.view_obj_va }
+            let busy_flag = if Shell32BStateLease.take() is .Some(st) {
+                let f = match st.view_by_va.lookup(vobj) {
+                    .Some(id) => if st.views.get_view(id) is .Some(v) { v.changing_help } else { false }
+                    .None => false
+                }
+                Shell32BStateLease.put(move st)
+                f
+            } else { false }
+            let help_va = COM_VTABLE_BASE + 67u64 * DISPATCH_STRIDE
+            let inner = Win64Args.from_host_call(vobj, 1u64, 0u64, 0u64, 0u64)
+            let handled_not_busy = provide { Shell32BHost.Unavailable } {
+                try_dispatch_unlocked_io(help_va, inner) is .Handled(_)
+            }
+            if busy_flag && handled_not_busy {
+                std.sync.Shared.with_mutex(probe) { mut p => p.help_reentered += 1u64 }
+            }
+            return .Some(0u64)
+        }
+        if fn_va == 0x7000_1001u64 || fn_va == 0x7000_1002u64 {
+            return .Some(1u64)
+        }
+        .None
+    }
+    fn current_process_id() -> u32 { 4u32 }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn get_version() -> u32 { 0x0000_000Au32 } // Windows 10 (major 10 >= 6)
+    fn now_filetime() -> u64 { 132_537_600_000_000_000u64 } // 2021-01-01T00:00:00Z
+    fn is_interactive() -> bool { false }
+    fn is_macos_active() -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_did_alloc(_ptr: u64) -> i32 { -1i32 }
+    fn local_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn global_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_free(_hglobal: u64) -> bool { false }
+    fn global_lock_info(_hglobal: u64) -> Option<(u64, u64)> { .None }
+    fn global_unlock(_hglobal: u64) {}
+    fn sh_alloc_shared(_data: [u8], _pid: u32) -> u64 { 0u64 }
+    fn sh_free_shared(_handle: u64, _pid: u32) -> bool { false }
+    fn sh_lock_shared_checked(_handle: u64, _pid: u32, _max_extent: u64, _require_output: bool) -> Option<(u64, u64)> { .None }
+    fn sh_unlock_shared(_view_va: u64) -> bool { false }
+    fn mb_to_wide(bytes: [u8]) -> Option<Vec<u16>> {
+        let s = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+        .Some(win32_rt_base.utf8_to_utf16_units(s))
+    }
+    fn wide_to_mb(units: [u16]) -> Option<Vec<u8>> {
+        let .Some(s) = utf16_units_to_str_strict(units) else { return .None }
+        .Some(std.bytes.of_str(s))
+    }
+    fn get_locale_info_w(_lcid: u32, _field: u32) -> HostStrResult { .Err(ERR_CALL_NOT_IMPLEMENTED) }
+    fn get_number_format_w(
+        _lcid: u32,
+        _value_str: str,
+        _digits: u32,
+        _leading_zero: u32,
+        _grouping: u32,
+        _decimal: str,
+        _thousands: str,
+        _negative_order: u32,
+    ) -> HostStrResult { .Err(ERR_CALL_NOT_IMPLEMENTED) }
+    fn str_format_byte_size_w(_value: i64) -> Option<str> { .None }
+    fn str_format_kb_size_w(_value: i64) -> Option<str> { .None }
+    fn dos_datetime_to_filetime(_date: u16, _time: u16) -> Option<u64> { .None }
+    fn filetime_to_dos_datetime(_ft: u64) -> Option<(u16, u16)> { .None }
+    fn format_local_filetime_short(_ft: u64) -> Option<str> { .None }
+    fn reg_get_value_w(_root: u64, _subkey: str, _name: str, _flags: u32) -> HostRegValue { .Err(ERR_FILE_NOT_FOUND) }
+    fn reg_query_raw_w(_root: u64, _subkey: str, _name: str, _max_bytes: u32) -> HostRegValue { .Err(ERR_FILE_NOT_FOUND) }
+    fn reg_set_key_value_w(_root: u64, _subkey: str, _name: str, _kind: u32, _data: [u8]) -> u32 { ERR_ACCESS_DENIED }
+    fn reg_open_key_ex_w(_root: u64, _subkey: str, _access: u32) -> (u32, u64) { (ERR_FILE_NOT_FOUND, 0u64) }
+    fn reg_create_inheriting_w(_root: u64, _subkey: str, _access: u32) -> (u32, u64) { (ERR_ACCESS_DENIED, 0u64) }
+    fn reg_close_key(_hkey: u64) -> u32 { ERR_INVALID_HANDLE }
+    fn reg_enum_key_ex_w(_hkey: u64, _index: u32) -> HostStrResult { .Err(ERR_INVALID_HANDLE) }
+    fn get_cwd() -> str { "C:\\" }
+    fn get_current_directory_w() -> Option<str> { .None }
+    fn get_system_directory_w() -> Option<str> { .None }
+    fn get_env_var_w(_name: str, _max_chars: u32) -> Option<str> { .None }
+    fn expand_env_str(text: str) -> str { text.clone() }
+    fn path_unexpand_env_w(_text: str) -> Option<str> { .None }
+    fn path_normalize(path: str) -> str { path_normalize_basic(path) }
+    fn path_absolute(path: str) -> str { path_normalize_basic(path) }
+    fn get_full_path_name_w(_path: str) -> Option<str> { .None }
+    fn get_full_path_name_a(_bytes: [u8]) -> Option<Vec<u8>> { .None }
+    fn search_path_w(_name: str) -> Option<str> { .None }
+    fn resolve_and_read_disk_file(_name: str, _offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn resolve_disk_file_size(_name: str) -> Option<u64> { .None }
+    fn get_file_attributes_w(_path: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn get_file_attributes_ex_w(_path: str) -> HostFileInfo { .Err(ERR_FILE_NOT_FOUND) }
+    fn find_first_file_w(_pattern: str) -> HostFindResult { .Err(ERR_FILE_NOT_FOUND) }
+    fn find_next_file_w(_handle: u64) -> HostFindResult { .Err(ERR_NO_MORE_FILES) }
+    fn find_close(_handle: u64) {}
+    fn canonical_entry_name(_full_guest_path: str, _wanted_leaf: str) -> Option<str> { .None }
+    fn get_logical_drives() -> u32 { 0u32 }
+    fn real_drive_type(_drive: i32, _ok_to_hit_net: bool) -> i32 { 1i32 } // DRIVE_NO_ROOT_DIR
+    fn drive_for_volume(_volume_root: str) -> Option<str> { .None }
+    fn she_get_dir_w(_drive: u32) -> HostStrResult { .Err(ERR_PATH_NOT_FOUND) }
+    fn she_get_dir_a(_drive: u32) -> HostBytesResult { .Err(ERR_PATH_NOT_FOUND) }
+    fn get_volume_info_w(_root: str) -> HostVolumeInfo { HostVolumeInfo {} }
+    fn get_disk_free_space_ex_w(_path: str) -> HostDiskSpace { HostDiskSpace { err: ERR_PATH_NOT_FOUND } }
+    fn get_binary_type_w(_path: str) -> Option<u32> { .None }
+    fn get_profile_string_w(_section: str, _key: str) -> str { "" }
+    fn move_file_ex_w(_src: str, _dst: str, _flags: u32) -> bool { false }
+    fn checked_host_is_dir(_guest_path: str) -> Result<bool, u32> { .Err(ERR_PATH_NOT_FOUND) }
+    fn vfs_same_host_parent(_src_guest: str, _dst_guest: str) -> Option<bool> { .None }
+    fn vfs_ensure_redirect_dir(_guest_path: str, _flags: u32) -> Result<Vec<str>, i32> { .Err(hresult_from_win32(ERR_PATH_NOT_FOUND)) }
+    fn vfs_check_redirect_writable(_guest_path: str) -> Result<(), i32> { .Err(hresult_from_win32(ERR_ACCESS_DENIED)) }
+    fn vfs_valid_mutation_path(_guest_path: str) -> bool { false }
+    fn vfs_same_local_mount(_a: str, _b: str) -> Result<bool, i32> { .Err(hresult_from_win32(ERR_ACCESS_DENIED)) }
+    fn next_change_id() -> u32 { 0u32 }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_window_visible(_hwnd: u64) -> bool { false }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn get_client_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn get_window_thread_id(_hwnd: u64) -> u64 { 1u64 }
+    fn get_window_gen(_hwnd: u64) -> u64 { 0u64 }
+    fn get_window_text_w(_hwnd: u64) -> Option<Vec<u16>> { .None }
+    fn get_focus() -> u64 { 0u64 }
+    fn set_focus(hwnd: u64) -> u64 {
+        let view_va = COM_VTABLE_BASE + 101u64 * DISPATCH_STRIDE
+        let inner = Win64Args.from_host_call(hwnd, 0x0007u64, 0u64, 0u64, 0u64)
+        let ok = provide { Shell32BHost.Unavailable } {
+            try_dispatch_unlocked_io(view_va, inner) is .Handled(_)
+        }
+        if ok {
+            std.sync.Shared.with_mutex(probe) { mut p => p.focus_reentered += 1u64 }
+        }
+        0u64
+    }
+    fn enable_window(_hwnd: u64, _enable: bool) -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32) -> bool { false }
+    fn invalidate_rect(_hwnd: u64, _erase: bool) -> bool { false }
+    fn update_window(_hwnd: u64) -> bool { false }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn is_native_control(_hwnd: u64) -> bool { false }
+    fn find_window_w(_class_name: str) -> u64 { 0u64 }
+    fn children_matching_class(_parent: u64, _class_name_ci: str) -> Vec<u64> { Vec.new() }
+    fn create_window_ex_w(
+        _ex_style: u32, _class_name: str, _title: str, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, _parent: u64, _menu: u64,
+    ) -> u64 { 0u64 }
+    fn find_class_wndproc(_name: str) -> Option<(u16, u64, u64)> { .None }
+    fn comctl_register_class_name_w(_name: str) -> bool { false }
+    fn register_alias_class_from(_src_name: str, _dst_name: str) -> Option<(u16, u64)> { .None }
+    fn register_simple_class_w(_name: str, _style: u32, _wndproc_va: u64) -> u16 { 0u16 }
+    fn unregister_class_atom(_atom: u16) -> bool { false }
+    fn send_message_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message_timeout_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _flags: u32, _timeout_ms: u32) -> i64 { 0i64 }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn set_window_subclass(_hwnd: u64, _proc_va: u64, _id: u64, _ref_data: u64) -> bool { false }
+    fn def_subclass_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn peek_message_remove_w(_hwnd: u64, _msg_out_va: u64) -> bool { false }
+    fn dispatch_message_w(_msg_va: u64) -> i64 { 0i64 }
+    fn post_quit_message(_code: i32) {}
+    fn call_next_hook_ex(_hhk: u64, _code: i32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn set_dlg_item_text_w(_hwnd: u64, _id: i32, _text: str) -> bool { false }
+    fn get_dlg_item_text_w(_hwnd: u64, _id: i32, _max_units: u64) -> Option<str> { .None }
+    fn end_dialog(_hwnd: u64, _result: i64) -> bool { false }
+    fn dialog_box_indirect_param_w(_tmpl_va: u64, _owner: u64, _proc_va: u64, _param: i64) -> i64 { -1i64 }
+    fn create_dialog_indirect_param_w(_tmpl_va: u64, _owner: u64, _proc_va: u64, _param: i64) -> u64 { 0u64 }
+    fn message_box_w(_owner: u64, _text: str, _caption: str, _kind: u32) -> i32 { 0i32 }
+    fn win_help_w(_hwnd: u64, _file_va: u64, _command: u32, _data: u64) -> i32 { 0i32 }
+    fn load_cursor_id(_id: u32) -> u64 { 0u64 }
+    fn set_cursor(_hcur: u64) -> u64 { 0u64 }
+    fn get_cursor() -> u64 { 0u64 }
+    fn get_icon_info(_hicon: u64) -> HostIconInfo { HostIconInfo {} }
+    fn destroy_icon(_hicon: u64) -> bool { false }
+    fn lookup_icon_id_from_dir(_dir_bytes: [u8], _is_icon: bool) -> i32 { 0i32 }
+    fn create_icon_from_resource_ex(_bytes: [u8], _is_icon: bool, _ver: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0u64 }
+    fn private_extract_icons_count_w(_path: str) -> u32 { std.u32.MAX }
+    fn private_extract_icons_w(_path: str, _cx: i32, _cy: i32, _icons_va: u64, _ids_va: u64, _count: u32) -> u32 { std.u32.MAX }
+    fn get_system_metrics(index: i32) -> i32 {
+        if index == 11i32 || index == 12i32 { 32i32 } else if index == 15i32 { 19i32 } else { 0i32 }
+    }
+    fn get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn get_sys_color_brush(_index: i32) -> u64 { 0u64 }
+    fn register_clipboard_format_w(_name: str) -> u32 { 0u32 }
+    fn create_popup_menu() -> u64 { 0u64 }
+    fn destroy_menu(_hmenu: u64) -> bool { false }
+    fn is_menu(_hmenu: u64) -> bool { false }
+    fn get_menu_item_count(_hmenu: u64) -> i32 { -1i32 }
+    fn get_sub_menu(_hmenu: u64, _pos: i32) -> u64 { 0u64 }
+    fn get_menu_info_w(_hmenu: u64, _info_va: u64) -> bool { false }
+    fn set_menu_info_w(_hmenu: u64, _info_va: u64) -> bool { false }
+    fn get_menu_item_info_w(_hmenu: u64, _id: u32, _by_pos: bool, _info_va: u64) -> bool { false }
+    fn insert_menu_item_w(_hmenu: u64, _pos: u32, _by_pos: bool, _info_va: u64) -> bool { false }
+    fn insert_menu_w(_hmenu: u64, _pos: u32, _flags: u32, _id: u64, _text: str) -> bool { false }
+    fn delete_menu(_hmenu: u64, _pos: u32, _flags: u32) -> bool { false }
+    fn remove_menu(_hmenu: u64, _pos: u32, _flags: u32) -> bool { false }
+    fn enable_menu_item(_hmenu: u64, _id: u32, _flags: u32) -> i32 { -1i32 }
+    fn get_menu_item_id(_hmenu: u64, _pos: i32) -> u32 { std.u32.MAX }
+    fn set_menu_default_item(_hmenu: u64, _item: u32, _by_pos: bool) -> bool { false }
+    fn get_menu_item_rect(_hwnd: u64, _hmenu: u64, _pos: u32) -> Option<Rect> { .None }
+    fn track_popup_menu_observed(
+        _hmenu: u64, _flags: u32, _x: i32, _y: i32, _owner: u64, _params_va: u64,
+    ) -> HostTrackPopupResult { HostTrackPopupResult {} }
+    fn begin_paint(hwnd: u64, _ps_va: u64) -> u64 {
+        let view_va = COM_VTABLE_BASE + 101u64 * DISPATCH_STRIDE
+        let inner = Win64Args.from_host_call(hwnd, 0x0014u64, 0u64, 0u64, 0u64)
+        let ok = provide { Shell32BHost.Unavailable } {
+            try_dispatch_unlocked_io(view_va, inner) is .Handled(_)
+        }
+        if ok {
+            std.sync.Shared.with_mutex(probe) { mut p => p.paint_reentered += 1u64 }
+        }
+        0xDC01u64
+    }
+    fn end_paint(_hwnd: u64, _ps_va: u64) -> bool {
+        if Shell32BStateLease.take() is .Some(st) {
+            Shell32BStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.end_reentered += 1u64 }
+        }
+        true
+    }
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 0i32 }
+    fn get_object_w(_hobj: u64, _bytes: i32, _out_va: u64) -> i32 { 0i32 }
+    fn get_object_type(_hobj: u64) -> u32 { 0u32 }
+    fn get_bitmap_bits(_hbm: u64, _count: i32, _out_va: u64) -> i32 { 0i32 }
+    fn delete_object(_hobj: u64) -> bool { false }
+    fn create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn delete_dc(_hdc: u64) -> bool { false }
+    fn select_object(_hdc: u64, _hobj: u64) -> u64 { 0u64 }
+    fn bit_blt(_dst: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32) -> bool { false }
+    fn create_solid_brush(_color: u32) -> u64 { 0u64 }
+    fn fill_rect(_hdc: u64, _r: Rect, _hbr: u64) -> i32 { 0i32 }
+    fn draw_focus_rect(_hdc: u64, _r: Rect) -> bool { false }
+    fn draw_frame_control(_hdc: u64, _r: Rect, _kind: u32, _state: u32) -> bool { false }
+    fn draw_text_w(_hdc: u64, _text_va: u64, _count: i32, _r: Rect, _flags: u32) -> i32 {
+        if Shell32BStateLease.take() is .Some(st) {
+            Shell32BStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.draw_reentered += 1u64 }
+        }
+        12i32
+    }
+    fn get_text_extent_point32_w(_hdc: u64, _text_va: u64, _count: i32) -> Option<(i32, i32)> { .None }
+    fn save_dc(_hdc: u64) -> i32 { 0i32 }
+    fn restore_dc(_hdc: u64, _saved: i32) -> bool { false }
+    fn intersect_clip_rect(_hdc: u64, _r: Rect) -> i32 { 0i32 }
+    fn set_text_color(_hdc: u64, _color: u32) -> u32 { std.u32.MAX }
+    fn set_bk_color(_hdc: u64, _color: u32) -> u32 { std.u32.MAX }
+    fn set_bk_mode(_hdc: u64, _mode: i32) -> i32 { 0i32 }
+    fn ext_text_out_w(_hdc: u64, _x: i32, _y: i32, _opts: u32, _r: Rect, _text_va: u64, _count: u32) -> bool { false }
+    fn image_list_draw(_himl: u64, _idx: i32, _hdc: u64, _x: i32, _y: i32, _style: u32) -> bool { false }
+    fn co_get_apartment_type() -> HostApartment { HostApartment {} }
+    fn clsid_from_string(_text_va: u64, _out_guid_va: u64) -> i32 { E_NOTIMPL }
+    fn co_create_instance(_clsid_va: u64, _outer_va: u64, _clsctx: u32, _iid_va: u64) -> (i32, u64) { (REGDB_E_CLASSNOTREG, 0u64) }
+    fn co_lock_object_external(_obj_va: u64, _lock: bool, _last_unlock_releases: bool) -> i32 { E_NOTIMPL }
+    fn create_class_moniker(_clsid_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn ole_initialized() -> bool { false }
+    fn ole_initialize() -> i32 { E_NOTIMPL }
+    fn register_drag_drop(_hwnd: u64, _target_va: u64) -> i32 { E_NOTIMPL }
+    fn revoke_drag_drop(_hwnd: u64) -> i32 { E_NOTIMPL }
+    fn do_drag_drop(_data_va: u64, _source_va: u64, _allowed: u32, _effect_va: u64) -> i32 { E_NOTIMPL }
+    fn ole_set_clipboard(_data_va: u64) -> i32 { E_NOTIMPL }
+    fn release_stg_medium(_medium_va: u64) {}
+    fn sys_alloc_string(_text: str) -> u64 { 0u64 }
+    fn prop_variant_to_variant(_pv_va: u64, _var_va: u64) -> i32 { E_NOTIMPL }
+    fn init_variant_from_filetime(_ft_va: u64, _var_va: u64) -> i32 { E_NOTIMPL }
+    fn prop_variant_clear(_pv_va: u64) -> i32 { S_OK }
+    fn str_ret_to_buf_w(_strret_va: u64, _pidl_va: u64, _out_va: u64, _cap: u32) -> i32 { E_NOTIMPL }
+    fn str_ret_to_str_w(_strret_va: u64, _pidl_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn assoc_create(_clsid_va: u64, _iid_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn sh_create_stream_on_file_w(_path: str, _mode: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn open_current_process_token(_access: u32) -> (bool, u64) { (false, 0u64) }
+    fn close_handle(_h: u64) -> bool { false }
+    fn create_environment_block(_token: u64, _inherit: bool) -> (bool, u64) { (false, 0u64) }
+    fn destroy_environment_block(_block: u64) -> bool { false }
+    fn set_environment_strings_w(_block: u64) -> bool { false }
+    fn open_printer_w(_name: str) -> (bool, u64) { (false, 0u64) }
+    fn close_printer(_h: u64) -> bool { false }
+    fn wnet_connection_dialog(_owner: u64, _kind: u32) -> u32 { ERR_NOT_SUPPORTED }
+    fn wnet_connection_dialog_1w(_info_va: u64) -> u32 { ERR_NOT_SUPPORTED }
+    fn wnet_connection_dialog_1a(_info_va: u64) -> u32 { ERR_NOT_SUPPORTED }
+    fn shell_execute_w(_hwnd: u64, _op_va: u64, _file_va: u64, _params_va: u64, _dir_va: u64, _show: i32) -> u64 { SE_ERR_NOASSOC }
+    fn shell_get_file_info_w(_path_va: u64, _attrs: u32, _sfi_va: u64, _size: u32, _flags: u32) -> u64 { 0u64 }
+    fn shell_query_file_sfgao(_path: str, _attrs: u32, _flags: u32) -> Option<u32> { .None }
+    fn shell_get_folder_path_w(_csidl_and_flags: i32) -> HostStrResult { .Err(ERR_PATH_NOT_FOUND) }
+    fn shell_known_folder_default(_braced_guid: str) -> Option<str> { .None }
+    fn shell_parse_display_name(_path: str, _must_exist: bool) -> HostParsedPidl { .Err(E_NOTIMPL) }
+    fn shell_create_external_instance(_clsid: Guid, _iid: Guid, _outer_va: u64) -> Option<(i32, u64)> { .None }
+    fn shell_create_data_object(_parent_va: u64, _count: u32, _children_va: u64, _iid_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn shell_create_shell_item_for_pidl(_pidl: [u8], _path: str, _iid: Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn shell_create_shell_item_array(_parent_va: u64, _folder_va: u64, _count: u32, _children_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn shell_get_id_list_from_object(_obj_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn shell_limit_input_edit(_hwnd: u64, _folder_va: u64) -> i32 { E_NOINTERFACE }
+    fn shell_get_image_lists(_large: bool) -> u64 { 0u64 }
+    fn shell_map_pidl_to_sys_icon(_folder_va: u64, _child_va: u64) -> i32 { -1i32 }
+    fn shell_pidl_extractor(_abs_pidl: [u8], _iid: Guid) -> (i32, u64) { (E_NOINTERFACE, 0u64) }
+    fn shell_invalidate_icon_cache() {}
+    fn shell_print_help(_owner: u64, _line_va: u64, _wide: bool, _show: u32) -> u32 { 0u32 }
+}
+
+test "shell32_b_view_paint_and_siblings_release_lease" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = Shell32BState.new()
+        let vobj = new_view(mut st, 0u64, .None, 0u64, 0u64)
+        assert vobj != 0u64
+        let browser = heap_alloc_raw(mut st, 128u64, true)
+        assert browser != 0u64
+        let bvt = browser + 16u64
+        port_guest_mem.GuestMemSys.wr_u64(browser, bvt)
+        port_guest_mem.GuestMemSys.wr_u64(bvt + 8u64, 0x7000_1001u64)
+        port_guest_mem.GuestMemSys.wr_u64(bvt + 16u64, 0x7000_1002u64)
+        port_guest_mem.GuestMemSys.wr_u64(bvt + 32u64, 0x7000_1004u64)
+        let hwnd = 0x300u64
+        let .Some(vid) = st.view_by_va.lookup(vobj) else { assert false; return }
+        if st.views.remove(vid) is .Some(v) {
+            v.hwnd = hwnd
+            v.browser_va = browser
+            v.mode = FVM_DETAILS
+            v.width = 160i32
+            v.height = 80i32
+            v.columns.push(ViewColumn { heading: [0x4Eu16], width: 80i32 })
+            let cells: Vec<Vec<u16>> = [[0x41u16]]
+            v.rows.push(ViewRow { id: [1u8], cells: move cells })
+            let _ = st.views.insert(vid, move v)
+        }
+        let _ = st.view_windows.insert(hwnd, vobj)
+        let box = std.sync.Shared.new_mutex(Option<Shell32BState>.Some(move st))
+        let probe = std.sync.Shared.new_mutex(S32BReentProbe { view_obj_va: vobj })
+        let proc_va = COM_VTABLE_BASE + 101u64 * DISPATCH_STRIDE
+        assert proc_va == 0xFFFF_4000_1A01_0650u64
+        set_last_error(0x4242u32)
+        provide { TestShell32BLease(box.share()) } {
+            provide { ReentShell32BHost(probe.share()) } {
+                let paint_a = Win64Args.from_host_call(hwnd, 0x000Fu64, 0u64, 0u64, 0u64)
+                assert try_dispatch_unlocked_io(proc_va, paint_a) is .Handled(0u64)
+                assert get_last_error() == 0x4242u32
+                let act_va = COM_VTABLE_BASE + 70u64 * DISPATCH_STRIDE
+                assert try_dispatch_unlocked_io(act_va, Win64Args.from_host_call(vobj, 2u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+                let help_va = COM_VTABLE_BASE + 67u64 * DISPATCH_STRIDE
+                assert try_dispatch_unlocked_io(help_va, Win64Args.from_host_call(vobj, 1u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+            }
+        }
+        let (pr, dr, er, fr, hr) = std.sync.Shared.with_mutex(probe) { p =>
+            (p.paint_reentered, p.draw_reentered, p.end_reentered, p.focus_reentered, p.help_reentered)
+        }
+        drop_s32b_probe(move probe)
+        assert pr == 1u64
+        assert dr >= 2u64
+        assert er == 1u64
+        assert fr == 1u64
+        assert hr == 1u64
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_lease_box(move box)
+        let .Some(s_end) = rem else { assert false; return }
+        if s_end.views.get_view(vid) is .Some(ve) {
+            assert ve.refs == 1u32 && ve.help_mode && !ve.changing_help
+        } else {
+            assert false
+        }
+        s_end.destroy()
     }
 }

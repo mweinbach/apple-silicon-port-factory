@@ -38,6 +38,12 @@ test "user32_c_lease_fallback_unavailable_and_handled" {
         let get_range_va = DISPATCH_BASE + (33u64 * DISPATCH_STRIDE)
         let edit_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_EDIT_WNDPROC * DISPATCH_STRIDE)
         let scroll_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_SCROLL_WNDPROC * DISPATCH_STRIDE)
+        let mdi_proc_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_MDI_WNDPROC * DISPATCH_STRIDE)
+        let sw_proc_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_SWITCHER_WNDPROC * DISPATCH_STRIDE)
+        let calc_va = DISPATCH_BASE + (3u64 * DISPATCH_STRIDE)
+        let xlate_va = DISPATCH_BASE + (47u64 * DISPATCH_STRIDE)
+        assert mdi_proc_va == 0xFFFF_4000_2801_0060u64
+        assert sw_proc_va == 0xFFFF_4000_2801_0080u64
         provide { TestUser32CLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, z) is .Fallback
             // Non-SB_CTL GetScrollRange falls back to the locked path.
@@ -46,6 +52,10 @@ test "user32_c_lease_fallback_unavailable_and_handled" {
             assert try_dispatch_unlocked(set_si_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(edit_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(scroll_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(mdi_proc_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(sw_proc_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(calc_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(xlate_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(mdi_w_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(end_dwp_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(set_si_va, sb_ctl) is .StateUnavailable
@@ -62,7 +72,304 @@ test "user32_c_lease_fallback_unavailable_and_handled" {
             assert try_dispatch_unlocked(set_si_va, sb_ctl) == .Handled(0u64)
             assert try_dispatch_unlocked(edit_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(scroll_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(mdi_proc_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(sw_proc_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(calc_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(xlate_va, z) == .Handled(0u64)
         }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_u32c_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}
+
+@derive(Copy)
+priv struct U32CReentProbe {
+    mdi_paint_reentered: u64 = 0u64
+    sw_paint_reentered: u64 = 0u64
+    sw_end_reentered: u64 = 0u64
+    send_reentered: u64 = 0u64
+}
+
+priv fn drop_u32c_probe(move m: std.sync.Shared<std.sync.Mutex<U32CReentProbe>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer ReentUser32CHost(
+    move probe: std.sync.Shared<std.sync.Mutex<U32CReentProbe>>,
+): User32CHost needs { port_guest_mem.GuestMemSys, User32CStateLease, win32_rt_base.GuestIo } {
+    defer drop_u32c_probe(move probe)
+    fn guest_valid_override(_a: u64, _s: u64, _w: bool) -> Option<bool> { .None }
+    fn is_main_thread() -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn is_valid_guest_wndproc(_a: u64) -> bool { false }
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn call_guest8(_a: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 { 0u64 }
+    fn call_guest13(_a: u64, _args: [u64; 13]) -> Option<u64> { .None }
+    fn sleep_ms(_ms: u32) {}
+    fn find_class_by_atom(_atom: u16) -> ClassLookup { .Unavailable }
+    fn find_class_by_name(_name: str) -> ClassLookup { .Unavailable }
+    fn unregister_class(_ia: bool, _atom: u16, _name: str, _inst: u64) -> HostStatus { .Unavailable }
+    fn class_has_windows(_atom: u16, _name: str) -> bool { false }
+    fn desktop_hwnd() -> u64 { 0u64 }
+    fn desktop_handle_allowed(_h: u64) -> bool { true }
+    fn window_exists(_h: u64) -> bool { false }
+    fn window_snapshot(_h: u64) -> Option<WindowSnapshot> { .None }
+    fn is_window_visible(_h: u64) -> bool { false }
+    fn is_window_enabled(_h: u64) -> bool { true }
+    fn is_window_unicode(_h: u64) -> bool { true }
+    fn is_iconic(_h: u64) -> bool { false }
+    fn is_zoomed(_h: u64) -> bool { false }
+    fn client_size(_h: u64) -> Option<(i32, i32)> { .None }
+    fn client_origin_screen(_h: u64) -> Option<Point> { .None }
+    fn window_rect_screen(_h: u64) -> Option<Rect> { .None }
+    fn screen_rects(_h: u64) -> Option<ScreenRects> { .None }
+    fn children_of(_p: u64) -> Vec<u64> { [] }
+    fn top_level_windows() -> Vec<u64> { [] }
+    fn internal_text(_h: u64) -> Option<Vec<u16>> { .None }
+    fn set_internal_text(_h: u64, _t: [u16]) {}
+    fn set_window_style(_h: u64, _s: u32, _d: bool) {}
+    fn set_window_exstyle(_h: u64, _e: u32) {}
+    fn set_window_id(_h: u64, _id: u64) {}
+    fn set_window_nc_activated(_h: u64, _a: bool) {}
+    fn set_window_arranged(_h: u64, _ha: bool, _a: Rect, _n: Rect) {}
+    fn set_window_pos(_h: u64, _a: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _f: u32) -> bool { false }
+    fn move_window(_h: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _r: bool) -> bool { false }
+    fn show_window(_h: u64, _c: i32) -> bool { false }
+    fn enable_window(_h: u64, _e: bool) -> bool { false }
+    fn destroy_window(_h: u64) -> bool { false }
+    fn create_window_ex_w(_es: u32, _c: u64, _n: u64, _s: u32, _x: i32, _y: i32, _cx: i32, _cy: i32, _p: u64, _m: u64, _i: u64, _pm: u64) -> u64 { 0u64 }
+    fn invalidate_rect(_h: u64, _hr: bool, _r: Rect, _e: bool) {}
+    fn invalidate_frame(_h: u64) {}
+    fn update_window(_h: u64) {}
+    fn scroll_window_ex(_h: u64, _dx: i32, _dy: i32, _f: u32) {}
+    fn begin_paint(h: u64) -> u64 {
+        let sw_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_SWITCHER_WNDPROC * DISPATCH_STRIDE)
+        let ok = provide { User32CHost.Unavailable } {
+            try_dispatch_unlocked(sw_va, Win64Args.from_host_call(h, WM_ERASEBKGND.to_u64(), 0u64, 0u64, 0u64)) == .Handled(0u64)
+        }
+        if ok {
+            std.sync.Shared.with_mutex(probe) { mut p => p.sw_paint_reentered += 1u64 }
+        }
+        0xDC02u64
+    }
+    fn end_paint(_h: u64) {
+        if User32CStateLease.take() is .Some(s) {
+            User32CStateLease.put(move s)
+            std.sync.Shared.with_mutex(probe) { mut p => p.sw_end_reentered += 1u64 }
+        }
+    }
+    fn get_dc(_h: u64) -> u64 { 0u64 }
+    fn release_dc(_h: u64, _dc: u64) {}
+    fn window_outer_dc(_h: u64) -> u64 { 0u64 }
+    fn window_client_dc(_h: u64) -> u64 { 0u64 }
+    fn dc_window_handle(_dc: u64) -> u64 { 0u64 }
+    fn client_to_screen(_h: u64, _p: Point) -> Option<Point> { .None }
+    fn map_window_points(_f: u64, _t: u64, _p: Point) -> Option<Point> { .None }
+    fn full_window_handle(h: u64) -> u64 { h }
+    fn get_dpi_for_window(_h: u64) -> u32 { 96u32 }
+    fn get_window_dpi_context(_h: u64) -> i64 { 0i64 }
+    fn set_thread_dpi_context(_c: i64) -> i64 { 0i64 }
+    fn physical_child_rect(_p: u64, _r: Rect) -> Option<Rect> { .None }
+    fn dc_region_bounds(_h: u64, _o: bool) -> Option<Rect> { .None }
+    fn default_minmax(_s: u32, _e: u32) -> MinMaxInfo {
+        MinMaxInfo {
+            min_track: Point { x: 1i32, y: 1i32 }
+            max_track: Point { x: 1920i32, y: 1080i32 }
+        }
+    }
+    fn window_from_client(_h: u64, c: Rect, _s: u32, _e: u32) -> Rect { c }
+    fn default_hit_test(_h: u64, _p: Point) -> i64 { HTNOWHERE }
+    fn caption_bounds(_o: Rect, _c: Rect, _s: u32, _e: u32) -> Option<Rect> { .None }
+    fn caption_parts(_h: u64, _c: Rect, _s: u32, _e: u32) -> CaptionParts { CaptionParts {} }
+    fn default_nc_paint(_h: u64, _r: u64) {}
+    fn default_get_icon(_h: u64, _k: u64) -> u64 { 0u64 }
+    fn single_surface_mode() -> bool { false }
+    fn single_surface_has_rect(_s: u32) -> bool { false }
+    fn notify_win_event(_e: u32, _h: u64, _o: i32, _c: i32) {}
+    fn send_message(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 {
+        if User32CStateLease.take() is .Some(s) {
+            User32CStateLease.put(move s)
+            std.sync.Shared.with_mutex(probe) { mut p => p.send_reentered += 1u64 }
+        }
+        0i64
+    }
+    fn send_message_checked(_h: u64, _m: u32, _w: u64, _l: i64) -> Option<i64> { .None }
+    fn post_message(_h: u64, _m: u32, _w: u64, _l: i64) {}
+    fn def_window_proc_w(h: u64, m: u32, _w: u64, _l: i64) -> i64 {
+        if m == WM_PAINT {
+            let mdi_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_MDI_WNDPROC * DISPATCH_STRIDE)
+            let ok = provide { User32CHost.Unavailable } {
+                try_dispatch_unlocked(mdi_va, Win64Args.from_host_call(h, WM_ERASEBKGND.to_u64(), 0u64, 0u64, 0u64)) == .Handled(0u64)
+            }
+            if ok {
+                std.sync.Shared.with_mutex(probe) { mut p => p.mdi_paint_reentered += 1u64 }
+            }
+            return 0x77i64
+        }
+        0i64
+    }
+    fn def_window_proc_a(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0i64 }
+    fn set_system_timer(_h: u64, _id: u64, _d: u32) {}
+    fn kill_system_timer(_h: u64, _id: u64) {}
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn set_foreground_window(_h: u64) -> bool { false }
+    fn active_window() -> u64 { 0u64 }
+    fn focus_window() -> u64 { 0u64 }
+    fn set_focus(_h: u64) -> u64 { 0u64 }
+    fn get_capture() -> u64 { 0u64 }
+    fn set_capture(_h: u64) -> u64 { 0u64 }
+    fn release_capture() {}
+    fn get_key_state(vk: i32) -> i16 { if vk == 0x11i32 { -128i16 } else { 0i16 } }
+    fn get_system_metrics(index: i32) -> i32 {
+        match index {
+            0i32 => 1920i32
+            1i32 => 1080i32
+            2i32 | 3i32 => 17i32
+            4i32 => 23i32
+            5i32 | 6i32 => 1i32
+            8i32 => 4i32
+            33i32 => 4i32
+            51i32 => 19i32
+            57i32 => 154i32
+            58i32 => 27i32
+            _ => 0i32
+        }
+    }
+    fn get_minimized_metrics() -> Option<MinimizedMetrics> { .None }
+    fn get_wheel_scroll_lines() -> u32 { 3u32 }
+    fn get_sys_color(_i: i32) -> u32 { 0u32 }
+    fn get_sys_color_brush(_i: i32) -> u64 { 0u64 }
+    fn primary_work_area() -> Rect { Rect {} }
+    fn work_area_for_window(_h: u64) -> Rect { Rect {} }
+    fn guest_monitors() -> Vec<MonitorRects> { [] }
+    fn get_menu(_h: u64) -> u64 { 0u64 }
+    fn set_menu(_h: u64, _m: u64) -> bool { false }
+    fn get_system_menu(_h: u64, _r: bool) -> u64 { 0u64 }
+    fn is_menu(_m: u64) -> bool { false }
+    fn get_menu_item_count(_m: u64) -> i32 { -1i32 }
+    fn get_menu_state(_m: u64, _id: u32, _f: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn get_menu_item_id(_m: u64, _p: i32) -> u32 { 0xFFFF_FFFFu32 }
+    fn get_sub_menu(_m: u64, _p: i32) -> u64 { 0u64 }
+    fn get_menu_item_bitmap(_m: u64, _p: i32) -> u64 { 0u64 }
+    fn append_menu_w(_m: u64, _f: u32, _id: u64, _t: u64) -> bool { false }
+    fn insert_menu_w(_m: u64, _p: u32, _f: u32, _id: u64, _t: u64) -> bool { false }
+    fn remove_menu(_m: u64, _p: u32, _f: u32) -> bool { false }
+    fn enable_menu_item(_m: u64, _id: u32, _f: u32) -> i32 { -1i32 }
+    fn get_menu_default_item(_m: u64, _bp: u32, _f: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_menu_default_item(_m: u64, _id: u32, _bp: u32) {}
+    fn draw_menu_bar(_h: u64) {}
+    fn load_icon_w(_i: u64, _n: u64) -> u64 { 0u64 }
+    fn load_cursor_w(_i: u64, _n: u64) -> u64 { 0u64 }
+    fn load_bitmap_w(_i: u64, _n: u64) -> u64 { 0u64 }
+    fn load_image_w(_i: u64, _n: u64, _k: u32, _cx: i32, _cy: i32, _f: u32) -> u64 { 0u64 }
+    fn icon_dimensions(_h: u64) -> Option<(u32, u32)> { .None }
+    fn draw_icon_ex(_dc: u64, _x: i32, _y: i32, _h: u64, _cx: i32, _cy: i32) -> bool { false }
+    fn clipboard_read_unicode(_h: u64, _ml: bool) -> Option<Vec<u16>> { .None }
+    fn clipboard_write_unicode(_h: u64, _t: [u16]) -> bool { false }
+    fn get_dlg_item(_d: u64, _id: i32) -> u64 { 0u64 }
+    fn end_dialog(_d: u64, _r: i64) {}
+    fn run_modal_dialog(_va: u64, _len: u64, _o: u64, _p: u64, _pm: i64) -> i64 { -1i64 }
+    fn dialog_font_units(_f: u64) -> Option<(i32, i32)> { .None }
+    fn dialog_proc_alias(_h: u64, _t: u64, _a: bool) -> u64 { 0u64 }
+    fn dialog_wow_get_info(_h: u64, _c: i32) -> u64 { 0u64 }
+    fn dialog_wow_run(_h: u64, _d: u64) -> i64 { 0i64 }
+    fn scroll_draw_target() -> Option<u64> { .None }
+    fn user_api_scroll_proc(_h: u64, _m: u32, _w: u64, _l: i64, _u: i32) -> Option<i64> { .None }
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_bitmap_info(_h: u64) -> Option<BitmapInfo> { .None }
+    fn gdi_get_bitmap_bits_len(_h: u64) -> i32 { 0i32 }
+    fn gdi_clone_bitmap(_h: u64, _w: i32, _ht: i32, _bpp: u32) -> u64 { 0u64 }
+    fn gdi_delete_object(_h: u64) -> bool { false }
+    fn gdi_get_current_object(_dc: u64, _k: u32) -> u64 { 0u64 }
+    fn gdi_create_compatible_dc(_dc: u64) -> u64 { 0u64 }
+    fn gdi_create_compatible_bitmap(_dc: u64, _w: i32, _h: i32) -> u64 { 0u64 }
+    fn gdi_delete_dc(_dc: u64) {}
+    fn gdi_select_object(_dc: u64, _h: u64) -> u64 { 0u64 }
+    fn gdi_get_stock_object(_i: i32) -> u64 { 0u64 }
+    fn gdi_save_dc(_dc: u64) -> i32 { 0i32 }
+    fn gdi_restore_dc(_dc: u64, _l: i32) -> bool { false }
+    fn gdi_intersect_clip_rect(_dc: u64, _r: Rect) -> i32 { 0i32 }
+    fn gdi_get_clip_box(_dc: u64) -> (i32, Rect) { (0i32, Rect {}) }
+    fn gdi_pat_blt(_dc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool { false }
+    fn gdi_bit_blt(_d: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _s: u64, _sx: i32, _sy: i32, _rop: u32) -> bool { false }
+    fn gdi_stretch_blt(_d: u64, _dr: Rect, _s: u64, _sr: Rect, _rop: u32) -> bool { false }
+    fn gdi_get_pixel(_dc: u64, _x: i32, _y: i32) -> u32 { 0xFFFF_FFFFu32 }
+    fn gdi_create_solid_brush(_c: u32) -> u64 { 0u64 }
+    fn gdi_set_bk_mode(_dc: u64, _m: i32) {}
+    fn gdi_set_bk_color(_dc: u64, _c: u32) {}
+    fn gdi_set_text_color(_dc: u64, _c: u32) {}
+    fn gdi_get_text_color(_dc: u64) -> u32 { 0u32 }
+    fn gdi_text_out_w(_dc: u64, _x: i32, _y: i32, _t: [u16]) {}
+    fn gdi_ext_text_out_w(_dc: u64, _x: i32, _y: i32, _o: u32, _r: Rect, _t: [u16]) {}
+    fn gdi_tabbed_text_out_w(_dc: u64, _x: i32, _y: i32, _t: [u16], _tabs: [i32], _o: i32) {}
+    fn gdi_get_char_dimensions(_dc: u64) -> Option<(i32, i32)> { .None }
+    fn gdi_get_text_extent_ex_w(_dc: u64, _t: [u16]) -> Option<Vec<i32>> { .None }
+    fn gdi_get_text_extent_cx(_dc: u64, _t: [u16]) -> Option<i32> { .None }
+    fn fill_rect(_dc: u64, _r: Rect, _b: u64) -> bool { false }
+    fn frame_rect(_dc: u64, _r: Rect, _b: u64) -> bool { false }
+    fn invert_rect(_dc: u64, _r: Rect) -> bool { false }
+    fn draw_focus_rect(_dc: u64, _r: Rect) {}
+    fn draw_edge(_dc: u64, _r: Rect, _e: u32, _f: u32) -> bool { false }
+    fn draw_frame_control(_dc: u64, _r: Rect, _k: u32, _s: u32) -> Option<Rect> { .None }
+    fn draw_caption(_h: u64, _dc: u64, _r: Rect, _f: u32) -> bool { false }
+    fn draw_text_w(_dc: u64, _t: [u16], r: Rect, _f: u32) -> (i32, Rect) { (0i32, r) }
+    fn wide_to_mb(_cp: u32, _u: [u16]) -> Result<Vec<u8>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn is_valid_locale(_lcid: u32) -> bool { false }
+    fn get_user_default_lcid() -> u32 { 0x0409u32 }
+    fn enum_directory(_p: str) -> Result<Vec<DirEntry>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn get_logical_drives() -> u32 { 0u32 }
+    fn dwm_set_accent(_h: u64, _p0: u32, _p1: u32, _p2: u32, _p3: u32) -> bool { false }
+    fn dwm_set_caption_attribute(_h: u64, _s: u32, _v: u32) -> i32 { -0x7FFF_BFFF } // E_FAIL
+    fn nt_user_acquire_iam_key(_k: u64) -> Option<i32> { .None }
+    fn nt_user_enable_iam_access(_k: u64, _e: i32) -> Option<i32> { .None }
+    fn nt_user_register_window_arrangement_callout(_h: u64, _r: i32) -> Option<i32> { .None }
+    fn nt_user_enable_shell_window_management_behavior(_m: u32, _f: u32) -> Option<i32> { .None }
+    fn win32u_delegate_move_size_to_shell(_h: u64, _e: u64) -> bool { false }
+    fn win32u_on_begin_size_drag(_h: u64, _id: u64, _e: u64, _k: bool) {}
+    fn win32u_on_move_drag_motion(_h: u64, _id: u64, _pt: Point, _mn: Point, _mx: Point) {}
+    fn win32u_drag_limits(_h: u64, _id: u64) -> Option<(Point, Point)> { .None }
+    fn win32u_validate_custom_dock_drop(_h: u64, _id: u64, _mn: Point, _mx: Point) -> Option<Rect> { .None }
+    fn edit_accepts_insert(_h: u64, _extra: [u16]) -> bool { true }
+    fn edit_autocomplete_run(_h: u64) {}
+    fn on_wow_active_changed(_active: bool) {}
+    fn set_wow_creating(_creating: bool) {}
+}
+
+test "user32_c_mdi_and_switcher_wndproc_release_lease" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = User32CState.new()
+        let mdi_h = 0x400u64
+        let sw_h = 0x500u64
+        st.mdi_clients.insert(mdi_h, MdiClient { frame: 0x3FFu64, active: 0x401u64 })
+        st.switchers.push(Switcher { hwnd: sw_h, tid: 1u64, entries: [0x601u64, 0x602u64], selected: 0u64, columns: 2u64 })
+        let msg_va = guest_vm_alloc_zero(mut st, 48u64)
+        assert msg_va != 0u64
+        let _ = wr_u32(msg_va + 8u64, WM_KEYDOWN)
+        let _ = wr_u64(msg_va + 16u64, 9u64)
+        let box = std.sync.Shared.new_mutex(Option<User32CState>.Some(move st))
+        let probe = std.sync.Shared.new_mutex(U32CReentProbe {})
+        let mdi_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_MDI_WNDPROC * DISPATCH_STRIDE)
+        let sw_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_SWITCHER_WNDPROC * DISPATCH_STRIDE)
+        let frame_va = DISPATCH_BASE + (10u64 * DISPATCH_STRIDE)
+        let xlate_va = DISPATCH_BASE + (47u64 * DISPATCH_STRIDE)
+        win32_rt_base.tls_set_last_error(0x5151u32)
+        provide { TestUser32CLease(box.share()) } {
+            provide { ReentUser32CHost(probe.share()) } {
+                assert try_dispatch_unlocked(mdi_va, Win64Args.from_host_call(mdi_h, WM_PAINT.to_u64(), 0u64, 0u64, 0u64)) == .Handled(0x77u64)
+                assert try_dispatch_unlocked(mdi_va, Win64Args.from_host_call(mdi_h, WM_MDIGETACTIVE.to_u64(), 0u64, 0u64, 0u64)) == .Handled(0x401u64)
+                assert try_dispatch_unlocked(mdi_va, Win64Args.from_host_call(0x999u64, WM_NCCALCSIZE.to_u64(), 0u64, 0u64, 0u64)) == .Handled(0u64)
+                assert try_dispatch_unlocked(sw_va, Win64Args.from_host_call(sw_h, WM_PAINT.to_u64(), 0u64, 0u64, 0u64)) == .Handled(0u64)
+                assert try_dispatch_unlocked(frame_va, Win64Args.from_host_call(0x3FFu64, mdi_h, WM_PAINT.to_u64(), 0u64, 0u64)) == .Handled(0x77u64)
+                assert try_dispatch_unlocked(xlate_va, Win64Args.from_host_call(mdi_h, msg_va, 0u64, 0u64, 0u64)) == .Handled(1u64)
+                assert win32_rt_base.tls_get_last_error() == 0x5151u32
+            }
+        }
+        let (mp, sp, se, sr) = std.sync.Shared.with_mutex(probe) { p =>
+            (p.mdi_paint_reentered, p.sw_paint_reentered, p.sw_end_reentered, p.send_reentered)
+        }
+        drop_u32c_probe(move probe)
+        assert mp == 2u64 && sp == 1u64 && se == 1u64 && sr == 1u64
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_u32c_lease_box(move box)
         if rem is .Some(s) { s.destroy() } else { assert false }

@@ -673,6 +673,282 @@ priv fn s32b_view_editor_proc_unlocked(
     .Handled(i64_to_u64(ret))
 }
 
+priv fn s32b_view_draw_label_unlocked(dc: u64, text: [u16], cell: Rect) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    if text.len() == 0u64 || sat_sub_i32(cell.right, cell.left) < 8i32 { return }
+    let tva = s32b_alloc_wide_z_unlocked(text)
+    if tva == 0u64 { return }
+    let r = Rect { left: cell.left + 4i32, top: cell.top, right: cell.right - 4i32, bottom: cell.bottom }
+    let _ = Shell32BHost.draw_text_w(dc, tva, low_u32(text.len()).cast_signed(), r, 0x8824u32)
+    s32b_free_unlocked(tva)
+}
+
+priv fn s32b_view_paint_unlocked(id: u32, hwnd: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    let ps = s32b_alloc_unlocked(72u64, true)
+    if ps == 0u64 { return }
+    let dc = Shell32BHost.begin_paint(hwnd, ps)
+    if dc == 0u64 {
+        s32b_free_unlocked(ps)
+        return
+    }
+    let .Some(st) = Shell32BStateLease.take() else {
+        let _ = Shell32BHost.end_paint(hwnd, ps)
+        s32b_free_unlocked(ps)
+        return
+    }
+    let snap = view_paint_snapshot(st, id)
+    Shell32BStateLease.put(move st)
+    let area = Rect { left: 0i32, top: 0i32, right: snap.width, bottom: snap.height }
+    let _ = Shell32BHost.fill_rect(dc, area, Shell32BHost.get_sys_color_brush(5i32))
+    let old_mode = Shell32BHost.set_bk_mode(dc, 1i32)
+    let old_color = Shell32BHost.set_text_color(dc, Shell32BHost.get_sys_color(8i32))
+    if snap.header > 0i32 {
+        let hrect = Rect { left: 0i32, top: 0i32, right: snap.width, bottom: snap.header }
+        let _ = Shell32BHost.fill_rect(dc, hrect, Shell32BHost.get_sys_color_brush(15i32))
+        let x: i32 = 0i32
+        for ci in 0u64..snap.cols_w.len() {
+            let right = std.num.min(sat_add_i32(x, snap.cols_w[ci]), snap.width)
+            let cr = Rect { left: x, top: 0i32, right, bottom: snap.header }
+            if snap.has_sort && snap.sort_col.to_u64() == ci {
+                let h = clone_u16s(snap.cols_h[ci].view_of())
+                h.push(0x20u16)
+                h.push(if snap.sort_desc { 0x25BCu16 } else { 0x25B2u16 })
+                s32b_view_draw_label_unlocked(dc, h.view_of(), cr)
+            } else {
+                s32b_view_draw_label_unlocked(dc, snap.cols_h[ci].view_of(), cr)
+            }
+            if right >= snap.width { break }
+            x = right
+        }
+    }
+    let focused = Shell32BHost.get_focus() == hwnd
+    for off in 0u64..snap.vis_sel.len() {
+        let row_i = snap.start + off
+        let y = snap.header + low_u32(off).cast_signed() * VIEW_ROW_HEIGHT
+        if y >= snap.height { break }
+        let rect = Rect { left: 0i32, top: y, right: snap.width, bottom: y + VIEW_ROW_HEIGHT }
+        let sel = snap.vis_sel[off]
+        if sel { let _ = Shell32BHost.fill_rect(dc, rect, Shell32BHost.get_sys_color_brush(13i32)) }
+        let _ = Shell32BHost.set_text_color(dc, Shell32BHost.get_sys_color(if sel { 14i32 } else { 8i32 }))
+        let chk = snap.vis_chk[off]
+        if chk is .Some(ck) {
+            let br = Rect { left: 3i32, top: y + 3i32, right: VIEW_ROW_HEIGHT - 3i32, bottom: y + VIEW_ROW_HEIGHT - 3i32 }
+            let fst = if ck == SVSI_CHECK { 0x400u32 } else if ck == SVSI_CHECK2 { 0x408u32 } else { 0u32 }
+            let _ = Shell32BHost.draw_frame_control(dc, br, 4u32, fst)
+        }
+        let x: i32 = 0i32
+        for j in 0u64..snap.vis_cells[off].len() {
+            let right = if j < snap.cols_w.len() { std.num.min(sat_add_i32(x, snap.cols_w[j]), snap.width) } else { snap.width }
+            let left = if j == 0u64 && chk.is_some() { VIEW_ROW_HEIGHT } else { x }
+            s32b_view_draw_label_unlocked(dc, snap.vis_cells[off][j].view_of(), Rect { left, top: y, right, bottom: y + VIEW_ROW_HEIGHT })
+            if right >= snap.width { break }
+            x = right
+        }
+        if focused {
+            if snap.focus is .Some(fi) && fi == row_i { let _ = Shell32BHost.draw_focus_rect(dc, rect) }
+        }
+    }
+    let _ = Shell32BHost.set_text_color(dc, old_color)
+    let _ = Shell32BHost.set_bk_mode(dc, old_mode)
+    let _ = Shell32BHost.end_paint(hwnd, ps)
+    s32b_free_unlocked(ps)
+}
+
+priv fn s32b_view_default_command_unlocked(id: u32) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return false }
+    let pair: Option<(u64, u64)> = if st.views.get_view(id) is .Some(v) { .Some((v.obj_va, v.dialog_va)) } else { .None }
+    Shell32BStateLease.put(move st)
+    let .Some((obj_va, dlg_va)) = pair else { return false }
+    if dlg_va == 0u64 { return false }
+    let ret = s32b_com_retain_unlocked(dlg_va)
+    let ok = s32b_com_call_slot3_unlocked(ret, 3u64, obj_va, 0u64, 0u64) == S_OK
+    let _ = s32b_com_release_unlocked(ret)
+    ok
+}
+
+priv fn s32b_view_toggle_check_unlocked(id: u32, expected_gen: u64, index: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return false }
+    let .Some(v) = st.views.remove(id) else {
+        Shell32BStateLease.put(move st); return false
+    }
+    if v.listing_gen != expected_gen || index >= v.rows.len() {
+        let _ = st.views.insert(id, move v)
+        Shell32BStateLease.put(move st); return false
+    }
+    let .Some(cur) = view_checkbox(v, index) else {
+        let _ = st.views.insert(id, move v)
+        Shell32BStateLease.put(move st); return false
+    }
+    let three = (v.flags & FWF_TRICHECKSELECT) != 0u32
+    let hwnd = v.hwnd
+    if !three && (v.flags & FWF_AUTOCHECKSELECT) != 0u32 {
+        let _ = st.views.insert(id, move v)
+        Shell32BStateLease.put(move st)
+        let fl = SVSI_FOCUSED | SVSI_ENSUREVISIBLE | (if cur == 0u32 { SVSI_SELECT } else { 0u32 })
+        let one: [u64; 1] = [index]
+        return s32b_view_select_unlocked(id, expected_gen, one, fl) == S_OK
+    }
+    if cur == 0u32 {
+        let _ = v.checks.insert(index, SVSI_CHECK)
+    } else if cur == SVSI_CHECK && three {
+        let _ = v.checks.insert(index, SVSI_CHECK2)
+    } else {
+        let _ = v.checks.remove(index)
+    }
+    v.focus = .Some(index)
+    let _ = st.views.insert(id, move v)
+    Shell32BStateLease.put(move st)
+    if hwnd != 0u64 { let _ = Shell32BHost.invalidate_rect(hwnd, false) }
+    s32b_view_notify_dialog_unlocked(id, CDBOSC_STATECHANGE)
+    true
+}
+
+priv fn s32b_view_context_help_unlocked(this_va: u64, enter: i32) -> Shell32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
+    let .Some(id) = view_primary(st, this_va) else {
+        Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    let hwnd0 = if st.views.get_view(id) is .Some(v) { v.hwnd } else {
+        Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    Shell32BStateLease.put(move st)
+    if view_check_thread_hwnd(hwnd0) is .Err(hr) { return .Handled(i32_to_u64(hr)) }
+    let .Some(st2) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let .Some(v) = st2.views.remove(id) else {
+        Shell32BStateLease.put(move st2); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    if v.hwnd != hwnd0 || v.browser_va == 0u64 || v.changing_help {
+        let _ = st2.views.insert(id, move v)
+        Shell32BStateLease.put(move st2); return .Handled(i32_to_u64(E_UNEXPECTED))
+    }
+    v.changing_help = true
+    let browser_va = v.browser_va
+    let _ = st2.views.insert(id, move v)
+    Shell32BStateLease.put(move st2)
+    let browser = s32b_com_retain_unlocked(browser_va)
+    let hr = s32b_com_call_slot3_unlocked(browser, 4u64, enter.cast_unsigned().to_u64(), 0u64, 0u64)
+    let _ = s32b_com_release_unlocked(browser)
+    let .Some(st3) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let .Some(v2) = st3.views.remove(id) else {
+        Shell32BStateLease.put(move st3); return .Handled(i32_to_u64(E_UNEXPECTED))
+    }
+    v2.changing_help = false
+    if v2.hwnd != hwnd0 {
+        let _ = st3.views.insert(id, move v2)
+        Shell32BStateLease.put(move st3); return .Handled(i32_to_u64(E_UNEXPECTED))
+    }
+    if hr == S_OK { v2.help_mode = enter != 0i32 }
+    let _ = st3.views.insert(id, move v2)
+    Shell32BStateLease.put(move st3)
+    .Handled(i32_to_u64(hr))
+}
+
+priv fn s32b_view_translate_unlocked(this_va: u64, msg_va: u64) -> Shell32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st0) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed { Shell32BStateLease.put(move st0); return .Fallback }
+    Shell32BStateLease.put(move st0)
+    if msg_va == 0u64 || !readable(msg_va, 48u64) { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let m_hwnd = rd_u64(msg_va) ?? 0u64
+    let m_msg = rd_u32(msg_va + 8u64) ?? 0u32
+    let m_wp = rd_u64(msg_va + 16u64) ?? 0u64
+    let m_lp = (rd_u64(msg_va + 24u64) ?? 0u64).cast_signed()
+    if m_msg != 0x0100u32 || m_hwnd == 0u64 { return .Handled(i32_to_u64(S_FALSE)) }
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let .Some(id) = view_primary(st, this_va) else {
+        Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    let info: Option<(u64, u64)> = if st.views.get_view(id) is .Some(v) {
+        let ec: u64 = if v.editor is .Some(e) { e.child } else { 0u64 }
+        .Some((v.hwnd, ec))
+    } else { .None }
+    Shell32BStateLease.put(move st)
+    let .Some((hwnd, ed_child)) = info else { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    if view_check_thread_hwnd(hwnd) is .Err(hr) { return .Handled(i32_to_u64(hr)) }
+    if ed_child == m_hwnd && (m_wp == 0x0Du64 || m_wp == 0x1Bu64) {
+        let _ = Shell32BHost.send_message_w(m_hwnd, 0x0100u32, m_wp, m_lp)
+        return .Handled(i32_to_u64(S_OK))
+    }
+    .Handled(i32_to_u64(if m_hwnd == hwnd && s32b_view_key_down_unlocked(id, m_wp) { S_OK } else { S_FALSE }))
+}
+
+priv fn s32b_view_activate_unlocked(this_va: u64, status: u32) -> Shell32BUnlockedResult needs {
+    Shell32BHost, Shell32BStateLease
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
+    if status > 3u32 { Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let .Some(id) = view_primary(st, this_va) else {
+        Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    let hwnd0 = if st.views.get_view(id) is .Some(v) { v.hwnd } else {
+        Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    Shell32BStateLease.put(move st)
+    if view_check_thread_hwnd(hwnd0) is .Err(hr) { return .Handled(i32_to_u64(hr)) }
+    let .Some(st2) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let .Some(v) = st2.views.remove(id) else {
+        Shell32BStateLease.put(move st2); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    if v.hwnd == 0u64 || v.hwnd != hwnd0 {
+        let _ = st2.views.insert(id, move v)
+        Shell32BStateLease.put(move st2); return .Handled(i32_to_u64(E_UNEXPECTED))
+    }
+    if v.activation == status {
+        let _ = st2.views.insert(id, move v)
+        Shell32BStateLease.put(move st2); return .Handled(i32_to_u64(S_OK))
+    }
+    v.activation = status
+    let hwnd = v.hwnd
+    let _ = st2.views.insert(id, move v)
+    Shell32BStateLease.put(move st2)
+    if status == 0u32 && Shell32BHost.get_focus() == hwnd {
+        let _ = Shell32BHost.set_focus(0u64)
+    } else if status == 2u32 {
+        let _ = Shell32BHost.set_focus(hwnd)
+    }
+    let _ = Shell32BHost.invalidate_rect(hwnd, false)
+    .Handled(i32_to_u64(S_OK))
+}
+
+priv fn s32b_view_property_pages_unlocked(
+    this_va: u64,
+    reserved: u32,
+    add_page: u64,
+    data: i64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
+    if add_page == 0u64 { Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let .Some(id) = view_primary(st, this_va) else {
+        Shell32BStateLease.put(move st); return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    let req = heap_alloc_raw(mut st, 24u64, true)
+    Shell32BStateLease.put(move st)
+    if req == 0u64 { return .Handled(i32_to_u64(E_OUTOFMEMORY)) }
+    let _ = wr_u32(req, reserved)
+    let _ = wr_u64(req + 8u64, add_page)
+    let _ = wr_u64(req + 16u64, data.cast_unsigned())
+    let hr = s32b_view_notify_unlocked(id, SFVM_ADDPROPERTYPAGES, 0u64, req.cast_signed())
+    s32b_free_unlocked(req)
+    .Handled(i32_to_u64(hr))
+}
+
 priv fn s32b_view_key_down_unlocked(id: u32, key: u64) -> bool needs {
     port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
     win32_rt_base.GuestIo
@@ -692,10 +968,7 @@ priv fn s32b_view_key_down_unlocked(id: u32, key: u64) -> bool needs {
     }
     Shell32BStateLease.put(move st)
     if help {
-        if key == 0x1Bu64 && Shell32BStateLease.take() is .Some(st2) {
-            let _ = view_context_help(mut st2, obj_va, 0i32)
-            Shell32BStateLease.put(move st2)
-        }
+        if key == 0x1Bu64 { let _ = s32b_view_context_help_unlocked(obj_va, 0i32) }
         return true
     }
     if key == 0x08u64 {
@@ -709,25 +982,11 @@ priv fn s32b_view_key_down_unlocked(id: u32, key: u64) -> bool needs {
         return if one_sel is .Some(i) { s32b_view_begin_edit_unlocked(id, lg, i, SVSI_EDIT) == S_OK } else { false }
     }
     if key == 0x74u64 { return s32b_view_reload_unlocked(id, .None, .None) >= 0i32 }
-    if key == 0x0Du64 {
-        if Shell32BStateLease.take() is .Some(st2) {
-            let ok = view_default_command(mut st2, id)
-            Shell32BStateLease.put(move st2)
-            return ok
-        }
-        return false
-    }
+    if key == 0x0Du64 { return s32b_view_default_command_unlocked(id) }
     if n == 0u64 { return false }
     let last = n - 1u64
     let cur = focus ?? 0u64
-    if key == 0x20u64 {
-        let toggled = if Shell32BStateLease.take() is .Some(st2) {
-            let ok = view_toggle_check(mut st2, id, lg, cur)
-            Shell32BStateLease.put(move st2)
-            ok
-        } else { false }
-        if toggled { return true }
-    }
+    if key == 0x20u64 && s32b_view_toggle_check_unlocked(id, lg, cur) { return true }
     let index: u64 = match key {
         0x24u64 => 0u64
         0x23u64 => last
@@ -798,8 +1057,8 @@ priv fn s32b_view_proc_unlocked(
         return .Handled(i64_to_u64(out))
     }
     if msg == 0x000Fu32 {
-        view_paint(mut st2, id, hwnd)
         Shell32BStateLease.put(move st2)
+        s32b_view_paint_unlocked(id, hwnd)
         let _ = s32b_com_release_unlocked(owned_va)
         return .Handled(0u64)
     }
