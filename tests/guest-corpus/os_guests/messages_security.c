@@ -1,4 +1,5 @@
 #include "check.h"
+#include <aclapi.h>
 
 static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (msg == WM_APP+1) return (LRESULT)(w+l);
@@ -21,6 +22,14 @@ int main(void) {
     CHECK(dc && GetDeviceCaps(dc, TECHNOLOGY) == DT_RASDISPLAY && (GetDeviceCaps(dc, RASTERCAPS) & RC_BITBLT));
     CHECK(GetDeviceCaps(dc, HORZRES) == GetSystemMetrics(SM_CXSCREEN) && GetDeviceCaps(dc, HORZSIZE) > 0 && GetDeviceCaps(dc, VREFRESH) > 0);
     CHECK(DeleteDC(dc));
+
+    // Missing named objects must not leave stale allocations with the caller.
+    PACL missing = (PACL)1;
+    PSECURITY_DESCRIPTOR descriptor = (void *)1;
+    CHECK(GetNamedSecurityInfoW(L"C:\\absent-acl-corpus.tmp", SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION, NULL, NULL, &missing, NULL,
+                                &descriptor) == ERROR_FILE_NOT_FOUND);
+    CHECK(!missing && !descriptor);
 
     HANDLE token, duplicate;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY|TOKEN_DUPLICATE, &token));
