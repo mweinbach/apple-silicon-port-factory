@@ -156,8 +156,41 @@ runtime** under [`blood/`](../blood/README.md)
   `145.97 MiB`), and `libport_ios_host_ios.a` (`--target ios-arm64 --opt s`) **`46.80 GiB`**
   (`120.22s`, `116.72 MiB`; `-21.3%` RSS / `-14.0%` size vs. `59.43 GiB` / `135.76 MiB`).
   Workspace-wide `blood test --list` is now plan-only in `0.0.26` and finishes cleanly in
-  **`1.64s`** (`4,300` tests, `537 MiB` RSS; no longer hangs). *(The detailed Wave 29 snapshot
-  below preserves the full `blood 0.0.25` verification campaign for historical reference.)*
+  **`1.64s`** (`4,300` tests, `537 MiB` RSS; no longer hangs).
+- **Waves 32–34 updates (`325ca2457..c62946d9c`, `10` commits, Blood `0.0.26`; see
+  [ToDos](TODOS.md) for the per-commit breakdown):** Hosted `xcode-27` CI (`e77b1864b`, Xcode
+  `27.3+` for Metal 4.1 SDK; skips `gen_blood_ordinals.py --check` when optional
+  `third_party/wine-12` is absent) passed both jobs (run `52451997466`); `146 GiB` was reclaimed
+  from legacy Cargo `target/` (`re/ghidra/` preserved). Concurrent-lookup audits converted `115`
+  slot sites (`325ca2457` `SLOT_NT` `41`/`16` kept + `3` companion races, `nt_io_cancel` `100/100`;
+  `1bbf145e2` `SLOT_K32` `7`/`3` kept; `df4dc57d8` `SLOT_REG`/`SLOT_CRT`/`SLOT_UGA` `67`
+  [`3`/`1`/`63`], `1` unsafe-to-wait site `runtime.blood:5952` `RunnerExternalHandleHook.try_close`
+  kept inline). `b9acc9283` updated `4` `d3d12-extras` tests for `MTL_SHADER_VALIDATION=1`
+  (`37/37` on & off, guards kept) and dropped `6` dead `priv` items in `gs_tess_fetch.blood`;
+  `406b92fbb` retired obsolete `create_raytracing_pipeline()` (`0` hits repo-wide). `32230def2`
+  leased `CPrivateProfileCache_Save` (`0xffff400075000040`, `win32-winstorage-d`), giving
+  `zero_profile498` `busy=0` (`57 ms` direct, `rt_jit=0`); full `49922d9d3` guest corpus (`--mode
+  aot-only`) passed **`1,748/1,748`** (`57/57` core, `40/40` GPU `MTL_DEBUG_LAYER=1`, `1,651/1,651`
+  Wine, `rt_jit=0`, `0` `MTLDebug`; `52/57` `aot-strict` core; `27` `BUSY` lines remain across `24`
+  other passing Wine tests). `c1913e970` + `49922d9d3` wired `PORT_VSYNC`
+  (`PORT_VSYNC > AW2_VSYNC > game.toml > true`), added `[dlss45]` lifecycle logs, and split
+  `PsoBuildStats.{lib_wait_ns,lib_compile_ns}` (`lib_w=`/`lib_c=`): on AW2 (`49922d9d3`), cold
+  `1stPres=13,212 ms`, `pso=1,158/0`, `lib=1,173,076 ms` (`lib_w=327,007` [`27.9%`], `lib_c=788,785`
+  [`67.2%`]) dropped on warm to `1stPres=5,940 ms`, `arc=1,126/1,158` (`97.24%`), `lib=138 ms`
+  (`lib_w=0`, `lib_c=119`), confirming Wave 28's `366.5s`/`833.9s` (`1,200.4s` sum) was cold
+  `MTLCompilerService` XPC compile + `CompileLimiter` wait, not a Blood regression. `c62946d9c`
+  (Wave 34c) populated DXGI formats + DRS/format-keyed lifecycle + spatial fallback + honest
+  `E_INVALIDARG -> SL_RESULT_ERROR_INVALID_PARAMETER` in `streamline.blood` (`SL_FEATURE_DLSS` /
+  `SL_FEATURE_DLSS_RR`) and added exit-time `[dlss45] summary evals=$n`: live Spider-Man 2
+  (`MTL_DEBUG_LAYER=1`) persisted `UPSCALE METHOD -> DLSS` after `ACCEPT` (`0x` `Failed to evaluate
+  DLSS`, down from `203x`), `ConvertScreenToRenderRes: 1114x626 (min 640x360, max 1920x1080)`,
+  `[dlss45] summary evals=3361`, `0/9` black tiles, `0` `MTLDebug`/`AGX`/`BUSY`/`FSR, code = 3`/
+  `0x80070057`. At `1bbf145e2`, iOS Step 5 re-checked `libport_ios_host_ios.a` `116.74 MiB`
+  (`46.96 GiB` RSS), `HelloProbe.app` `101M`, `0` `allow-jit`, `ios-verify` `9/9`,
+  `codesign --verify` PASS, and `port-factory ios-install` PASS (`9.04s`) on a paired physical
+  iPhone (`iOS 27.4`), with launch blocked by `FBSOpenApplicationErrorDomain error 7 (Locked)`.
+  *(The detailed Wave 29 snapshot below preserves the full `blood 0.0.25` verification campaign for
+  historical reference.)*
 - **Workspace (Wave 29, `blood 0.0.25`: full quiet-machine verification at `8bffc67af` [`#2137`, `29` commits ahead
   of Wave 28 closeout `a19b82050`; `2,793` files, `+89,143 / -48,353`] + polish commits `b6d2d3825`
   and `14c35655a` [`#2143`, `11` files `+195 / -161`; `31` commits ahead of `a19b82050`; `2,793`
@@ -408,7 +441,9 @@ runtime** under [`blood/`](../blood/README.md)
     `BUSY`, **`0`** `UNIMPLEMENTED`, **`0`** stubs, **`0`** `pso_err`, and **`0/0` bailouts
     (M/W)**. `univ_cold30` / `univ_warm45` saw elevated `lib` compile time (`366.5s` / `833.9s`,
     `univ_warm45` `arc_hits=210/1,158`), whereas `aw2_cold30` / `aw2_warm45` stayed at `204 ms` /
-    `169 ms` (`aw2_warm45` `arc_hits=1,140/1,158`).
+    `169 ms` (`aw2_warm45` `arc_hits=1,140/1,158`). *(Resolved in Wave 34 `49922d9d3`: confirmed
+    cold `MTLCompilerService` XPC compile + `CompileLimiter` wait; see Waves 32–34 updates
+    above.)*
   - **Zero-`allow-jit` `Static.app` (`721M`) & `StaticT1.app` (`723M`) (`1a57147a2`, `aot-only`,
     `18` `libaot_*.dylib` / `676,061,472` B, **`15`** attached = **`3,198,783`** blocks /
     `633,363,476` B, `bundle=PASS codesign=PASS`, `0` `allow-jit`, `rt_jit=0`, fresh empty probe
@@ -416,7 +451,7 @@ runtime** under [`blood/`](../blood/README.md)
     (`8,157 ms` `1stPres`); `StaticT1.app` (`125` `.metallib`s / `2,643,058` B with `pso/` stripped
     before `--precompiled-shaders`) `cold30` **`1,125`** (`11,771 ms` `1stPres`) / `warm30`
     **`1,939`** (`5,998 ms` `1stPres`, `64.10` / `79.95` post-1st FPS).
-- **Honest known limitations (`8bffc67af` / `14c35655a`, updated for `blood 0.0.26` at `9f83b6527`):**
+- **Honest known limitations (`8bffc67af` / `14c35655a`, updated for `blood 0.0.26` through `c62946d9c`):**
   1. **Upstream `blood 0.0.26` compiler & `ios-arm64` limits:** `0.0.26` (`anomalyco/blood`, source
      not in workspace) still lacks `Ffi.ios` (`scripts/build_ios_staticlibs.sh` remains required),
      rejects `--emit staticlib` on packages with active `-l`/`-framework` flags, and keeps the
@@ -437,16 +472,24 @@ runtime** under [`blood/`](../blood/README.md)
      `115,316,893` B at `14c35655a`).
   2. **Physical iOS launch, Overwatch Steam client & SM2 visual/DLSS:** signed `HelloProbe.app`
      (`8bffc67af`) carries `2` pre-existing `libport_ios_host_ios.a:prelink.o` `_dlopen`/`_dlsym`
-     imports (`0` added in Wave 29); physical iPhone deploy was skipped at `8bffc67af` (locked;
-     prior `1a57147a2` install `rc=0` & `devicectl` uninstall `rc=0` succeeded on physical iPhone
-     [`iOS 27.4`], with launch blocked solely by the lock screen `FBSOpenApplicationErrorDomain 7`,
-     `Locked`). Overwatch requires a live running Steam client for `SteamAPI_Init(2357570)` (honest
-     `MessageBoxW` + `ExitProcess(1)` matches Rust parity). Spider-Man 2 reaches live Brooklyn
-     gameplay + active web-swinging (`1a57147a2`) on both `port-runner` and packaged
-     `SpiderMan2.app`, with soft-edged dark rectangular foreground blocks, `8× FSR code = 3` /
-     `0x80070057` on menu→gameplay transition, a `live-ctl` `moveto` hover quirk on `2` startup
-     screens, and `nvngx_dlss*.dll` not yet loaded during the `PORT_DLSS=1 PORT_DLSS45=1` run
-     (saved settings stayed `FSR`/`None`; `sl.interposer.dll` is `builtin=true` in `game.toml`).
+     imports (`0` added in Wave 29); re-checked at `1bbf145e2` on Blood `0.0.26` (`HelloProbe.app`
+     `101M`, `ios-verify` `9/9`, `codesign --verify` PASS, `port-factory ios-install` PASS `9.04s`
+     on a paired physical iPhone [`iOS 27.4`]), with launch still blocked solely by the lock screen
+     (`FBSOpenApplicationErrorDomain error 7 (Locked)`). Overwatch requires a live running Steam
+     client for `SteamAPI_Init(2357570)` (honest `MessageBoxW` + `ExitProcess(1)` matches Rust
+     parity). Spider-Man 2 reaches live Brooklyn gameplay + active web-swinging on both
+     `port-runner` and packaged `SpiderMan2.app`; Wave 30 (`dd6b8eb62`, `fc7cf0c2a`) cleared the
+     dark foreground blocks and `FSR code = 3` / `0x80070057`, and Wave 34c (`c62946d9c`) verified
+     live Streamline UI `DLSS` -> `dlss45_metal` (`[dlss45] summary evals=3361`, `0/9` black tiles,
+     `0x` `Failed to evaluate DLSS`). Remaining caveats: human audio auditioning, a `live-ctl`
+     `moveto` hover quirk on `2` startup screens, `PORT_SHADER_PSO_OPT_V2` graphics-PSO
+     `opt_noop_disable` deferred (`PORT_NATIVE_ADMISSION` unwired legacy no-op; `PORT_VSYNC` wired
+     in `49922d9d3`), an unrelated pre-existing `SIGABRT` under `MTL_DEBUG_LAYER=1` on `QUIT TO
+     MAIN MENU` (Wave 34c Run 2, while still on `FSR 3.1.4`, `0` DLSS evals: `-[MTL4DebugCommandEncoder
+     barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:]:213`), and `0u32` formats
+     still passed at create/init time in `win32-gpu-vendor/nvidia.blood:454-487`
+     (`SUPER_SAMPLING`/`RAY_RECONSTRUCTION`) and `xess.blood:502-570` (`xess_init_with_hook`,
+     needing deferred creation on first evaluate/execute).
   3. **Win32 bridge caveats, stubs & minor follow-ups:** `926` `EXCEPTION_WINE_STUB` entries remain.
      All **`15/15`** deferred shard bridges are wired (`0` deferred; `34` verified non-gap
      artifacts), with honest behavioral boundaries: `token_default_privileges()` only seeds LUID
@@ -457,15 +500,16 @@ runtime** under [`blood/`](../blood/README.md)
      `ERROR_NOT_SUPPORTED`); `WLAN` uses `SIOCGIFMEDIA` privacy-safe enum (also reports virtual
      `ap1`/`awdl0`/`llw0`/`nan0` `IFM_IEEE80211` interfaces alongside `en1`; iOS empty list; zero
      SSID/BSSID/MAC); and `host_bridge*.blood` (`6,085` raw calls) and `59` non-sharded `win32-*`
-     packages are orthogonal to `needs_guest_io`. Open Wave 28 follow-ups: `zero_profile498` single
-     expected `BUSY` on `CPrivateProfileCache_Save` `0xffff400075000040` (`win32-winstorage-d`
-     `#127`), `2` pre-existing inter-procedural wrapper-hidden `0x1704` SCCs
-     (`0x1E -> 0x22 -> 0x1C -> 0x23 -> 0x1E` and `0x50 <-> 0x51`), `AW2_GAME_DIR` not yet wired into
-     `RunnerEnv` `legacy_game_dir` in `env_log.blood`, and AW2 `univ_cold30`/`univ_warm45` elevated
-     `lib` compile time at `1a57147a2` (`366.5s` / `833.9s` vs. `aw2_cold30`/`aw2_warm45` `204 ms` /
-     `169 ms`).
+     packages are orthogonal to `needs_guest_io`. Wave 28's `zero_profile498` `BUSY` (`32230def2`),
+     `AW2_GAME_DIR` wiring (`18a153dad`), and AW2 `lib=` compile-time diagnosis (`49922d9d3`,
+     confirmed cold `MTLCompilerService` XPC compile + `CompileLimiter` wait) are now closed;
+     remaining follow-ups are the `2` pre-existing inter-procedural wrapper-hidden `0x1704` SCCs
+     (`0x1E -> 0x22 -> 0x1C -> 0x23 -> 0x1E` and `0x50 <-> 0x51`) and `27` `BUSY` lines across `24`
+     other passing Wine tests at `49922d9d3` (`0` for `zero_profile498` / slot `0x75`).
   4. **Shader, compute & signing limits:** `0` `Developer ID Application` signing identities (`1`
-     `Apple Development`), and AW2 `Static.app` `required_shards.json` auto-selected `3` shards
+     `Apple Development`), `0` self-hosted GitHub Actions runners (`gpu-e2e.yml` / `release.yml`),
+     no local shipping D3D11/Vulkan Windows `.exe`, and AW2 `Static.app` `required_shards.json`
+     auto-selected `3` shards
      (`wnetras,wntdll,wsysadmin`) vs. the supplied `2/19` runner. Tracked DXIL leaves only **`2`**
      intentional `.dxil` negative controls (`split_sync.dxil`, `include_helpers.dxil`). Game scans
      leave **`486` AMD AGS `0x7fff0ade` shaders** (`330` AW2 + `156` OW) declined and **`1`** SM2
