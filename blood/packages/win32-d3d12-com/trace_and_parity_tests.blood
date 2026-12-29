@@ -912,3 +912,223 @@ test "live metal4 dxr bad sbt removes device and retires fences on submit" {
         let _ = call_vtbl(mut st, dev_b, 2, 0u64, 0u64, 0u64, rsp)
     }
 }
+
+priv fn has_com_entry(st: D3d12ComState, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return false }
+    st.slots[h.index().to_u64()].entry.is_some()
+}
+
+priv fn dxr_com_bind_roots(
+    mut st: D3d12ComState,
+    cl: u64,
+    base: u64,
+    rsp: u64,
+    rs_va: u64,
+    so_va: u64,
+    in_va: u64,
+    out_uav_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let _ = call_vtbl(mut st, cl, 75, so_va, 0u64, 0u64, rsp)
+    let _ = call_vtbl(mut st, cl, 29, rs_va, 0u64, 0u64, rsp)
+    let _ = call_vtbl(mut st, cl, 39, 0u64, 0u64, 0u64, rsp)
+    let _ = call_vtbl(mut st, cl, 41, 1u64, out_uav_va, 0u64, rsp)
+    let _ = call_vtbl(mut st, cl, 39, 2u64, in_va, 0u64, rsp)
+    let c_va = base + 0x1400u64
+    let _ = write_guest_u32(c_va + 0u64, 0u32)
+    let _ = write_guest_u32(c_va + 4u64, 255u32)
+    let _ = write_guest_u32(c_va + 8u64, 0u32)
+    let _ = write_guest_u32(c_va + 12u64, 1u32)
+    set_stack_args(rsp, [0u64])
+    let _ = call_vtbl(mut st, cl, 35, 3u64, 4u64, c_va, rsp)
+}
+
+test "live metal4 execute indirect dispatch rays com hook" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        let .Ok(lib_bytes) = (try std.sys.Fs.read("../tests/fixtures/d3d12-metal/dispatch_rays.lib.dxil")) else {
+            assert false
+            return
+        }
+        let .Some(page) = alloc_rw_chunk(16384u64) else { assert false; return }
+        defer free_arena_chunk(page)
+        let base = page.base
+        let rsp = base + 0x3800u64
+        let iid_va = base + 0x10u64
+        let out_va = base + 0x20u64
+
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let dev = create_test_device(mut st, base, rsp)
+        let has_rt = match st.backend.get_view(0) {
+            .Some(be) => (try d3d12_extras.device_supports_raytracing(be.dev)).ok() ?? false
+            .None => false
+        }
+        if !has_rt { return }
+
+        let qd = base + 0x100u64
+        let _ = zero_guest_range(qd, 16u64)
+        assert iid_id3d12_command_queue().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 8, qd, iid_va, out_va, rsp) == S_OK.to_u64()
+        let q = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_command_allocator().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 9, 0u64, iid_va, out_va, rsp) == S_OK.to_u64()
+        let alloc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_graphics_command_list().write_guest(iid_va)
+        set_stack_args(rsp, [0u64, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 12, 0u64, 0u64, alloc, rsp) == S_OK.to_u64()
+        let cl = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let fence = dxr_com_create_fence(mut st, dev, base, rsp, 0u64)
+
+        let arg_desc = base + 0x1600u64
+        let _ = zero_guest_range(arg_desc, 16u64)
+        let _ = write_guest_u32(arg_desc, d3d12_extras.INDIRECT_ARG_DISPATCH_RAYS)
+        let cs_desc = base + 0x1620u64
+        let _ = zero_guest_range(cs_desc, 24u64)
+        let _ = write_guest_u32(cs_desc, d3d12_extras.DISPATCH_RAYS_ARGUMENTS_SIZE)
+        let _ = write_guest_u32(cs_desc + 4u64, 1u32)
+        let _ = write_guest_u64(cs_desc + 8u64, arg_desc)
+        assert iid_id3d12_command_signature().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 41, cs_desc, 0u64, iid_va, rsp) == S_OK.to_u64()
+        let sig_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let arg_buf = create_test_buffer(mut st, dev, base, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 256u64, d3d12_resources.STATE_GENERIC_READ)
+        let def_arg = create_test_buffer(mut st, dev, base, rsp, d3d12_types.HEAP_TYPE_DEFAULT, 256u64, 0u32)
+        let def_cnt = create_test_buffer(mut st, dev, base, rsp, d3d12_types.HEAP_TYPE_DEFAULT, 64u64, 0u32)
+
+        // 1. Missing StateObject (so_id == 0) records DXGI_ERROR_INVALID_CALL and restores signature.
+        set_stack_args(rsp, [0u64, 0u64, 0u64])
+        assert call_vtbl(mut st, cl, 59, sig_va, 1u64, arg_buf, rsp) == 0u64
+        assert has_com_entry(st, sig_va)
+        assert st.icb_pool.is_none()
+        assert st.rt_faults.active_count() == 0u64
+        assert call_vtbl(mut st, cl, 9, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+
+        let (rs_va, so_va, props_va) = dxr_com_setup_pipeline(mut st, dev, base, rsp, lib_bytes.view_of())
+        let rg_w = base + 0x1000u64
+        let ms_w = rg_w + 22u64
+        let rg_id_va = call_vtbl(mut st, props_va, 3, rg_w, 0u64, 0u64, rsp)
+        let ms_id_va = call_vtbl(mut st, props_va, 3, ms_w, 0u64, 0u64, rsp)
+        assert rg_id_va != 0u64 && ms_id_va != 0u64
+
+        let sbt_buf = create_test_buffer(mut st, dev, base, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 256u64, d3d12_resources.STATE_GENERIC_READ)
+        let sbt_gpu = call_vtbl(mut st, sbt_buf, 11, 0u64, 0u64, 0u64, rsp)
+        assert call_vtbl(mut st, sbt_buf, 8, 0u64, 0u64, out_va, rsp) == S_OK.to_u64()
+        let sbt_cpu = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = zero_guest_range(sbt_cpu, 256u64)
+        for bi in 0u64..32u64 {
+            port_guest_mem.GuestMemSys.wr_u8(sbt_cpu + bi, port_guest_mem.GuestMemSys.rd_u8(rg_id_va + bi))
+            port_guest_mem.GuestMemSys.wr_u8(sbt_cpu + 64u64 + bi, port_guest_mem.GuestMemSys.rd_u8(ms_id_va + bi))
+        }
+        let _ = call_vtbl(mut st, sbt_buf, 9, 0u64, 0u64, 0u64, rsp)
+
+        // Populate 2 records: [0] 1x1x1 valid dispatch, [1] 0x0x0 empty skip.
+        assert call_vtbl(mut st, arg_buf, 8, 0u64, 0u64, out_va, rsp) == S_OK.to_u64()
+        let arg_cpu = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = zero_guest_range(arg_cpu, 256u64)
+        let _ = write_guest_u64(arg_cpu + 0u64, sbt_gpu)
+        let _ = write_guest_u64(arg_cpu + 8u64, 32u64)
+        let _ = write_guest_u64(arg_cpu + 16u64, sbt_gpu + 64u64)
+        let _ = write_guest_u64(arg_cpu + 24u64, 32u64)
+        let _ = write_guest_u64(arg_cpu + 32u64, 32u64)
+        let _ = write_guest_u32(arg_cpu + 88u64, 1u32)
+        let _ = write_guest_u32(arg_cpu + 92u64, 1u32)
+        let _ = write_guest_u32(arg_cpu + 96u64, 1u32)
+        let _ = write_guest_u64(arg_cpu + 104u64, sbt_gpu)
+        let _ = write_guest_u64(arg_cpu + 112u64, 32u64)
+        let _ = call_vtbl(mut st, arg_buf, 9, 0u64, 0u64, 0u64, rsp)
+
+        let in_buf = create_test_buffer(mut st, dev, base, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 256u64, d3d12_resources.STATE_GENERIC_READ)
+        let in_gpu = call_vtbl(mut st, in_buf, 11, 0u64, 0u64, 0u64, rsp)
+        let uav_hp = base + 0x40u64
+        let uav_rd = base + 0x60u64
+        write_heap_props(uav_hp, d3d12_types.HEAP_TYPE_DEFAULT)
+        write_buf_desc(uav_rd, 256u64, 0x4u32)
+        assert iid_id3d12_resource().write_guest(iid_va)
+        set_stack_args(rsp, [0x8u64, 0u64, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 27, uav_hp, 0u64, uav_rd, rsp) == S_OK.to_u64()
+        let uav_buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let uav_gpu = call_vtbl(mut st, uav_buf, 11, 0u64, 0u64, 0u64, rsp)
+
+        // 2. Empty (max_count = 0) and DEFAULT-heap honest E_NOTIMPL (arg & count) restore state.
+        assert call_vtbl(mut st, alloc, 8, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cl, 10, alloc, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, cl, 75, so_va, 0u64, 0u64, rsp)
+        set_stack_args(rsp, [0u64, 0u64, 0u64])
+        assert call_vtbl(mut st, cl, 59, sig_va, 0u64, arg_buf, rsp) == 0u64
+        assert call_vtbl(mut st, cl, 59, sig_va, 1u64, def_arg, rsp) == E_NOTIMPL.to_u64()
+        assert st.last_error_msg.contains("dispatch_rays_indirect")
+        set_stack_args(rsp, [0u64, def_cnt, 0u64])
+        assert call_vtbl(mut st, cl, 59, sig_va, 1u64, arg_buf, rsp) == E_NOTIMPL.to_u64()
+        assert has_com_entry(st, sig_va) && has_com_entry(st, so_va)
+        assert st.icb_pool.is_none()
+        assert st.rt_faults.active_count() == 0u64
+        assert call_vtbl(mut st, cl, 9, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+
+        // 3. Unaligned offset records E_INVALIDARG and restores state.
+        assert call_vtbl(mut st, alloc, 8, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cl, 10, alloc, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, cl, 75, so_va, 0u64, 0u64, rsp)
+        set_stack_args(rsp, [2u64, 0u64, 0u64])
+        assert call_vtbl(mut st, cl, 59, sig_va, 1u64, arg_buf, rsp) == 0u64
+        assert has_com_entry(st, sig_va) && has_com_entry(st, so_va)
+        assert st.rt_faults.active_count() == 0u64
+        assert call_vtbl(mut st, cl, 9, 0u64, 0u64, 0u64, rsp) == E_INVALIDARG.to_u64()
+
+        // 4. Released bound StateObject (so_id != 0, handle absent) records DXGI_ERROR_INVALID_CALL.
+        let (rs2, so2, props2) = dxr_com_setup_pipeline(mut st, dev, base, rsp, lib_bytes.view_of())
+        assert call_vtbl(mut st, alloc, 8, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cl, 10, alloc, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, cl, 75, so2, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, props2, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, so2, 2, 0u64, 0u64, 0u64, rsp)
+        assert !has_com_entry(st, so2)
+        set_stack_args(rsp, [0u64, 0u64, 0u64])
+        assert call_vtbl(mut st, cl, 59, sig_va, 0u64, arg_buf, rsp) == 0u64
+        assert has_com_entry(st, sig_va)
+        assert call_vtbl(mut st, cl, 9, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        let _ = call_vtbl(mut st, rs2, 2, 0u64, 0u64, 0u64, rsp)
+
+        // 5. Live valid ExecuteIndirect(DispatchRays) allocates rt_fault_slot and completes cleanly.
+        assert call_vtbl(mut st, alloc, 8, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cl, 10, alloc, 0u64, 0u64, rsp) == S_OK.to_u64()
+        dxr_com_bind_roots(mut st, cl, base, rsp, rs_va, so_va, in_gpu, uav_gpu)
+        set_stack_args(rsp, [0u64, 0u64, 0u64])
+        assert call_vtbl(mut st, cl, 59, sig_va, 2u64, arg_buf, rsp) == 0u64
+        assert has_com_entry(st, sig_va) && has_com_entry(st, so_va)
+        assert st.icb_pool.is_none()
+        let slot_set = match lookup_cmdlist(st, cl) {
+            .Some((_, cld)) => !cld.rt_fault_slot.is_null()
+            .None => false
+        }
+        assert slot_set
+        assert st.rt_faults.active_count() == 1u64
+        assert call_vtbl(mut st, cl, 9, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let arr_va = base + 0x1640u64
+        let _ = write_guest_u64(arr_va, cl)
+        let _ = call_vtbl(mut st, q, 10, 1u64, arr_va, 0u64, rsp)
+        assert call_vtbl(mut st, q, 14, fence, 1u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, fence, 9, 1u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, dev, 37, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert st.rt_faults.active_count() == 0u64
+
+        // 6. Corrupt MissMain identifier surfaces tracked GPU fault via ExecuteIndirect.
+        assert call_vtbl(mut st, sbt_buf, 8, 0u64, 0u64, out_va, rsp) == S_OK.to_u64()
+        let b24 = port_guest_mem.GuestMemSys.rd_u8(sbt_cpu + 64u64 + 24u64)
+        port_guest_mem.GuestMemSys.wr_u8(sbt_cpu + 64u64 + 24u64, b24 ^ 1u8)
+        let _ = call_vtbl(mut st, sbt_buf, 9, 0u64, 0u64, 0u64, rsp)
+        assert call_vtbl(mut st, alloc, 8, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cl, 10, alloc, 0u64, 0u64, rsp) == S_OK.to_u64()
+        dxr_com_bind_roots(mut st, cl, base, rsp, rs_va, so_va, in_gpu, uav_gpu)
+        set_stack_args(rsp, [0u64, 0u64, 0u64])
+        assert call_vtbl(mut st, cl, 59, sig_va, 1u64, arg_buf, rsp) == 0u64
+        assert st.rt_faults.active_count() == 1u64
+        assert call_vtbl(mut st, cl, 9, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, q, 10, 1u64, arr_va, 0u64, rsp)
+        let sig1 = call_vtbl(mut st, q, 14, fence, 2u64, 0u64, rsp).to_u32()
+        assert sig1 == S_OK || sig1 == DXGI_ERROR_DEVICE_REMOVED
+        assert call_vtbl(mut st, dev, 37, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_DRIVER_INTERNAL_ERROR.to_u64()
+        let diag = st.removal_diagnostic() ?? ""
+        assert diag.contains("native DispatchRays GPU fault") && diag.contains("identifier")
+        assert st.rt_faults.active_count() == 0u64
+    }
+}

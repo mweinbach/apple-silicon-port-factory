@@ -1587,9 +1587,14 @@ priv struct ExtLowerCtx {
     active_render_area: vulkan_types.VkRect2D
     active_clear_values: Vec<vulkan_pipeline.ClearValue>
     active_dyn_info: Option<vulkan_pipeline.RenderingInfo>
+    active_vis_buf: port_metal4.Buffer
     active_vis_buf_bits: u64
+    active_vis_mode: u32
+    active_vis_offset: u64
     active_pass_vis_segments: Vec<u64>
     active_pass_vis_seg_idx: u64
+    active_pass_rem_barrier_splits: u64
+    active_pass_barrier_only_split: bool
     cur_ext_idx: u64
     clamped_indirect: Map<u64, (u64, u32)>
     gfx_pipeline: Option<vulkan_types.VkPipeline>
@@ -1678,9 +1683,14 @@ priv fn ExtLowerCtx.new(
         active_render_area: vulkan_types.VkRect2D {}
         active_clear_values: []
         active_dyn_info: .None
+        active_vis_buf: port_metal4.Buffer.null()
         active_vis_buf_bits: 0u64
+        active_vis_mode: port_metal4.VISIBILITY_MODE_DISABLED
+        active_vis_offset: 0u64
         active_pass_vis_segments: []
         active_pass_vis_seg_idx: 0u64
+        active_pass_rem_barrier_splits: 0u64
+        active_pass_barrier_only_split: false
         cur_ext_idx: 0u64
         clamped_indirect: Map.new()
         gfx_pipeline: .None
@@ -1726,6 +1736,12 @@ priv fn ext_ctx_ensure_compute(
     mut ctx: ExtLowerCtx,
 ) -> port_metal4.ComputeEncoder needs { port_metal4.Metal4Ffi } fails { ExtError } {
     ctx.ensure_compute_for_op()?
+}
+
+priv fn ext_ctx_close_active_encoders(
+    mut ctx: ExtLowerCtx,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ctx.close_active_encoders()?
 }
 
 priv fn ExtLowerCtx.stage_bytes(
@@ -1862,10 +1878,10 @@ priv fn ExtLowerCtx.close_render_encoder(
         }
         if ctx.render_wrote {
             port_metal4.encoder_barrier_after_stages(
-                re.handle(), port_metal4.STAGE_FRAGMENT,
+                re.handle(), vulkan_pipeline.MTL_RENDER_BARRIER_STAGES,
                 vulkan_pipeline.MTL_ALL_ACTIVE_STAGES, port_metal4.VISIBILITY_DEVICE,
             )
-            ctx.pending_queue_after |= port_metal4.STAGE_FRAGMENT
+            ctx.pending_queue_after |= vulkan_pipeline.MTL_RENDER_BARRIER_STAGES
         }
         re.end()
         port_metal4.release(re.handle())
@@ -1938,6 +1954,14 @@ priv fn ext_resolve_store_action(vk_store: u32, storage_mode: u32, has_resolve: 
     }
 }
 
+priv fn ext_memoryless_split_error(barrier_only: bool) -> ExtError {
+    if barrier_only {
+        .Vk(vulkan_resources.err_feature_not_present())
+    } else {
+        .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+    }
+}
+
 priv fn ext_open_dynamic_rendering_opts(
     dev: vulkan_resources.VulkanDevice,
     mut ctx: ExtLowerCtx,
@@ -1962,7 +1986,7 @@ priv fn ext_open_dynamic_rendering_opts(
         let iv = try { dev.image_views.get_checked_view(ca.image_view.raw)? } catch { e => fail .Vk(e) }
         let img = try { dev.images.get_checked_view(iv.image.raw)? } catch { e => fail .Vk(e) }
         if splitting && img.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
-            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+            fail ext_memoryless_split_error(ctx.active_pass_barrier_only_split)
         }
         let mip_ext = vulkan_types.vk_mip_extent(img.extent, iv.base_mip)
         rt_w = mip_ext.width
@@ -2010,7 +2034,7 @@ priv fn ext_open_dynamic_rendering_opts(
         let iv = try { dev.image_views.get_checked_view(da.image_view.raw)? } catch { e => fail .Vk(e) }
         let img = try { dev.images.get_checked_view(iv.image.raw)? } catch { e => fail .Vk(e) }
         if splitting && img.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
-            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+            fail ext_memoryless_split_error(ctx.active_pass_barrier_only_split)
         }
         let mip_ext = vulkan_types.vk_mip_extent(img.extent, iv.base_mip)
         rt_w = mip_ext.width
@@ -2048,7 +2072,7 @@ priv fn ext_open_dynamic_rendering_opts(
         let iv = try { dev.image_views.get_checked_view(sa.image_view.raw)? } catch { e => fail .Vk(e) }
         let img = try { dev.images.get_checked_view(iv.image.raw)? } catch { e => fail .Vk(e) }
         if splitting && img.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
-            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+            fail ext_memoryless_split_error(ctx.active_pass_barrier_only_split)
         }
         ctx.keep_alive.push(port_metal4.retain(iv.texture.handle()))
         let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(sa.load_op) }
@@ -2150,7 +2174,7 @@ priv fn ext_open_render_pass_subpass_opts(
         let ad = rp.attachments[att_idx.to_u64()]
         let fba = fb.attachments[att_idx.to_u64()]
         if splitting && fba.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
-            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+            fail ext_memoryless_split_error(ctx.active_pass_barrier_only_split)
         }
         ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
         let first_use = rp.is_first_use(att_idx, subpass_idx)
@@ -2198,7 +2222,7 @@ priv fn ext_open_render_pass_subpass_opts(
         let ad = rp.attachments[ds_idx.to_u64()]
         let fba = fb.attachments[ds_idx.to_u64()]
         if splitting && fba.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
-            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+            fail ext_memoryless_split_error(ctx.active_pass_barrier_only_split)
         }
         ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
         let first_use = rp.is_first_use(ds_idx, subpass_idx)
@@ -2517,6 +2541,8 @@ priv fn ext_encode_ext_cmd(
                         port_metal4.VISIBILITY_MODE_BOOLEAN
                     }
                     re.set_visibility_mode(mode, slot.byte_offset)
+                    ctx.active_vis_mode = mode
+                    ctx.active_vis_offset = slot.byte_offset
                 }
             }
         }
@@ -2527,6 +2553,8 @@ priv fn ext_encode_ext_cmd(
             }
             if ctx.render_enc is .Some(re) {
                 re.set_visibility_mode(port_metal4.VISIBILITY_MODE_DISABLED, 0)
+                ctx.active_vis_mode = port_metal4.VISIBILITY_MODE_DISABLED
+                ctx.active_vis_offset = 0u64
                 ctx.pending_avail.push(PendingAvailWrite { avail_buf, query })
             } else {
                 // Occlusion query opened and ended outside any render pass saw zero draws.
@@ -3462,10 +3490,15 @@ priv fn ext_encode_core_cmd(
             let end_idx = find_matching_subpass_end(all_cmds, cmd_idx)
             prepare_subpass_indirect_clamps(mut ext, dev, mut ctx, ext_cmds, cmd_idx, end_idx)?
             let (vis_buf, vis_segs) = collect_subpass_vis_segments(ext, ext_cmds, cmd_idx, end_idx)?
-            let has_more = vis_segs.len() > 1u64
+            let rem_bar = count_subpass_barrier_splits(all_cmds, cmd_idx + 1u64, end_idx)
+            let has_vis_split = vis_segs.len() > 1u64
+            let has_more = has_vis_split || rem_bar > 0u64
             reset_active_pass_split_state(mut ctx)
+            ctx.active_vis_buf = vis_buf
             ctx.active_vis_buf_bits = if vis_buf.is_null() { 0u64 } else { vis_buf.handle().bits() }
             ctx.active_pass_vis_segments = move vis_segs
+            ctx.active_pass_rem_barrier_splits = rem_bar
+            ctx.active_pass_barrier_only_split = rem_bar > 0u64 && !has_vis_split
             ext_open_render_pass_subpass_opts(
                 pstate, mut ctx, render_pass, framebuffer, 0, render_area, clear_values,
                 vis_buf, false, has_more,
@@ -3481,10 +3514,15 @@ priv fn ext_encode_core_cmd(
             let end_idx = find_matching_subpass_end(all_cmds, cmd_idx)
             prepare_subpass_indirect_clamps(mut ext, dev, mut ctx, ext_cmds, cmd_idx, end_idx)?
             let (vis_buf, vis_segs) = collect_subpass_vis_segments(ext, ext_cmds, cmd_idx, end_idx)?
-            let has_more = vis_segs.len() > 1u64
+            let rem_bar = count_subpass_barrier_splits(all_cmds, cmd_idx + 1u64, end_idx)
+            let has_vis_split = vis_segs.len() > 1u64
+            let has_more = has_vis_split || rem_bar > 0u64
             reset_active_pass_split_state(mut ctx)
+            ctx.active_vis_buf = vis_buf
             ctx.active_vis_buf_bits = if vis_buf.is_null() { 0u64 } else { vis_buf.handle().bits() }
             ctx.active_pass_vis_segments = move vis_segs
+            ctx.active_pass_rem_barrier_splits = rem_bar
+            ctx.active_pass_barrier_only_split = rem_bar > 0u64 && !has_vis_split
             ext_open_render_pass_subpass_opts(
                 pstate, mut ctx, rp_h, fb_h, next_sp, area, cvs, vis_buf, false, has_more,
             )?
@@ -3497,11 +3535,16 @@ priv fn ext_encode_core_cmd(
             let end_idx = find_matching_subpass_end(all_cmds, cmd_idx)
             prepare_subpass_indirect_clamps(mut ext, dev, mut ctx, ext_cmds, cmd_idx, end_idx)?
             let (vis_buf, vis_segs) = collect_subpass_vis_segments(ext, ext_cmds, cmd_idx, end_idx)?
-            let has_more = vis_segs.len() > 1u64
+            let rem_bar = count_subpass_barrier_splits(all_cmds, cmd_idx + 1u64, end_idx)
+            let has_vis_split = vis_segs.len() > 1u64
+            let has_more = has_vis_split || rem_bar > 0u64
             reset_active_pass_split_state(mut ctx)
             ctx.active_dyn_info = .Some(clone_rendering_info(info))
+            ctx.active_vis_buf = vis_buf
             ctx.active_vis_buf_bits = if vis_buf.is_null() { 0u64 } else { vis_buf.handle().bits() }
             ctx.active_pass_vis_segments = move vis_segs
+            ctx.active_pass_rem_barrier_splits = rem_bar
+            ctx.active_pass_barrier_only_split = rem_bar > 0u64 && !has_vis_split
             ext_open_dynamic_rendering_opts(dev, mut ctx, info, vis_buf, false, has_more)?
         }
         .BindPipeline { bind_point, pipeline } => {
@@ -4106,20 +4149,38 @@ priv fn ext_encode_core_cmd(
         .BlitImage { src, dst, regions, filter } => {
             ext_encode_blit_image(mut ext, dev, mut ctx, src, dst, regions, filter)?
         }
-        .PipelineBarrier { .. } => {
+        .PipelineBarrier { src_stage_mask, dst_stage_mask } => {
+            let src_mtl = ext_resolve_vk_stage_mask_to_mtl(src_stage_mask)
+            let dst_mtl = ext_resolve_vk_stage_mask_to_mtl(dst_stage_mask)
+            let eff_src = if src_mtl == 0u64 { vulkan_pipeline.MTL_ALL_ACTIVE_STAGES } else { src_mtl }
+            let eff_dst = if dst_mtl == 0u64 { vulkan_pipeline.MTL_ALL_ACTIVE_STAGES } else { dst_mtl }
             if ctx.render_enc is .Some(re) {
-                port_metal4.encoder_barrier_after_encoder_stages(
-                    re.handle(), vulkan_pipeline.MTL_RENDER_BARRIER_STAGES,
-                    vulkan_pipeline.MTL_RENDER_BARRIER_STAGES, port_metal4.VISIBILITY_DEVICE,
-                )
+                let r_src = eff_src & (vulkan_pipeline.MTL_RENDER_BARRIER_STAGES | port_metal4.STAGE_TILE)
+                let r_dst = eff_dst & vulkan_pipeline.MTL_RENDER_BARRIER_STAGES
+                if r_dst != 0u64 && (r_src & (std.u64.MAX ^ vulkan_pipeline.MTL_RENDER_INTRA_AFTER_STAGES)) != 0u64 {
+                    // Metal 4 rejects STAGE_FRAGMENT / STAGE_TILE in render-encoder
+                    // afterEncoderStages; split the render pass with STORE/LOAD and
+                    // synchronize via barrierAfterQueueStages on reopen.
+                    ext_split_render_pass_for_barrier(pstate, dev, mut ctx, eff_src)?
+                } else {
+                    let r_intra_src = r_src & vulkan_pipeline.MTL_RENDER_INTRA_AFTER_STAGES
+                    if r_intra_src != 0u64 && r_dst != 0u64 {
+                        port_metal4.encoder_barrier_after_encoder_stages(
+                            re.handle(), r_intra_src, r_dst, port_metal4.VISIBILITY_DEVICE,
+                        )
+                    }
+                    ctx.pending_queue_after |= eff_src
+                }
             } else if ctx.compute_enc is .Some(ce) {
                 port_metal4.encoder_barrier_after_encoder_stages(
                     ce.handle(), vulkan_pipeline.MTL_COMPUTE_BARRIER_STAGES,
                     vulkan_pipeline.MTL_COMPUTE_BARRIER_STAGES, port_metal4.VISIBILITY_DEVICE,
                 )
                 ctx.compute_dirty = false
+                ctx.pending_queue_after |= eff_src
+            } else {
+                ctx.pending_queue_after |= eff_src
             }
-            ctx.pending_queue_after |= vulkan_pipeline.MTL_ALL_ACTIVE_STAGES
         }
     }
 }

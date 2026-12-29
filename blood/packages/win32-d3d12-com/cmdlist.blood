@@ -277,6 +277,65 @@ priv fn cmdlist_execute_indirect(
         com_put_entry(mut st, sig_h, move sig_entry)
         return 0
     }
+    let is_dispatch_rays = sig_entry.payload is .CommandSignature(s) && s.terminal == .DispatchRays
+    if is_dispatch_rays {
+        let .Some(so_id) = with_backend_mut(mut st.backend, { mut be =>
+            (try be.cmd.active_state_object_id(cl.id)).ok() ?? 0u64
+        }) else {
+            com_put_entry(mut st, sig_h, move sig_entry)
+            return 0
+        }
+        if so_id == 0u64 {
+            com_put_entry(mut st, sig_h, move sig_entry)
+            latch_cmdlist_error(mut st, h, DXGI_ERROR_INVALID_CALL)
+            return 0
+        }
+        let .Some(sh) = find_state_object_handle_by_id(st, so_id) else {
+            com_put_entry(mut st, sig_h, move sig_entry)
+            latch_cmdlist_error(mut st, h, DXGI_ERROR_INVALID_CALL)
+            return 0
+        }
+        let .Some(sentry) = com_take_entry(mut st, sh) else {
+            com_put_entry(mut st, sig_h, move sig_entry)
+            return 0
+        }
+        let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
+        let faults = std.mem.replace(mut st.rt_faults, d3d12_extras.RtFaultTracker.new())
+        let prev_slot = cl.rt_fault_slot
+        let res_opt: Option<Result<(d3d12_extras.IndirectExecutionReport, d3d12_extras.RtFaultSlot), d3d12_extras.ExtrasError>> = with_backend_mut(mut st.backend, { mut be =>
+            let tlas_va = resolve_tlas_va_for_dispatch_rays(be, cl.id, reg)
+            match sig_entry.payload {
+                .CommandSignature(sig) => match sentry.payload {
+                    .StateObject(sd) => try d3d12_extras.execute_indirect_dispatch_rays_tracked(
+                        mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset,
+                        cnt_opt, sd.so, reg, tlas_va, mut faults, prev_slot,
+                    )
+                    _ => Result.Err(d3d12_extras.ExtrasError.InvalidCall { message: "active pipeline state 1 is not a StateObject" })
+                }
+                _ => Result.Err(d3d12_extras.ExtrasError.InvalidArg { message: "object is not an ID3D12CommandSignature" })
+            }
+        })
+        st.rt_accels = move reg
+        st.rt_faults = move faults
+        com_put_entry(mut st, sh, move sentry)
+        com_put_entry(mut st, sig_h, move sig_entry)
+        let .Some(res) = res_opt else { return 0 }
+        if st.trace_enabled {
+            trace_emit_call(mut st, .ExecuteIndirect {
+                list: this_va, signature: sig_va, max_count, args: arg_va, args_offset: arg_offset,
+                count: cnt_va, count_offset: cnt_offset,
+            })
+        }
+        return match res {
+            .Ok((_, next_slot)) => {
+                if next_slot != prev_slot {
+                    set_cmdlist_rt_fault_slot(mut st, h, next_slot)
+                }
+                0
+            }
+            .Err(e) => finish_void_extras(mut st, h, .Err(e))
+        }
+    }
     let pool = match std.mem.replace(mut st.icb_pool, .None) {
         .Some(p) => move p
         .None => d3d12_extras.IndirectIcbPool.new()
