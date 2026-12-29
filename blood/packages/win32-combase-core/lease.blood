@@ -78,6 +78,193 @@ priv fn com_call_qi_unlocked(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
     .Ok(out_ptr)
 }
 
+priv fn internal_marshal_objref_unlocked(
+    objref_va: u64, riid_va: u64, pv_va: u64,
+    mshlflags: u32, dest_ctx: u32, pv_dest: u64,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, true) { return .Handled(res_i32(E_POINTER)) }
+    let .Some(iid) = guest_read_guid_checked(riid_va) else { return .Handled(res_i32(E_POINTER)) }
+    if pv_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+    if validate_marshal_options(mshlflags, dest_ctx, pv_dest) is .Err(hr) { return .Handled(res_i32(hr)) }
+    if CombaseCoreHost.thread_state_closing() { return .Handled(res_i32(CO_E_NOTINITIALIZED)) }
+    let .Some(st) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        CombaseCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let apt_opt = current_apartment_id(st)
+    CombaseCoreStateLease.put(move st)
+    let .Some(apt) = apt_opt else { return .Handled(res_i32(CO_E_NOTINITIALIZED)) }
+    match com_call_qi_unlocked(pv_va, IID_INO_MARSHAL) {
+        .Ok(nm) => {
+            let _ = com_call_release_unlocked(nm)
+            return .Handled(res_i32(CO_E_NOT_SUPPORTED))
+        }
+        .Err(hr) => {
+            if hr != E_NOINTERFACE { return .Handled(res_i32(hr)) }
+        }
+    }
+    let identity_va = match com_call_qi_unlocked(pv_va, IID_IUNKNOWN) {
+        .Ok(id) => id
+        .Err(hr) => return .Handled(res_i32(hr))
+    }
+    if com_read_slot(identity_va, 2u64).is_err() { return .Handled(res_i32(E_POINTER)) }
+    if iid != IID_IUNKNOWN {
+        match com_call_qi_unlocked(identity_va, iid) {
+            .Ok(tmp) => { let _ = com_call_release_unlocked(tmp) }
+            .Err(hr) => {
+                let _ = com_call_release_unlocked(identity_va)
+                return .Handled(res_i32(hr))
+            }
+        }
+    }
+    let agile = match com_call_qi_unlocked(pv_va, IID_IAGILE_OBJECT) {
+        .Ok(a) => {
+            let _ = com_call_release_unlocked(a)
+            true
+        }
+        .Err(hr) => {
+            if hr != E_NOINTERFACE {
+                let _ = com_call_release_unlocked(identity_va)
+                return .Handled(res_i32(hr))
+            }
+            false
+        }
+    }
+    if CombaseCoreHost.thread_state_closing() {
+        let _ = com_call_release_unlocked(identity_va)
+        return .Handled(res_i32(CO_E_OBJNOTCONNECTED))
+    }
+    let .Some(st2) = CombaseCoreStateLease.take() else {
+        let _ = com_call_release_unlocked(identity_va)
+        return .StateUnavailable
+    }
+    if st2.destroyed || current_apartment_id(st2) != .Some(apt) {
+        CombaseCoreStateLease.put(move st2)
+        let _ = com_call_release_unlocked(identity_va)
+        return .Handled(res_i32(CO_E_OBJNOTCONNECTED))
+    }
+    if !is_accessible(objref_va, OBJREF_SIZE, true) {
+        CombaseCoreStateLease.put(move st2)
+        let _ = com_call_release_unlocked(identity_va)
+        return .Handled(res_i32(E_POINTER))
+    }
+    let dw_tid = if apt.is_mta { 0u32 } else { CombaseCoreHost.current_thread_id() }
+    let dw_pid = CombaseCoreHost.current_process_id()
+    let gpid = ensure_process_guid(mut st2)
+    let (oxid, oxid_handle) = ensure_local_oxid(mut st2, apt, dw_tid, dw_pid, gpid)
+    if add_oxid_ref(mut st2, oxid_handle) is .Err(hr) {
+        CombaseCoreStateLease.put(move st2)
+        let _ = com_call_release_unlocked(identity_va)
+        return .Handled(res_i32(hr))
+    }
+    let oid = match reserve_oid(mut st2, apt, identity_va) {
+        .Ok(o) => o
+        .Err(hr) => {
+            dec_oxid_ref(mut st2, oxid_handle)
+            CombaseCoreStateLease.put(move st2)
+            let _ = com_call_release_unlocked(identity_va)
+            return .Handled(res_i32(hr))
+        }
+    }
+    let ipid: Guid = GUID_ZERO
+    loop {
+        let cand = generate_guid()
+        if cand != GUID_ZERO && !st2.marshal_entries.contains(cand) {
+            ipid = cand
+            break
+        }
+    }
+    let std_ref = StdObjRef {
+        flags: if (mshlflags & MSHLFLAGS_NOPING) != 0u32 { SORF_NOPING } else { 0u32 }
+        c_public_refs: if (mshlflags & MSHLFLAGS_TABLESTRONG) != 0u32 { 0u32 } else { NORMAL_EXT_REFS }
+        oxid
+        oid
+        ipid
+    }
+    let wire = ObjRefWire {
+        signature: OBJREF_SIGNATURE, flags: OBJREF_STANDARD, iid, std_ref, oxid_entry: oxid_handle
+    }
+    st2.marshal_entries.insert(ipid, MarshalEntry {
+        owner: apt, canonical: identity_va, agile, iid, std_ref, identity_va
+    })
+    if publish_objref(mut st2, objref_va, wire) is .Err(hr) {
+        dec_oxid_ref(mut st2, oxid_handle)
+        let rb_va: u64 = match remove_marshal_entry(mut st2, ipid) {
+            .Some(rb) => rb.identity_va
+            .None => 0u64
+        }
+        CombaseCoreStateLease.put(move st2)
+        if rb_va != 0u64 { let _ = com_call_release_unlocked(rb_va) }
+        return .Handled(res_i32(hr))
+    }
+    CombaseCoreStateLease.put(move st2)
+    .Handled(res_i32(S_OK))
+}
+
+priv fn internal_release_marshal_objref_unlocked(
+    objref_va: u64,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, false) { return .Handled(res_i32(E_POINTER)) }
+    let .Some(wire) = read_objref_wire(objref_va) else { return .Handled(res_i32(RPC_E_INVALID_OBJREF)) }
+    if (wire.flags & OBJREF_CUSTOM) != 0u32 || !is_valid_standard_objref(wire) || wire.oxid_entry == 0u64 {
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if CombaseCoreHost.thread_state_closing() { return .Handled(res_i32(CO_E_NOTINITIALIZED)) }
+    let .Some(st) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        CombaseCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(apt) = current_apartment_id(st) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(CO_E_NOTINITIALIZED))
+    }
+    if !owns_objref_packet(st, objref_va, wire) {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    let .Some(orec) = st.oxids_by_handle.lookup(wire.oxid_entry) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if orec.oxid != wire.std_ref.oxid {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if !orec.local_process {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(CO_E_NOT_SUPPORTED))
+    }
+    let .Some(entry) = st.marshal_entries.lookup(wire.std_ref.ipid) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(S_OK))
+    }
+    if entry.std_ref != wire.std_ref {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if entry.owner != apt && !entry.agile {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_WRONG_THREAD))
+    }
+    let rem_va: u64 = match remove_marshal_entry(mut st, wire.std_ref.ipid) {
+        .Some(rem) => rem.identity_va
+        .None => 0u64
+    }
+    CombaseCoreStateLease.put(move st)
+    if rem_va != 0u64 {
+        let _ = com_call_release_unlocked(rem_va)
+    }
+    .Handled(res_i32(S_OK))
+}
+
 priv fn internal_unmarshal_objref_unlocked(
     objref_va: u64,
     ppv_va: u64,
@@ -657,6 +844,12 @@ pub fn try_dispatch_unlocked_io(
     }
     if id == 96u32 {
         return internal_do_at_class_create_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+    }
+    if id == 108u32 {
+        return internal_marshal_objref_unlocked(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64))
+    }
+    if id == 109u32 {
+        return internal_release_marshal_objref_unlocked(a.rcx)
     }
     if id == 111u32 {
         return internal_unmarshal_objref_unlocked(a.rcx, a.rdx)

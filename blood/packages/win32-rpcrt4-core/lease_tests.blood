@@ -39,3 +39,258 @@ test "complete_async_reply_preserves_entry_on_invalid_dest" {
         }
     }
 }
+
+priv const LT_RPC_SENTINEL_LE: u32 = 0x5250_4331u32
+priv const LT_RPC_CB_ALLOW: u64 = 0x0000_0001_0009_0010u64
+priv const LT_RPC_BIND_CLIENT: u64 = 0x0000_0000_2000_0001u64
+priv const LT_RPC_BIND_INCOMING: u64 = 0x0000_0000_2000_0002u64
+
+// cfg layout:
+// +0x00: mode (0 = query IsServerListening, 1 = stop(NULL) then query IsServerListening)
+// +0x08: checks count
+// +0x10: last_op
+// +0x18: reenter_is_listening_rc (u64)
+// +0x20: lease_was_free (1/0)
+// +0x28: last_err_seen (u64)
+// +0x30: incoming_discards (u64)
+priv fn lt_rpc_release_slot(move s: std.sync.Shared<std.sync.Mutex<Option<Rpcrt4CoreState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestRpcLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<Rpcrt4CoreState>>>,
+): Rpcrt4CoreStateLease {
+    defer lt_rpc_release_slot(move slot)
+    fn take() -> Option<Rpcrt4CoreState> {
+        std.sync.Shared.with_mutex(slot) { mut s => std.mem.take(mut s) }
+    }
+    fn put(move st: Rpcrt4CoreState) {
+        std.sync.Shared.with_mutex(slot) { mut s => s = .Some(move st) }
+    }
+}
+
+priv layer TestRpcLeaseHost(cfg: u64): Rpcrt4CoreHost needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreStateLease, win32_rt_base.GuestIo
+} {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> { .Some(span_plausible(addr, len)) }
+    fn has_process_heap() -> bool { false }
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn ole_alloc(_size: u64) -> Option<u64> { .None }
+    fn ole_free(_ptr: u64) -> Option<bool> { .None }
+    fn valid_callback(addr: u64) -> bool { addr == LT_RPC_CB_ALLOW }
+    fn is_executable_addr(addr: u64) -> bool { addr == LT_RPC_CB_ALLOW }
+    fn call_guest8(
+        target: u64, a0: u64, a1: u64, a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if target != LT_RPC_CB_ALLOW { return .None }
+        let c = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x08u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x08u64, c)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x10u64, a1)
+        if Rpcrt4CoreStateLease.take() is .Some(probe) {
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x20u64, 1u64)
+            Rpcrt4CoreStateLease.put(move probe)
+        } else {
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x20u64, 0u64)
+        }
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let mode = port_guest_mem.GuestMemSys.rd_u64(cfg)
+        if mode == 1u64 {
+            let istop_va = DISPATCH_BASE + 32u64 * DISPATCH_STRIDE
+            let _ = provide { TestRpcLeaseHost(cfg) } { try_dispatch_unlocked_io(istop_va, z) }
+        }
+        let is_va = DISPATCH_BASE + 148u64 * DISPATCH_STRIDE
+        let rc_u64: u64 = match provide { TestRpcLeaseHost(cfg) } { try_dispatch_unlocked_io(is_va, z) } {
+            .Handled(v) => v
+            _ => 0xFFFF_FFFFu64
+        }
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x18u64, rc_u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x28u64, win32_rt_base.tls_get_last_error().to_u64())
+        port_guest_mem.GuestMemSys.wr_u32(a2, RPC_S_ACCESS_DENIED.cast_unsigned())
+        if a0 == 0u64 || rc_u64 != 0u64 { return .Some(0u64) }
+        port_guest_mem.GuestMemSys.wr_u32(a2, RPC_S_OK.cast_unsigned())
+        .Some(1u64)
+    }
+    fn call_guest_n(_t: u64, _args: [u64]) -> Option<u64> { .None }
+    fn incoming_rsp_bounds() -> (u64, u64) { (0u64, 0u64) }
+    fn raise_exception(_entry_va: u64, _name: str, _code: u32) {}
+    fn resolve_rpcrt4_export(_name: str) -> Option<u64> { .None }
+    fn register_internal_va(_va: u64) {}
+    fn current_thread_id() -> u64 { 1u64 }
+    fn is_thread_alive(_tid: u64) -> bool { true }
+    fn resolve_thread_handle(_handle: u64) -> Option<u64> { .None }
+    fn current_process_id() -> u32 { 1u32 }
+    fn computer_name() -> str { "PORTFACTORY" }
+    fn user_name_sam() -> Option<str> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn new_guid_bytes() -> Option<Vec<u8>> { .None }
+    fn switch_to_thread() {}
+    fn sleep_ms(_ms: u32) {}
+    fn wait_step_ms(_ms: u32) -> bool { false }
+    fn authz_free_context(_ctx: u64) -> bool { false }
+    fn etw_event_register(_guid_bytes: [u8]) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn etw_event_unregister(_reg_handle: u64) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+    fn etw_event_enabled(_reg_handle: u64, _desc_bytes: [u8]) -> bool { false }
+    fn etw_event_write_transfer(
+        _reg_handle: u64, _desc_bytes: [u8], _payload: [u8], _chunk_lens: [u32],
+    ) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+    fn binding_validate(h: u64) -> Result<(), i32> {
+        if h == LT_RPC_BIND_CLIENT || h == LT_RPC_BIND_INCOMING { .Ok(()) } else { .Err(RPC_S_INVALID_BINDING) }
+    }
+    fn binding_is_server(h: u64) -> Result<bool, i32> { .Ok(h == LT_RPC_BIND_INCOMING) }
+    fn binding_peer(h: u64) -> Result<RpcPeer, i32> {
+        if h != LT_RPC_BIND_CLIENT { return .Err(RPC_S_INVALID_BINDING) }
+        .Ok(RpcPeer { address: "", endpoint: "local", dynamic: false })
+    }
+    fn binding_object(h: u64) -> Result<UuidKey, i32> {
+        if h != LT_RPC_BIND_CLIENT { return .Err(RPC_S_INVALID_BINDING) }
+        .Ok(UuidKey {})
+    }
+    fn binding_duplicate(_h: u64) -> Result<u64, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_discard(h: u64) {
+        if h == LT_RPC_BIND_INCOMING {
+            let n = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x30u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x30u64, n)
+        }
+    }
+    fn binding_trim() {}
+    fn binding_local(_p: RpcPeer, _s: bool, _o: UuidKey, _e: Option<str>) -> Result<u64, i32> {
+        .Ok(LT_RPC_BIND_INCOMING)
+    }
+    fn binding_resolve(_h: u64, _o: UuidKey, _ep: str) -> Result<(), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_get_auth(h: u64) -> Result<Option<RpcAuthInfo>, i32> {
+        if h == LT_RPC_BIND_CLIENT { .Ok(.None) } else { .Err(RPC_S_INVALID_BINDING) }
+    }
+    fn binding_set_auth(_h: u64, _a: Option<RpcAuthInfo>) -> i32 { RPC_S_INVALID_BINDING }
+    fn managers_interfaces() -> Result<Vec<IfIdKey>, i32> { .Ok([]) }
+    fn managers_method(_ifid: IfIdKey, _obj: UuidKey, _op: u32) -> Result<u64, i32> { .Err(RPC_S_UNKNOWN_IF) }
+    fn ndr_convert_params(_stub: u64, _params: [u8], _cnt: i32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_stub_init(_msg: u64, _stub: u64, _desc: u64, _ho: bool, _op: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_stub_get_buffer(_stub: u64, _sz: u32, _h: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_msg_owned_bounds(_owner: u64, _msg: u64) -> Result<(u64, u64), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_msg_get_for_stub(_o: u64, _m: u64, _h: u64, _s: u32) -> Result<NdrAllocResult, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_msg_snapshot(_o: u64, _m: u64, _l: u64) -> Result<Vec<u8>, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_msg_release(_o: u64, _m: u64) -> Result<(u64, u64), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_channel_bounds(_s: u64, _m: u64, _c: u64) -> Result<(u64, u64), i32> { .Err(RPC_X_BAD_STUB_DATA) }
+    fn ndr_channel_proxy_init(_i: u64, _m: u64, _s: u64, _d: u64, _o: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_get(_i: u64, _s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_exchange(_s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_free(_s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_stub_init(_m: u64, _s: u64, _d: u64, _c: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_stub_get(_i: u64, _c: u64, _s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ss_valid_free_callback(_pfn: u64) -> bool { false }
+    fn ss_free_callback(_pfn: u64, _buf: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ss_alloc_callback(_pfn: u64, _sz: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_status(_sv: u64) -> i32 { RPC_S_INVALID_ASYNC_HANDLE }
+    fn async_begin(_sv: u64, _sig: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_ok(_sv: u64, _rid: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_err(_sv: u64, _code: i32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_begin(_w: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_finish(_sv: u64, _ok: bool, _code: i32) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_exchange(_r: RpcTransportMsg, _p: [u8], _sig: u64) -> Result<Vec<u8>, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_exchange_stub(_s: u64, _e: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_free(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_reallocate(_m: u64, _l: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_receive(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_get_marshal_size_max(_iid: UuidKey, _obj: u64, _ctx: u32) -> Result<u32, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_prepare_wdtp(_obj: u64, _iid: UuidKey, _ctx: u32) -> Result<(u64, Vec<u8>), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_publish_wdtp(_token: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_discard_wdtp(_token: u64) {}
+    fn com_unmarshal_wdtp(_ctx: u32, _wdtp: [u8], _iid: UuidKey) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn oleaut_inspect_type_info(_info: u64, _iid: UuidKey) -> Option<TypeInfoNativeSnapshot> { .None }
+}
+
+test "rpcrt4_mgmt_server_authorize_releases_lease_and_preserves_last_error" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let cfg = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(cfg, 4096u64)).is_ok() }
+        let is_va = DISPATCH_BASE + 148u64 * DISPATCH_STRIDE
+        let stop_va = DISPATCH_BASE + 153u64 * DISPATCH_STRIDE
+        let istop_va = DISPATCH_BASE + 32u64 * DISPATCH_STRIDE
+        let ifids_va = DISPATCH_BASE + 144u64 * DISPATCH_STRIDE
+        let princ_a_va = DISPATCH_BASE + 145u64 * DISPATCH_STRIDE
+        let princ_w_va = DISPATCH_BASE + 146u64 * DISPATCH_STRIDE
+        let stats_va = DISPATCH_BASE + 147u64 * DISPATCH_STRIDE
+        assert is_va == 0xFFFF_4000_1100_0940u64
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+
+        let empty = std.sync.Shared.new_mutex<Option<Rpcrt4CoreState>>(.None)
+        defer std.sync.Shared.release_mutex(move empty)
+        provide { TestRpcLease(empty.share()) } {
+            provide { TestRpcLeaseHost(cfg) } {
+                assert try_dispatch_unlocked_io(DISPATCH_BASE, z) is .Fallback
+                assert try_dispatch_unlocked_io(istop_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(ifids_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(princ_a_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(princ_w_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(stats_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(is_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(stop_va, z) is .StateUnavailable
+            }
+        }
+
+        let st = Rpcrt4CoreState.new()
+        st.listeners.push(RpcPeer { address: "", endpoint: "local", dynamic: false })
+        st.srv_running = true
+        st.srv_waiting = true
+        st.srv_authorize = LT_RPC_CB_ALLOW
+        st.server_principal = .Some("srv\\host")
+        let slot = std.sync.Shared.new_mutex<Option<Rpcrt4CoreState>>(.Some(move st))
+        defer {
+            let rem = std.sync.Shared.with_mutex(slot) { mut s => std.mem.take(mut s) }
+            if rem is .Some(rs) { let m = move rs; m.destroy() }
+            std.sync.Shared.release_mutex(move slot)
+        }
+        let out_va = cfg + 0x100u64
+        provide { TestRpcLease(slot.share()) } {
+            provide { TestRpcLeaseHost(cfg) } {
+                win32_rt_base.tls_set_last_error(LT_RPC_SENTINEL_LE)
+                // 1. Sibling auth callers succeed with lease released across callback.
+                assert try_dispatch_unlocked_io(ifids_va, Win64Args.from_host_call(LT_RPC_BIND_CLIENT, out_va, 0u64, 0u64, 0u64))
+                    is .Handled(v) && v == i32_rax(RPC_S_NO_INTERFACES)
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x20u64) == 1u64
+                assert try_dispatch_unlocked_io(princ_a_va, Win64Args.from_host_call(LT_RPC_BIND_CLIENT, AUTHN_WINNT.to_u64(), out_va, 0u64, 0u64))
+                    is .Handled(v) && v == 0u64
+                assert try_dispatch_unlocked_io(princ_w_va, Win64Args.from_host_call(LT_RPC_BIND_CLIENT, AUTHN_WINNT.to_u64(), out_va, 0u64, 0u64))
+                    is .Handled(v) && v == 0u64
+                assert try_dispatch_unlocked_io(stats_va, Win64Args.from_host_call(LT_RPC_BIND_CLIENT, out_va, 0u64, 0u64, 0u64))
+                    is .Handled(v) && v == 0u64
+                assert try_dispatch_unlocked_io(is_va, Win64Args.from_host_call(LT_RPC_BIND_CLIENT, 0u64, 0u64, 0u64, 0u64))
+                    is .Handled(v) && v == 0u64
+
+                // 2. Primary `rpc_listener` case: StopServerListening -> allow -> IsServerListening(NULL) == 0.
+                assert try_dispatch_unlocked_io(stop_va, Win64Args.from_host_call(LT_RPC_BIND_CLIENT, 0u64, 0u64, 0u64, 0u64))
+                    is .Handled(v) && v == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x10u64) == 4u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x18u64) == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x28u64) == LT_RPC_SENTINEL_LE.to_u64()
+                assert win32_rt_base.tls_get_last_error() == LT_RPC_SENTINEL_LE
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x30u64) == 6u64
+
+                // 3. No false-pass: callback stops via I_RpcServerStopListening then observes RPC_S_NOT_LISTENING.
+                if Rpcrt4CoreStateLease.take() is .Some(sr) {
+                    sr.srv_running = true
+                    sr.srv_waiting = true
+                    Rpcrt4CoreStateLease.put(move sr)
+                }
+                port_guest_mem.GuestMemSys.wr_u64(cfg, 1u64)
+                assert try_dispatch_unlocked_io(stop_va, Win64Args.from_host_call(LT_RPC_BIND_CLIENT, 0u64, 0u64, 0u64, 0u64))
+                    is .Handled(v) && v == i32_rax(RPC_S_ACCESS_DENIED)
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x18u64) == i32_rax(RPC_S_NOT_LISTENING)
+                assert win32_rt_base.tls_get_last_error() == LT_RPC_SENTINEL_LE
+
+                // 4. Destroyed state returns .Fallback.
+                if Rpcrt4CoreStateLease.take() is .Some(sd) {
+                    sd.destroy()
+                    Rpcrt4CoreStateLease.put(move sd)
+                }
+                assert try_dispatch_unlocked_io(stop_va, z) is .Fallback
+                assert try_dispatch_unlocked_io(is_va, z) is .Fallback
+            }
+        }
+    }
+}

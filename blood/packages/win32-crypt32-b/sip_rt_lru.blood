@@ -958,29 +958,29 @@ pub fn i_crypt_create_lru_entry(
     WIN32_TRUE
 }
 
-pub fn i_crypt_insert_lru_entry(
+priv fn i_crypt_insert_lru_entry_prepare(
     mut state: Crypt32BState,
     h_entry: u64,
     removal_ctx: u64,
-) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    if h_entry == 0u64 { set_last_error(ERROR_INVALID_HANDLE); return }
+) -> Vec<PendingLruCb> needs { port_guest_mem.GuestMemSys } {
+    let cbs: Vec<PendingLruCb> = []
+    if h_entry == 0u64 { set_last_error(ERROR_INVALID_HANDLE); return move cbs }
     let (ch, bidx) = match state.lru_entries.get_view(h_entry) {
-        .None => { set_last_error(ERROR_INVALID_HANDLE); return }
+        .None => { set_last_error(ERROR_INVALID_HANDLE); return move cbs }
         .Some(e) => {
-            if e.inserted { set_last_error(ERROR_INVALID_PARAMETER); return }
+            if e.inserted { set_last_error(ERROR_INVALID_PARAMETER); return move cbs }
             (e.cache_handle, e.bucket_idx)
         }
     }
     let .Some(cache) = state.lru_caches.remove(ch) else {
         set_last_error(ERROR_INVALID_HANDLE)
-        return
+        return move cbs
     }
     if bidx >= cache.buckets.len() {
         state.lru_caches.insert(ch, move cache)
         set_last_error(ERROR_INVALID_HANDLE)
-        return
+        return move cbs
     }
-    let cbs: Vec<PendingLruCb> = []
     if cache.para.c_max_entries != 0u32 && cache.total_entries >= cache.para.c_max_entries {
         let has_old = false
         let old_bi = 0u64
@@ -1029,22 +1029,31 @@ pub fn i_crypt_insert_lru_entry(
         e.inserted = true
         state.lru_entries.insert(h_entry, move e)
     }
+    move cbs
+}
+
+pub fn i_crypt_insert_lru_entry(
+    mut state: Crypt32BState,
+    h_entry: u64,
+    removal_ctx: u64,
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let cbs = i_crypt_insert_lru_entry_prepare(mut state, h_entry, removal_ctx)
     run_pending_lru_cbs(cbs.view_of())
 }
 
-pub fn i_crypt_release_lru_entry(
+priv fn i_crypt_release_lru_entry_prepare(
     mut state: Crypt32BState,
     h_entry: u64,
-) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    if h_entry == 0u64 { return }
+) -> Option<PendingLruCb> needs { port_guest_mem.GuestMemSys } {
+    if h_entry == 0u64 { return .None }
     let .Some(e) = state.lru_entries.remove(h_entry) else {
         set_last_error(ERROR_INVALID_HANDLE)
-        return
+        return .None
     }
     if e.ref_count > 1u32 {
         e.ref_count -= 1u32
         state.lru_entries.insert(h_entry, move e)
-        return
+        return .None
     }
     if e.inserted {
         if state.lru_caches.remove(e.cache_handle) is .Some(c) {
@@ -1062,37 +1071,35 @@ pub fn i_crypt_release_lru_entry(
             state.lru_caches.insert(e.cache_handle, move c)
         }
     }
-    if e.pfn_free != 0u64 && Crypt32BHost.is_valid_callback(e.pfn_free) {
-        let _ = Crypt32BHost.call_guest(e.pfn_free, e.pv_data, 0u64, 0u64, 0u64)
+    if e.pfn_free != 0u64 {
+        .Some(PendingLruCb { is_free: true, pfn: e.pfn_free, pv_data: e.pv_data, pv_ctx: 0u64 })
+    } else {
+        .None
     }
 }
 
-priv fn find_lru_entry_impl(
+pub fn i_crypt_release_lru_entry(
+    mut state: Crypt32BState,
+    h_entry: u64,
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if i_crypt_release_lru_entry_prepare(mut state, h_entry) is .Some(cb) {
+        if Crypt32BHost.is_valid_callback(cb.pfn) {
+            let _ = Crypt32BHost.call_guest(cb.pfn, cb.pv_data, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn find_lru_entry_finish(
     mut state: Crypt32BState,
     h_cache: u64,
-    id_va: u64,
+    target: [u8],
+    hash_val: u32,
     touch: bool,
 ) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
-    let .Some(target) = read_guest_blob(id_va, MAX_BLOB_BYTES) else {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return .None
-    }
-    let (pfn_hash, c_buckets) = match state.lru_caches.get_view(h_cache) {
-        .Some(c) => (c.para.pfn_hash, c.para.c_buckets)
-        .None => { set_last_error(ERROR_INVALID_HANDLE); return .None }
-    }
-    if !Crypt32BHost.is_valid_callback(pfn_hash) {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return .None
-    }
-    let .Some(hraw) = Crypt32BHost.call_guest(pfn_hash, id_va, 0u64, 0u64, 0u64) else {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return .None
-    }
-    let bidx = (low_u32(hraw) % c_buckets).to_u64()
     let cands: Vec<u64> = match state.lru_caches.get_view(h_cache) {
         .Some(c) => {
-            if bidx >= c.buckets.len() { set_last_error(ERROR_INVALID_HANDLE); return .None }
+            if c.buckets.is_empty() { set_last_error(ERROR_INVALID_HANDLE); return .None }
+            let bidx = (hash_val.to_u64()) % c.buckets.len()
             copy_u64_keys(c.buckets[bidx].view_of())
         }
         .None => { set_last_error(ERROR_INVALID_HANDLE); return .None }
@@ -1102,14 +1109,14 @@ priv fn find_lru_entry_impl(
         let eh = cands[i]
         let .Some(e) = state.lru_entries.get_view(eh) else { continue }
         let eq = if !e.borrowed {
-            slice_eq(e.owned_id.view_of(), target.view_of())
+            slice_eq(e.owned_id.view_of(), target)
         } else if e.borrowed_cb.to_u64() != target.len() {
             false
         } else if e.borrowed_cb == 0u32 {
             true
         } else {
             match read_guest_input(e.borrowed_pb, e.borrowed_cb, MAX_BLOB_BYTES) {
-                .Some(bv) => slice_eq(bv.view_of(), target.view_of())
+                .Some(bv) => slice_eq(bv.view_of(), target)
                 .None => false
             }
         }
@@ -1132,6 +1139,31 @@ priv fn find_lru_entry_impl(
     let pv = e.pv_data
     state.lru_entries.insert(matched, move e)
     .Some((matched, pv))
+}
+
+priv fn find_lru_entry_impl(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    id_va: u64,
+    touch: bool,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
+    let .Some(target) = read_guest_blob(id_va, MAX_BLOB_BYTES) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let pfn_hash = match state.lru_caches.get_view(h_cache) {
+        .Some(c) => c.para.pfn_hash
+        .None => { set_last_error(ERROR_INVALID_HANDLE); return .None }
+    }
+    if !Crypt32BHost.is_valid_callback(pfn_hash) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let .Some(hraw) = Crypt32BHost.call_guest(pfn_hash, id_va, 0u64, 0u64, 0u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    find_lru_entry_finish(mut state, h_cache, target.view_of(), low_u32(hraw), touch)
 }
 
 pub fn i_crypt_find_lru_entry(
@@ -1163,15 +1195,15 @@ pub fn i_crypt_find_lru_entry_data(
     pv
 }
 
-pub fn i_crypt_flush_lru_cache(
+priv fn i_crypt_flush_lru_cache_prepare(
     mut state: Crypt32BState,
     h_cache: u64,
     flags: u32,
     removal_ctx: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Vec<PendingLruCb> needs { port_guest_mem.GuestMemSys } {
     let .Some(c) = state.lru_caches.remove(h_cache) else {
         set_last_error(ERROR_INVALID_HANDLE)
-        return 0u32
+        return []
     }
     let nb = c.buckets.len()
     let fresh: Vec<Vec<u64>> = Vec.with_capacity(nb)
@@ -1182,9 +1214,38 @@ pub fn i_crypt_flush_lru_cache(
     let pfn_rem = c.para.pfn_on_removal
     state.lru_caches.insert(h_cache, move c)
     let call_rem = (flags & 4u32) == 0u32
-    let cbs = drain_lru_buckets(mut state, old_buckets.view_of(), pfn_rem, call_rem, removal_ctx)
+    drain_lru_buckets(mut state, old_buckets.view_of(), pfn_rem, call_rem, removal_ctx)
+}
+
+pub fn i_crypt_flush_lru_cache(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    flags: u32,
+    removal_ctx: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let cbs = i_crypt_flush_lru_cache_prepare(mut state, h_cache, flags, removal_ctx)
     run_pending_lru_cbs(cbs.view_of())
     0u32
+}
+
+priv fn i_crypt_free_lru_cache_prepare(
+    mut state: Crypt32BState,
+    h_cache: u64,
+    flags: u32,
+    removal_ctx: u64,
+) -> (u64, Vec<PendingLruCb>) needs { port_guest_mem.GuestMemSys } {
+    if h_cache == 0u64 { return (0u64, []) }
+    let .Some(c) = state.lru_caches.remove(h_cache) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return (0u64, [])
+    }
+    let (call_rem, rctx) = if flags != 0u32 {
+        ((flags & 4u32) == 0u32, removal_ctx)
+    } else {
+        (true, 0u64)
+    }
+    let cbs = drain_lru_buckets(mut state, c.buckets.view_of(), c.para.pfn_on_removal, call_rem, rctx)
+    (h_cache, move cbs)
 }
 
 pub fn i_crypt_free_lru_cache(
@@ -1193,17 +1254,7 @@ pub fn i_crypt_free_lru_cache(
     flags: u32,
     removal_ctx: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    if h_cache == 0u64 { return 0u64 }
-    let .Some(c) = state.lru_caches.remove(h_cache) else {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return 0u64
-    }
-    let (call_rem, rctx) = if flags != 0u32 {
-        ((flags & 4u32) == 0u32, removal_ctx)
-    } else {
-        (true, 0u64)
-    }
-    let cbs = drain_lru_buckets(mut state, c.buckets.view_of(), c.para.pfn_on_removal, call_rem, rctx)
+    let (ret, cbs) = i_crypt_free_lru_cache_prepare(mut state, h_cache, flags, removal_ctx)
     run_pending_lru_cbs(cbs.view_of())
-    h_cache
+    ret
 }

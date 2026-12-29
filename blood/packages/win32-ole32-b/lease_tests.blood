@@ -74,3 +74,360 @@ test "ole32_b_lease_fallback_unavailable_and_handled" {
         std.sync.Shared.release_mutex(move slot)
     }
 }
+
+priv const LTB_SENTINEL_LE: u32 = 0x4F4C_4231u32
+priv const LTB_FN_LNK_QI: u64 = 0x0000_0001_000C_0010u64
+priv const LTB_FN_LNK_ADDREF: u64 = 0x0000_0001_000C_0020u64
+priv const LTB_FN_LNK_RELEASE: u64 = 0x0000_0001_000C_0030u64
+priv const LTB_FN_LNK_GET_OPT: u64 = 0x0000_0001_000C_0040u64
+priv const LTB_FN_LNK_GET_MK: u64 = 0x0000_0001_000C_0050u64
+priv const LTB_FN_OBJ_QI: u64 = 0x0000_0001_000C_0060u64
+priv const LTB_FN_OBJ_ADDREF: u64 = 0x0000_0001_000C_0070u64
+priv const LTB_FN_OBJ_RELEASE: u64 = 0x0000_0001_000C_0080u64
+priv const LTB_FN_OBJ_LOAD_INIT: u64 = 0x0000_0001_000C_0090u64
+
+// cfg layout:
+// +0x00: gco_hr (u64, low 32)
+// +0x08: lease_free_in_cci (u64)
+// +0x10: mock_inst_va (u64)
+// +0x18: clsid_buf_va (u64)
+// +0x20: iid_cf_buf_va (u64)
+// +0x28: cf_out_va (u64)
+// +0x30: mk_addref_ret (u64)
+// +0x38: lease_free_in_get_mk (u64)
+// +0x40: lease_free_in_ps (u64)
+// +0x48: le_in_cb (u64)
+// +0x50: cci_calls (u64)
+// +0x58: ps_calls (u64)
+priv layer TestOle32BStorageLeaseHost(cfg: u64): Ole32BHost needs {
+    port_guest_mem.GuestMemSys, Ole32BStateLease, win32_rt_base.GuestIo
+} {
+    fn probe_memory(a: u64, _l: u64, _w: bool) -> Option<bool> { .Some(a >= 0x10000u64) }
+    fn is_code_ptr(a: u64) -> Option<bool> { .Some(a >= 0x10000u64) }
+    fn task_alloc(_b: u64) -> u64 { 0u64 }
+    fn task_free(_p: u64) -> bool { false }
+    fn task_extent(_p: u64) -> Option<u64> { .None }
+    fn global_alloc_bytes(_d: [u8]) -> u64 { 0u64 }
+    fn global_read_bytes(_h: u64) -> Option<Vec<u8>> { .None }
+    fn global_free(_h: u64) {}
+    fn sys_alloc_string_len(_u: u64, _l: u32) -> u64 { 0u64 }
+    fn sys_free_string(_b: u64) {}
+    fn raise_exception(_c: u32, _v: u64, _s: str) {}
+    fn call_guest8(
+        f: u64, a0: u64, a1: u64, a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if f == LTB_FN_LNK_QI {
+            let .Some(iid) = provide { TestOle32BStorageLeaseHost(cfg) } { read_guid_opt(a1) } else { return .Some(hr_ret(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IOLELINK {
+                let r = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64) + 1u64
+                port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, r)
+                port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if f == LTB_FN_LNK_ADDREF || f == LTB_FN_OBJ_ADDREF {
+            let r = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, r)
+            return .Some(r)
+        }
+        if f == LTB_FN_LNK_RELEASE || f == LTB_FN_OBJ_RELEASE {
+            let cur = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64)
+            let nx = if cur > 0u64 { cur - 1u64 } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, nx)
+            return .Some(nx)
+        }
+        if f == LTB_FN_LNK_GET_OPT {
+            port_guest_mem.GuestMemSys.wr_u32(a1, 3u32) // OLEUPDATE_ONCALL
+            return .Some(0u64)
+        }
+        if f == LTB_FN_LNK_GET_MK {
+            let mk = port_guest_mem.GuestMemSys.rd_u64(a0 + 16u64)
+            if Ole32BStateLease.take() is .Some(st) {
+                port_guest_mem.GuestMemSys.wr_u64(cfg + 0x38u64, 1u64)
+                let rc = provide { TestOle32BStorageLeaseHost(cfg) } {
+                    dispatch_vtable_slot_args(
+                        mut st, (VT_MONIKER_BASE + 1u64).to_u32(), mk, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+                    )
+                } ?? 0u64
+                port_guest_mem.GuestMemSys.wr_u64(cfg + 0x30u64, rc)
+                Ole32BStateLease.put(move st)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x48u64, win32_rt_base.tls_get_last_error().to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(a1, mk)
+            return .Some(0u64)
+        }
+        if f == LTB_FN_OBJ_QI {
+            let .Some(iid) = provide { TestOle32BStorageLeaseHost(cfg) } { read_guid_opt(a1) } else { return .Some(hr_ret(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IPERSISTSTORAGE || iid == IID_IOLEOBJECT {
+                let r = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64) + 1u64
+                port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, r)
+                port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if f == LTB_FN_OBJ_LOAD_INIT {
+            let n = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x58u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x58u64, n)
+            if Ole32BStateLease.take() is .Some(st) {
+                port_guest_mem.GuestMemSys.wr_u64(cfg + 0x40u64, 1u64)
+                Ole32BStateLease.put(move st)
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn current_apartment_id() -> Option<u64> { .None }
+    fn ole_initialized() -> bool { false }
+    fn filetime_now() -> u64 { 0u64 }
+    fn get_acp() -> u32 { 65001u32 }
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn mb_to_wide(_cp: u32, _f: u32, _b: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _f: u32, _u: [u16]) -> Option<HostMbResult> { .None }
+    fn register_clipboard_format(_n: str) -> u32 { 0u32 }
+    fn get_clipboard_format_name(_f: u32) -> Option<str> { .None }
+    fn clsid_from_progid(_p: str) -> Option<port_bytes.Guid> { .None }
+    fn progid_from_clsid(_c: port_bytes.Guid) -> Option<str> { .None }
+    fn resolve_activation_clsid(_s: u32, clsid: port_bytes.Guid) -> HostGuidResult {
+        HostGuidResult { hr: S_OK, guid: clsid }
+    }
+    fn check_local_server(_server_info_va: u64, _clsctx: u32) -> i32 { S_OK }
+    fn co_create_instance(_c: port_bytes.Guid, _o: u64, _x: u32, _i: port_bytes.Guid) -> HostComResult {
+        let n = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x50u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x50u64, n)
+        if Ole32BStateLease.take() is .Some(st) {
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x08u64, 1u64)
+            let cva = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x18u64)
+            let iva = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x20u64)
+            let ova = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x28u64)
+            let hr = provide { TestOle32BStorageLeaseHost(cfg) } {
+                ole32_dll_get_class_object(mut st, cva, iva, ova)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(cfg, hr_ret(hr))
+            Ole32BStateLease.put(move st)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x48u64, win32_rt_base.tls_get_last_error().to_u64())
+        let inst = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x10u64)
+        let r = port_guest_mem.GuestMemSys.rd_u64(inst + 8u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(inst + 8u64, r)
+        HostComResult { hr: S_OK, ptr: inst }
+    }
+    fn co_get_class_object(_c: port_bytes.Guid, _x: u32, _i: port_bytes.Guid) -> HostComResult { HostComResult { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 } }
+    fn create_free_threaded_marshaler(_o: u64, _i: port_bytes.Guid) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn comcat_get_class_object(_c: port_bytes.Guid, _i: port_bytes.Guid) -> HostComResult { HostComResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 } }
+    fn lock_server(_l: bool) -> i32 { S_OK }
+    fn ole_run(_o: u64) -> i32 { S_OK }
+    fn ole_set_contained_object(_o: u64, _c: bool) -> i32 { S_OK }
+    fn release_stg_medium(_m: u64) {}
+    fn create_data_cache(_o: u64, _c: port_bytes.Guid, _i: port_bytes.Guid) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn create_ole_advise_holder() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn create_data_advise_holder() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn set_data_advise_source(_h: u64, _d: u64) {}
+    fn create_stream_on_hglobal() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn co_marshal_interface(_s: u64, _i: port_bytes.Guid, _o: u64, _c: u32, _d: u64, _f: u32) -> i32 { E_NOTIMPL }
+    fn co_unmarshal_interface(_s: u64, _i: port_bytes.Guid) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn co_release_marshal_data(_s: u64) -> i32 { E_NOTIMPL }
+    fn co_get_marshal_size_max(_i: port_bytes.Guid, _o: u64, _c: u32, _d: u64, _f: u32) -> HostU32Result { HostU32Result { hr: E_NOTIMPL, value: 0u32 } }
+    fn marshal_display_target(_o: u64) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn release_display_target(_p: [u8]) {}
+    fn unmarshal_display_target(_p: [u8]) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn on_rot_changed(_c: bool) {}
+    fn create_manual_event() -> u64 { 0u64 }
+    fn set_event(_h: u64) -> i32 { E_NOTIMPL }
+    fn reset_event(_h: u64) -> i32 { E_NOTIMPL }
+    fn close_handle(_h: u64) {}
+    fn co_wait_handle(_f: u32, _t: u32, _h: u64) -> i32 { E_NOTIMPL }
+    fn load_hook_dll(_p: str) -> Option<HostHookDll> { .None }
+    fn is_hook_fn_valid(_h: u64, _f: u64) -> bool { false }
+    fn free_hook_dll(_h: u64) {}
+    fn is_mounted_file(_p: str) -> bool { false }
+    fn file_length(_p: str) -> Option<u64> { .None }
+    fn file_read_at(_p: str, _o: u64, _l: u64) -> Option<Vec<u8>> { .None }
+    fn file_mtime(_p: str) -> Option<u64> { .None }
+    fn open_file_stream(_p: str, _m: u32) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn stg_is_storage_file(_p: str) -> i32 { S_FALSE }
+    fn stg_open_storage_file(_p: str, _m: u32) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn reg_open(_r: u64, _s: str, _a: u32) -> Result<u64, u32> { .Err(2u32) }
+    fn reg_close(_h: u64) {}
+    fn reg_query_value(_h: u64, _n: Option<str>) -> Option<HostRegValue> { .None }
+    fn reg_set_default_sz(_h: u64, _s: str, _v: str) -> u32 { 5u32 }
+    fn reg_enum_key(_h: u64, _i: u32) -> Result<Option<str>, u32> { .Ok(.None) }
+    fn reg_enum_value(_h: u64, _i: u32) -> Result<Option<str>, u32> { .Ok(.None) }
+    fn drag_create_tracker() -> u64 { 0u64 }
+    fn drag_destroy_tracker(_h: u64) {}
+    fn drag_release_capture(_h: u64) {}
+    fn drag_has_capture(_h: u64) -> bool { false }
+    fn drag_get_message() -> HostDragMsg { HostDragMsg { status: -1i32 } }
+    fn drag_post_quit(_c: i32) {}
+    fn drag_dispatch_message(_m: HostDragMsg) {}
+    fn drag_cursor_pos() -> (i32, i32) { (0i32, 0i32) }
+    fn drag_key_state() -> u32 { 0u32 }
+    fn drag_window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn drag_window_exists(_h: u64) -> bool { false }
+    fn drag_get_parent(_h: u64) -> u64 { 0u64 }
+    fn drag_query_target(_h: u64) -> HostDragTarget { .None }
+    fn drag_set_default_cursor(_e: u32) {}
+}
+
+test "ole32_b_ole_load_create_and_write_read_ole_stg_reentrant" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let cfg = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(cfg, 4096u64)).is_ok() }
+
+        let b = DISPATCH_BASE
+        let s = DISPATCH_STRIDE
+        assert b + 25u64 * s == 0xFFFF_4000_0E00_0190u64
+        assert VTABLE_BASE + (VT_MONIKER_BASE + 1u64) * s == 0xFFFF_4000_0E00_1360u64
+        let create_va = b + EXPORT_ID_OLE_CREATE.to_u64() * s
+        let load_va = b + EXPORT_ID_OLE_LOAD.to_u64() * s
+        let read_va = b + EXPORT_ID_READ_OLE_STG.to_u64() * s
+        let write_va = b + EXPORT_ID_WRITE_OLE_STG.to_u64() * s
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<Ole32BState>>([]))
+        provide { TestOle32BLease(slot.share()) } {
+            provide { TestOle32BStorageLeaseHost(cfg) } {
+                assert try_dispatch_unlocked_io(b, s, create_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(b, s, load_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(b, s, read_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(b, s, write_va, z) is .StateUnavailable
+            }
+        }
+
+        let .Ok(st) = (try Ole32BState.new()) else {
+            std.sync.Shared.release_mutex(move slot)
+            assert false
+            return
+        }
+        let custom_cls = port_bytes.Guid.from_le_bytes([
+            0x17u8, 0x33u8, 0x53u8, 0xC9u8, 0xB0u8, 0x62u8, 0x16u8, 0x42u8,
+            0x85u8, 0xACu8, 0xD0u8, 0x63u8, 0x6Au8, 0x70u8, 0x14u8, 0xD1u8,
+        ])
+        let clsid_va = cfg + 0x200u64
+        let iid_cf_va = cfg + 0x210u64
+        let iid_obj_va = cfg + 0x220u64
+        provide { Ole32BHost.Unavailable } {
+            let _ = write_guid_checked(clsid_va, custom_cls)
+            let _ = write_guid_checked(iid_cf_va, IID_ICLASSFACTORY)
+            let _ = write_guid_checked(iid_obj_va, IID_IOLEOBJECT)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x18u64, clsid_va)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x20u64, iid_cf_va)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x28u64, cfg + 0x230u64)
+
+        let obj_vtbl = cfg + 0x300u64
+        port_guest_mem.GuestMemSys.wr_u64(obj_vtbl, LTB_FN_OBJ_QI)
+        port_guest_mem.GuestMemSys.wr_u64(obj_vtbl + 8u64, LTB_FN_OBJ_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(obj_vtbl + 16u64, LTB_FN_OBJ_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(obj_vtbl + 40u64, LTB_FN_OBJ_LOAD_INIT) // slot 5 InitNew
+        port_guest_mem.GuestMemSys.wr_u64(obj_vtbl + 48u64, LTB_FN_OBJ_LOAD_INIT) // slot 6 Load
+        let mock_inst = cfg + 0x380u64
+        port_guest_mem.GuestMemSys.wr_u64(mock_inst, obj_vtbl)
+        port_guest_mem.GuestMemSys.wr_u64(mock_inst + 8u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x10u64, mock_inst)
+
+        let lnk_vtbl = cfg + 0x400u64
+        port_guest_mem.GuestMemSys.wr_u64(lnk_vtbl, LTB_FN_LNK_QI)
+        port_guest_mem.GuestMemSys.wr_u64(lnk_vtbl + 8u64, LTB_FN_LNK_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(lnk_vtbl + 16u64, LTB_FN_LNK_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(lnk_vtbl + 32u64, LTB_FN_LNK_GET_OPT) // slot 4
+        port_guest_mem.GuestMemSys.wr_u64(lnk_vtbl + 48u64, LTB_FN_LNK_GET_MK)  // slot 6
+        let mock_lnk = cfg + 0x480u64
+        port_guest_mem.GuestMemSys.wr_u64(mock_lnk, lnk_vtbl)
+        port_guest_mem.GuestMemSys.wr_u64(mock_lnk + 8u64, 1u64)
+
+        provide { TestOle32BLease(slot.share()) } {
+            Ole32BStateLease.put(move st)
+            provide { TestOle32BStorageLeaseHost(cfg) } {
+                let (stg_va, mk_va) = if Ole32BStateLease.take() is .Some(s0) {
+                    let stg = make_mem_storage(mut s0, "Root", STGM_READWRITE | STGM_SHARE_EXCLUSIVE) ?? 0u64
+                    let _ = stg_write_class(mut s0, stg, custom_cls)
+                    let mk = make_moniker(mut s0, .File(str_to_units("C:\\Temp\\a.dat"))) ?? 0u64
+                    Ole32BStateLease.put(move s0)
+                    (stg, mk)
+                } else { (0u64, 0u64) }
+                assert stg_va != 0u64 && mk_va != 0u64
+                port_guest_mem.GuestMemSys.wr_u64(mock_lnk + 16u64, mk_va)
+                win32_rt_base.tls_set_last_error(LTB_SENTINEL_LE)
+
+                // 1. OleLoad releases lease across CoCreateInstance (probing Ole32DllGetClassObject) and Load.
+                let out_inst = cfg + 0x500u64
+                assert try_dispatch_unlocked_io(b, s, load_va, Win64Args.from_host_call(stg_va, iid_obj_va, 0u64, out_inst, 0u64))
+                    is .Handled(v) && v == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x08u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg) == hr_ret(CLASS_E_CLASSNOTAVAILABLE)
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x40u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(out_inst) == mock_inst
+                assert win32_rt_base.tls_get_last_error() == LTB_SENTINEL_LE
+
+                // 2. OleCreate (sibling) releases lease across CoCreateInstance and InitNew.
+                let stk = cfg + 0x600u64
+                port_guest_mem.GuestMemSys.wr_u64(stk + 32u64, 0u64)     // site
+                port_guest_mem.GuestMemSys.wr_u64(stk + 40u64, stg_va)   // stg
+                port_guest_mem.GuestMemSys.wr_u64(stk + 48u64, out_inst) // out
+                assert try_dispatch_unlocked_io(b, s, create_va, Win64Args.from_host_call(clsid_va, iid_obj_va, 0u64, 0u64, stk))
+                    is .Handled(v) && v == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x50u64) == 2u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x58u64) == 2u64
+
+                // 3. WriteOleStg releases lease across IOleLink::GetSourceMoniker -> IMoniker::AddRef.
+                let wstm_out = cfg + 0x510u64
+                assert try_dispatch_unlocked_io(b, s, write_va, Win64Args.from_host_call(stg_va, mock_lnk, 0x2468_ACE0u64, wstm_out, 0u64))
+                    is .Handled(v) && v == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x38u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x30u64) == 2u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x48u64) == LTB_SENTINEL_LE.to_u64()
+                assert port_guest_mem.GuestMemSys.rd_u64(mock_lnk + 8u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(wstm_out) != 0u64
+                // Release stream and verify file moniker refcount stayed balanced (1 -> 0).
+                o32b_com_release_unlocked(port_guest_mem.GuestMemSys.rd_u64(wstm_out))
+                if Ole32BStateLease.take() is .Some(sr) {
+                    let rem_rc = dispatch_vtable_slot_args(
+                        mut sr, (VT_MONIKER_BASE + 2u64).to_u32(), mk_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+                    ) ?? 99u64
+                    assert rem_rc == 0u64
+                    Ole32BStateLease.put(move sr)
+                }
+
+                // 4. ReadOleStg (sibling) round-trips flags, opt_update, reserved, and moniker unlocked.
+                let fl_va = cfg + 0x520u64
+                let opt_va = cfg + 0x524u64
+                let rsv_va = cfg + 0x528u64
+                let ppmk = cfg + 0x530u64
+                let ppstm = cfg + 0x538u64
+                let rstk = cfg + 0x680u64
+                port_guest_mem.GuestMemSys.wr_u64(rstk + 32u64, ppmk)
+                port_guest_mem.GuestMemSys.wr_u64(rstk + 40u64, ppstm)
+                assert try_dispatch_unlocked_io(b, s, read_va, Win64Args.from_host_call(stg_va, fl_va, opt_va, rsv_va, rstk))
+                    is .Handled(v) && v == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u32(fl_va) == OLE_FLAG_LINK
+                assert port_guest_mem.GuestMemSys.rd_u32(opt_va) == 3u32
+                assert port_guest_mem.GuestMemSys.rd_u32(rsv_va) == 0x2468_ACE0u32
+                assert port_guest_mem.GuestMemSys.rd_u64(ppmk) != 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ppstm) != 0u64
+                assert win32_rt_base.tls_get_last_error() == LTB_SENTINEL_LE
+                o32b_com_release_unlocked(port_guest_mem.GuestMemSys.rd_u64(ppmk))
+                o32b_com_release_unlocked(port_guest_mem.GuestMemSys.rd_u64(ppstm))
+                o32b_com_release_unlocked(stg_va)
+
+                // 5. Destroyed state falls back.
+                if Ole32BStateLease.take() is .Some(sd) {
+                    sd.destroy()
+                    Ole32BStateLease.put(move sd)
+                }
+                assert try_dispatch_unlocked_io(b, s, load_va, z) is .Fallback
+                assert try_dispatch_unlocked_io(b, s, write_va, z) is .Fallback
+            }
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

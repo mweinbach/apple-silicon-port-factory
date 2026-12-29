@@ -24,8 +24,63 @@ priv layer Crypt32BTestLease(
 priv layer Crypt32BLeaseHost(scratch: u64): Crypt32BHost needs { port_guest_mem.GuestMemSys, Crypt32BStateLease, win32_rt_base.GuestIo } {
     fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
     fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
-    fn is_valid_callback(addr: u64) -> bool { addr == 0x3000_0001u64 || addr == 0x3000_0002u64 }
-    fn call_guest(addr: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> {
+    fn is_valid_callback(addr: u64) -> bool {
+        addr == 0x3000_0001u64 || addr == 0x3000_0002u64
+            || addr == 0x3000_0010u64 || addr == 0x3000_0011u64 || addr == 0x3000_0012u64
+    }
+    fn call_guest(addr: u64, a0: u64, a1: u64, _a2: u64, _a3: u64) -> Option<u64> {
+        if addr == 0x3000_0010u64 {
+            // LRU pfnHash: verifies lease is released; optionally frees cache if scratch+0x100 == 1.
+            if Crypt32BStateLease.take() is .Some(p) {
+                let hc = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x108u64) + 1u64
+                port_guest_mem.GuestMemSys.wr_u64(scratch + 0x108u64, hc)
+                Crypt32BStateLease.put(move p)
+            }
+            if port_guest_mem.GuestMemSys.rd_u64(scratch + 0x100u64) == 1u64 {
+                port_guest_mem.GuestMemSys.wr_u64(scratch + 0x100u64, 0u64)
+                let ch = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x110u64)
+                let free_va = DISPATCH_BASE + 73u64 * DISPATCH_STRIDE
+                let _ = provide { Crypt32BLeaseHost(scratch) } {
+                    try_dispatch_unlocked_io(free_va, Win64Args.from_host_call(ch, 0u64, 0u64, 0u64, 0u64))
+                }
+            }
+            let cb = port_guest_mem.GuestMemSys.rd_u32(a0).to_u64()
+            let pb = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64)
+            let h: u32 = if cb > 0u64 { port_guest_mem.GuestMemSys.rd_u8(pb).to_u32() } else { 0u32 }
+            return .Some(h.to_u64())
+        }
+        if addr == 0x3000_0011u64 {
+            // LRU pfnOnRemoval: re-enters I_CryptFindLruEntry (id 70) without BUSY.
+            if Crypt32BStateLease.take() is .Some(p) {
+                let rc = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x118u64) + 1u64
+                port_guest_mem.GuestMemSys.wr_u64(scratch + 0x118u64, rc)
+                Crypt32BStateLease.put(move p)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(scratch + 0x120u64, a0)
+            let ch = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x110u64)
+            if ch != 0u64 && a1 == ch {
+                let probe_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x128u64)
+                let find_va = DISPATCH_BASE + 70u64 * DISPATCH_STRIDE
+                let tag: u64 = match provide { Crypt32BLeaseHost(scratch) } {
+                    try_dispatch_unlocked_io(find_va, Win64Args.from_host_call(ch, probe_va, 0u64, 0u64, 0u64))
+                } {
+                    .Handled(v) => 1u64 + v
+                    _ => 0u64
+                }
+                port_guest_mem.GuestMemSys.wr_u64(scratch + 0x130u64, tag)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(scratch + 0x138u64, win32_rt_base.tls_get_last_error().to_u64())
+            return .Some(0u64)
+        }
+        if addr == 0x3000_0012u64 {
+            // LRU pfnFree: verifies lease is released and records count.
+            if Crypt32BStateLease.take() is .Some(p) {
+                let fc = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x140u64) + 1u64
+                port_guest_mem.GuestMemSys.wr_u64(scratch + 0x140u64, fc)
+                Crypt32BStateLease.put(move p)
+            }
+            return .Some(0u64)
+        }
         let .Some(st) = Crypt32BStateLease.take() else { return .None }
         if addr == 0x3000_0001u64 {
             let h = port_guest_mem.GuestMemSys.rd_u64(scratch)
@@ -219,6 +274,114 @@ test "crypt32_b lease async param replace and close allow reentrant CryptGetAsyn
                 port_guest_mem.GuestMemSys.wr_u32(sc + 32u64, 99u32)
                 assert(try_dispatch_unlocked(close_va, Win64Args.from_host_call(h, 0u64, 0u64, 0u64, 0u64)) == .Handled(1u64))
                 assert(port_guest_mem.GuestMemSys.rd_u32(sc + 32u64) == 0u32)
+            }
+        }
+    }
+}
+
+test "crypt32_b lease lru exports allow reentrant find and preserve last error" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let sc = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(sc, 4096u64)).is_ok() }
+
+        let create_va = DISPATCH_BASE + 69u64 * DISPATCH_STRIDE
+        let find_va = DISPATCH_BASE + 70u64 * DISPATCH_STRIDE
+        let find_data_va = DISPATCH_BASE + 71u64 * DISPATCH_STRIDE
+        let flush_va = DISPATCH_BASE + 72u64 * DISPATCH_STRIDE
+        let free_va = DISPATCH_BASE + 73u64 * DISPATCH_STRIDE
+        let insert_va = DISPATCH_BASE + 77u64 * DISPATCH_STRIDE
+        let release_va = DISPATCH_BASE + 79u64 * DISPATCH_STRIDE
+        assert(find_va == 0xFFFF_4000_1400_0460u64)
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+
+        let empty = std.sync.Shared.new_mutex<Option<Crypt32BState>>(.None)
+        defer std.sync.Shared.release_mutex(move empty)
+        provide { Crypt32BTestLease(empty.share()) } {
+            provide { Crypt32BLeaseHost(sc) } {
+                assert(try_dispatch_unlocked_io(create_va, z) == .StateUnavailable)
+                assert(try_dispatch_unlocked_io(find_va, z) == .StateUnavailable)
+                assert(try_dispatch_unlocked_io(find_data_va, z) == .StateUnavailable)
+                assert(try_dispatch_unlocked_io(flush_va, z) == .StateUnavailable)
+                assert(try_dispatch_unlocked_io(free_va, z) == .StateUnavailable)
+                assert(try_dispatch_unlocked_io(insert_va, z) == .StateUnavailable)
+                assert(try_dispatch_unlocked_io(release_va, z) == .StateUnavailable)
+            }
+        }
+
+        let st = Crypt32BState.new()
+        let cell = std.sync.Shared.new_mutex<Option<Crypt32BState>>(.Some(move st))
+        defer {
+            let maybe = std.sync.Shared.with_mutex(cell) { mut slot => std.mem.take(mut slot) }
+            match maybe { .Some(s) => { let ms = move s; ms.destroy() }, .None => () }
+            std.sync.Shared.release_mutex(move cell)
+        }
+        let para_va = sc + 0x200u64
+        let cache_out = sc + 0x240u64
+        port_guest_mem.GuestMemSys.wr_u32(para_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(para_va + 8u64, 0x3000_0012u64)  // pfnFree
+        port_guest_mem.GuestMemSys.wr_u64(para_va + 16u64, 0x3000_0010u64) // pfnHash
+        port_guest_mem.GuestMemSys.wr_u64(para_va + 24u64, 0x3000_0011u64) // pfnOnRemoval
+        port_guest_mem.GuestMemSys.wr_u32(para_va + 32u64, 5u32)           // cBuckets
+        port_guest_mem.GuestMemSys.wr_u32(para_va + 36u64, 0u32)           // cMaxEntries
+
+        let k1 = sc + 0x300u64
+        port_guest_mem.GuestMemSys.wr_u8(k1, 65u8) // 'A'
+        let b1 = sc + 0x310u64
+        port_guest_mem.GuestMemSys.wr_u32(b1, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(b1 + 8u64, k1)
+        let kp = sc + 0x330u64
+        port_guest_mem.GuestMemSys.wr_u8(kp, 90u8) // 'Z'
+        let bp = sc + 0x340u64
+        port_guest_mem.GuestMemSys.wr_u32(bp, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(bp + 8u64, kp)
+        port_guest_mem.GuestMemSys.wr_u64(sc + 0x128u64, bp)
+        let e_out = sc + 0x360u64
+        let sentinel: u32 = 0x1357u32
+
+        provide { Crypt32BTestLease(cell.share()) } {
+            provide { Crypt32BLeaseHost(sc) } {
+                let .Some(s0) = Crypt32BStateLease.take() else { assert(false); return }
+                assert(i_crypt_create_lru_cache(mut s0, para_va, cache_out) == WIN32_TRUE)
+                Crypt32BStateLease.put(move s0)
+                let ch = port_guest_mem.GuestMemSys.rd_u64(cache_out)
+                port_guest_mem.GuestMemSys.wr_u64(sc + 0x110u64, ch)
+
+                // Create, insert, drop caller ref, and verify FindLruEntryData miss preserves LastError.
+                assert(try_dispatch_unlocked_io(create_va, Win64Args.from_host_call(ch, b1, 0x3001u64, e_out, 0u64)) == .Handled(1u64))
+                let eh = port_guest_mem.GuestMemSys.rd_u64(e_out)
+                assert(eh != 0u64)
+                assert(try_dispatch_unlocked_io(insert_va, Win64Args.from_host_call(eh, 0u64, 0u64, 0u64, 0u64)) == .Handled(0u64))
+                win32_rt_base.tls_set_last_error(sentinel)
+                assert(try_dispatch_unlocked_io(release_va, Win64Args.from_host_call(eh, 0u64, 0u64, 0u64, 0u64)) == .Handled(0u64))
+                assert(win32_rt_base.tls_get_last_error() == sentinel)
+                assert(try_dispatch_unlocked_io(find_data_va, Win64Args.from_host_call(ch, bp, e_out, 0u64, 0u64)) == .Handled(0u64))
+                assert(port_guest_mem.GuestMemSys.rd_u64(e_out) == 0u64)
+                assert(win32_rt_base.tls_get_last_error() == sentinel)
+
+                // Flush -> pfnOnRemoval -> re-entrant I_CryptFindLruEntry -> pfnHash (all unlocked, LE preserved).
+                assert(try_dispatch_unlocked_io(flush_va, Win64Args.from_host_call(ch, 0u64, ch, 0u64, 0u64)) == .Handled(0u64))
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 0x118u64) == 1u64)
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 0x120u64) == 0x3001u64)
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 0x130u64) == 1u64) // .Handled(0)
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 0x138u64) == sentinel.to_u64())
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 0x140u64) == 1u64) // pfnFree unlocked
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 0x108u64) == 3u64) // 3 pfnHash calls unlocked
+                assert(win32_rt_base.tls_get_last_error() == sentinel)
+
+                // pfnHash freeing cache mid-create fails cleanly with ERROR_INVALID_HANDLE.
+                port_guest_mem.GuestMemSys.wr_u64(sc + 0x100u64, 1u64)
+                assert(try_dispatch_unlocked_io(create_va, Win64Args.from_host_call(ch, b1, 0x3002u64, e_out, 0u64)) == .Handled(0u64))
+                assert(win32_rt_base.tls_get_last_error() == ERROR_INVALID_HANDLE)
+
+                // Destroyed state falls back.
+                if Crypt32BStateLease.take() is .Some(sd) {
+                    sd.destroy()
+                    Crypt32BStateLease.put(move sd)
+                }
+                assert(try_dispatch_unlocked_io(flush_va, z) == .Fallback)
+                assert(try_dispatch_unlocked_io(find_va, z) == .Fallback)
             }
         }
     }

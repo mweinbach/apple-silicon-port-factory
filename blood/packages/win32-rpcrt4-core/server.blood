@@ -313,14 +313,12 @@ priv fn op_srv_stop(mut st: Rpcrt4CoreState, binding: u64) -> i32 needs { port_g
     RPC_S_OK
 }
 
-priv fn op_srv_inq_if_ids(
+priv fn op_srv_write_if_ids(
     mut st: Rpcrt4CoreState,
-    binding: u64,
     out_slot: u64,
+    ids: [IfIdKey],
 ) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
-    if server_authorize(mut st, binding, 0u32) is .Err(e) { return e }
     if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
-    let ids = match Rpcrt4CoreHost.managers_interfaces() { .Ok(v) => move v, .Err(e) => return e }
     let n = ids.len()
     if n == 0u64 {
         wr_u64(out_slot, 0u64, 0u64)
@@ -346,12 +344,21 @@ priv fn op_srv_inq_if_ids(
     RPC_S_OK
 }
 
-priv fn op_srv_inq_stats(
+priv fn op_srv_inq_if_ids(
     mut st: Rpcrt4CoreState,
     binding: u64,
     out_slot: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
-    if server_authorize(mut st, binding, 2u32) is .Err(e) { return e }
+    if server_authorize(mut st, binding, 0u32) is .Err(e) { return e }
+    if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    let ids = match Rpcrt4CoreHost.managers_interfaces() { .Ok(v) => move v, .Err(e) => return e }
+    op_srv_write_if_ids(mut st, out_slot, ids.view_of())
+}
+
+priv fn op_srv_inq_stats_body(
+    mut st: Rpcrt4CoreState,
+    out_slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
     let data = rpc_alloc(mut st, 20u64, false)
     if data == 0u64 { return RPC_S_OUT_OF_MEMORY }
@@ -362,6 +369,15 @@ priv fn op_srv_inq_stats(
     wr_u32(data, 16u64, st.srv_stats[3])
     wr_u64(out_slot, 0u64, data)
     RPC_S_OK
+}
+
+priv fn op_srv_inq_stats(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    out_slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    if server_authorize(mut st, binding, 2u32) is .Err(e) { return e }
+    op_srv_inq_stats_body(mut st, out_slot)
 }
 
 priv fn teb_stack_capacity() -> u64 needs { port_guest_mem.GuestMemSys } {

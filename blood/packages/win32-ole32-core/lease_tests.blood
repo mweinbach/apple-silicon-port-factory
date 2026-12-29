@@ -63,3 +63,358 @@ test "ole32_core_lease_fallback_unavailable_and_handled" {
         std.sync.Shared.release_mutex(move slot)
     }
 }
+
+priv const LTM_SENTINEL_LE: u32 = 0x4F4C_4D31u32
+priv const LTM_HOST_HWND: u64 = 0x0000_0000_1001_0001u64
+priv const LTM_ACTIVE_HWND: u64 = 0x0000_0000_1001_0002u64
+priv const LTM_ROOT_MENU: u64 = 0x0000_0000_1002_0001u64
+priv const LTM_EDIT_MENU: u64 = 0x0000_0000_1002_0002u64
+priv const LTM_FN_ADDREF: u64 = 0x0000_0001_000B_0010u64
+priv const LTM_FN_RELEASE: u64 = 0x0000_0001_000B_0020u64
+priv const LTM_FN_CTX_HELP: u64 = 0x0000_0001_000B_0030u64
+priv const LTM_NEXT_RET: u64 = 0x1234u64
+
+// cfg layout:
+// +0x00: tid (u64)
+// +0x08: desc_va (u64)
+// +0x10: prop_val (u64)
+// +0x18: send_calls (u64)
+// +0x20: lease_free_in_send (u64)
+// +0x28: inner_hook_ret (u64)
+// +0x30: le_in_send (u64)
+// +0x38: lease_free_in_addref (u64)
+// +0x40: lease_free_in_release (u64)
+// +0x48: next_hook_calls (u64)
+// +0x50: inner_cwp_va (u64)
+priv layer TestOleMenuLeaseHost(cfg: u64): Ole32CoreHost needs {
+    port_guest_mem.GuestMemSys, Ole32CoreStateLease, win32_rt_base.GuestIo
+} {
+    fn check_guest_range(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        .Some(addr >= 0x10000u64 && len <= 4096u64)
+    }
+    fn is_valid_callback(target: u64) -> bool {
+        target == LTM_FN_ADDREF || target == LTM_FN_RELEASE || target == LTM_FN_CTX_HELP
+    }
+    fn call_guest(t: u64, a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        let free: u64 = if Ole32CoreStateLease.take() is .Some(s) {
+            Ole32CoreStateLease.put(move s)
+            1u64
+        } else {
+            0u64
+        }
+        if t == LTM_FN_ADDREF {
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x38u64, free)
+            let r = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, r)
+            return .Some(r)
+        }
+        if t == LTM_FN_RELEASE {
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x40u64, free)
+            let cur = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64)
+            let nx = if cur > 0u64 { cur - 1u64 } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, nx)
+            return .Some(nx)
+        }
+        if t == LTM_FN_CTX_HELP { return .Some(0u64) }
+        .None
+    }
+    fn call_guest11(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64, _a9: u64, _a10: u64) -> Option<u64> { .None }
+    fn task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn task_mem_free(_ptr: u64) {}
+    fn task_mem_owns(_ptr: u64) -> Option<bool> { .None }
+    fn task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn bstr_byte_len(_bstr: u64) -> Option<u32> { .None }
+    fn bstr_alloc_byte_len(_src_va: u64, _byte_len: u32) -> u64 { 0u64 }
+    fn bstr_free(_bstr: u64) {}
+    fn safearray_copy(_psa: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn safearray_destroy(_psa: u64) -> i32 { E_NOTIMPL }
+    fn global_alloc(_flags: u32, _bytes: u64) -> u64 { port_guest_mem.GuestMemSys.rd_u64(cfg + 0x08u64) }
+    fn global_realloc(_h: u64, _bytes: u64, _flags: u32) -> u64 { 0u64 }
+    fn global_free(_h: u64) -> u64 { 0u64 }
+    fn global_lock(h: u64) -> u64 { h }
+    fn global_unlock(_h: u64) {}
+    fn global_size(h: u64) -> u64 {
+        if h == port_guest_mem.GuestMemSys.rd_u64(cfg + 0x08u64) { 56u64 } else { 0u64 }
+    }
+    fn is_global_handle(h: u64) -> bool { h == port_guest_mem.GuestMemSys.rd_u64(cfg + 0x08u64) }
+    fn co_initialize_ex(_reserved: u64, _co_init: u32) -> i32 { E_NOTIMPL }
+    fn co_uninitialize() {}
+    fn is_ole_initialized() -> bool { false }
+    fn current_apartment_id() -> Option<HostApartmentId> { .None }
+    fn co_create_instance(_clsid: port_bytes.Guid, _outer: u64, _ctx: u32, _iid: port_bytes.Guid) -> HostHrPtr { HostHrPtr { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 } }
+    fn co_lock_object_external(_punk: u64, _lock: bool, _last: bool) -> i32 { E_NOTIMPL }
+    fn resolve_activation_filter(_source: u32, clsid: port_bytes.Guid) -> port_bytes.Guid fails { HrErr } { clsid }
+    fn reg_read_hkcr_default(_subkey: str) -> Option<str> { .None }
+    fn ro_read_hstring(_hstr: u64) -> Option<str> { .None }
+    fn ro_get_activation_factory(_class_name: str, _hstr: u64, _iid: port_bytes.Guid) -> Option<HostHrPtr> { .None }
+    fn ole_tls_refresh() {}
+    fn get_hglobal_from_stream(_pstm: u64) -> Option<HostHrPtr> { .None }
+    fn create_stream_on_hglobal(_hglobal: u64, _delete_on_release: bool) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn release_stg_medium(_medium_va: u64) -> bool { false }
+    fn ftm_marshal(_pstm: u64, _iid: port_bytes.Guid, _pv: u64, _dest_ctx: u32, _dest_data: u64, _mshlflags: u32) -> i32 { E_NOTIMPL }
+    fn ftm_unmarshal(_pstm: u64, _iid: port_bytes.Guid) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn ftm_release(_pstm: u64) -> i32 { E_NOTIMPL }
+    fn ole_create_default_handler(_clsid: port_bytes.Guid, _outer: u64, _iid: port_bytes.Guid) -> HostHrPtr { HostHrPtr { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 } }
+    fn ole_storage_activate(_source: u32, _storage: u64, _clsid: port_bytes.Guid, _iid: port_bytes.Guid, _site: u64, _create: bool) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn ole_storage_load_from(_source: u32, _storage: u64, _iid: port_bytes.Guid, _site: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn create_file_moniker(_path_va: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn bind_moniker(_moniker: u64, _opt: u32, _iid: port_bytes.Guid) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn get_class_file(_path_va: u64) -> port_bytes.Guid fails { HrErr } { fail HrErr { code: MK_E_INVALIDEXTENSION } }
+    fn ole_reg_get_user_type(_clsid: port_bytes.Guid, _form: u32) -> Option<str> { .None }
+    fn package_on_file_drop(_path_va: u64) -> bool { false }
+    fn write_fmt_user_type_stg(_storage: u64, _cf: u16, _user_type_va: u64) -> i32 { E_NOTIMPL }
+    fn read_class_stg(_storage: u64) -> Option<port_bytes.Guid> { .None }
+    fn write_class_stg(_storage: u64, _clsid: port_bytes.Guid) -> Option<i32> { .None }
+    fn read_class_stm(_stream: u64) -> Option<port_bytes.Guid> { .None }
+    fn write_class_stm(_stream: u64, _clsid: port_bytes.Guid) -> Option<i32> { .None }
+    fn storage_new_compound() -> HostCompound fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_finish_compound(_backing: u64, _storage_va: u64) -> Vec<u8> fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_serialize(_storage_va: u64) -> Vec<u8> fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_deserialize(_bytes: [u8]) -> u64 fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_transfer_compound(_src_va: u64, _dst_va: u64) -> i32 { E_NOTIMPL }
+    fn has_loader() -> bool { false }
+    fn load_library_ex(_name_va: u64, _name: str, _flags: u32) -> u64 { 0u64 }
+    fn free_library(_module: u64) -> bool { false }
+    fn get_proc_address(_module: u64, _name: str) -> u64 { 0u64 }
+    fn is_module_live(_module: u64) -> bool { false }
+    fn is_builtin_module(_module: u64) -> bool { true }
+    fn is_guest_pe_code(_target: u64, _module: u64) -> bool { false }
+    fn monotonic_ms() -> u64 { 0u64 }
+    fn now_filetime() -> u64 { 0u64 }
+    fn are_file_apis_ansi() -> bool { true }
+    fn mb_to_wide(_cp: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Option<HostMbResult> { .None }
+    fn abs_path(path: str) -> str { path.clone() }
+    fn register_clipboard_format(_name: str) -> u16 { 0u16 }
+    fn get_clipboard_format_name(_cf: u16) -> Option<str> { .None }
+    fn open_clipboard(_hwnd: u64) -> bool { false }
+    fn close_clipboard() -> bool { false }
+    fn empty_clipboard() -> bool { false }
+    fn set_clipboard_data(_cf: u32, _handle: u64) -> u64 { 0u64 }
+    fn get_clipboard_data(_cf: u32) -> u64 { 0u64 }
+    fn is_clipboard_format_available(_cf: u32) -> bool { false }
+    fn enum_clipboard_formats(_prev: u32) -> u32 { 0u32 }
+    fn get_clipboard_owner() -> u64 { 0u64 }
+    fn get_clipboard_sequence_number() -> u32 { 0u32 }
+    fn ensure_clipboard_owner_window(_wndproc_va: u64) -> u64 { 0u64 }
+    fn window_exists(hwnd: u64) -> bool { hwnd == LTM_HOST_HWND || hwnd == LTM_ACTIVE_HWND }
+    fn window_thread_id(hwnd: u64) -> u64 {
+        if hwnd == LTM_HOST_HWND { port_guest_mem.GuestMemSys.rd_u64(cfg) } else { 0u64 }
+    }
+    fn destroy_window(_hwnd: u64) {}
+    fn def_window_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn get_prop(hwnd: u64, _name: str) -> u64 {
+        if hwnd == LTM_HOST_HWND { port_guest_mem.GuestMemSys.rd_u64(cfg + 0x10u64) } else { 0u64 }
+    }
+    fn set_prop(hwnd: u64, _name: str, val: u64) -> bool {
+        if hwnd != LTM_HOST_HWND { return false }
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x10u64, val)
+        true
+    }
+    fn remove_prop(hwnd: u64, _name: str) -> u64 {
+        if hwnd != LTM_HOST_HWND { return 0u64 }
+        let old = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x10u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x10u64, 0u64)
+        old
+    }
+    fn copy_accelerator_table(_haccel: u64) -> Option<Vec<HostAccel>> { .None }
+    fn get_key_state(_vk: i32) -> i16 { 0i16 }
+    fn is_menu(hmenu: u64) -> bool { hmenu == LTM_ROOT_MENU || hmenu == LTM_EDIT_MENU }
+    fn get_menu_item_count(hmenu: u64) -> i32 { if hmenu == LTM_ROOT_MENU { 1i32 } else { 0i32 } }
+    fn get_sub_menu(hmenu: u64, pos: i32) -> u64 {
+        if hmenu == LTM_ROOT_MENU && pos == 0i32 { LTM_EDIT_MENU } else { 0u64 }
+    }
+    fn get_menu_state(_hmenu: u64, _id: u32, _flags: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_windows_hook(hook_type: i32, _proc_va: u64, _tid: u32) -> u64 {
+        0x5000u64 + (hook_type + 10i32).to_u64()
+    }
+    fn unhook_windows_hook(_hhook: u64) -> bool { true }
+    fn call_next_hook(_code: i32, _wp: u64, _lp: u64) -> u64 {
+        if Ole32CoreStateLease.take() is .Some(s) {
+            let n = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x48u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x48u64, n)
+            Ole32CoreStateLease.put(move s)
+        }
+        LTM_NEXT_RET
+    }
+    fn send_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+        let n = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x18u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x18u64, n)
+        if Ole32CoreStateLease.take() is .Some(s) {
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x20u64, 1u64)
+            Ole32CoreStateLease.put(move s)
+        }
+        // Synchronously re-enter WH_CALLWNDPROC for the active window (mirrors ole_storage_menu).
+        let cwp = port_guest_mem.GuestMemSys.rd_u64(cfg + 0x50u64)
+        port_guest_mem.GuestMemSys.wr_u64(cwp, lp)
+        port_guest_mem.GuestMemSys.wr_u64(cwp + 8u64, wp)
+        port_guest_mem.GuestMemSys.wr_u32(cwp + 16u64, msg)
+        port_guest_mem.GuestMemSys.wr_u64(cwp + 24u64, hwnd)
+        let call_va = VTHUNK_BASE + VT_MENU_CALL_HOOK.to_u64() * DISPATCH_STRIDE
+        let ret: u64 = match provide { TestOleMenuLeaseHost(cfg) } {
+            try_dispatch_unlocked_io(call_va, Win64Args.from_host_call(0u64, 0u64, cwp, 0u64, 0u64))
+        } {
+            .Handled(d) => d.rax
+            _ => 0u64
+        }
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x28u64, ret)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x30u64, win32_rt_base.tls_get_last_error().to_u64())
+        0u64
+    }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { false }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_icon_title_logfont() -> Option<Vec<u8>> { .None }
+    fn icon_frame(_hicon: u64) -> Option<HostIconFrame> { .None }
+    fn icon_only_valid(_hicon: u64) -> bool { false }
+    fn measure_icon_label(_logfont92: [u8], _text_units: [u16]) -> Option<HostSize> { .None }
+    fn desktop_dpi() -> HostSize { HostSize { cx: 0i32, cy: 0i32 } }
+    fn icon_group_index(_path: str, _neg_id: i32) -> Option<i32> { .None }
+    fn extract_icon(_path: str, _index: i32) -> u64 { 0u64 }
+    fn extract_associated_icon(_path: str) -> Option<HostAssocIcon> { .None }
+    fn destroy_icon(_hicon: u64) {}
+    fn get_object_type(_h: u64) -> u32 { 0u32 }
+    fn delete_gdi_object(_h: u64) -> bool { false }
+    fn duplicate_bitmap(_hbm: u64) -> u64 { 0u64 }
+    fn duplicate_palette(_hpal: u64) -> u64 { 0u64 }
+    fn copy_metafile(_hmf: u64) -> u64 { 0u64 }
+    fn copy_enh_metafile(_hemf: u64) -> u64 { 0u64 }
+    fn metafile_bits(_hmf: u64) -> Option<Vec<u8>> { .None }
+    fn enh_metafile_bits(_hemf: u64) -> Option<Vec<u8>> { .None }
+    fn set_metafile_bits(_bits: [u8]) -> u64 { 0u64 }
+    fn set_enh_metafile_bits(_bits: [u8]) -> u64 { 0u64 }
+    fn delete_metafile(_hmf: u64) -> bool { false }
+    fn delete_enh_metafile(_hemf: u64) -> bool { false }
+    fn bitmap_to_dib(_hbm: u64) -> Option<Vec<u8>> { .None }
+    fn dib_to_bitmap(_dib: [u8], _pixels_off: u64) -> u64 { 0u64 }
+    fn draw_dib(_hdc: u64, _l: i32, _t: i32, _w: i32, _h: i32, _dib: [u8], _off: u64, _sw: i32, _sh: i32) -> bool { false }
+    fn draw_wmf(_hdc: u64, _l: i32, _t: i32, _w: i32, _h: i32, _mode: i32, _ex: i32, _ey: i32, _bits: [u8]) -> bool { false }
+    fn bitmap_user_size(_flags: u32, _hbm: u64) -> u64 fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn bitmap_user_marshal(_flags: u32, _buf_va: u64, _limit: u64, _hbm: u64) -> u64 fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn bitmap_user_unmarshal(_flags: u32, _buf_va: u64, _limit: u64) -> HostUnmarshalHandle fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn bitmap_user_free(_flags: u32, _hbm: u64) fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn ndr_user_marshal_info(_flags_va: u64) -> Option<HostNdrInfo> { .None }
+    fn is_builtin_task_alloc(_target: u64) -> bool { false }
+    fn is_builtin_task_free(_target: u64) -> bool { false }
+    fn wdtp_prepare_interface(_flags_va: u64, _punk: u64, _iid: port_bytes.Guid) fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn wdtp_marshal_interface(_flags_va: u64, _punk: u64, _iid: port_bytes.Guid, _out_buf_va: u64) fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn wdtp_unmarshal_interface(_flags_va: u64, _in_buf_va: u64, _iid: port_bytes.Guid) -> u64 fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+}
+
+test "ole32_core_menu_hooks_and_set_descriptor_reentrant" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let cfg = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(cfg, 4096u64)).is_ok() }
+
+        let get_va = VTHUNK_BASE + VT_MENU_GET_HOOK.to_u64() * DISPATCH_STRIDE
+        let call_va = VTHUNK_BASE + VT_MENU_CALL_HOOK.to_u64() * DISPATCH_STRIDE
+        let help_va = VTHUNK_BASE + VT_MENU_HELP_HOOK.to_u64() * DISPATCH_STRIDE
+        let set_va = DISPATCH_BASE + 62u64 * DISPATCH_STRIDE
+        assert call_va == 0xFFFF_4000_0D10_03B0u64
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<Ole32CoreState>>([]))
+        provide { TestOle32CoreLease(slot.share()) } {
+            provide { TestOleMenuLeaseHost(cfg) } {
+                assert try_dispatch_unlocked_io(get_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(call_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(help_va, z) is .StateUnavailable
+                assert try_dispatch_unlocked_io(set_va, z) is .StateUnavailable
+            }
+        }
+
+        let .Ok(st) = (try Ole32CoreState.new()) else {
+            std.sync.Shared.release_mutex(move slot)
+            assert false
+            return
+        }
+        port_guest_mem.GuestMemSys.wr_u64(cfg, current_tid())
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x08u64, cfg + 0x200u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 0x50u64, cfg + 0x340u64)
+        let widths_va = cfg + 0x280u64
+        port_guest_mem.GuestMemSys.wr_u32(widths_va + 4u64, 1u32) // group 1 (server)
+        let vtbl = cfg + 0x400u64
+        port_guest_mem.GuestMemSys.wr_u64(vtbl + 8u64, LTM_FN_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(vtbl + 16u64, LTM_FN_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(vtbl + 32u64, LTM_FN_CTX_HELP)
+        let f_obj = cfg + 0x440u64
+        let a_obj = cfg + 0x460u64
+        port_guest_mem.GuestMemSys.wr_u64(f_obj, vtbl)
+        port_guest_mem.GuestMemSys.wr_u64(f_obj + 8u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(a_obj, vtbl)
+        port_guest_mem.GuestMemSys.wr_u64(a_obj + 8u64, 1u64)
+        let stk = cfg + 0x500u64
+        port_guest_mem.GuestMemSys.wr_u64(stk + 32u64, a_obj)
+
+        provide { TestOle32CoreLease(slot.share()) } {
+            Ole32CoreStateLease.put(move st)
+            provide { TestOleMenuLeaseHost(cfg) } {
+                let desc: u64 = if Ole32CoreStateLease.take() is .Some(s0) {
+                    let h = ole_create_menu_descriptor(mut s0, LTM_ROOT_MENU, widths_va)
+                    Ole32CoreStateLease.put(move s0)
+                    h
+                } else { 0u64 }
+                assert desc == cfg + 0x200u64
+                win32_rt_base.tls_set_last_error(LTM_SENTINEL_LE)
+                let sr = try_dispatch_unlocked_io(
+                    set_va,
+                    Win64Args.from_host_call(desc, LTM_HOST_HWND, LTM_ACTIVE_HWND, f_obj, stk),
+                )
+                assert sr is .Handled(d) && d.rax == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x38u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(f_obj + 8u64) == 2u64
+                assert port_guest_mem.GuestMemSys.rd_u64(a_obj + 8u64) == 2u64
+
+                // WH_CALLWNDPROC with WM_INITMENUPOPUP forwards via SendMessageW -> re-enters thunk 59.
+                let cwp = cfg + 0x300u64
+                port_guest_mem.GuestMemSys.wr_u64(cwp, 0u64)
+                port_guest_mem.GuestMemSys.wr_u64(cwp + 8u64, LTM_EDIT_MENU)
+                port_guest_mem.GuestMemSys.wr_u32(cwp + 16u64, WM_INITMENUPOPUP)
+                port_guest_mem.GuestMemSys.wr_u64(cwp + 24u64, LTM_HOST_HWND)
+                let cr = try_dispatch_unlocked_io(call_va, Win64Args.from_host_call(0u64, 0u64, cwp, 0u64, 0u64))
+                assert cr is .Handled(d) && d.rax == LTM_NEXT_RET
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x18u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x20u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x28u64) == LTM_NEXT_RET
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x30u64) == LTM_SENTINEL_LE.to_u64()
+                assert win32_rt_base.tls_get_last_error() == LTM_SENTINEL_LE
+
+                // WH_GETMESSAGE rewrites WM_COMMAND hwnd from host to active.
+                let msg = cfg + 0x380u64
+                port_guest_mem.GuestMemSys.wr_u64(msg, LTM_HOST_HWND)
+                port_guest_mem.GuestMemSys.wr_u32(msg + 8u64, WM_COMMAND)
+                port_guest_mem.GuestMemSys.wr_u64(msg + 16u64, 33u64)
+                port_guest_mem.GuestMemSys.wr_u64(msg + 24u64, 0u64)
+                let gr = try_dispatch_unlocked_io(get_va, Win64Args.from_host_call(0u64, 0u64, msg, 0u64, 0u64))
+                assert gr is .Handled(d) && d.rax == LTM_NEXT_RET
+                assert port_guest_mem.GuestMemSys.rd_u64(msg) == LTM_ACTIVE_HWND
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x48u64) == 3u64
+
+                // Detach releases frame/active interfaces unlocked.
+                port_guest_mem.GuestMemSys.wr_u64(stk + 32u64, 0u64)
+                let dr = try_dispatch_unlocked_io(
+                    set_va,
+                    Win64Args.from_host_call(0u64, LTM_HOST_HWND, 0u64, 0u64, stk),
+                )
+                assert dr is .Handled(d) && d.rax == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(cfg + 0x40u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(f_obj + 8u64) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(a_obj + 8u64) == 1u64
+                assert win32_rt_base.tls_get_last_error() == LTM_SENTINEL_LE
+
+                // Destroyed state falls back.
+                if Ole32CoreStateLease.take() is .Some(sd) {
+                    sd.destroy()
+                    Ole32CoreStateLease.put(move sd)
+                }
+                assert try_dispatch_unlocked_io(call_va, z) is .Fallback
+                assert try_dispatch_unlocked_io(set_va, z) is .Fallback
+            }
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

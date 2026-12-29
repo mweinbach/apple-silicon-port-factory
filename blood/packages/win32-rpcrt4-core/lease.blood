@@ -1081,6 +1081,205 @@ priv fn control_connect_unlocked(proxy: u64, channel: u64) -> Rpcrt4CoreUnlocked
     }
 }
 
+@derive(Copy)
+priv enum SrvAuthUnlocked {
+    Allowed
+    Denied(i32)
+    StateUnavailable
+    Destroyed
+}
+
+priv fn server_authorize_unlocked(
+    binding: u64,
+    op: u32,
+) -> SrvAuthUnlocked needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
+    if binding == 0u64 { return .Allowed }
+    let peer = match Rpcrt4CoreHost.binding_peer(binding) { .Ok(p) => move p, .Err(e) => return .Denied(e) }
+    match Rpcrt4CoreHost.binding_get_auth(binding) {
+        .Ok(.Some(_)) => return .Denied(RPC_S_CANNOT_SUPPORT)
+        .Ok(.None) => {}
+        .Err(e) => return .Denied(e)
+    }
+    let .Some(st0) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed { Rpcrt4CoreStateLease.put(move st0); return .Destroyed }
+    let avail0 = server_peer_available(st0, peer.endpoint)
+    let cb = st0.srv_authorize
+    Rpcrt4CoreStateLease.put(move st0)
+    if !avail0 { return .Denied(RPC_S_SERVER_UNAVAILABLE) }
+    if cb == 0u64 {
+        return if op == 4u32 { .Denied(RPC_S_ACCESS_DENIED) } else { .Allowed }
+    }
+    if !Rpcrt4CoreHost.valid_callback(cb) { return .Denied(RPC_S_ACCESS_DENIED) }
+    let obj = match Rpcrt4CoreHost.binding_object(binding) { .Ok(u) => u, .Err(e) => return .Denied(e) }
+    let ep_copy = peer.endpoint.clone()
+    let incoming = match Rpcrt4CoreHost.binding_local(peer, true, obj, .None) {
+        .Ok(h) => h
+        .Err(e) => return .Denied(e)
+    }
+    let .Some(st1) = Rpcrt4CoreStateLease.take() else {
+        Rpcrt4CoreHost.binding_discard(incoming)
+        return .StateUnavailable
+    }
+    if st1.destroyed {
+        Rpcrt4CoreStateLease.put(move st1)
+        Rpcrt4CoreHost.binding_discard(incoming)
+        return .Destroyed
+    }
+    let status_va = scratch_alloc(mut st1, 8u64)
+    Rpcrt4CoreStateLease.put(move st1)
+    if status_va == 0u64 {
+        Rpcrt4CoreHost.binding_discard(incoming)
+        return .Denied(RPC_S_OUT_OF_MEMORY)
+    }
+    wr_u32(status_va, 0u64, RPC_S_ACCESS_DENIED.cast_unsigned())
+    let res = Rpcrt4CoreHost.call_guest8(cb, incoming, op.to_u64(), status_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let status = gio_rd_u32(status_va).cast_signed()
+    Rpcrt4CoreHost.binding_discard(incoming)
+    let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    scratch_free(mut st2, status_va)
+    let dest2 = st2.destroyed
+    Rpcrt4CoreStateLease.put(move st2)
+    if dest2 { return .Destroyed }
+    let ret_u32 = match res { .Some(v) => low_u32(v), .None => 0u32 }
+    if ret_u32 == 0u32 {
+        return .Denied(if status == RPC_S_OK { RPC_S_ACCESS_DENIED } else { status })
+    }
+    match Rpcrt4CoreHost.binding_get_auth(binding) {
+        .Ok(.Some(_)) => return .Denied(RPC_S_SERVER_UNAVAILABLE)
+        .Ok(.None) => {}
+        .Err(e) => return .Denied(e)
+    }
+    let .Some(st3) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st3.destroyed { Rpcrt4CoreStateLease.put(move st3); return .Destroyed }
+    let avail1 = server_peer_available(st3, ep_copy)
+    Rpcrt4CoreStateLease.put(move st3)
+    if !avail1 { return .Denied(RPC_S_SERVER_UNAVAILABLE) }
+    .Allowed
+}
+
+priv fn srv_lease_ready() -> Option<Rpcrt4CoreUnlockedResult> needs { Rpcrt4CoreStateLease } {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .Some(.StateUnavailable) }
+    let dest = st.destroyed
+    Rpcrt4CoreStateLease.put(move st)
+    if dest { .Some(.Fallback) } else { .None }
+}
+
+priv fn op_srv_is_listening_unlocked(
+    binding: u64,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
+    if srv_lease_ready() is .Some(early) { return early }
+    match server_authorize_unlocked(binding, 3u32) {
+        .Allowed => {}
+        .Denied(e) => return .Handled(i32_rax(e))
+        .StateUnavailable => return .StateUnavailable
+        .Destroyed => return .Fallback
+    }
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Rpcrt4CoreStateLease.put(move st); return .Fallback }
+    let rc = if st.srv_running { RPC_S_OK } else { RPC_S_NOT_LISTENING }
+    Rpcrt4CoreStateLease.put(move st)
+    .Handled(i32_rax(rc))
+}
+
+priv fn op_srv_stop_unlocked(
+    binding: u64,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
+    if srv_lease_ready() is .Some(early) { return early }
+    match server_authorize_unlocked(binding, 4u32) {
+        .Allowed => {}
+        .Denied(e) => return .Handled(i32_rax(e))
+        .StateUnavailable => return .StateUnavailable
+        .Destroyed => return .Fallback
+    }
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Rpcrt4CoreStateLease.put(move st); return .Fallback }
+    let rc = if !st.srv_waiting {
+        RPC_S_NOT_LISTENING
+    } else {
+        st.srv_running = false
+        RPC_S_OK
+    }
+    Rpcrt4CoreStateLease.put(move st)
+    .Handled(i32_rax(rc))
+}
+
+priv fn op_srv_inq_if_ids_unlocked(
+    binding: u64,
+    out_slot: u64,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
+    if srv_lease_ready() is .Some(early) { return early }
+    match server_authorize_unlocked(binding, 0u32) {
+        .Allowed => {}
+        .Denied(e) => return .Handled(i32_rax(e))
+        .StateUnavailable => return .StateUnavailable
+        .Destroyed => return .Fallback
+    }
+    let .Some(st0) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed { Rpcrt4CoreStateLease.put(move st0); return .Fallback }
+    let out_ok = is_accessible(mut st0, out_slot, 8u64, true)
+    Rpcrt4CoreStateLease.put(move st0)
+    if !out_ok { return .Handled(i32_rax(RPC_S_INVALID_ARG)) }
+    let ids = match Rpcrt4CoreHost.managers_interfaces() { .Ok(v) => move v, .Err(e) => return .Handled(i32_rax(e)) }
+    let .Some(st1) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st1.destroyed { Rpcrt4CoreStateLease.put(move st1); return .Fallback }
+    let rc = op_srv_write_if_ids(mut st1, out_slot, ids.view_of())
+    Rpcrt4CoreStateLease.put(move st1)
+    .Handled(i32_rax(rc))
+}
+
+priv fn op_srv_inq_stats_unlocked(
+    binding: u64,
+    out_slot: u64,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
+    if srv_lease_ready() is .Some(early) { return early }
+    match server_authorize_unlocked(binding, 2u32) {
+        .Allowed => {}
+        .Denied(e) => return .Handled(i32_rax(e))
+        .StateUnavailable => return .StateUnavailable
+        .Destroyed => return .Fallback
+    }
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Rpcrt4CoreStateLease.put(move st); return .Fallback }
+    let rc = op_srv_inq_stats_body(mut st, out_slot)
+    Rpcrt4CoreStateLease.put(move st)
+    .Handled(i32_rax(rc))
+}
+
+priv fn op_id_registered_name_unlocked(
+    binding: u64,
+    service: u32,
+    out_slot: u64,
+    wide: bool,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
+    let .Some(st0) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed { Rpcrt4CoreStateLease.put(move st0); return .Fallback }
+    if service != AUTHN_WINNT {
+        Rpcrt4CoreStateLease.put(move st0)
+        return .Handled(i32_rax(RPC_S_UNKNOWN_AUTHN_SERVICE))
+    }
+    let out_ok = is_accessible(mut st0, out_slot, 8u64, true)
+    Rpcrt4CoreStateLease.put(move st0)
+    if !out_ok { return .Handled(i32_rax(RPC_S_INVALID_ARG)) }
+    match server_authorize_unlocked(binding, 1u32) {
+        .Allowed => {}
+        .Denied(e) => return .Handled(i32_rax(e))
+        .StateUnavailable => return .StateUnavailable
+        .Destroyed => return .Fallback
+    }
+    let .Some(st1) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if st1.destroyed { Rpcrt4CoreStateLease.put(move st1); return .Fallback }
+    let rc = if !is_accessible(mut st1, out_slot, 8u64, true) {
+        RPC_S_INVALID_ARG
+    } else {
+        match st1.server_principal {
+            .Some(name) => put_rpc_str(mut st1, out_slot, name.clone(), wide)
+            .None => RPC_S_NO_PRINC_NAME
+        }
+    }
+    Rpcrt4CoreStateLease.put(move st1)
+    .Handled(i32_rax(rc))
+}
+
 /// Dispatch callback-invoking `win32_rpcrt4_core` exports with `Rpcrt4CoreStateLease`.
 pub fn try_dispatch_unlocked_io(
     va: u64,
@@ -1118,6 +1317,7 @@ pub fn try_dispatch_unlocked_io(
         7u32 => op_proxy_addref_or_rel_unlocked(a.rcx, 1u64)
         8u32 => op_proxy_qi_unlocked(a.rcx, a.rdx, a.r8)
         9u32 => op_proxy_addref_or_rel_unlocked(a.rcx, 2u64)
+        32u32 => op_srv_stop_unlocked(0u64)
         49u32 => match local_variadic_unlocked(a, true, true) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
         50u32 => match local_variadic_unlocked(a, false, true) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
         51u32 => match run_local_server_scratch_unlocked_io(a.rcx, true) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
@@ -1145,6 +1345,12 @@ pub fn try_dispatch_unlocked_io(
             let stk = Oi2Stack { is_varargs: false, direct_base: a.r8, first_idx: 0u64, args: Win64Args {}, has_limit: false, limit: 0u64 }
             match local_execute_unlocked(src, stk, false) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
         }
+        144u32 => op_srv_inq_if_ids_unlocked(a.rcx, a.rdx)
+        145u32 => op_id_registered_name_unlocked(a.rcx, low_u32(a.rdx), a.r8, false)
+        146u32 => op_id_registered_name_unlocked(a.rcx, low_u32(a.rdx), a.r8, true)
+        147u32 => op_srv_inq_stats_unlocked(a.rcx, a.rdx)
+        148u32 => op_srv_is_listening_unlocked(a.rcx)
+        153u32 => op_srv_stop_unlocked(a.rcx)
         155u32 => op_object_inq_type_unlocked(a.rcx, a.rdx)
         189u32 => match ctx_client_destroy_unlocked(a.rcx) {
             .Some(.Ok(())) => .Handled(i32_rax(RPC_S_OK))

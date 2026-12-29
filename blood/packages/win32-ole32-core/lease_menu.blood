@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/menu.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/ole2.c and include/oleidl.idl.
+// Copyright 1995 Martin von Loewis, 1999 Francis Beaudet and Noel Borthwick,
+// 1999-2000 Marcus Meissner and Abey George, 2005 Juan Lang,
+// 2011 Adam Martinson for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Lease-unlocked OLE menu descriptor and hook thunk dispatchers for
+/// `win32_ole32_core` (slot `0x0D`): `OleSetMenuDescriptor` (export `62`) and
+/// `VT_MENU_{GET,CALL,HELP}_HOOK` (thunks `58`, `59`, `60`), releasing
+/// `Ole32CoreStateLease` across `SendMessageW`, `PostMessageW`,
+/// `CallNextHookEx`, host menu/window calls, and guest COM callbacks.
+namespace win32_ole32_core
+
+priv fn menu_com_add_ref_unlocked(obj_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if obj_va == 0u64 { return true }
+    com_call_raw_unlocked(obj_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn menu_com_call_hr_unlocked(
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    match com_call_raw_unlocked(obj_va, slot, a1, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_i32(v)
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn menu_lease_ready() -> Option<Ole32CoreUnlockedResult> needs { Ole32CoreStateLease } {
+    let .Some(s) = Ole32CoreStateLease.take() else { return .Some(.StateUnavailable) }
+    let dest = s.destroyed
+    Ole32CoreStateLease.put(move s)
+    if dest { .Some(.Fallback) } else { .None }
+}
+
+priv fn menu_release_help_pair_unlocked(hf: u64, ha: u64) needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if ha != 0u64 { com_release_unlocked(ha) }
+    if hf != 0u64 { com_release_unlocked(hf) }
+}
+
+priv fn menu_detach_removed_unlocked(
+    hooks: InstalledMenuHooks,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let filter_ok = hooks.filter_hook == 0u64 || Ole32CoreHost.unhook_windows_hook(hooks.filter_hook)
+    let get_ok = Ole32CoreHost.unhook_windows_hook(hooks.get_hook)
+    let call_ok = Ole32CoreHost.unhook_windows_hook(hooks.call_hook)
+    if Ole32CoreHost.get_prop(hooks.frame, OLE_MENU_PROP_NAME) == hooks.descriptor {
+        let _ = Ole32CoreHost.remove_prop(hooks.frame, OLE_MENU_PROP_NAME)
+    }
+    let has_desc = if Ole32CoreStateLease.take() is .Some(s) {
+        let ok = !s.destroyed && s.menu_descriptors.contains(hooks.descriptor)
+        Ole32CoreStateLease.put(move s)
+        ok
+    } else {
+        false
+    }
+    if has_desc {
+        if read_menu_desc(hooks.descriptor) is .Some(d) {
+            let _ = store_menu_desc(hooks.descriptor, MenuDescriptor {
+                frame: 0u64, active: 0u64, widths: d.widths, menu: d.menu, server: FALSE
+            })
+        }
+    }
+    menu_release_help_pair_unlocked(hooks.help_frame_iface, hooks.help_active_iface)
+    if get_ok && call_ok && filter_ok { S_OK } else { E_FAIL }
+}
+
+priv fn menu_installed_unlocked(
+    tid: u64,
+    frame: u64,
+) -> Option<(InstalledMenuHooks, MenuDescriptor)> needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let h_opt: Option<InstalledMenuHooks> = if Ole32CoreStateLease.take() is .Some(s) {
+        let out = if s.destroyed { .None } else { s.menu_hooks.get_cloned(tid) }
+        Ole32CoreStateLease.put(move s)
+        out
+    } else {
+        .None
+    }
+    let .Some(h) = h_opt else { return .None }
+    if h.frame != frame || Ole32CoreHost.get_prop(frame, OLE_MENU_PROP_NAME) != h.descriptor {
+        return .None
+    }
+    let .Some(d) = read_menu_desc(h.descriptor) else { return .None }
+    if d.active != h.active || d.frame != frame { return .None }
+    .Some((h, d))
+}
+
+priv fn menu_call_hook_unlocked(
+    code: i32,
+    wp: u64,
+    lp: u64,
+) -> Ole32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if menu_lease_ready() is .Some(early) { return early }
+    if code == HC_ACTION && mem_readable(lp, 32u64) {
+        let msg_lp = guest_rd_u64(lp) ?? 0u64
+        let msg_wp = guest_rd_u64(lp + 8u64) ?? 0u64
+        let message = guest_rd_u32(lp + 16u64) ?? 0u32
+        let hwnd = guest_rd_u64(lp + 24u64) ?? 0u64
+        let tid = current_tid()
+        if message == WM_NCDESTROY {
+            let detach_opt: Option<InstalledMenuHooks> = if Ole32CoreStateLease.take() is .Some(s) {
+                let removed: Option<InstalledMenuHooks> = if !s.destroyed
+                    && s.menu_hooks.get_cloned(tid) is .Some(h)
+                    && (h.frame == hwnd || h.active == hwnd)
+                {
+                    s.menu_hooks.remove(tid)
+                } else {
+                    .None
+                }
+                Ole32CoreStateLease.put(move s)
+                removed
+            } else {
+                .None
+            }
+            if detach_opt is .Some(h) {
+                let _ = menu_detach_removed_unlocked(h)
+            }
+        } else if message == WM_INITMENU || message == WM_INITMENUPOPUP || message == WM_MENUSELECT || message == WM_DRAWITEM {
+            if menu_installed_unlocked(tid, hwnd) is .Some(pair) {
+                let hooks = pair.0
+                let desc = pair.1
+                if message != WM_DRAWITEM {
+                    let flags = low_u16(msg_wp >> 16u64)
+                    let selected = message == WM_MENUSELECT && msg_lp != 0u64 && (flags & MF_NO_COMMAND) == 0u16
+                    if Ole32CoreStateLease.take() is .Some(s) {
+                        if !s.destroyed && s.menu_hooks.get_cloned(tid) is .Some(cur)
+                            && cur.descriptor == hooks.descriptor && cur.call_hook == hooks.call_hook
+                        {
+                            s.menu_hooks.insert(tid, InstalledMenuHooks {
+                                frame: cur.frame, active: cur.active, descriptor: cur.descriptor,
+                                call_hook: cur.call_hook, get_hook: cur.get_hook, filter_hook: cur.filter_hook,
+                                help_frame_iface: cur.help_frame_iface, help_active_iface: cur.help_active_iface,
+                                has_selected: selected, sel_menu: if selected { msg_lp } else { 0u64 },
+                                sel_cmd: if selected { low_u16(msg_wp) } else { 0u16 },
+                                entering_help: cur.entering_help
+                            })
+                        }
+                        Ole32CoreStateLease.put(move s)
+                    }
+                }
+                let proceed = true
+                let next_server = desc.server
+                if message == WM_INITMENU {
+                    next_server = FALSE
+                } else if message == WM_INITMENUPOPUP {
+                    next_server = if menu_is_server_popup(desc, msg_wp) { TRUE } else { FALSE }
+                } else if message == WM_MENUSELECT {
+                    let flags = low_u16(msg_wp >> 16u64)
+                    if (flags & MF_SYSMENU) != 0u16 {
+                        proceed = false
+                    } else if (flags & MF_POPUP) != 0u16 {
+                        let sub = Ole32CoreHost.get_sub_menu(msg_lp, low_u16(msg_wp).to_i32())
+                        let tgt = if sub != 0u64 { sub } else { msg_lp }
+                        next_server = if menu_is_server_popup(desc, tgt) { TRUE } else { FALSE }
+                    } else if msg_lp != 0u64 {
+                        next_server = if menu_is_server_popup(desc, msg_lp) { TRUE } else { FALSE }
+                    }
+                } else if message == WM_DRAWITEM {
+                    if msg_wp != 0u64 || !mem_readable(msg_lp, 4u64) || (guest_rd_u32(msg_lp) ?? 0u32) != ODT_MENU {
+                        proceed = false
+                    }
+                }
+                if proceed {
+                    let updated = MenuDescriptor {
+                        frame: desc.frame, active: desc.active, widths: desc.widths, menu: desc.menu, server: next_server
+                    }
+                    if store_menu_desc(hooks.descriptor, updated) && (message == WM_INITMENU || next_server != FALSE) {
+                        let _ = Ole32CoreHost.send_message(hooks.active, message, msg_wp, msg_lp)
+                    }
+                }
+            }
+        }
+    }
+    .Handled(res_u64(Ole32CoreHost.call_next_hook(code, wp, lp)))
+}
+
+priv fn menu_get_hook_unlocked(
+    code: i32,
+    wp: u64,
+    lp: u64,
+) -> Ole32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if menu_lease_ready() is .Some(early) { return early }
+    if code == HC_ACTION && mem_readable(lp, MSG_SIZE) {
+        let hwnd = guest_rd_u64(lp) ?? 0u64
+        let message = guest_rd_u32(lp + 8u64) ?? 0u32
+        let msg_wp = guest_rd_u64(lp + 16u64) ?? 0u64
+        let msg_lp = guest_rd_u64(lp + 24u64) ?? 0u64
+        if message == WM_COMMAND && low_u16(msg_wp >> 16u64) == 0u16 && msg_lp == 0u64 {
+            if menu_installed_unlocked(current_tid(), hwnd) is .Some(pair) && pair.1.server != FALSE {
+                let _ = guest_wr_u64(lp, pair.0.active)
+            }
+        }
+    }
+    .Handled(res_u64(Ole32CoreHost.call_next_hook(code, wp, lp)))
+}
+
+priv fn menu_is_same_hook_unlocked(tid: u64, descriptor: u64) -> bool needs { Ole32CoreStateLease } {
+    let .Some(s) = Ole32CoreStateLease.take() else { return false }
+    let ok = !s.destroyed && s.menu_hooks.get_view(tid) is .Some(cur) && cur.descriptor == descriptor
+    Ole32CoreStateLease.put(move s)
+    ok
+}
+
+priv fn menu_help_hook_unlocked(
+    code: i32,
+    wp: u64,
+    lp: u64,
+) -> Ole32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if menu_lease_ready() is .Some(early) { return early }
+    if code == MSGF_MENU && mem_readable(lp, MSG_SIZE) {
+        let message = guest_rd_u32(lp + 8u64) ?? 0u32
+        let msg_wp = guest_rd_u64(lp + 16u64) ?? 0u64
+        if message == WM_KEYDOWN && msg_wp == VK_F1 {
+            let tid = current_tid()
+            let h_opt: Option<InstalledMenuHooks> = if Ole32CoreStateLease.take() is .Some(s) {
+                let out = if s.destroyed { .None } else { s.menu_hooks.get_cloned(tid) }
+                Ole32CoreStateLease.put(move s)
+                out
+            } else {
+                .None
+            }
+            if h_opt is .Some(h) && h.help_frame_iface != 0u64 && h.has_selected && !h.entering_help {
+                if menu_installed_unlocked(tid, h.frame) is .Some(pair) {
+                    let flags = Ole32CoreHost.get_menu_state(h.sel_menu, h.sel_cmd.to_u32(), 0u32)
+                    if flags != 0xFFFF_FFFFu32 && (flags & MF_NO_COMMAND.to_u32()) == 0u32 {
+                        let f_if = h.help_frame_iface
+                        let a_if = h.help_active_iface
+                        let _ = menu_com_add_ref_unlocked(f_if)
+                        let _ = menu_com_add_ref_unlocked(a_if)
+                        let entered = if Ole32CoreStateLease.take() is .Some(s) {
+                            let ok = if !s.destroyed && s.menu_hooks.get_cloned(tid) is .Some(cur)
+                                && cur.descriptor == h.descriptor && !cur.entering_help
+                            {
+                                s.menu_hooks.insert(tid, InstalledMenuHooks {
+                                    frame: cur.frame, active: cur.active, descriptor: cur.descriptor,
+                                    call_hook: cur.call_hook, get_hook: cur.get_hook, filter_hook: cur.filter_hook,
+                                    help_frame_iface: cur.help_frame_iface, help_active_iface: cur.help_active_iface,
+                                    has_selected: cur.has_selected, sel_menu: cur.sel_menu, sel_cmd: cur.sel_cmd,
+                                    entering_help: true
+                                })
+                                true
+                            } else {
+                                false
+                            }
+                            Ole32CoreStateLease.put(move s)
+                            ok
+                        } else {
+                            false
+                        }
+                        if entered {
+                            let ef = menu_com_call_hr_unlocked(f_if, 4u64, 1u64) == S_OK
+                            let still = menu_is_same_hook_unlocked(tid, h.descriptor)
+                            let ea = ef && still && menu_com_call_hr_unlocked(a_if, 4u64, 1u64) == S_OK
+                            let still2 = menu_is_same_hook_unlocked(tid, h.descriptor)
+                            let dest = if pair.1.server != FALSE { h.active } else { h.frame }
+                            let posted = ea && still2 && Ole32CoreHost.post_message(dest, WM_COMMAND, h.sel_cmd.to_u64(), 0u64)
+                            if !posted {
+                                if ea { let _ = menu_com_call_hr_unlocked(a_if, 4u64, 0u64) }
+                                if ef { let _ = menu_com_call_hr_unlocked(f_if, 4u64, 0u64) }
+                            }
+                            if Ole32CoreStateLease.take() is .Some(s) {
+                                if !s.destroyed && s.menu_hooks.get_cloned(tid) is .Some(cur3)
+                                    && cur3.descriptor == h.descriptor
+                                {
+                                    s.menu_hooks.insert(tid, InstalledMenuHooks {
+                                        frame: cur3.frame, active: cur3.active, descriptor: cur3.descriptor,
+                                        call_hook: cur3.call_hook, get_hook: cur3.get_hook, filter_hook: cur3.filter_hook,
+                                        help_frame_iface: cur3.help_frame_iface, help_active_iface: cur3.help_active_iface,
+                                        has_selected: if posted { false } else { cur3.has_selected },
+                                        sel_menu: cur3.sel_menu, sel_cmd: cur3.sel_cmd, entering_help: false
+                                    })
+                                }
+                                Ole32CoreStateLease.put(move s)
+                            }
+                            menu_release_help_pair_unlocked(f_if, a_if)
+                            if posted { return .Handled(res_u64(1u64)) }
+                        } else {
+                            menu_release_help_pair_unlocked(f_if, a_if)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Handled(res_u64(Ole32CoreHost.call_next_hook(code, wp, lp)))
+}
+
+priv fn menu_rollback_install_unlocked(
+    handle: u64,
+    frame: u64,
+    desc: MenuDescriptor,
+    get_h: u64,
+    call_h: u64,
+    filter_h: u64,
+    hf: u64,
+    ha: u64,
+    clear_prop: bool,
+) needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    if clear_prop && Ole32CoreHost.get_prop(frame, OLE_MENU_PROP_NAME) == handle {
+        let _ = Ole32CoreHost.remove_prop(frame, OLE_MENU_PROP_NAME)
+    }
+    let _ = store_menu_desc(handle, MenuDescriptor {
+        frame: 0u64, active: 0u64, widths: desc.widths, menu: desc.menu, server: FALSE
+    })
+    if filter_h != 0u64 { let _ = Ole32CoreHost.unhook_windows_hook(filter_h) }
+    if call_h != 0u64 { let _ = Ole32CoreHost.unhook_windows_hook(call_h) }
+    if get_h != 0u64 { let _ = Ole32CoreHost.unhook_windows_hook(get_h) }
+    menu_release_help_pair_unlocked(hf, ha)
+}
+
+priv fn ole_set_menu_descriptor_unlocked(
+    handle: u64,
+    frame: u64,
+    active: u64,
+    frame_iface: u64,
+    obj_iface: u64,
+) -> Ole32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(s0) = Ole32CoreStateLease.take() else { return .StateUnavailable }
+    if s0.destroyed {
+        Ole32CoreStateLease.put(move s0)
+        return .Fallback
+    }
+    if frame == 0u64 || (handle != 0u64 && (active == 0u64 || frame == active)) {
+        Ole32CoreStateLease.put(move s0)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    let tid = current_tid()
+    if handle == 0u64 {
+        if s0.menu_hooks.get_cloned(tid) is .Some(h) {
+            if h.frame != frame {
+                Ole32CoreStateLease.put(move s0)
+                return .Handled(res_hr(E_FAIL))
+            }
+            let _ = s0.menu_hooks.remove(tid)
+            Ole32CoreStateLease.put(move s0)
+            return .Handled(res_hr(menu_detach_removed_unlocked(h)))
+        }
+        Ole32CoreStateLease.put(move s0)
+        return .Handled(res_hr(S_OK))
+    }
+    if s0.menu_hooks.contains(tid) {
+        Ole32CoreStateLease.put(move s0)
+        return .Handled(res_hr(E_FAIL))
+    }
+    Ole32CoreStateLease.put(move s0)
+    let want_help = frame_iface != 0u64 && obj_iface != 0u64
+    if want_help {
+        let slots: [u64; 3] = [1u64, 2u64, 4u64]
+        for sl in slots {
+            if com_method_va(frame_iface, sl).is_none() || com_method_va(obj_iface, sl).is_none() {
+                return .Handled(res_hr(E_INVALIDARG))
+            }
+        }
+        if !menu_com_add_ref_unlocked(frame_iface) { return .Handled(res_hr(E_INVALIDARG)) }
+        if !menu_com_add_ref_unlocked(obj_iface) {
+            com_release_unlocked(frame_iface)
+            return .Handled(res_hr(E_INVALIDARG))
+        }
+    }
+    let hf = if want_help { frame_iface } else { 0u64 }
+    let ha = if want_help { obj_iface } else { 0u64 }
+    let .Some(s1) = Ole32CoreStateLease.take() else {
+        menu_release_help_pair_unlocked(hf, ha)
+        return .StateUnavailable
+    }
+    let destroyed1 = s1.destroyed
+    let already = s1.menu_hooks.contains(tid)
+    let has_desc = s1.menu_descriptors.contains(handle)
+    Ole32CoreStateLease.put(move s1)
+    if destroyed1 || already {
+        menu_release_help_pair_unlocked(hf, ha)
+        return .Handled(res_hr(E_FAIL))
+    }
+    if Ole32CoreHost.window_thread_id(frame) != tid || !Ole32CoreHost.window_exists(active) {
+        menu_release_help_pair_unlocked(hf, ha)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    if !has_desc {
+        menu_release_help_pair_unlocked(hf, ha)
+        return .Handled(res_hr(E_UNEXPECTED))
+    }
+    let .Some(desc) = read_menu_desc(handle) else {
+        menu_release_help_pair_unlocked(hf, ha)
+        return .Handled(res_hr(E_UNEXPECTED))
+    }
+    if desc.frame != 0u64 || !Ole32CoreHost.is_menu(desc.menu) {
+        menu_release_help_pair_unlocked(hf, ha)
+        return .Handled(res_hr(E_FAIL))
+    }
+    let tid32 = low_u32(tid)
+    let get_h = Ole32CoreHost.set_windows_hook(WH_GETMESSAGE, vthunk_va(VT_MENU_GET_HOOK), tid32)
+    if get_h == 0u64 {
+        menu_release_help_pair_unlocked(hf, ha)
+        return .Handled(res_hr(E_FAIL))
+    }
+    let call_h = Ole32CoreHost.set_windows_hook(WH_CALLWNDPROC, vthunk_va(VT_MENU_CALL_HOOK), tid32)
+    if call_h == 0u64 {
+        let _ = Ole32CoreHost.unhook_windows_hook(get_h)
+        menu_release_help_pair_unlocked(hf, ha)
+        return .Handled(res_hr(E_FAIL))
+    }
+    let filter_h = if want_help {
+        let fh = Ole32CoreHost.set_windows_hook(WH_MSGFILTER, vthunk_va(VT_MENU_HELP_HOOK), tid32)
+        if fh == 0u64 {
+            let _ = Ole32CoreHost.unhook_windows_hook(call_h)
+            let _ = Ole32CoreHost.unhook_windows_hook(get_h)
+            menu_release_help_pair_unlocked(hf, ha)
+            return .Handled(res_hr(E_FAIL))
+        }
+        fh
+    } else {
+        0u64
+    }
+    let updated = MenuDescriptor { frame, active, widths: desc.widths, menu: desc.menu, server: FALSE }
+    if !store_menu_desc(handle, updated) || !Ole32CoreHost.set_prop(frame, OLE_MENU_PROP_NAME, handle) {
+        menu_rollback_install_unlocked(handle, frame, desc, get_h, call_h, filter_h, hf, ha, false)
+        return .Handled(res_hr(E_FAIL))
+    }
+    let .Some(s2) = Ole32CoreStateLease.take() else {
+        menu_rollback_install_unlocked(handle, frame, desc, get_h, call_h, filter_h, hf, ha, true)
+        return .StateUnavailable
+    }
+    if s2.destroyed || s2.menu_hooks.contains(tid) || !s2.menu_descriptors.contains(handle) {
+        Ole32CoreStateLease.put(move s2)
+        menu_rollback_install_unlocked(handle, frame, desc, get_h, call_h, filter_h, hf, ha, true)
+        return .Handled(res_hr(E_FAIL))
+    }
+    s2.menu_hooks.insert(tid, InstalledMenuHooks {
+        frame, active, descriptor: handle, call_hook: call_h, get_hook: get_h, filter_hook: filter_h,
+        help_frame_iface: hf, help_active_iface: ha,
+        has_selected: false, sel_menu: 0u64, sel_cmd: 0u16, entering_help: false
+    })
+    Ole32CoreStateLease.put(move s2)
+    .Handled(res_hr(S_OK))
+}
