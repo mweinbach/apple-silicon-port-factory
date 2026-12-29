@@ -124,6 +124,21 @@ priv fn present_wants_display_sync(sync_interval: u32, min_duration_override: Op
     false
 }
 
+/// Resolve `(want_display_sync, min_duration_secs)` for a present.
+/// When `vsync_enabled` is `false`, `displaySyncEnabled` and `sync_interval >= 2`
+/// pacing are suppressed while explicit positive finite `min_duration_override`
+/// values (such as DLSS-G's `1e-6` FIFO sentinel) are preserved.
+priv fn resolve_present_pacing(
+    vsync_enabled: bool,
+    sync_interval: u32,
+    refresh_hz: u32,
+    min_duration_override: Option<f64>,
+) -> (bool, Option<f64>) {
+    let want_sync = vsync_enabled && present_wants_display_sync(sync_interval, min_duration_override)
+    let eff_sync = if want_sync { sync_interval } else { 0u32 }
+    (want_sync, resolve_present_min_duration(eff_sync, refresh_hz, min_duration_override))
+}
+
 // ---------------------------------------------------------------------------
 // SwapchainDesc, AcquiredDrawable & Swapchain
 // ---------------------------------------------------------------------------
@@ -186,6 +201,7 @@ pub struct Swapchain {
     priv framebuffer_only: bool
     priv max_drawables: u32
     priv display_sync: bool
+    priv vsync_enabled: bool
     priv buffers: Vec<ResourceId>
     priv current_index: u32
     priv present_count: u64
@@ -215,6 +231,7 @@ pub fn Swapchain.layer(sc: Swapchain) -> Option<port_metal4.MetalLayer> { sc.lay
 pub fn Swapchain.current_back_buffer_index(sc: Swapchain) -> u32 { sc.current_index }
 pub fn Swapchain.present_count(sc: Swapchain) -> u64 { sc.present_count }
 pub fn Swapchain.display_sync(sc: Swapchain) -> bool { sc.display_sync }
+pub fn Swapchain.vsync_enabled(sc: Swapchain) -> bool { sc.vsync_enabled }
 pub fn Swapchain.has_pending_drawable(sc: Swapchain) -> bool { sc.pending_drawable.is_some() }
 
 /// Return the `ResourceId` of back buffer `index`.
@@ -342,7 +359,7 @@ pub fn Swapchain.present_with_min_duration(
         return
     }
     if sc.layer is .Some(l) {
-        let want_sync = present_wants_display_sync(sync_interval, min_duration_override)
+        let (want_sync, min_dur) = resolve_present_pacing(sc.vsync_enabled, sync_interval, sc.refresh_hz, min_duration_override)
         if sc.display_sync != want_sync {
             let sync_i32 = if want_sync { 1 } else { 0 }
             try {
@@ -353,7 +370,7 @@ pub fn Swapchain.present_with_min_duration(
             sc.display_sync = want_sync
         }
         if std.mem.replace(mut sc.pending_drawable, .None) is .Some(ad) {
-            match resolve_present_min_duration(sync_interval, sc.refresh_hz, min_duration_override) {
+            match min_dur {
                 .Some(secs) => ad.drawable.present_min_duration(secs)
                 .None => ad.drawable.present()
             }
@@ -453,6 +470,95 @@ test "swapchain_present_with_min_duration headless and layered" {
         let _ = dev.swapchain_acquire_next_drawable(lsc)?
         dev.swapchain_present_with_min_duration(lsc, 2, 0, .Some(std.f64.NAN))?
         assert dev.get_swapchain(lsc)?.display_sync()
+        dev.destroy_swapchain(lsc)?
+    }
+}
+
+test "resolve_present_pacing suppresses display_sync and sync_interval pacing when vsync disabled" {
+    // Enabled: unchanged from present_wants_display_sync + resolve_present_min_duration.
+    assert resolve_present_pacing(true, 0, 120, .None) == (false, .None)
+    assert resolve_present_pacing(true, 1, 120, .None) == (true, .None)
+    let (ws2, md2) = resolve_present_pacing(true, 2, 120, .None)
+    assert ws2 && md2 is .Some(d2) && d2 > 0.016 && d2 < 0.017
+    assert resolve_present_pacing(true, 0, 120, .Some(0.014)) == (true, .Some(0.014))
+    assert resolve_present_pacing(true, 0, 120, .Some(1.0e-6)) == (false, .Some(1.0e-6))
+
+    // Disabled: suppresses displaySyncEnabled and sync_interval >= 1 pacing,
+    // while preserving explicit positive finite min_duration_override values.
+    assert resolve_present_pacing(false, 0, 120, .None) == (false, .None)
+    assert resolve_present_pacing(false, 1, 120, .None) == (false, .None)
+    assert resolve_present_pacing(false, 2, 120, .None) == (false, .None)
+    assert resolve_present_pacing(false, 2, 120, .Some(0.0)) == (false, .None)
+    assert resolve_present_pacing(false, 2, 120, .Some(std.f64.NAN)) == (false, .None)
+    assert resolve_present_pacing(false, 0, 60, .Some(1.0e-6)) == (false, .Some(1.0e-6))
+    assert resolve_present_pacing(false, 1, 60, .Some(1.0e-6)) == (false, .Some(1.0e-6))
+    assert resolve_present_pacing(false, 2, 60, .Some(1.0e-6)) == (false, .Some(1.0e-6))
+    assert resolve_present_pacing(false, 0, 120, .Some(0.014)) == (false, .Some(0.014))
+}
+
+test "swapchain vsync_enabled disables initial and presented display_sync and respects toggles" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+        assert dev.vsync_enabled()
+
+        // Headless swapchain tracks vsync_enabled and updates display_sync immediately.
+        let hsc = dev.create_swapchain(.None, SwapchainDesc { width: 32, height: 16, format: 87, buffer_count: 2 })?
+        assert dev.get_swapchain(hsc)?.vsync_enabled()
+        assert dev.get_swapchain(hsc)?.display_sync()
+        dev.set_vsync_enabled(false)
+        assert !dev.vsync_enabled()
+        assert !dev.get_swapchain(hsc)?.vsync_enabled()
+        assert !dev.get_swapchain(hsc)?.display_sync()
+        dev.destroy_swapchain(hsc)?
+
+        // Layered swapchain created while vsync is disabled starts with display_sync == false.
+        let layer = port_metal4.MetalLayer.new()?
+        defer port_metal4.release(layer.handle())
+        let lsc = dev.create_swapchain(.Some(layer), SwapchainDesc {
+            width: 64
+            height: 32
+            format: 87
+            buffer_count: 2
+            flags: SWAPCHAIN_FLAG_ALLOW_TEARING
+        })?
+        assert !dev.get_swapchain(lsc)?.vsync_enabled()
+        assert !dev.get_swapchain(lsc)?.display_sync()
+
+        // sync_interval >= 1 and explicit overrides keep display_sync == false when vsync is off.
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 1, 0, .None)?
+        assert !dev.get_swapchain(lsc)?.display_sync()
+
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 2, 0, .None)?
+        assert !dev.get_swapchain(lsc)?.display_sync()
+
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 0, 0, .Some(0.014))?
+        assert !dev.get_swapchain(lsc)?.display_sync()
+
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 1, 0, .Some(1.0e-6))?
+        assert !dev.get_swapchain(lsc)?.display_sync()
+
+        // Unmodified guest sync_interval validation still rejects ALLOW_TEARING with sync_interval == 1.
+        assert (try dev.swapchain_present_with_min_duration(lsc, 1, DXGI_PRESENT_ALLOW_TEARING, .None)) is .Err(.InvalidCall { .. })
+
+        // Toggling back on/off updates live layered swapchains on the next present.
+        dev.set_vsync_enabled(true)
+        assert dev.get_swapchain(lsc)?.vsync_enabled()
+        assert !dev.get_swapchain(lsc)?.display_sync()
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 1, 0, .None)?
+        assert dev.get_swapchain(lsc)?.display_sync()
+
+        dev.set_vsync_enabled(false)
+        assert !dev.get_swapchain(lsc)?.vsync_enabled()
+        assert dev.get_swapchain(lsc)?.display_sync()
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 1, 0, .None)?
+        assert !dev.get_swapchain(lsc)?.display_sync()
         dev.destroy_swapchain(lsc)?
     }
 }

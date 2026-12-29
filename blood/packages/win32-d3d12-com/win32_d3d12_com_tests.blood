@@ -1747,6 +1747,38 @@ test "set_cs_implicit_uav_barrier propagates pre and post create_device and rese
     }
 }
 
+test "set_vsync propagates pre and post create_device and resets on destroy" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+
+        let st = D3d12ComState.new()?
+        assert st.vsync
+        st.set_vsync(false)
+        assert !st.vsync
+        let dev = create_test_device(mut st, base, rsp)
+        assert dev != 0u64
+        let init_flag = match st.backend.get_view(0) {
+            .Some(be) => be.dev.vsync_enabled()
+            .None => true
+        }
+        assert !init_flag
+        st.set_vsync(true)
+        assert st.vsync
+        let on_flag = match st.backend.get_view(0) {
+            .Some(be) => be.dev.vsync_enabled()
+            .None => false
+        }
+        assert on_flag
+        st.set_vsync(false)
+        st.destroy()
+        assert st.vsync
+        st.set_vsync(false)
+        assert st.vsync
+    }
+}
+
 test "cmdlist_close records backend error message when empty and preserves existing message" {
     provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?

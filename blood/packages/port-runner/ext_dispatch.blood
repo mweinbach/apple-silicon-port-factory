@@ -404,8 +404,8 @@ priv fn take_or_init_d3d12_com_flagged(
     match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d12) }) {
         .Ready(s) => .Some(move s)
         .Init => {
-            let (sdk_va, dxr_enabled, cs_impl_uav, trace_path, behaviors) = with_meta(h) { mut m =>
-                (m.sdk_version_page.va(), m.dxr_enabled, m.cs_implicit_uav_barrier, m.d3d12_trace_path.clone(), m.d3d12_behaviors.clone())
+            let (sdk_va, dxr_enabled, cs_impl_uav, vsync, trace_path, behaviors) = with_meta(h) { mut m =>
+                (m.sdk_version_page.va(), m.dxr_enabled, m.cs_implicit_uav_barrier, m.vsync, m.d3d12_trace_path.clone(), m.d3d12_behaviors.clone())
             }
             let .Some(s) = open_shared_d3d12_com_state(sdk_va) else {
                 std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d12) }
@@ -415,6 +415,7 @@ priv fn take_or_init_d3d12_com_flagged(
                 s.set_dxr_enabled(true)
             }
             s.set_cs_implicit_uav_barrier(cs_impl_uav)
+            s.set_vsync(vsync)
             if behaviors is .Some(bv) && !bv.is_empty() {
                 s.set_behaviors(bv)
             }
@@ -573,6 +574,8 @@ priv struct FenceWaitQueue {
     pso_archive_hits: u64
     pso_lower_ns: u64
     pso_lib_ns: u64
+    pso_lib_wait_ns: u64
+    pso_lib_compile_ns: u64
     pso_build_ns: u64
     pso_max_ms: u64
 }
@@ -588,9 +591,39 @@ priv fn new_fence_wait_queue() -> FenceWaitQueue {
         pso_archive_hits: 0u64
         pso_lower_ns: 0u64
         pso_lib_ns: 0u64
+        pso_lib_wait_ns: 0u64
+        pso_lib_compile_ns: 0u64
         pso_build_ns: 0u64
         pso_max_ms: 0u64
     }
+}
+
+priv fn record_pso_build_stats(mut q: FenceWaitQueue, bs: d3d12_pipeline.PsoBuildStats) {
+    if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
+    q.pso_lower_ns += bs.lower_ns
+    q.pso_lib_ns += bs.lib_ns
+    q.pso_lib_wait_ns += bs.lib_wait_ns
+    q.pso_lib_compile_ns += bs.lib_compile_ns
+    q.pso_build_ns += bs.pso_ns
+    let tot = (bs.lower_ns + bs.lib_ns + bs.pso_ns) / 1_000_000u64
+    if tot > q.pso_max_ms { q.pso_max_ms = tot }
+}
+
+priv fn format_gpu_pso_line(
+    cnt: u64,
+    kind: str,
+    comp_ms: u64,
+    bstats: d3d12_pipeline.PsoBuildStats,
+    nbytes: u64,
+    ok: bool,
+) -> str {
+    let lms = bstats.lower_ns / 1_000_000u64
+    let mms = bstats.lib_ns / 1_000_000u64
+    let lwms = bstats.lib_wait_ns / 1_000_000u64
+    let lcms = bstats.lib_compile_ns / 1_000_000u64
+    let pms = bstats.pso_ns / 1_000_000u64
+    let arc: u32 = if bstats.archive_hit { 1u32 } else { 0u32 }
+    "[gpu-pso] #$cnt kind=$kind ${comp_ms}ms (lo=$lms lib=$mms pso=$pms sh=${bstats.stage_hits}/${bstats.stage_misses} arc=$arc) bytes=$nbytes ok=$ok lib_w=$lwms lib_c=$lcms"
 }
 
 priv fn ensure_runner_pso_cache(
@@ -1031,12 +1064,7 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                         bstats = bs
                         has_bstats = true
                         with_fence_waits(h) { mut q =>
-                            if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
-                            q.pso_lower_ns += bs.lower_ns
-                            q.pso_lib_ns += bs.lib_ns
-                            q.pso_build_ns += bs.pso_ns
-                            let tot = (bs.lower_ns + bs.lib_ns + bs.pso_ns) / 1_000_000u64
-                            if tot > q.pso_max_ms { q.pso_max_ms = tot }
+                            record_pso_build_stats(mut q, bs)
                         }
                         let .Some(st2) = take_or_init_d3d12_com(h, ext) else {
                             pso.close()
@@ -1098,12 +1126,7 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                         bstats = bs
                         has_bstats = true
                         with_fence_waits(h) { mut q =>
-                            if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
-                            q.pso_lower_ns += bs.lower_ns
-                            q.pso_lib_ns += bs.lib_ns
-                            q.pso_build_ns += bs.pso_ns
-                            let tot = (bs.lower_ns + bs.lib_ns + bs.pso_ns) / 1_000_000u64
-                            if tot > q.pso_max_ms { q.pso_max_ms = tot }
+                            record_pso_build_stats(mut q, bs)
                         }
                         let .Some(st2) = take_or_init_d3d12_com(h, ext) else {
                             pso.close()
@@ -1169,12 +1192,7 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                         bstats = bs
                         has_bstats = true
                         with_fence_waits(h) { mut q =>
-                            if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
-                            q.pso_lower_ns += bs.lower_ns
-                            q.pso_lib_ns += bs.lib_ns
-                            q.pso_build_ns += bs.pso_ns
-                            let tot = (bs.lower_ns + bs.lib_ns + bs.pso_ns) / 1_000_000u64
-                            if tot > q.pso_max_ms { q.pso_max_ms = tot }
+                            record_pso_build_stats(mut q, bs)
                         }
                         let .Some(st2) = take_or_init_d3d12_com(h, ext) else {
                             pso.close()
@@ -1218,11 +1236,7 @@ priv fn dispatch_d3d12_create_pso_unlocked(
     if trace {
         if comp_ms >= 100u64 {
             if has_bstats {
-                let lms = bstats.lower_ns / 1_000_000u64
-                let mms = bstats.lib_ns / 1_000_000u64
-                let pms = bstats.pso_ns / 1_000_000u64
-                let arc: u32 = if bstats.archive_hit { 1u32 } else { 0u32 }
-                emit_stderr_line("[gpu-pso] #$cnt kind=$kind ${comp_ms}ms (lo=$lms lib=$mms pso=$pms sh=${bstats.stage_hits}/${bstats.stage_misses} arc=$arc) bytes=$nbytes ok=$ok")
+                emit_stderr_line(format_gpu_pso_line(cnt, kind, comp_ms, bstats, nbytes, ok))
             } else {
                 emit_stderr_line("[gpu-pso] #$cnt kind=$kind ${comp_ms}ms bytes=$nbytes ok=$ok")
             }
@@ -1665,18 +1679,34 @@ priv fn emit_gpu_and_call_summary_mode(h: RunnerHandle, ext: ExtHandle, nonblock
             std.sync.Shared.with_mutex(ex.stage_cache) { mut sc => (sc.hits, sc.misses) }
         }
     }
-    let (arc_hits, lo_ms, lib_ms, pso_ms, max_ms) = if nonblocking {
+    let (arc_hits, lo_ms, lib_ms, lib_w_ms, lib_c_ms, pso_ms, max_ms) = if nonblocking {
         std.sync.Shared.with(h.inner) { ri =>
             ri.ext.fence_waits.try_with { mut q =>
-                (q.pso_archive_hits, q.pso_lower_ns / 1_000_000u64, q.pso_lib_ns / 1_000_000u64, q.pso_build_ns / 1_000_000u64, q.pso_max_ms)
-            } ?? (0u64, 0u64, 0u64, 0u64, 0u64)
+                (
+                    q.pso_archive_hits,
+                    q.pso_lower_ns / 1_000_000u64,
+                    q.pso_lib_ns / 1_000_000u64,
+                    q.pso_lib_wait_ns / 1_000_000u64,
+                    q.pso_lib_compile_ns / 1_000_000u64,
+                    q.pso_build_ns / 1_000_000u64,
+                    q.pso_max_ms,
+                )
+            } ?? (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
         }
     } else {
         with_fence_waits(h) { mut q =>
-            (q.pso_archive_hits, q.pso_lower_ns / 1_000_000u64, q.pso_lib_ns / 1_000_000u64, q.pso_build_ns / 1_000_000u64, q.pso_max_ms)
+            (
+                q.pso_archive_hits,
+                q.pso_lower_ns / 1_000_000u64,
+                q.pso_lib_ns / 1_000_000u64,
+                q.pso_lib_wait_ns / 1_000_000u64,
+                q.pso_lib_compile_ns / 1_000_000u64,
+                q.pso_build_ns / 1_000_000u64,
+                q.pso_max_ms,
+            )
         }
     }
-    emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err stage=${st_hits}/${st_misses} arc_hits=$arc_hits pso_t=${lo_ms}/${lib_ms}/${pso_ms}ms(max=$max_ms) audio_init=$audio_init $d3d_line")
+    emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err stage=${st_hits}/${st_misses} arc_hits=$arc_hits pso_t=${lo_ms}/${lib_ms}/${pso_ms}ms(max=$max_ms) audio_init=$audio_init $d3d_line lib_w=$lib_w_ms lib_c=$lib_c_ms")
     if trace {
         let com_logs: Vec<str> = if nonblocking {
             std.sync.Shared.with(h.inner) { ri =>

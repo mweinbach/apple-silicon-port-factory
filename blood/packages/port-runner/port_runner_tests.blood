@@ -6582,3 +6582,82 @@ test "w30_fix cs_implicit_uav_barrier knob precedence and snapshot" {
     assert dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "0")
     assert !dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
 }
+
+test "w34b vsync knob alias precedence and snapshot" {
+    let empty: Vec<(str, str)> = []
+    let env = provide { SteamSnapshotEnv(empty) } {
+        RunnerEnv.from_host()
+    }
+    assert env.vsync.is_none()
+    let snap0 = build_knobs_env_snapshot(env)
+    assert !dcb_has_pair(snap0.view_of(), "PORT_VSYNC", "0")
+    assert !dcb_has_pair(snap0.view_of(), "PORT_VSYNC", "1")
+
+    // game.toml applies only when env is unset (supports canonical and AW2_ alias).
+    apply_single_knob_to_env("PORT_VSYNC", "false", mut env)
+    assert env.vsync == .Some(false)
+    let snap1 = build_knobs_env_snapshot(env)
+    assert dcb_has_pair(snap1.view_of(), "PORT_VSYNC", "0")
+    apply_single_knob_to_env("PORT_VSYNC", "true", mut env)
+    assert env.vsync == .Some(false)
+
+    let empty2: Vec<(str, str)> = []
+    let env_alias_knob = provide { SteamSnapshotEnv(empty2) } {
+        RunnerEnv.from_host()
+    }
+    apply_single_knob_to_env("AW2_VSYNC", "0", mut env_alias_knob)
+    assert env_alias_knob.vsync == .Some(false)
+
+    // AW2_VSYNC env applies when PORT_VSYNC is absent and beats game.toml.
+    let env_aw2 = provide { SteamSnapshotEnv([("AW2_VSYNC", "0")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_aw2.vsync == .Some(false)
+    apply_single_knob_to_env("PORT_VSYNC", "1", mut env_aw2)
+    assert env_aw2.vsync == .Some(false)
+    let snap_aw2 = build_knobs_env_snapshot(env_aw2)
+    assert dcb_has_pair(snap_aw2.view_of(), "PORT_VSYNC", "0")
+
+    // PORT_VSYNC beats AW2_VSYNC in both directions and beats game.toml.
+    let env_on = provide { SteamSnapshotEnv([("AW2_VSYNC", "0"), ("PORT_VSYNC", "1")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_on.vsync == .Some(true)
+    apply_single_knob_to_env("PORT_VSYNC", "0", mut env_on)
+    assert env_on.vsync == .Some(true)
+    let snap_on = build_knobs_env_snapshot(env_on)
+    assert dcb_has_pair(snap_on.view_of(), "PORT_VSYNC", "1")
+    assert !dcb_has_pair(snap_on.view_of(), "PORT_VSYNC", "0")
+
+    let env_off = provide { SteamSnapshotEnv([("AW2_VSYNC", "1"), ("PORT_VSYNC", "off")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_off.vsync == .Some(false)
+    apply_single_knob_to_env("AW2_VSYNC", "1", mut env_off)
+    assert env_off.vsync == .Some(false)
+}
+
+test "w34b pso build stats accumulate and format lib_w and lib_c" {
+    let q = new_fence_wait_queue()
+    let bs = d3d12_pipeline.PsoBuildStats {
+        archive_hit: false
+        stage_hits: 1u32
+        stage_misses: 2u32
+        lower_ns: 3_000_000u64
+        lib_ns: 150_000_000u64
+        lib_wait_ns: 100_000_000u64
+        lib_compile_ns: 50_000_000u64
+        pso_ns: 20_000_000u64
+    }
+    record_pso_build_stats(mut q, bs)
+    assert q.pso_compiles == 1u64
+    assert q.pso_archive_hits == 0u64
+    assert q.pso_lower_ns == 3_000_000u64
+    assert q.pso_lib_ns == 150_000_000u64
+    assert q.pso_lib_wait_ns == 100_000_000u64
+    assert q.pso_lib_compile_ns == 50_000_000u64
+    assert q.pso_build_ns == 20_000_000u64
+    assert q.pso_max_ms == 173u64
+    let line = format_gpu_pso_line(7u64, "gfx", 175u64, bs, 4096u64, true)
+    assert line == "[gpu-pso] #7 kind=gfx 175ms (lo=3 lib=150 pso=20 sh=1/2 arc=0) bytes=4096 ok=true lib_w=100 lib_c=50"
+}

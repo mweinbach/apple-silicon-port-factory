@@ -630,6 +630,7 @@ pub struct D3d12Device {
     priv live_desc_heap_bytes: u64
     priv live_direct_timestamp_heaps: u32
     priv ts_scratch_verified: bool
+    priv vsync_enabled: bool
 }
 
 /// Open a fresh, isolated `D3d12Device` backed by `metal_core.device.Device.open_default`.
@@ -682,6 +683,7 @@ pub fn D3d12Device.from_core(move core: metal_core.device.Device, owns_core: boo
         live_desc_heap_bytes: 0
         live_direct_timestamp_heaps: 0u32
         ts_scratch_verified: false
+        vsync_enabled: true
     }
 }
 
@@ -823,6 +825,28 @@ pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, 
 
 pub fn D3d12Device.is_destroyed(dev: D3d12Device) -> bool {
     dev.destroyed
+}
+
+/// Return whether display-synced presentation is enabled for swapchains on `dev`.
+pub fn D3d12Device.vsync_enabled(dev: D3d12Device) -> bool {
+    dev.vsync_enabled
+}
+
+/// Enable or disable display-synced presentation for `dev` and its live swapchains.
+/// Headless swapchains also update their cached `display_sync` immediately for any
+/// subsequent `swapchain_attach_layer`; layered swapchains apply the updated setting
+/// on their next `present_with_min_duration`.
+pub fn D3d12Device.set_vsync_enabled(mut dev: D3d12Device, enabled: bool) {
+    dev.vsync_enabled = enabled
+    for i in 0u64..dev.swapchains.slots.len() {
+        if std.mem.replace(mut dev.swapchains.slots[i].value, .None) is .Some(sc) {
+            sc.vsync_enabled = enabled
+            if sc.layer.is_none() {
+                sc.display_sync = enabled
+            }
+            dev.swapchains.slots[i].value = .Some(move sc)
+        }
+    }
 }
 
 pub fn D3d12Device.device_removed_reason(dev: D3d12Device) -> u32 {
@@ -2310,7 +2334,8 @@ pub fn D3d12Device.create_swapchain(
             let (dw, dh) = resolve_swapchain_extent(m, desc.width, desc.height)?
             let bw = if desc.width == 0 { dw } else { desc.width }
             let bh = if desc.height == 0 { dh } else { desc.height }
-            try { l.configure(mtl, mtl_fmt, dw.to_f64(), dh.to_f64(), desc.framebuffer_only, max_d, 1)? } catch {
+            let init_sync = if dev.vsync_enabled { 1 } else { 0 }
+            try { l.configure(mtl, mtl_fmt, dw.to_f64(), dh.to_f64(), desc.framebuffer_only, max_d, init_sync)? } catch {
                 e => fail err_from_metal(e)
             }
             try { l.set_colorspace(cs_info.mtl_colorspace, if cs_info.edr { 1 } else { 0 })? } catch {
@@ -2346,7 +2371,8 @@ pub fn D3d12Device.create_swapchain(
         refresh_hz: std.num.max(desc.refresh_hz, 1)
         framebuffer_only: desc.framebuffer_only
         max_drawables: max_d
-        display_sync: true
+        display_sync: dev.vsync_enabled
+        vsync_enabled: dev.vsync_enabled
         buffers
         current_index: 0
         present_count: 0
