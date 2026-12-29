@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: MIT
+/// Padded-field geometry, stage topologies (71-block full and 31-block small),
+/// fused tensor byte layouts, and 4-phase shifted-window counters.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License, `src/nr_graph.h` /
+/// `src/nr_graph.cpp`, including the 31-block `Topology` from PR #12) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/geometry.rs`.
+namespace opendlss_nr_metal
+
+/// Round `value` up to the next multiple of `alignment` (`alignment > 0`).
+pub fn align_up(value: u32, alignment: u32) -> u32 {
+    div_ceil_u32(value, alignment) * alignment
+}
+
+/// Every activation's backing row count is rounded up to a multiple of 64.
+pub fn align_rows(rows: u32) -> u32 {
+    div_ceil_u32(rows, 64u32) * 64u32
+}
+
+/// Activation element storage format.
+@derive(Copy, Eq, Show)
+pub enum NrFormat {
+    E4
+    F16
+    F32
+}
+
+/// Return the byte size of one element in `fmt`.
+pub fn NrFormat.bytes(fmt: NrFormat) -> u64 {
+    match fmt {
+        .E4 => 1u64
+        .F16 => 2u64
+        .F32 => 4u64
+    }
+}
+
+/// Spatial dimensions of one pyramid level.
+@derive(Copy, Eq, Show)
+pub struct NrLevel {
+    pub width: u32
+    pub height: u32
+}
+
+/// Return the pixel/row count `width * height` of `lv`.
+pub fn NrLevel.rows(lv: NrLevel) -> u32 {
+    lv.width * lv.height
+}
+
+/// Padded field and 6-level pyramid computed from a requested valid resolution
+/// (64 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct NrGeometry {
+    pub valid_width: u32
+    pub valid_height: u32
+    pub full_width: u32
+    pub full_height: u32
+    pub levels: [NrLevel; 6]
+}
+
+priv fn field_alignment(valid: u32) -> u32 {
+    let reductions: u32 = 0u32
+    let size = valid
+    for level in 0u32..6u32 {
+        let half = align_up(div_ceil_u32(size, 2u32), 4u32)
+        if half < size {
+            reductions += 1u32
+        }
+        if level == 0u32 && (half % 8u32) != 0u32 {
+            reductions += 1u32
+        }
+        size = half
+    }
+    1u32 << reductions
+}
+
+/// Compute the padded field and 6-level pyramid for `(valid_width, valid_height)`.
+pub fn NrGeometry.from_valid(valid_width: u32, valid_height: u32) -> NrGeometry fails { NrError } {
+    if valid_width == 0u32 || valid_height == 0u32 {
+        fail .InvalidArgument { message: "invalid zero dimension ${valid_width}x${valid_height}" }
+    }
+    if valid_width > 0x7FFF_0000u32 || valid_height > 0x7FFF_0000u32 {
+        fail .Overflow { message: "dimension overflow ${valid_width}x${valid_height}" }
+    }
+    let align_w = field_alignment(valid_width)
+    let align_h = field_alignment(valid_height)
+    let full_width = std.num.max(align_up(valid_width, align_w), 320u32)
+    let full_height = std.num.max(align_up(valid_height, align_h), 320u32)
+    if (full_width % (4u32 * align_w)) == 0u32 && (full_height % (4u32 * align_h)) == 0u32 {
+        full_width += align_w
+    }
+    let zero_lv = NrLevel { width: 0u32, height: 0u32 }
+    let levels: [NrLevel; 6] = [zero_lv, zero_lv, zero_lv, zero_lv, zero_lv, zero_lv]
+    let w = full_width
+    let h = full_height
+    for i in 0u64..6u64 {
+        w = align_up(div_ceil_u32(w, 2u32), 4u32)
+        h = align_up(div_ceil_u32(h, 2u32), 4u32)
+        levels[i] = NrLevel { width: w, height: h }
+    }
+    if (levels[0u64].width % 8u32) != 0u32 || (levels[0u64].height % 8u32) != 0u32 {
+        fail .InvalidArgument {
+            message: "unsupported size ${valid_width}x${valid_height}: level 0 (${levels[0u64].width}x${levels[0u64].height}) is not a whole number of 8-pixel windows; use at least 33 pixels on each axis"
+        }
+    }
+    NrGeometry {
+        valid_width: valid_width
+        valid_height: valid_height
+        full_width: full_width
+        full_height: full_height
+        levels: levels
+    }
+}
+
+/// Return `full_width * full_height`.
+pub fn NrGeometry.full_rows(g: NrGeometry) -> u32 {
+    g.full_width * g.full_height
+}
+
+/// Return `levels[5].width * levels[5].height`.
+pub fn NrGeometry.vit_tokens(g: NrGeometry) -> u32 {
+    g.levels[5u64].width * g.levels[5u64].height
+}
+
+/// Return `vit_tokens` rounded up to a multiple of 64.
+pub fn NrGeometry.padded_vit_tokens(g: NrGeometry) -> u32 {
+    align_rows(g.vit_tokens())
+}
+
+/// Block index boundaries for the full (71-block `310.8.0`) and small (31-block
+/// `310.9.16`) networks (96 bytes; intentionally omits `@derive(Copy)`).
+@derive(Eq, Show)
+pub struct NrTopology {
+    pub block_count: u32
+    pub enc32_last: u32
+    pub enc_first: [u32; 3]
+    pub enc_last: [u32; 3]
+    pub enc512_first: u32
+    pub enc512_last: u32
+    pub vit_first: u32
+    pub vit_last: u32
+    pub dec512_transition: u32
+    pub dec512_first: u32
+    pub dec512_last: u32
+    pub dec_first: [u32; 4]
+    pub dec_last: [u32; 4]
+    pub post: u32
+}
+
+/// Resolve the `NrTopology` for `blocks` (`71` or `31`).
+pub fn NrTopology.for_block_count(blocks: u32) -> NrTopology fails { NrError } {
+    if blocks == 71u32 {
+        NrTopology {
+            block_count: 71u32
+            enc32_last: 4u32
+            enc_first: [5u32, 9u32, 15u32]
+            enc_last: [8u32, 14u32, 22u32]
+            enc512_first: 23u32
+            enc512_last: 30u32
+            vit_first: 31u32
+            vit_last: 38u32
+            dec512_transition: 39u32
+            dec512_first: 40u32
+            dec512_last: 47u32
+            dec_first: [48u32, 56u32, 62u32, 66u32]
+            dec_last: [55u32, 61u32, 65u32, 69u32]
+            post: 70u32
+        }
+    } else if blocks == 31u32 {
+        NrTopology {
+            block_count: 31u32
+            enc32_last: 2u32
+            enc_first: [3u32, 5u32, 7u32]
+            enc_last: [4u32, 6u32, 8u32]
+            enc512_first: 9u32
+            enc512_last: 10u32
+            vit_first: 11u32
+            vit_last: 18u32
+            dec512_transition: 19u32
+            dec512_first: 20u32
+            dec512_last: 21u32
+            dec_first: [22u32, 24u32, 26u32, 28u32]
+            dec_last: [23u32, 25u32, 27u32, 29u32]
+            post: 30u32
+        }
+    } else {
+        fail .InvalidModel {
+            message: "unsupported NR model blockCount $blocks (expected 71 or 31)"
+        }
+    }
+}
+
+/// Comparable reference boundary names in graph order: `block-0..post-1`
+/// plus the five encoder transitions.
+pub fn NrTopology.reference_boundary_names(tp: NrTopology) -> Vec<str> {
+    let transitions_after: [u32; 5] = [
+        0u32,
+        tp.enc32_last,
+        tp.enc_last[0u64],
+        tp.enc_last[1u64],
+        tp.enc_last[2u64],
+    ]
+    let names: Vec<str> = Vec.with_capacity(tp.post.to_u64() + 5u64)
+    for block in 0u32..tp.post {
+        names.push("block-$block")
+        let has_trans = false
+        for i in 0u64..5u64 {
+            if transitions_after[i] == block {
+                has_trans = true
+            }
+        }
+        if has_trans {
+            let next_block = block + 1u32
+            names.push("transition-$block-$next_block")
+        }
+    }
+    names
+}
+
+/// Free-function wrapper forwarding to `NrTopology.reference_boundary_names`.
+pub fn reference_boundary_names(tp: NrTopology) -> Vec<str> {
+    tp.reference_boundary_names()
+}
+
+/// Byte offsets within a packed fused window-block tensor record (76 bytes;
+/// intentionally omits `@derive(Copy)`).
+@derive(Eq, Show)
+pub struct FusedLayout {
+    pub hidden: u32
+    pub heads: u32
+    pub expand: u32
+    pub contract_weights: u32
+    pub input_adapter: u32
+    pub ffn_cos_skip: u32
+    pub qkv: u32
+    pub relative: u32
+    pub scale: u32
+    pub projection: u32
+    pub attn_cos_skip: u32
+    pub end_without_padding: u32
+    pub upsample_weight: u32
+    pub transition_scale: u32
+    pub input_scale: u32
+    pub adapter_scale: u32
+    pub post_weights: u32
+    pub expert_ffn: bool
+    pub expert_count: u32
+}
+
+/// Return a zero-initialized `FusedLayout`.
+pub fn FusedLayout.zero() -> FusedLayout {
+    FusedLayout {
+        hidden: 0u32, heads: 0u32, expand: 0u32, contract_weights: 0u32
+        input_adapter: 0u32, ffn_cos_skip: 0u32, qkv: 0u32, relative: 0u32
+        scale: 0u32, projection: 0u32, attn_cos_skip: 0u32, end_without_padding: 0u32
+        upsample_weight: 0u32, transition_scale: 0u32, input_scale: 0u32
+        adapter_scale: 0u32, post_weights: 0u32, expert_ffn: false, expert_count: 0u32
+    }
+}
+
+priv fn is_valid_fused_channels(channels: u32) -> bool {
+    channels == 32u32 || channels == 64u32 || channels == 128u32 || channels == 256u32
+}
+
+/// Compute the byte layout of a standard fused window block for `channels`
+/// (`32`, `64`, `128`, or `256`).
+pub fn fused_layout(channels: u32) -> FusedLayout fails { NrError } {
+    if !is_valid_fused_channels(channels) {
+        fail .InvalidModel { message: "no fused layout for $channels channels" }
+    }
+    let hidden = 128u32
+    let heads = channels / 32u32
+    let expert_ffn = channels >= 64u32
+    let expert_count: u32 = if expert_ffn { channels / 32u32 } else { 0u32 }
+    let expand_bytes: u32 = if expert_ffn { expert_count * channels * 128u32 } else { channels * hidden }
+    let contract_weights = expand_bytes
+    let ffn_weight_bytes: u32 = if expert_ffn {
+        expand_bytes + expert_count * 128u32 * 32u32 + expert_count * 32u32 * channels
+    } else {
+        expand_bytes + hidden * channels
+    }
+    let ffn_cos_skip = ffn_weight_bytes + 16u32
+    let qkv = ffn_cos_skip + channels * 2u32 + 16u32
+    let relative = qkv + channels * channels * 3u32
+    let scale = relative + heads * 8192u32
+    let projection = scale + align_up(heads * 4u32, 16u32)
+    let attn_cos_skip = projection + channels * channels
+    let end_without_padding = attn_cos_skip + channels * 2u32
+    let out = FusedLayout.zero()
+    out.hidden = hidden
+    out.heads = heads
+    out.expand = 0u32
+    out.contract_weights = contract_weights
+    out.ffn_cos_skip = ffn_cos_skip
+    out.qkv = qkv
+    out.relative = relative
+    out.scale = scale
+    out.projection = projection
+    out.attn_cos_skip = attn_cos_skip
+    out.end_without_padding = end_without_padding
+    out.expert_ffn = expert_ffn
+    out.expert_count = expert_count
+    out
+}
+
+/// Byte layout of the pre-encoder fused block (`block 0`).
+pub fn pre_fused_layout() -> FusedLayout {
+    FusedLayout {
+        hidden: 128u32
+        heads: 1u32
+        expand: 0u32
+        contract_weights: 4096u32
+        input_adapter: 8208u32
+        ffn_cos_skip: 9232u32
+        qkv: 9312u32
+        relative: 12384u32
+        scale: 20576u32
+        projection: 20592u32
+        attn_cos_skip: 21616u32
+        end_without_padding: 21680u32
+        upsample_weight: 0u32
+        transition_scale: 0u32
+        input_scale: 0u32
+        adapter_scale: 0u32
+        post_weights: 0u32
+        expert_ffn: false
+        expert_count: 0u32
+    }
+}
+
+/// Compute the byte layout of a decoder upsample fused block (`2*C -> C`).
+pub fn upsample_fused_layout(input_channels: u32, channels: u32) -> FusedLayout fails { NrError } {
+    if !is_valid_fused_channels(channels) || input_channels != channels * 2u32 {
+        fail .InvalidModel { message: "invalid upsample layout $input_channels -> $channels" }
+    }
+    let hidden = 128u32
+    let heads = channels / 32u32
+    let narrow_padding: u32 = if channels == 32u32 { 16u32 } else { 0u32 }
+    let expert_ffn = channels >= 64u32
+    let expert_count: u32 = if expert_ffn { channels / 32u32 } else { 0u32 }
+    let expand_bytes: u32 = if expert_ffn { expert_count * channels * 128u32 } else { channels * hidden }
+    let contract_weights = expand_bytes
+    let ffn_weight_bytes: u32 = if expert_ffn {
+        expand_bytes + expert_count * 128u32 * 32u32 + expert_count * 32u32 * channels
+    } else {
+        expand_bytes + hidden * channels
+    }
+    let upsample_weight = ffn_weight_bytes
+    let ffn_cos_skip = upsample_weight + input_channels * channels + narrow_padding
+    let transition_scale = ffn_cos_skip + channels * 2u32 + narrow_padding
+    let qkv = transition_scale + channels * 2u32
+    let relative = qkv + channels * channels * 3u32
+    let scale = relative + heads * 8192u32
+    let projection = scale + align_up(heads * 4u32, 16u32)
+    let attn_cos_skip = projection + channels * channels
+    let end_without_padding = attn_cos_skip + channels * 2u32
+    let out = FusedLayout.zero()
+    out.hidden = hidden
+    out.heads = heads
+    out.expand = 0u32
+    out.contract_weights = contract_weights
+    out.upsample_weight = upsample_weight
+    out.ffn_cos_skip = ffn_cos_skip
+    out.transition_scale = transition_scale
+    out.qkv = qkv
+    out.relative = relative
+    out.scale = scale
+    out.projection = projection
+    out.attn_cos_skip = attn_cos_skip
+    out.end_without_padding = end_without_padding
+    out.expert_ffn = expert_ffn
+    out.expert_count = expert_count
+    out
+}
+
+/// Byte layout of the final post fused block (`block 70` / `block 30`).
+pub fn post_fused_layout() -> FusedLayout {
+    FusedLayout {
+        hidden: 128u32
+        heads: 1u32
+        expand: 0u32
+        contract_weights: 4096u32
+        input_adapter: 0u32
+        ffn_cos_skip: 8208u32
+        qkv: 8400u32
+        relative: 11472u32
+        scale: 19664u32
+        projection: 19680u32
+        attn_cos_skip: 20704u32
+        end_without_padding: 21808u32
+        upsample_weight: 0u32
+        transition_scale: 0u32
+        input_scale: 8272u32
+        adapter_scale: 8336u32
+        post_weights: 20784u32
+        expert_ffn: false
+        expert_count: 0u32
+    }
+}
+
+/// Four shifted-window origin offsets `(-shift_x, -shift_y)`.
+pub fn window_phase(index: u32) -> (u32, u32) {
+    match index & 3u32 {
+        0u32 => (0u32, 0u32)
+        1u32 => (4u32, 4u32)
+        2u32 => (4u32, 0u32)
+        _ => (0u32, 4u32)
+    }
+}

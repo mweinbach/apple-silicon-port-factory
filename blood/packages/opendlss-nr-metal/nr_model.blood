@@ -1,0 +1,1639 @@
+// SPDX-License-Identifier: MIT
+/// OpenDLSS-NR bytes-based model loader (`manifest.json` + packed E4M3 stage
+/// bytes), caller-owned GPU weight buffer, lazy `int8`/`mxint8` quantization
+/// banks, and deterministic synthetic 31/71-block model builder.
+///
+/// De-swizzles all MMA-fragment-ordered FP8/FP16 weights, attention priors, and
+/// auxiliary scale vectors once on the CPU into a single 256-byte-aligned
+/// `StorageModeShared` GPU buffer via safe `Buffer.write` (zero `Ptr.read` /
+/// `MutPtr.write`, zero `OnceLock`/globals, zero `.Fs`). FP8 matrices are
+/// stored in `[batch][N][K]` layout (`K` contiguous) with
+/// `inverse_packed_input_index` pre-applied along `K`.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License, `src/nr_model.cpp`) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/model.rs`.
+/// Contains zero NVIDIA software, headers, or model weights.
+namespace opendlss_nr_metal
+
+/// GPU virtual addresses for a dense 32-channel or expert (64/128/256-channel)
+/// block (84 bytes; intentionally omits `@derive(Copy)`).
+@derive(Eq, Show)
+pub struct FusedBlockWeights {
+    pub channels: u32
+    pub heads: u32
+    pub expert_count: u32
+    pub w1_va: u64
+    pub w2_va: u64
+    pub w3_va: u64
+    pub ffn_skip_scale_va: u64
+    pub qkv_va: u64
+    pub prior_va: u64
+    pub attn_scale_va: u64
+    pub proj_va: u64
+    pub attn_skip_scale_va: u64
+}
+
+/// GPU virtual addresses for a split-512 encoder/decoder block (80 bytes;
+/// intentionally omits `@derive(Copy)`).
+@derive(Eq, Show)
+pub struct Split512Weights {
+    pub w1_va: u64
+    pub w2_va: u64
+    pub w3_va: u64
+    pub ffn_va: u64
+    pub ffn_skip_scale_va: u64
+    pub qkv_va: u64
+    pub prior_va: u64
+    pub attn_scale_va: u64
+    pub proj_va: u64
+    pub attn_skip_scale_va: u64
+}
+
+/// GPU virtual addresses for a global ViT-1024 block (56 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct VitWeights {
+    pub expand_va: u64
+    pub contract_va: u64
+    pub ffn_skip_scale_va: u64
+    pub attn_scale_va: u64
+    pub qkv_va: u64
+    pub proj_va: u64
+    pub attn_skip_scale_va: u64
+}
+
+/// Encoder stage weights for 64, 128, or 256 channels plus `C -> 2C` transition.
+@derive(Eq, Show)
+pub struct EncoderStageWeights {
+    pub channels: u32
+    pub first_block: u32
+    pub blocks: Vec<FusedBlockWeights>
+    pub trans_va: u64
+}
+
+/// Decoder stage weights for 256, 128, 64, or 32 channels plus `2C -> C` upsample.
+@derive(Eq, Show)
+pub struct DecoderStageWeights {
+    pub channels: u32
+    pub first_block: u32
+    pub upsample_va: u64
+    pub transition_scale_va: u64
+    pub blocks: Vec<FusedBlockWeights>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Fp8Spec {
+    pub dst_off: u64
+    pub total_rows: u64
+    pub k: u64
+}
+
+/// Lazily constructed quantized copy of all FP8 weight matrices (either per-row
+/// symmetric `int8` + `f32` scale, or OCP MXINT8 `int8` + block-32 UE8M0 scale).
+/// Owned by `NrModel` and released via `NrModel.destroy(dev)` (or `.destroy(dev)`).
+pub struct QuantizedBank {
+    priv buf: port_metal4.Buffer
+    pub total_gpu_bytes: u64
+    /// Maps original FP8 weight GPUVA -> `(quantized_weights_va, scales_va)`.
+    pub map: Map<u64, (u64, u64)>
+    priv destroyed: bool
+}
+
+/// Look up `(quantized_weights_va, scales_va)` for `fp8_va`.
+pub fn QuantizedBank.get(bank: QuantizedBank, fp8_va: u64) -> (u64, u64) fails { NrError } {
+    if bank.destroyed {
+        fail .Destroyed { message: "nr: quantized weight bank has been destroyed" }
+    }
+    let .Some(pair) = bank.map.lookup(fp8_va) else {
+        fail .InvalidModel { message: "nr: missing quantized weight entry for GPUVA $fp8_va" }
+    }
+    pair
+}
+
+/// Return the underlying shared `Buffer` handle (for diagnostics/readback tests).
+pub fn QuantizedBank.buffer(bank: QuantizedBank) -> port_metal4.Buffer {
+    bank.buf
+}
+
+/// Idempotently remove `bank`'s buffer from residency and release it.
+pub fn QuantizedBank.destroy(
+    mut bank: QuantizedBank,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !bank.buf.is_null() {
+        retire_resident(dev, bank.buf.handle())
+        bank.buf = port_metal4.Buffer.null()
+    }
+    bank.destroyed = true
+}
+
+priv fn make_e4m3_lut() -> [f32; 256] {
+    let lut: [f32; 256] = [0.0f32; 256]
+    for i in 0u64..256u64 {
+        lut[i] = e4m3_to_f32_zero_nan(i.to_u8())
+    }
+    lut
+}
+
+priv fn is_all_zero(data: [u8], off: u64, len: u64) -> bool {
+    let i: u64 = 0u64
+    let end8 = len & 0xFFFF_FFFF_FFFF_FFF8u64
+    while i < end8 {
+        if std.bytes.load_u64_le(data, off + i) != 0u64 {
+            return false
+        }
+        i += 8u64
+    }
+    while i < len {
+        if data[off + i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn quant_f32_to_i8_byte(v: f32) -> u8 {
+    let clamped = std.f32.clamp(v, -127.0f32, 127.0f32)
+    let qi = std.f32.to_i32_sat(std.f32.round_ties_even(clamped))
+    (qi.cast_unsigned() & 0xFFu32).to_u8()
+}
+
+/// Quantize `rows x k` OCP E4M3FN bytes into per-row symmetric signed `int8`
+/// (`dst_q`, `rows * k` bytes) plus little-endian `f32` scales (`dst_s`, `rows * 4` bytes).
+pub fn quantize_e4m3_to_i8_per_row(
+    src: [u8],
+    rows: u64,
+    k: u64,
+    mut dst_q: [u8],
+    mut dst_s: [u8],
+) {
+    let lut = make_e4m3_lut()
+    for r in 0u64..rows {
+        let base = r * k
+        let amax = 0.0f32
+        for i in 0u64..k {
+            let av = std.f32.abs(lut[src[base + i].to_u64()])
+            if av > amax {
+                amax = av
+            }
+        }
+        let scale: f32 = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
+        let inv_s: f32 = if amax > 0.0f32 { 127.0f32 / amax } else { 0.0f32 }
+        std.bytes.store_u32_le_slice(mut dst_s, r * 4u64, std.f32.to_bits(scale))
+        if amax == 0.0f32 {
+            for i in 0u64..k {
+                dst_q[base + i] = 0u8
+            }
+        } else {
+            for i in 0u64..k {
+                dst_q[base + i] = quant_f32_to_i8_byte(lut[src[base + i].to_u64()] * inv_s)
+            }
+        }
+    }
+}
+
+/// Quantize `rows x k` (`k % 32 == 0`) OCP E4M3FN bytes into OCP MXINT8 signed
+/// `int8` (`dst_q`, `rows * k` bytes) plus block-32 UE8M0 scales (`dst_s`, `rows * (k / 32)` bytes).
+pub fn quantize_e4m3_to_mxi8_block32(
+    src: [u8],
+    rows: u64,
+    k: u64,
+    mut dst_q: [u8],
+    mut dst_s: [u8],
+) {
+    let lut = make_e4m3_lut()
+    let bpr = k / 32u64
+    for r in 0u64..rows {
+        let r_base = r * k
+        let s_base = r * bpr
+        for b in 0u64..bpr {
+            let off = r_base + b * 32u64
+            let amax = 0.0f32
+            for j in 0u64..32u64 {
+                let av = std.f32.abs(lut[src[off + j].to_u64()])
+                if av > amax {
+                    amax = av
+                }
+            }
+            if amax > 0.0f32 && std.f32.is_finite(amax) {
+                let bits = std.f32.to_bits(amax)
+                let exp = ((bits >> 23u32) & 0xFFu32).to_i32() - 127i32
+                if (bits & 0x007F_FFFFu32) > 0x007E_0000u32 {
+                    exp += 1i32
+                }
+                let se = std.num.clamp(exp - 6i32, -126i32, 127i32)
+                dst_s[s_base + b] = (se + 127i32).to_u8()
+                let inv_s = std.f32.from_bits((127i32 - se).to_u32() << 23u32)
+                for j in 0u64..32u64 {
+                    dst_q[off + j] = quant_f32_to_i8_byte(lut[src[off + j].to_u64()] * inv_s)
+                }
+            } else {
+                dst_s[s_base + b] = 0u8
+                for j in 0u64..32u64 {
+                    dst_q[off + j] = 0u8
+                }
+            }
+        }
+    }
+}
+
+/// Complete unpacked GPU weights for one 71-block or 31-block OpenDLSS-NR model.
+/// Caller-owned (zero globals); call `model.destroy(dev)` when finished.
+pub struct NrModel {
+    pub topology: NrTopology
+    pub blend_scale: f32
+    pub nan_weights_replaced: u64
+    pub total_gpu_bytes: u64
+    priv buf: port_metal4.Buffer
+    priv base_va: u64
+    priv fp8_specs: Vec<Fp8Spec>
+    priv int8_bank: Option<QuantizedBank>
+    priv mxint8_bank: Option<QuantizedBank>
+    priv destroyed: bool
+    pub input_adapter_va: u64
+    pub pre_block: FusedBlockWeights
+    pub enc32: Vec<FusedBlockWeights>
+    pub enc32_to_64_va: u64
+    /// Always length 3 (channels 64, 128, 256).
+    pub enc_stages: Vec<EncoderStageWeights>
+    pub enc512: Vec<Split512Weights>
+    pub enc512_to_vit_va: u64
+    pub vit: Vec<VitWeights>
+    pub dec512_proj_va: u64
+    pub dec512_scale_va: u64
+    pub dec512: Vec<Split512Weights>
+    /// Always length 4 (channels 256, 128, 64, 32).
+    pub dec_stages: Vec<DecoderStageWeights>
+    pub post_input_scale_va: u64
+    pub post_adapter_scale_va: u64
+    pub post_block: FusedBlockWeights
+    pub head_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct TensorRef {
+    pub stage_idx: u64
+    pub off: u64
+    pub len: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum UploadJob {
+    Fp8 {
+        dst_off: u64
+        stage_idx: u64
+        src_off: u64
+        k_total: u32
+        n_matrix: u32
+        batch_k: u32
+    }
+    F16 {
+        dst_off: u64
+        stage_idx: u64
+        src_off: u64
+        k: u32
+        n: u32
+    }
+    Prior {
+        dst_off: u64
+        stage_idx: u64
+        src_off: u64
+        heads: u32
+    }
+    Raw {
+        dst_off: u64
+        stage_idx: u64
+        src_off: u64
+        len: u64
+    }
+}
+
+priv struct FusedBlockOffs {
+    pub channels: u32
+    pub heads: u32
+    pub expert_count: u32
+    pub w1: u64
+    pub w2: u64
+    pub w3: Option<u64>
+    pub ffn_skip: u64
+    pub qkv: u64
+    pub prior: u64
+    pub attn_scale: u64
+    pub proj: u64
+    pub attn_skip: u64
+}
+
+priv fn FusedBlockOffs.resolve(o: FusedBlockOffs, base: u64) -> FusedBlockWeights {
+    let w3_va: u64 = match o.w3 {
+        .Some(off) => base + off
+        .None => 0u64
+    }
+    FusedBlockWeights {
+        channels: o.channels
+        heads: o.heads
+        expert_count: o.expert_count
+        w1_va: base + o.w1
+        w2_va: base + o.w2
+        w3_va: w3_va
+        ffn_skip_scale_va: base + o.ffn_skip
+        qkv_va: base + o.qkv
+        prior_va: base + o.prior
+        attn_scale_va: base + o.attn_scale
+        proj_va: base + o.proj
+        attn_skip_scale_va: base + o.attn_skip
+    }
+}
+
+priv struct Split512Offs {
+    pub w1: u64
+    pub w2: u64
+    pub w3: u64
+    pub ffn: u64
+    pub ffn_skip: u64
+    pub qkv: u64
+    pub prior: u64
+    pub attn_scale: u64
+    pub proj: u64
+    pub attn_skip: u64
+}
+
+priv fn Split512Offs.resolve(o: Split512Offs, base: u64) -> Split512Weights {
+    Split512Weights {
+        w1_va: base + o.w1
+        w2_va: base + o.w2
+        w3_va: base + o.w3
+        ffn_va: base + o.ffn
+        ffn_skip_scale_va: base + o.ffn_skip
+        qkv_va: base + o.qkv
+        prior_va: base + o.prior
+        attn_scale_va: base + o.attn_scale
+        proj_va: base + o.proj
+        attn_skip_scale_va: base + o.attn_skip
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct VitOffs {
+    pub expand: u64
+    pub contract: u64
+    pub ffn_skip: u64
+    pub attn_scale: u64
+    pub qkv: u64
+    pub proj: u64
+    pub attn_skip: u64
+}
+
+priv fn VitOffs.resolve(o: VitOffs, base: u64) -> VitWeights {
+    VitWeights {
+        expand_va: base + o.expand
+        contract_va: base + o.contract
+        ffn_skip_scale_va: base + o.ffn_skip
+        attn_scale_va: base + o.attn_scale
+        qkv_va: base + o.qkv
+        proj_va: base + o.proj
+        attn_skip_scale_va: base + o.attn_skip
+    }
+}
+
+priv struct EncStageOffs {
+    pub channels: u32
+    pub first_block: u32
+    pub blocks: Vec<FusedBlockOffs>
+    pub trans: u64
+}
+
+priv struct DecStageOffs {
+    pub channels: u32
+    pub first_block: u32
+    pub up: u64
+    pub ts: u64
+    pub blocks: Vec<FusedBlockOffs>
+}
+
+priv fn align_up_256(value: u64) -> u64 fails { NrError } {
+    try { port_bytes.align_up_u64(value, 256u64)? } catch {
+        _ => fail .Overflow { message: "nr: weight buffer offset overflow" }
+    }
+}
+
+priv fn checked_add(a: u64, b: u64, ctx: str) -> u64 fails { NrError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch {
+        _ => fail .Overflow { message: "nr: $ctx overflow" }
+    }
+}
+
+priv fn checked_mul(a: u64, b: u64, ctx: str) -> u64 fails { NrError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch {
+        _ => fail .Overflow { message: "nr: $ctx overflow" }
+    }
+}
+
+priv struct Planner {
+    pub cursor: u64
+    pub jobs: Vec<UploadJob>
+}
+
+priv fn Planner.reserve(mut p: Planner, len: u64) -> u64 fails { NrError } {
+    let off = align_up_256(p.cursor)?
+    let step = std.num.max(len, 16u64)
+    p.cursor = checked_add(off, step, "planner cursor")?
+    off
+}
+
+priv fn Planner.fp8(
+    mut p: Planner,
+    t: TensorRef,
+    src_off: u32,
+    k_total: u32,
+    n_matrix: u32,
+    batch_k: u32,
+    label: str,
+) -> u64 fails { NrError } {
+    let bk: u32 = if batch_k == 0u32 { k_total } else { batch_k }
+    if k_total == 0u32 || (k_total % 32u32) != 0u32 || (n_matrix % 16u32) != 0u32 || (bk % 32u32) != 0u32 || (k_total % bk) != 0u32 {
+        fail .InvalidModel {
+            message: "invalid FP8 shape ${k_total}x${n_matrix} (batchK=$bk) for $label"
+        }
+    }
+    let len = checked_mul(k_total.to_u64(), n_matrix.to_u64(), "FP8 $label")?
+    let so = src_off.to_u64()
+    let end = checked_add(so, len, "FP8 $label range")?
+    if end > t.len {
+        fail .InvalidModel {
+            message: "FP8 matrix $label ($so+$len) exceeds tensor length ${t.len}"
+        }
+    }
+    let dst_off = p.reserve(len)?
+    p.jobs.push(.Fp8 {
+        dst_off: dst_off
+        stage_idx: t.stage_idx
+        src_off: t.off + so
+        k_total: k_total
+        n_matrix: n_matrix
+        batch_k: bk
+    })
+    dst_off
+}
+
+priv fn Planner.f16(
+    mut p: Planner,
+    t: TensorRef,
+    src_off: u32,
+    k: u32,
+    n: u32,
+    label: str,
+) -> u64 fails { NrError } {
+    if (k % 16u32) != 0u32 {
+        fail .InvalidModel { message: "invalid F16 matrix K=$k for $label" }
+    }
+    let padded_n = align_up(n, 16u32).to_u64()
+    let need = checked_mul(checked_mul(k.to_u64(), padded_n, "F16 $label")?, 2u64, "F16 $label bytes")?
+    let so = src_off.to_u64()
+    let end = checked_add(so, need, "F16 $label range")?
+    if end > t.len {
+        fail .InvalidModel {
+            message: "F16 matrix $label ($so+$need) exceeds tensor length ${t.len}"
+        }
+    }
+    let dst_off = p.reserve(need)?
+    p.jobs.push(.F16 {
+        dst_off: dst_off
+        stage_idx: t.stage_idx
+        src_off: t.off + so
+        k: k
+        n: n
+    })
+    dst_off
+}
+
+priv fn Planner.prior(
+    mut p: Planner,
+    t: TensorRef,
+    src_off: u32,
+    heads: u32,
+    label: str,
+) -> u64 fails { NrError } {
+    let len = checked_mul(heads.to_u64(), 64u64 * 64u64 * 2u64, "prior $label")?
+    let so = src_off.to_u64()
+    let end = checked_add(so, len, "prior $label range")?
+    if end > t.len {
+        fail .InvalidModel {
+            message: "prior $label ($so+$len) exceeds tensor length ${t.len}"
+        }
+    }
+    let dst_off = p.reserve(len)?
+    p.jobs.push(.Prior {
+        dst_off: dst_off
+        stage_idx: t.stage_idx
+        src_off: t.off + so
+        heads: heads
+    })
+    dst_off
+}
+
+priv fn Planner.raw(
+    mut p: Planner,
+    t: TensorRef,
+    src_off: u32,
+    len: u32,
+    label: str,
+) -> u64 fails { NrError } {
+    let so = src_off.to_u64()
+    let l = len.to_u64()
+    let end = checked_add(so, l, "aux $label range")?
+    if end > t.len {
+        fail .InvalidModel {
+            message: "aux vector $label ($so+$l) exceeds tensor length ${t.len}"
+        }
+    }
+    let dst_off = p.reserve(l)?
+    p.jobs.push(.Raw {
+        dst_off: dst_off
+        stage_idx: t.stage_idx
+        src_off: t.off + so
+        len: l
+    })
+    dst_off
+}
+
+priv fn Planner.plan_fused_block(
+    mut p: Planner,
+    t: TensorRef,
+    layout: FusedLayout,
+    channels: u32,
+    block: u32,
+) -> FusedBlockOffs fails { NrError } {
+    let tag = "block$block"
+    let w1: u64 = 0u64
+    let w2: u64 = 0u64
+    let w3: Option<u64> = .None
+    if layout.expert_ffn {
+        let e = layout.expert_count
+        let w2_base = layout.expand + e * channels * 128u32
+        let w3_base = w2_base + e * 128u32 * 32u32
+        w1 = p.fp8(t, layout.expand, e * channels, 128u32, channels, "$tag.w1")?
+        w2 = p.fp8(t, w2_base, e * 128u32, 32u32, 128u32, "$tag.w2")?
+        w3 = .Some(p.fp8(t, w3_base, channels, channels, 0u32, "$tag.w3")?)
+    } else {
+        w1 = p.fp8(t, layout.expand, channels, layout.hidden, 0u32, "$tag.w1")?
+        w2 = p.fp8(t, layout.contract_weights, layout.hidden, channels, 0u32, "$tag.w2")?
+    }
+    let ffn_skip = p.raw(t, layout.ffn_cos_skip, channels * 2u32, "$tag.ffn_skip")?
+    let qkv = p.fp8(t, layout.qkv, channels, channels * 3u32, 0u32, "$tag.qkv")?
+    let prior = p.prior(t, layout.relative, layout.heads, "$tag.prior")?
+    let attn_scale = p.raw(t, layout.scale, layout.heads * 4u32, "$tag.scale")?
+    let proj = p.fp8(t, layout.projection, channels, channels, 0u32, "$tag.proj")?
+    let attn_skip = p.raw(t, layout.attn_cos_skip, channels * 2u32, "$tag.attn_skip")?
+    FusedBlockOffs {
+        channels: channels
+        heads: layout.heads
+        expert_count: layout.expert_count
+        w1: w1
+        w2: w2
+        w3: w3
+        ffn_skip: ffn_skip
+        qkv: qkv
+        prior: prior
+        attn_scale: attn_scale
+        proj: proj
+        attn_skip: attn_skip
+    }
+}
+
+priv fn lookup_tensor(
+    tensors: Map<str, TensorRef>,
+    block: u32,
+    layer: u32,
+    param: str,
+) -> TensorRef fails { NrError } {
+    let name = "block$block.layer$layer.$param"
+    let .Some(tr) = tensors.lookup(name) else {
+        fail .InvalidModel { message: "nr: missing tensor $name" }
+    }
+    tr
+}
+
+priv fn plan_split512(
+    mut p: Planner,
+    tensors: Map<str, TensorRef>,
+    b: u32,
+) -> Split512Offs fails { NrError } {
+    let t0 = lookup_tensor(tensors, b, 0u32, "layer")?
+    let t1 = lookup_tensor(tensors, b, 1u32, "layer")?
+    let t2 = lookup_tensor(tensors, b, 2u32, "layer")?
+    let t3 = lookup_tensor(tensors, b, 3u32, "layer")?
+    let ch = 512u32
+    let branches = 8u32
+    let bc = 64u32
+    let mid = 256u32
+    let w2_base = branches * ch * bc
+    let w3_base = w2_base + branches * bc * mid
+    let heads = 16u32
+    let qkv_rel = ch * ch * 3u32
+    let qkv_scale = qkv_rel + heads * 8192u32
+    Split512Offs {
+        w1: p.fp8(t0, 0u32, ch, ch, 0u32, "b$b.w1")?
+        w2: p.fp8(t0, w2_base, branches * bc, mid, bc, "b$b.w2")?
+        w3: p.fp8(t0, w3_base, branches * mid, bc, mid, "b$b.w3")?
+        ffn: p.fp8(t1, 0u32, ch, ch, 0u32, "b$b.ffn")?
+        ffn_skip: p.raw(t1, ch * ch, ch * 2u32, "b$b.ffn_skip")?
+        qkv: p.fp8(t2, 0u32, ch, ch * 3u32, 0u32, "b$b.qkv")?
+        prior: p.prior(t2, qkv_rel, heads, "b$b.prior")?
+        attn_scale: p.raw(t2, qkv_scale, heads * 4u32, "b$b.scale")?
+        proj: p.fp8(t3, 0u32, ch, ch, 0u32, "b$b.proj")?
+        attn_skip: p.raw(t3, ch * ch, ch * 2u32, "b$b.attn_skip")?
+    }
+}
+
+priv fn write_buf(
+    buf: port_metal4.Buffer,
+    offset: u64,
+    data: [u8],
+    ctx: str,
+) needs { port_metal4.Metal4Ffi } fails { NrError } {
+    if data.is_empty() {
+        return
+    }
+    try { buf.write(offset, data)? } catch {
+        e => fail err_from_metal("write $ctx at $offset", e)
+    }
+}
+
+priv fn write_buf_zeros(
+    buf: port_metal4.Buffer,
+    offset: u64,
+    len: u64,
+) needs { port_metal4.Metal4Ffi } fails { NrError } {
+    if len == 0u64 {
+        return
+    }
+    let zeros: [u8; 4096] = [0u8; 4096]
+    let pos = offset
+    let rem = len
+    while rem >= 4096u64 {
+        write_buf(buf, pos, zeros, "padding")?
+        pos += 4096u64
+        rem -= 4096u64
+    }
+    if rem > 0u64 {
+        write_buf(buf, pos, zeros[0u64..rem], "padding")?
+    }
+}
+
+priv fn execute_upload_jobs(
+    jobs: Vec<UploadJob>,
+    stages: [NrNamedBytes],
+    mtl_buf: port_metal4.Buffer,
+    total_gpu_bytes: u64,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let inv_lut: [u32; 32] = [0u32; 32]
+    for j in 0u64..32u64 {
+        inv_lut[j] = inverse_packed_input_index(j.to_u32())
+    }
+    let nan_replaced: u64 = 0u64
+    let prev_end: u64 = 0u64
+    for ji in 0u64..jobs.len() {
+        match jobs[ji] {
+            .Fp8 { dst_off, stage_idx, src_off, k_total, n_matrix, batch_k } => {
+                if dst_off > prev_end {
+                    write_buf_zeros(mtl_buf, prev_end, dst_off - prev_end)?
+                }
+                let batches = (k_total / batch_k).to_u64()
+                let nm = n_matrix.to_u64()
+                let bk = batch_k.to_u64()
+                let total = batches * nm * bk
+                let src = stages[stage_idx].data
+                if is_all_zero(src, src_off, total) {
+                    write_buf_zeros(mtl_buf, dst_off, total)?
+                } else {
+                    let out = zero_vec(total)
+                    for batch in 0u64..batches {
+                        let batch_k_base = batch * bk
+                        for n in 0u64..nm {
+                            let row_base = (batch * nm + n) * bk
+                            let n32 = n.to_u32()
+                            let n_tile = n32 >> 7u32
+                            let n_in = n32 & 127u32
+                            let n_half = n_in >> 6u32
+                            let n_group = (n_in & 63u32) >> 4u32
+                            let n_in_group = n_in & 15u32
+                            let n_base = n_tile * 4096u32
+                                + n_half * 2048u32
+                                + n_group * 512u32
+                                + ((n_in_group & 7u32) << 6u32)
+                                + ((n_in_group >> 3u32) << 3u32)
+                            for kk in 0u64..bk {
+                                let j = (batch_k_base + kk).to_u32()
+                                let k_src = (j & 0xFFFF_FFE0u32) + inv_lut[(j & 31u32).to_u64()]
+                                let k_tile = k_src >> 5u32
+                                let k_in = k_src & 31u32
+                                let k_off = k_tile * n_matrix * 32u32
+                                    + ((k_in & 15u32) >> 2u32) * 16u32
+                                    + ((k_in >> 4u32) << 2u32)
+                                    + (k_in & 3u32)
+                                let code = src[src_off + (n_base + k_off).to_u64()]
+                                if (code & 0x7Fu8) == 0x7Fu8 {
+                                    code = 0u8
+                                    nan_replaced += 1u64
+                                }
+                                out[row_base + kk] = code
+                            }
+                        }
+                    }
+                    write_buf(mtl_buf, dst_off, out, "fp8 weight")?
+                }
+                prev_end = dst_off + total
+            }
+            .F16 { dst_off, stage_idx, src_off, k, n } => {
+                if dst_off > prev_end {
+                    write_buf_zeros(mtl_buf, prev_end, dst_off - prev_end)?
+                }
+                let padded_n = align_up(n, 16u32).to_u64()
+                let total = k.to_u64() * padded_n * 2u64
+                let src = stages[stage_idx].data
+                if is_all_zero(src, src_off, total) {
+                    write_buf_zeros(mtl_buf, dst_off, total)?
+                } else {
+                    let out = zero_vec(total)
+                    for ki in 0u32..k {
+                        for ni in 0u32..n {
+                            let hi = packed_f16_weight_index(ki, ni, n).to_u64()
+                            let s = src_off + hi * 2u64
+                            let d = (ki.to_u64() * padded_n + ni.to_u64()) * 2u64
+                            out[d] = src[s]
+                            out[d + 1u64] = src[s + 1u64]
+                        }
+                    }
+                    write_buf(mtl_buf, dst_off, out, "f16 weight")?
+                }
+                prev_end = dst_off + total
+            }
+            .Prior { dst_off, stage_idx, src_off, heads } => {
+                if dst_off > prev_end {
+                    write_buf_zeros(mtl_buf, prev_end, dst_off - prev_end)?
+                }
+                let total = heads.to_u64() * 64u64 * 64u64 * 2u64
+                let src = stages[stage_idx].data
+                if is_all_zero(src, src_off, total) {
+                    write_buf_zeros(mtl_buf, dst_off, total)?
+                } else {
+                    let out = zero_vec(total)
+                    for h in 0u64..heads.to_u64() {
+                        let h_src = src_off + h * 8192u64
+                        for q in 0u32..64u32 {
+                            for pk in 0u32..64u32 {
+                                let hi = packed_prior_half_index(q, pk).to_u64()
+                                let s = h_src + hi * 2u64
+                                let d = ((h * 64u64 + q.to_u64()) * 64u64 + pk.to_u64()) * 2u64
+                                out[d] = src[s]
+                                out[d + 1u64] = src[s + 1u64]
+                            }
+                        }
+                    }
+                    write_buf(mtl_buf, dst_off, out, "attention prior")?
+                }
+                prev_end = dst_off + total
+            }
+            .Raw { dst_off, stage_idx, src_off, len } => {
+                if dst_off > prev_end {
+                    write_buf_zeros(mtl_buf, prev_end, dst_off - prev_end)?
+                }
+                if len > 0u64 {
+                    let src = stages[stage_idx].data
+                    write_buf(mtl_buf, dst_off, src[src_off..src_off + len], "raw aux")?
+                }
+                prev_end = dst_off + len
+            }
+        }
+    }
+    if total_gpu_bytes > prev_end {
+        write_buf_zeros(mtl_buf, prev_end, total_gpu_bytes - prev_end)?
+    }
+    nan_replaced
+}
+
+priv fn parse_manifest_stages_from_json(manifest: JsonValue) -> (u32, Vec<NrStageSpec>) fails { NrError } {
+    let .Some(root_entries) = json_as_object(manifest) else {
+        fail .InvalidManifest { message: "nr: manifest root must be a JSON object" }
+    }
+    let .Some(tot_idx) = json_find_key_idx(manifest, "totals") else {
+        fail .InvalidManifest { message: "nr: manifest missing totals.blockCount" }
+    }
+    let .Some(bc_u64) = json_get_u64(root_entries[tot_idx].value, "blockCount") else {
+        fail .InvalidManifest { message: "nr: manifest missing totals.blockCount" }
+    }
+    if bc_u64 > 0xFFFF_FFFFu64 {
+        fail .InvalidModel { message: "unsupported NR model blockCount $bc_u64 (expected 71 or 31)" }
+    }
+    let block_count = bc_u64.to_u32()
+    let _ = NrTopology.for_block_count(block_count)?
+
+    let .Some(st_idx) = json_find_key_idx(manifest, "stages") else {
+        fail .InvalidManifest { message: "nr: manifest missing stages array" }
+    }
+    let .Some(stages_arr) = json_as_array(root_entries[st_idx].value) else {
+        fail .InvalidManifest { message: "nr: manifest missing stages array" }
+    }
+    let specs: Vec<NrStageSpec> = Vec.with_capacity(stages_arr.len())
+    for i in 0u64..stages_arr.len() {
+        let entry = stages_arr[i]
+        let .Some(id) = json_get_str(entry, "id") else {
+            fail .InvalidManifest { message: "nr: stage entry missing id" }
+        }
+        let .Some(file) = json_get_str(entry, "file") else {
+            fail .InvalidManifest { message: "nr: stage $id missing file" }
+        }
+        let .Some(expected_len) = json_get_u64(entry, "packedByteLength") else {
+            fail .InvalidManifest { message: "nr: stage $id missing packedByteLength" }
+        }
+        let expected_sha = json_get_str(entry, "sha256")
+        specs.push(NrStageSpec {
+            id: move id
+            file: move file
+            packed_byte_len: expected_len
+            sha256: move expected_sha
+        })
+    }
+    (block_count, move specs)
+}
+
+/// Parse `totals.blockCount` and the `stages` array from a model `manifest.json`
+/// so a caller with `.Fs` can read `model/<spec.file>` for each entry before
+/// calling `NrModel.load_bytes`.
+pub fn nr_parse_manifest_stages(manifest_json: str) -> (u32, Vec<NrStageSpec>) fails { NrError } {
+    let manifest = try { json_parse(manifest_json)? } catch {
+        e => fail .InvalidManifest { message: "nr: invalid manifest.json: ${e.message()}" }
+    }
+    parse_manifest_stages_from_json(manifest)?
+}
+
+priv fn find_stage_bytes_index(stages: [NrNamedBytes], file: str) -> Option<u64> {
+    for i in 0u64..stages.len() {
+        if stages[i].name == file {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Load and validate an OpenDLSS-NR model from caller-supplied `manifest_json`
+/// and `stages` (`NrNamedBytes.name` must equal `NrStageSpec.file`, e.g.
+/// `"stage0.bin"`) onto `dev`.
+pub fn NrModel.load_bytes(
+    dev: metal_core.device.Device,
+    manifest_json: str,
+    stages: [NrNamedBytes],
+    verify_hashes: bool,
+) -> NrModel needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, dlss45_metal.Dlss45Sha256Ffi } fails { NrError } {
+    let manifest = try { json_parse(manifest_json)? } catch {
+        e => fail .InvalidManifest { message: "nr: invalid manifest.json: ${e.message()}" }
+    }
+    let (block_count, specs) = parse_manifest_stages_from_json(manifest)?
+    let tp = NrTopology.for_block_count(block_count)?
+
+    let stage_id_to_idx: Map<str, u64> = Map.new()
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        let .Some(sidx) = find_stage_bytes_index(stages, sp.file) else {
+            fail .InvalidModel { message: "nr: missing stage ${sp.id} (${sp.file})" }
+        }
+        let got_len = stages[sidx].data.len()
+        if got_len != sp.packed_byte_len {
+            fail .InvalidModel {
+                message: "nr: stage ${sp.id} size mismatch: got $got_len, expected ${sp.packed_byte_len}"
+            }
+        }
+        if verify_hashes {
+            let .Some(want) = sp.sha256 else {
+                fail .InvalidManifest { message: "nr: stage ${sp.id} missing sha256 for verification" }
+            }
+            let got = sha256_hex(stages[sidx].data)
+            if !ascii_eq_ignore_case(got, want) {
+                fail .HashMismatch {
+                    message: "nr: stage ${sp.id} SHA-256 mismatch (got $got, want $want)"
+                }
+            }
+        }
+        stage_id_to_idx.insert(sp.id.clone(), sidx)
+    }
+
+    let .Some(root_entries) = json_as_object(manifest) else {
+        fail .InvalidManifest { message: "nr: manifest root must be a JSON object" }
+    }
+    let .Some(t_idx) = json_find_key_idx(manifest, "tensors") else {
+        fail .InvalidManifest { message: "nr: manifest missing tensors array" }
+    }
+    let .Some(tensors_arr) = json_as_array(root_entries[t_idx].value) else {
+        fail .InvalidManifest { message: "nr: manifest missing tensors array" }
+    }
+    let tensors: Map<str, TensorRef> = Map.new()
+    for i in 0u64..tensors_arr.len() {
+        let entry = tensors_arr[i]
+        let .Some(name) = json_get_str(entry, "name") else {
+            fail .InvalidManifest { message: "nr: tensor entry missing name" }
+        }
+        let .Some(stage_id) = json_get_str(entry, "stage") else {
+            fail .InvalidManifest { message: "nr: tensor $name missing stage" }
+        }
+        let .Some(stage_off) = json_get_u64(entry, "stageOffset") else {
+            fail .InvalidManifest { message: "nr: tensor $name missing stageOffset" }
+        }
+        let .Some(byte_len) = json_get_u64(entry, "byteLength") else {
+            fail .InvalidManifest { message: "nr: tensor $name missing byteLength" }
+        }
+        let .Some(sidx) = stage_id_to_idx.lookup(stage_id) else {
+            fail .InvalidManifest { message: "nr: tensor $name references unknown stage $stage_id" }
+        }
+        let stage_len = stages[sidx].data.len()
+        let end = checked_add(stage_off, byte_len, "tensor $name range")?
+        if end > stage_len {
+            fail .InvalidModel {
+                message: "nr: tensor $name ($stage_off+$byte_len) exceeds stage $stage_id ($stage_len)"
+            }
+        }
+        tensors.insert(move name, TensorRef { stage_idx: sidx, off: stage_off, len: byte_len })
+    }
+
+    let blend_scale: f32 = 1.0f32
+    let blend_name = "block${tp.post}.layer0.blend_scale"
+    if tensors.lookup(blend_name) is .Some(bt) && bt.len >= 2u64 {
+        let bits = std.bytes.load_u16_le(stages[bt.stage_idx].data, bt.off)
+        blend_scale = f16_to_f32(bits)
+    }
+
+    let planner = Planner { cursor: 0u64, jobs: [] }
+
+    // Block 0 (pre)
+    let pre_layout = pre_fused_layout()
+    let pre_t = lookup_tensor(tensors, 0u32, 0u32, "layer")?
+    let pre_want = (pre_layout.end_without_padding + 16u32).to_u64()
+    if pre_t.len != pre_want {
+        fail .InvalidModel {
+            message: "nr: unexpected block0 layout size ${pre_t.len} (expected $pre_want)"
+        }
+    }
+    let input_adapter = planner.f16(pre_t, pre_layout.input_adapter, 16u32, 32u32, "block0.adapter")?
+    let pre_block = planner.plan_fused_block(pre_t, pre_layout, 32u32, 0u32)?
+
+    // Encoder 32 (blocks 1..=enc32_last)
+    let l32 = fused_layout(32u32)?
+    let enc32: Vec<FusedBlockOffs> = []
+    for b in 1u32..=tp.enc32_last {
+        let bt = lookup_tensor(tensors, b, 0u32, "layer")?
+        enc32.push(planner.plan_fused_block(bt, l32, 32u32, b)?)
+    }
+    let enc32_last_t = lookup_tensor(tensors, tp.enc32_last, 0u32, "layer")?
+    let enc32_to_64 = planner.fp8(enc32_last_t, l32.end_without_padding, 32u32, 64u32, 0u32, "trans32_64")?
+
+    // Encoder 64 / 128 / 256
+    let enc_chs: [u32; 3] = [64u32, 128u32, 256u32]
+    let enc_stages_offs: Vec<EncStageOffs> = Vec.with_capacity(3u64)
+    for s in 0u64..3u64 {
+        let ch = enc_chs[s]
+        let l = fused_layout(ch)?
+        let blocks: Vec<FusedBlockOffs> = []
+        for b in tp.enc_first[s]..=tp.enc_last[s] {
+            let bt = lookup_tensor(tensors, b, 0u32, "layer")?
+            blocks.push(planner.plan_fused_block(bt, l, ch, b)?)
+        }
+        let last_t = lookup_tensor(tensors, tp.enc_last[s], 0u32, "layer")?
+        let ch2 = ch * 2u32
+        let trans = planner.fp8(last_t, l.end_without_padding, ch, ch2, 0u32, "trans_${ch}_$ch2")?
+        enc_stages_offs.push(EncStageOffs {
+            channels: ch
+            first_block: tp.enc_first[s]
+            blocks: move blocks
+            trans: trans
+        })
+    }
+
+    // Encoder 512 + ViT transition
+    let enc512: Vec<Split512Offs> = []
+    for b in tp.enc512_first..=tp.enc512_last {
+        enc512.push(plan_split512(mut planner, tensors, b)?)
+    }
+    let enc512_trans_t = lookup_tensor(tensors, tp.enc512_last, 4u32, "layer")?
+    let enc512_to_vit = planner.fp8(enc512_trans_t, 0u32, 512u32, 1024u32, 0u32, "trans_512_1024")?
+
+    // ViT 1024 (layer3 is 2 unread bytes and intentionally ignored)
+    let vit: Vec<VitOffs> = []
+    for b in tp.vit_first..=tp.vit_last {
+        let t0 = lookup_tensor(tensors, b, 0u32, "layer")?
+        let t1 = lookup_tensor(tensors, b, 1u32, "layer")?
+        let t2 = lookup_tensor(tensors, b, 2u32, "layer")?
+        let t4 = lookup_tensor(tensors, b, 4u32, "layer")?
+        let ch = 1024u32
+        let ffn = 4096u32
+        let heads = 32u32
+        vit.push(VitOffs {
+            expand: planner.fp8(t0, 0u32, ch, ffn, 0u32, "vit$b.exp")?
+            contract: planner.fp8(t1, 0u32, ffn, ch, 0u32, "vit$b.con")?
+            ffn_skip: planner.raw(t1, ffn * ch, ch * 2u32, "vit$b.ffn_skip")?
+            attn_scale: planner.raw(t2, 0u32, heads * 4u32, "vit$b.scale")?
+            qkv: planner.fp8(t2, heads * 4u32, ch, ch * 3u32, 0u32, "vit$b.qkv")?
+            proj: planner.fp8(t4, 0u32, ch, ch, 0u32, "vit$b.proj")?
+            attn_skip: planner.raw(t4, ch * ch, ch * 2u32, "vit$b.attn_skip")?
+        })
+    }
+
+    // Decoder 512 transition + blocks
+    let dec512_t = lookup_tensor(tensors, tp.dec512_transition, 0u32, "layer")?
+    let dec512_proj = planner.fp8(dec512_t, 0u32, 1024u32, 512u32, 0u32, "dec512.proj")?
+    let dec512_scale = planner.raw(dec512_t, 1024u32 * 512u32, 512u32 * 2u32, "dec512.scale")?
+    let dec512: Vec<Split512Offs> = []
+    for b in tp.dec512_first..=tp.dec512_last {
+        dec512.push(plan_split512(mut planner, tensors, b)?)
+    }
+
+    // Decoder 256 / 128 / 64 / 32
+    let dec_chs: [u32; 4] = [256u32, 128u32, 64u32, 32u32]
+    let dec_stages_offs: Vec<DecStageOffs> = Vec.with_capacity(4u64)
+    for s in 0u64..4u64 {
+        let ch = dec_chs[s]
+        let first = tp.dec_first[s]
+        let ul = upsample_fused_layout(ch * 2u32, ch)?
+        let fl = fused_layout(ch)?
+        let ft = lookup_tensor(tensors, first, 0u32, "layer")?
+        let up_want = (ul.end_without_padding + 16u32).to_u64()
+        if ft.len != up_want {
+            fail .InvalidModel {
+                message: "nr: unexpected upsample block$first size ${ft.len} (expected $up_want)"
+            }
+        }
+        let up = planner.fp8(ft, ul.upsample_weight, ch * 2u32, ch, 0u32, "dec$ch.up")?
+        let ts = planner.raw(ft, ul.transition_scale, ch * 2u32, "dec$ch.ts")?
+        let blocks: Vec<FusedBlockOffs> = []
+        for b in first..=tp.dec_last[s] {
+            let bt = lookup_tensor(tensors, b, 0u32, "layer")?
+            if b == first {
+                blocks.push(planner.plan_fused_block(bt, ul, ch, b)?)
+            } else {
+                blocks.push(planner.plan_fused_block(bt, fl, ch, b)?)
+            }
+        }
+        dec_stages_offs.push(DecStageOffs {
+            channels: ch
+            first_block: first
+            up: up
+            ts: ts
+            blocks: move blocks
+        })
+    }
+
+    // Post block
+    let post_layout = post_fused_layout()
+    let post_t = lookup_tensor(tensors, tp.post, 0u32, "layer")?
+    let post_want = post_layout.end_without_padding.to_u64()
+    if post_t.len != post_want {
+        fail .InvalidModel {
+            message: "nr: unexpected post block${tp.post} size ${post_t.len} (expected $post_want)"
+        }
+    }
+    let post_input_scale = planner.raw(post_t, post_layout.input_scale, 32u32 * 2u32, "post.in_scale")?
+    let post_adapter_scale = planner.raw(post_t, post_layout.adapter_scale, 32u32 * 2u32, "post.ad_scale")?
+    let post_block = planner.plan_fused_block(post_t, post_layout, 32u32, tp.post)?
+    let head = planner.f16(post_t, post_layout.post_weights, 32u32, 4u32, "post.head")?
+
+    let total_gpu_bytes = std.num.max(align_up_256(planner.cursor)?, 256u64)
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let mtl_buf = try { port_metal4.Buffer.new(dev.dev, total_gpu_bytes, opts, "port_nr_weights")? } catch {
+        e => fail err_from_metal("allocate $total_gpu_bytes B weight buffer", e)
+    }
+
+    let fp8_specs: Vec<Fp8Spec> = []
+    for ji in 0u64..planner.jobs.len() {
+        if planner.jobs[ji] is .Fp8 { dst_off, k_total, n_matrix, batch_k, .. } {
+            fp8_specs.push(Fp8Spec {
+                dst_off: dst_off
+                total_rows: (k_total / batch_k).to_u64() * n_matrix.to_u64()
+                k: batch_k.to_u64()
+            })
+        }
+    }
+
+    let nan_res = try execute_upload_jobs(planner.jobs, stages, mtl_buf, total_gpu_bytes)
+    let nan_weights_replaced: u64 = match nan_res {
+        .Ok(n) => n
+        .Err(e) => {
+            port_metal4.release(mtl_buf.handle())
+            fail e
+        }
+    }
+    dev.add_resident(mtl_buf.handle())
+    let base = mtl_buf.gpu_address()
+
+    let enc32_w: Vec<FusedBlockWeights> = Vec.with_capacity(enc32.len())
+    for i in 0u64..enc32.len() {
+        enc32_w.push(enc32[i].resolve(base))
+    }
+    let enc_stages_w: Vec<EncoderStageWeights> = Vec.with_capacity(3u64)
+    for i in 0u64..enc_stages_offs.len() {
+        let st = enc_stages_offs[i]
+        let bw: Vec<FusedBlockWeights> = Vec.with_capacity(st.blocks.len())
+        for j in 0u64..st.blocks.len() {
+            bw.push(st.blocks[j].resolve(base))
+        }
+        enc_stages_w.push(EncoderStageWeights {
+            channels: st.channels
+            first_block: st.first_block
+            blocks: move bw
+            trans_va: base + st.trans
+        })
+    }
+    let enc512_w: Vec<Split512Weights> = Vec.with_capacity(enc512.len())
+    for i in 0u64..enc512.len() {
+        enc512_w.push(enc512[i].resolve(base))
+    }
+    let vit_w: Vec<VitWeights> = Vec.with_capacity(vit.len())
+    for i in 0u64..vit.len() {
+        vit_w.push(vit[i].resolve(base))
+    }
+    let dec512_w: Vec<Split512Weights> = Vec.with_capacity(dec512.len())
+    for i in 0u64..dec512.len() {
+        dec512_w.push(dec512[i].resolve(base))
+    }
+    let dec_stages_w: Vec<DecoderStageWeights> = Vec.with_capacity(4u64)
+    for i in 0u64..dec_stages_offs.len() {
+        let st = dec_stages_offs[i]
+        let bw: Vec<FusedBlockWeights> = Vec.with_capacity(st.blocks.len())
+        for j in 0u64..st.blocks.len() {
+            bw.push(st.blocks[j].resolve(base))
+        }
+        dec_stages_w.push(DecoderStageWeights {
+            channels: st.channels
+            first_block: st.first_block
+            upsample_va: base + st.up
+            transition_scale_va: base + st.ts
+            blocks: move bw
+        })
+    }
+
+    NrModel {
+        topology: move tp
+        blend_scale: blend_scale
+        nan_weights_replaced: nan_weights_replaced
+        total_gpu_bytes: total_gpu_bytes
+        buf: mtl_buf
+        base_va: base
+        fp8_specs: move fp8_specs
+        int8_bank: .None
+        mxint8_bank: .None
+        destroyed: false
+        input_adapter_va: base + input_adapter
+        pre_block: pre_block.resolve(base)
+        enc32: move enc32_w
+        enc32_to_64_va: base + enc32_to_64
+        enc_stages: move enc_stages_w
+        enc512: move enc512_w
+        enc512_to_vit_va: base + enc512_to_vit
+        vit: move vit_w
+        dec512_proj_va: base + dec512_proj
+        dec512_scale_va: base + dec512_scale
+        dec512: move dec512_w
+        dec_stages: move dec_stages_w
+        post_input_scale_va: base + post_input_scale
+        post_adapter_scale_va: base + post_adapter_scale
+        post_block: post_block.resolve(base)
+        head_va: base + head
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct QuantEntry {
+    pub spec: Fp8Spec
+    pub q_off: u64
+    pub s_off: u64
+    pub q_len: u64
+    pub s_len: u64
+}
+
+priv fn build_quant_bank(
+    m: NrModel,
+    dev: metal_core.device.Device,
+    mx: bool,
+) -> QuantizedBank needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if m.destroyed || m.buf.is_null() {
+        fail .Destroyed { message: "nr: model buffer released" }
+    }
+    let cursor: u64 = 0u64
+    let layout: Vec<QuantEntry> = Vec.with_capacity(m.fp8_specs.len())
+    for i in 0u64..m.fp8_specs.len() {
+        let sp = m.fp8_specs[i]
+        let q_len = checked_mul(sp.total_rows, sp.k, "quant q_len")?
+        let s_len: u64 = if mx {
+            checked_mul(sp.total_rows, sp.k / 32u64, "quant mxi8 s_len")?
+        } else {
+            checked_mul(sp.total_rows, 4u64, "quant i8 s_len")?
+        }
+        let q_off = align_up_256(cursor)?
+        cursor = checked_add(q_off, std.num.max(q_len, 16u64), "quant cursor q")?
+        let s_off = align_up_256(cursor)?
+        cursor = checked_add(s_off, std.num.max(s_len, 16u64), "quant cursor s")?
+        layout.push(QuantEntry {
+            spec: sp
+            q_off: q_off
+            s_off: s_off
+            q_len: q_len
+            s_len: s_len
+        })
+    }
+    let total = std.num.max(cursor, 256u64)
+    let label: str = if mx { "port_nr_weights_mxi8" } else { "port_nr_weights_i8" }
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let mtl_buf = try { port_metal4.Buffer.new(dev.dev, total, opts, label)? } catch {
+        e => fail err_from_metal("allocate $total B quantized weight buffer", e)
+    }
+
+    let q_base = mtl_buf.gpu_address()
+    let map: Map<u64, (u64, u64)> = Map.new()
+    let prev_end: u64 = 0u64
+    let fill_res = try {
+        for i in 0u64..layout.len() {
+            let ent = layout[i]
+            let sp = ent.spec
+            if ent.q_off > prev_end {
+                write_buf_zeros(mtl_buf, prev_end, ent.q_off - prev_end)?
+            }
+            let src_chunk = zero_vec(ent.q_len)
+            try { m.buf.read(sp.dst_off, mut src_chunk)? } catch {
+                e => fail err_from_metal("read fp8 weight at ${sp.dst_off}", e)
+            }
+            if is_all_zero(src_chunk, 0u64, ent.q_len) {
+                write_buf_zeros(mtl_buf, ent.q_off, ent.q_len)?
+                let q_end = ent.q_off + ent.q_len
+                if ent.s_off > q_end {
+                    write_buf_zeros(mtl_buf, q_end, ent.s_off - q_end)?
+                }
+                write_buf_zeros(mtl_buf, ent.s_off, ent.s_len)?
+            } else {
+                let dst_q = zero_vec(ent.q_len)
+                let dst_s = zero_vec(ent.s_len)
+                if mx {
+                    quantize_e4m3_to_mxi8_block32(src_chunk, sp.total_rows, sp.k, mut dst_q, mut dst_s)
+                } else {
+                    quantize_e4m3_to_i8_per_row(src_chunk, sp.total_rows, sp.k, mut dst_q, mut dst_s)
+                }
+                write_buf(mtl_buf, ent.q_off, dst_q, "$label q")?
+                let q_end = ent.q_off + ent.q_len
+                if ent.s_off > q_end {
+                    write_buf_zeros(mtl_buf, q_end, ent.s_off - q_end)?
+                }
+                write_buf(mtl_buf, ent.s_off, dst_s, "$label s")?
+            }
+            prev_end = ent.s_off + ent.s_len
+            map.insert(m.base_va + sp.dst_off, (q_base + ent.q_off, q_base + ent.s_off))
+        }
+        if total > prev_end {
+            write_buf_zeros(mtl_buf, prev_end, total - prev_end)?
+        }
+    }
+    if fill_res is .Err(e) {
+        port_metal4.release(mtl_buf.handle())
+        fail e
+    }
+    dev.add_resident(mtl_buf.handle())
+    QuantizedBank {
+        buf: mtl_buf
+        total_gpu_bytes: total
+        map: move map
+        destroyed: false
+    }
+}
+
+/// Lazily build and cache the per-row symmetric `int8` weight bank on `m`.
+/// No-op if already built; fails with `NrError.Destroyed` if `m` was destroyed.
+pub fn NrModel.ensure_int8(
+    mut m: NrModel,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if m.destroyed {
+        fail .Destroyed { message: "nr: model has been destroyed" }
+    }
+    if m.int8_bank.is_some() {
+        return
+    }
+    let bank = build_quant_bank(m, dev, false)?
+    m.int8_bank = .Some(move bank)
+}
+
+/// Lazily build and cache the block-32 UE8M0 OCP MXINT8 weight bank on `m`.
+/// No-op if already built; fails with `NrError.Destroyed` if `m` was destroyed.
+pub fn NrModel.ensure_mxint8(
+    mut m: NrModel,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if m.destroyed {
+        fail .Destroyed { message: "nr: model has been destroyed" }
+    }
+    if m.mxint8_bank.is_some() {
+        return
+    }
+    let bank = build_quant_bank(m, dev, true)?
+    m.mxint8_bank = .Some(move bank)
+}
+
+/// Return true if the `int8` quantized bank has been built on `m`.
+pub fn NrModel.has_int8(m: NrModel) -> bool {
+    m.int8_bank.is_some()
+}
+
+/// Return true if the `mxint8` quantized bank has been built on `m`.
+pub fn NrModel.has_mxint8(m: NrModel) -> bool {
+    m.mxint8_bank.is_some()
+}
+
+/// Return the total GPU byte size of `m`'s `int8` bank (`0` if not built).
+pub fn NrModel.int8_total_gpu_bytes(m: NrModel) -> u64 {
+    match m.int8_bank {
+        .Some(b) => b.total_gpu_bytes
+        .None => 0u64
+    }
+}
+
+/// Return the total GPU byte size of `m`'s `mxint8` bank (`0` if not built).
+pub fn NrModel.mxint8_total_gpu_bytes(m: NrModel) -> u64 {
+    match m.mxint8_bank {
+        .Some(b) => b.total_gpu_bytes
+        .None => 0u64
+    }
+}
+
+/// Return the number of FP8 weight matrices tracked by `m`.
+pub fn NrModel.fp8_matrix_count(m: NrModel) -> u64 {
+    m.fp8_specs.len()
+}
+
+/// Look up `(quantized_weights_va, scales_va)` in `m`'s `int8` bank.
+pub fn NrModel.lookup_int8(m: NrModel, fp8_va: u64) -> (u64, u64) fails { NrError } {
+    match m.int8_bank {
+        .Some(b) => b.get(fp8_va)?
+        .None => fail .Unavailable { message: "nr: int8 bank not built (call ensure_int8 first)" }
+    }
+}
+
+/// Look up `(quantized_weights_va, scales_va)` in `m`'s `mxint8` bank.
+pub fn NrModel.lookup_mxint8(m: NrModel, fp8_va: u64) -> (u64, u64) fails { NrError } {
+    match m.mxint8_bank {
+        .Some(b) => b.get(fp8_va)?
+        .None => fail .Unavailable { message: "nr: mxint8 bank not built (call ensure_mxint8 first)" }
+    }
+}
+
+/// Return a borrowed `view` of `m`'s `int8` quantized bank if built.
+pub fn NrModel.int8_buffer(m: NrModel) -> Option<port_metal4.Buffer> {
+    match m.int8_bank {
+        .Some(b) => .Some(b.buffer())
+        .None => .None
+    }
+}
+
+/// Return a borrowed `view` of `m`'s `mxint8` quantized bank if built.
+pub fn NrModel.mxint8_buffer(m: NrModel) -> Option<port_metal4.Buffer> {
+    match m.mxint8_bank {
+        .Some(b) => .Some(b.buffer())
+        .None => .None
+    }
+}
+
+/// Return the base GPU virtual address of `m`'s primary weight buffer.
+pub fn NrModel.base_gpu_va(m: NrModel) -> u64 {
+    m.base_va
+}
+
+/// Return `m`'s primary shared weight `Buffer` (for diagnostics/readback tests).
+pub fn NrModel.buffer(m: NrModel) -> port_metal4.Buffer {
+    m.buf
+}
+
+/// Return true after `NrModel.destroy(dev)` has been called.
+pub fn NrModel.is_destroyed(m: NrModel) -> bool {
+    m.destroyed
+}
+
+/// Idempotently remove `m`'s primary and quantized GPU buffers from `dev`'s
+/// residency set and release them.
+pub fn NrModel.destroy(
+    mut m: NrModel,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if std.mem.take(mut m.int8_bank) is .Some(b8) {
+        let mut_b8 = move b8
+        mut_b8.destroy(dev)
+    }
+    if std.mem.take(mut m.mxint8_bank) is .Some(bmx) {
+        let mut_bmx = move bmx
+        mut_bmx.destroy(dev)
+    }
+    if !m.buf.is_null() {
+        retire_resident(dev, m.buf.handle())
+        m.buf = port_metal4.Buffer.null()
+    }
+    m.base_va = 0u64
+    m.destroyed = true
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic synthetic 31- & 71-block model builder (zero real weights)
+// ---------------------------------------------------------------------------
+
+priv struct SynRecord {
+    pub name: str
+    pub block: u32
+    pub layer: u32
+    pub param: str
+    pub off: u64
+    pub len: u64
+}
+
+priv struct SynBuilder {
+    pub stage: std.bytes.Bytes
+    pub records: Vec<SynRecord>
+    pub rng: u32
+}
+
+priv fn SynBuilder.next_u32(mut b: SynBuilder) -> u32 {
+    b.rng ^= b.rng << 13u32
+    b.rng ^= b.rng >> 17u32
+    b.rng ^= b.rng << 5u32
+    b.rng
+}
+
+priv fn SynBuilder.push(
+    mut b: SynBuilder,
+    block: u32,
+    layer: u32,
+    param: str,
+    len: u64,
+    fill_zero: bool,
+) -> u64 {
+    let off = b.stage.len()
+    if fill_zero {
+        push_zero_bytes(mut b.stage, len)
+    } else {
+        // Small finite E4M3 codes (exp 2..5 -> ~0.03..0.47) so synthetic activations stay well-behaved.
+        let chunk: [u8; 4096] = [0u8; 4096]
+        let rem = len
+        while rem > 0u64 {
+            let take = std.num.min(rem, 4096u64)
+            for i in 0u64..take {
+                let r = b.next_u32()
+                let sign = ((r >> 7u32) & 1u32).to_u8()
+                let exp = (2u32 + (r & 3u32)).to_u8()
+                let man = ((r >> 2u32) & 7u32).to_u8()
+                chunk[i] = (sign << 7u8) | (exp << 3u8) | man
+            }
+            b.stage.push_bytes(chunk[0u64..take])
+            rem -= take
+        }
+    }
+    b.records.push(SynRecord {
+        name: "block$block.layer$layer.$param"
+        block: block
+        layer: layer
+        param: param.clone()
+        off: off
+        len: len
+    })
+    off
+}
+
+priv fn syn_set_f16(mut stage: std.bytes.Bytes, off: u64, count: u64, bits: u16) {
+    let dst = stage.slice_mut(off, off + count * 2u64)
+    for i in 0u64..count {
+        std.bytes.store_u16_le_slice(mut dst, i * 2u64, bits)
+    }
+}
+
+priv fn syn_set_f32(mut stage: std.bytes.Bytes, off: u64, count: u64, val: f32) {
+    let bits = std.f32.to_bits(val)
+    let dst = stage.slice_mut(off, off + count * 4u64)
+    for i in 0u64..count {
+        std.bytes.store_u32_le_slice(mut dst, i * 4u64, bits)
+    }
+}
+
+priv fn syn_init_fused_aux(mut stage: std.bytes.Bytes, base: u64, l: FusedLayout, ch: u64) {
+    syn_set_f16(mut stage, base + l.ffn_cos_skip.to_u64(), ch, 0x3800u16) // 0.5
+    syn_set_f16(mut stage, base + l.attn_cos_skip.to_u64(), ch, 0x3800u16)
+    syn_set_f16(mut stage, base + l.relative.to_u64(), l.heads.to_u64() * 4096u64, 0x2C00u16) // 0.0625
+    syn_set_f32(mut stage, base + l.scale.to_u64(), l.heads.to_u64(), 1.0f32)
+}
+
+priv fn syn_add_split512(mut bld: SynBuilder, b: u32) {
+    let _ = bld.push(b, 0u32, "layer", 8u64 * 512u64 * 64u64 + 8u64 * 64u64 * 256u64 + 8u64 * 256u64 * 64u64, false)
+    let _ = bld.push(b, 1u32, "layer", 512u64 * 512u64 + 512u64 * 2u64, true)
+    let _ = bld.push(b, 2u32, "layer", 512u64 * 1536u64 + 16u64 * 8192u64 + 16u64 * 4u64, true)
+    let _ = bld.push(b, 3u32, "layer", 512u64 * 512u64 + 512u64 * 2u64, true)
+}
+
+/// Deterministically build an in-memory synthetic 31- or 71-block model
+/// returning `(manifest_json, [NrNamedBytes { name: "stage0.bin", data }])`.
+/// Matches `model.rs:write_synthetic_model` byte-for-byte.
+pub fn build_synthetic_model_bytes(
+    block_count: u32,
+    seed: u32,
+) -> (str, Vec<NrNamedBytes>) needs { dlss45_metal.Dlss45Sha256Ffi } fails { NrError } {
+    let tp = NrTopology.for_block_count(block_count)?
+    let cap: u64 = if block_count == 31u32 { 120_000_000u64 } else { 160_000_000u64 }
+    let bld = SynBuilder {
+        stage: std.bytes.Bytes.with_capacity(cap)
+        records: Vec.with_capacity(180u64)
+        rng: std.num.max(seed, 1u32)
+    }
+
+    let pre_l = pre_fused_layout()
+    let o0 = bld.push(0u32, 0u32, "layer", (pre_l.end_without_padding + 16u32).to_u64(), false)
+    syn_set_f16(mut bld.stage, o0 + pre_l.input_adapter.to_u64(), 16u64 * 32u64, 0x3000u16) // 0.125
+    syn_init_fused_aux(mut bld.stage, o0, pre_l, 32u64)
+
+    let l32 = fused_layout(32u32)?
+    for b in 1u32..=tp.enc32_last {
+        let extra: u32 = if b == tp.enc32_last { 32u32 * 64u32 } else { 16u32 }
+        let o = bld.push(b, 0u32, "layer", (l32.end_without_padding + extra).to_u64(), false)
+        syn_init_fused_aux(mut bld.stage, o, l32, 32u64)
+    }
+
+    let enc_chs: [u32; 3] = [64u32, 128u32, 256u32]
+    for s in 0u64..3u64 {
+        let ch = enc_chs[s]
+        let l = fused_layout(ch)?
+        for b in tp.enc_first[s]..=tp.enc_last[s] {
+            let extra: u32 = if b == tp.enc_last[s] { ch * ch * 2u32 } else { 16u32 }
+            let o = bld.push(b, 0u32, "layer", (l.end_without_padding + extra).to_u64(), false)
+            syn_init_fused_aux(mut bld.stage, o, l, ch.to_u64())
+        }
+    }
+
+    for b in tp.enc512_first..=tp.enc512_last {
+        syn_add_split512(mut bld, b)
+    }
+    let _ = bld.push(tp.enc512_last, 4u32, "layer", 512u64 * 1024u64, true)
+
+    for b in tp.vit_first..=tp.vit_last {
+        let _ = bld.push(b, 0u32, "layer", 1024u64 * 4096u64, true)
+        let _ = bld.push(b, 1u32, "layer", 4096u64 * 1024u64 + 1024u64 * 2u64, true)
+        let o2 = bld.push(b, 2u32, "layer", 32u64 * 4u64 + 1024u64 * 3072u64, true)
+        syn_set_f32(mut bld.stage, o2, 32u64, 1.0f32)
+        let _ = bld.push(b, 3u32, "layer", 2u64, true)
+        let _ = bld.push(b, 4u32, "layer", 1024u64 * 1024u64 + 1024u64 * 2u64, true)
+    }
+
+    let od = bld.push(tp.dec512_transition, 0u32, "layer", 1024u64 * 512u64 + 512u64 * 2u64, true)
+    syn_set_f16(mut bld.stage, od + 1024u64 * 512u64, 512u64, 0x3800u16)
+
+    for b in tp.dec512_first..=tp.dec512_last {
+        syn_add_split512(mut bld, b)
+    }
+
+    let dec_chs: [u32; 4] = [256u32, 128u32, 64u32, 32u32]
+    for s in 0u64..4u64 {
+        let ch = dec_chs[s]
+        let first = tp.dec_first[s]
+        let ul = upsample_fused_layout(ch * 2u32, ch)?
+        let fl = fused_layout(ch)?
+        for b in first..=tp.dec_last[s] {
+            if b == first {
+                let o = bld.push(b, 0u32, "layer", (ul.end_without_padding + 16u32).to_u64(), false)
+                syn_init_fused_aux(mut bld.stage, o, ul, ch.to_u64())
+                syn_set_f16(mut bld.stage, o + ul.transition_scale.to_u64(), ch.to_u64(), 0x3800u16)
+            } else {
+                let o = bld.push(b, 0u32, "layer", (fl.end_without_padding + 16u32).to_u64(), false)
+                syn_init_fused_aux(mut bld.stage, o, fl, ch.to_u64())
+            }
+        }
+    }
+
+    let post_l = post_fused_layout()
+    let op = bld.push(tp.post, 0u32, "layer", post_l.end_without_padding.to_u64(), false)
+    syn_set_f16(mut bld.stage, op + post_l.input_scale.to_u64(), 32u64, 0x3800u16)
+    syn_set_f16(mut bld.stage, op + post_l.adapter_scale.to_u64(), 32u64, 0x3800u16)
+    syn_set_f16(mut bld.stage, op + post_l.post_weights.to_u64(), 32u64 * 16u64, 0x3000u16)
+    syn_init_fused_aux(mut bld.stage, op, post_l, 32u64)
+
+    let ob = bld.push(tp.post, 0u32, "blend_scale", 2u64, true)
+    syn_set_f16(mut bld.stage, ob, 1u64, 0x39EAu16) // ~0.7393
+
+    let stage_vec = std.bytes.Bytes.into_vec(move bld.stage)
+    let stage_len = stage_vec.len()
+    let digest = sha256_hex(stage_vec)
+
+    let json = std.bytes.Bytes.with_capacity(bld.records.len() * 160u64 + 256u64)
+    json.push_str("{\n")
+    json.push_str("  \"totals\": {\"blockCount\": $block_count},\n")
+    json.push_str("  \"stages\": [{\"id\": \"s0\", \"file\": \"stage0.bin\", \"packedByteLength\": $stage_len, \"sha256\": \"$digest\"}],\n")
+    json.push_str("  \"tensors\": [\n")
+    let n_rec = bld.records.len()
+    for i in 0u64..n_rec {
+        let r = bld.records[i]
+        let comma: str = if i + 1u64 == n_rec { "" } else { "," }
+        json.push_str("    {\"name\": \"${r.name}\", \"block\": ${r.block}, \"layer\": ${r.layer}, \"parameter\": \"${r.param}\", \"stage\": \"s0\", \"stageOffset\": ${r.off}, \"byteLength\": ${r.len}}$comma\n")
+    }
+    json.push_str("  ]\n")
+    json.push_str("}\n")
+    let manifest_str = try { std.bytes.Bytes.into_str(move json)? } catch {
+        _ => fail .InvalidManifest { message: "nr: synthetic manifest UTF-8 error" }
+    }
+    let out_stages: Vec<NrNamedBytes> = Vec.with_capacity(1u64)
+    out_stages.push(NrNamedBytes { name: "stage0.bin", data: move stage_vec })
+    (move manifest_str, move out_stages)
+}

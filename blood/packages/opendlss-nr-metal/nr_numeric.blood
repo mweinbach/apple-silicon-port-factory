@@ -1,0 +1,981 @@
+// SPDX-License-Identifier: MIT
+/// Exact IEEE binary16, OCP E4M3FN, Ada F13/F24 fixed-point dot product,
+/// activation, MMA packing/tiling, minimal JSON, and CPU reference helpers for
+/// the OpenDLSS-NR Metal 4 neural rendering backend.
+///
+/// Reuses `dlss45_metal`'s five existing helpers (`f16_bits`, `f16_to_f32`,
+/// `e4m3_to_f32_zero_nan`, `e4m3_from_f16_bits`, and `CommonCrypto`-backed
+/// `sha256_hex`) rather than duplicating them or porting pure-Rust SHA-256.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License, `src/numeric.h` and
+/// `src/reference.cpp`) via `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/numeric.rs`.
+/// Contains zero NVIDIA software, headers, or weights.
+namespace opendlss_nr_metal
+
+/// Round an `f32` to IEEE binary16 bits (RNE); delegates to `dlss45_metal.f16_bits`.
+pub fn f16_bits(value: f32) -> u16 {
+    dlss45_metal.f16_bits(value)
+}
+
+/// Convert IEEE binary16 bits to `f32`; delegates to `dlss45_metal.f16_to_f32`.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    dlss45_metal.f16_to_f32(bits)
+}
+
+/// Decode an OCP E4M3FN byte to `f32` (`0x7f`/`0xff` -> `0.0`); delegates to
+/// `dlss45_metal.e4m3_to_f32_zero_nan`.
+pub fn e4m3_to_f32_zero_nan(byte: u8) -> f32 {
+    dlss45_metal.e4m3_to_f32_zero_nan(byte)
+}
+
+/// Encode IEEE binary16 bits to OCP E4M3FN; delegates to
+/// `dlss45_metal.e4m3_from_f16_bits`.
+pub fn e4m3_from_f16_bits(half: u16) -> u8 {
+    dlss45_metal.e4m3_from_f16_bits(half)
+}
+
+/// Compute lowercase 64-character SHA-256 hex digest via Apple `CommonCrypto`;
+/// delegates to `dlss45_metal.sha256_hex`.
+pub fn sha256_hex(data: [u8]) -> str needs { dlss45_metal.Dlss45Sha256Ffi } {
+    dlss45_metal.sha256_hex(data)
+}
+
+/// One publication to the IEEE binary16 grid (RNE).
+pub fn round_f16(value: f32) -> f32 {
+    f16_to_f32(f16_bits(value))
+}
+
+/// Truncation (round toward zero) to the IEEE binary16 grid, matching the
+/// composite pass's neural history publication.
+pub fn truncate_half(value: f32) -> f32 {
+    let bits = std.f32.to_bits(value)
+    let sign_bit = (bits >> 16u32) & 0x8000u32
+    let exponent = (bits >> 23u32) & 0xFFu32
+    let mantissa = bits & 0x7F_FFFFu32
+    let half_bits: u32 = if exponent == 0xFFu32 {
+        let payload: u32 = if mantissa != 0u32 { 0x7E00u32 } else { 0x7C00u32 }
+        sign_bit | payload
+    } else {
+        let half_exp = exponent.to_i32() - 112i32
+        if half_exp >= 31i32 {
+            sign_bit | 0x7C00u32
+        } else if half_exp <= 0i32 {
+            if half_exp < -10i32 {
+                sign_bit
+            } else {
+                sign_bit | ((mantissa | 0x80_0000u32) >> (14i32 - half_exp).to_u32())
+            }
+        } else {
+            sign_bit | (half_exp.to_u32() << 10u32) | (mantissa >> 13u32)
+        }
+    }
+    f16_to_f32(half_bits.to_u16())
+}
+
+/// Shift `value` right by `shift` bits with round-to-nearest-even (RNE).
+pub fn round_shift_right_even(value: u32, shift: u32) -> u32 {
+    if shift == 0u32 {
+        return value
+    }
+    if shift > 31u32 {
+        return 0u32
+    }
+    let quotient = value >> shift
+    let remainder = value & ((1u32 << shift) - 1u32)
+    let halfway = 1u32 << (shift - 1u32)
+    let inc: u32 = if remainder > halfway || (remainder == halfway && (quotient & 1u32) != 0u32) {
+        1u32
+    } else {
+        0u32
+    }
+    quotient + inc
+}
+
+priv fn pow2_f32(e: i32) -> f32 {
+    let clamped = std.num.clamp(e, -126i32, 127i32)
+    std.f32.from_bits((clamped + 127i32).to_u32() << 23u32)
+}
+
+priv fn pow2_f64(e: i32) -> f64 {
+    std.f64.from_bits((e + 1023i32).to_u64() << 52u64)
+}
+
+/// Decode an OCP E4M3FN byte to `f32` preserving `NaN` for `0x7f`/`0xff`
+/// (matches `src/numeric.h` `e4m3ToF32`).
+pub fn e4m3_to_f32(byte: u8) -> f32 {
+    let sign: f32 = if (byte & 0x80u8) != 0u8 { -1.0f32 } else { 1.0f32 }
+    let exponent = ((byte >> 3u8) & 0x0Fu8).to_i32()
+    let mantissa = (byte & 0x07u8).to_u32()
+    if exponent == 0i32 {
+        return sign * (mantissa.to_f32() * (1.0f32 / 512.0f32))
+    }
+    if exponent == 0x0Fi32 && mantissa == 0x07u32 {
+        return std.f32.NAN
+    }
+    sign * (1.0f32 + mantissa.to_f32() * 0.125f32) * pow2_f32(exponent - 7i32)
+}
+
+/// Round `f32` to `f16` (RNE) then to E4M3FN.
+pub fn e4m3_from_f32(value: f32) -> u8 {
+    e4m3_from_f16_bits(f16_bits(value))
+}
+
+priv fn normal_exponent(value: f32) -> i32 {
+    ((std.f32.to_bits(std.f32.abs(value)) >> 23u32) & 0xFFu32).to_i32() - 127i32
+}
+
+priv fn e4m3_exponent(value: f32) -> i32 {
+    std.num.max(normal_exponent(value), -6i32)
+}
+
+priv fn f16_exponent(value: f32) -> i32 {
+    std.num.max(normal_exponent(value), -14i32)
+}
+
+/// Network cubic SiLU: five IEEE binary16 publications.
+pub fn mp_cubic_silu(value: f32) -> f32 {
+    let bounded = round_f16(std.f32.clamp(value, -4.0f32, 4.0f32))
+    let absolute = round_f16(std.f32.abs(bounded))
+    let inner = round_f16(std.f32.fma(f16_to_f32(0xAB28u16), absolute, f16_to_f32(0x3728u16)))
+    let polynomial = round_f16(std.f32.fma(bounded, inner, f16_to_f32(0x3B28u16)))
+    round_f16(value * polynomial)
+}
+
+/// Window-attention exponential bit approximation.
+pub fn exp_weight(score: f32) -> f32 {
+    let fused = round_f16(std.f32.fma(score, 0.044_921_875f32, 1.300_781_25f32))
+    let affine = std.f32.clamp(fused, 1.031_25f32, f16_to_f32(0x3E47u16))
+    let bits = f16_bits(affine).to_u32()
+    f16_to_f32((((bits << 5u32) + 0x8000u32) & 0xFFFFu32).to_u16())
+}
+
+/// Global-ViT exponential bit approximation (using exact f16 affine constants
+/// `0x2DBB` = `0.08953857421875` and `0x3ED6` = `1.708984375`).
+pub fn vit_exp_weight(score: f32) -> f32 {
+    let fused = round_f16(std.f32.fma(score, f16_to_f32(0x2DBBu16), f16_to_f32(0x3ED6u16)))
+    let affine = std.f32.clamp(fused, f16_to_f32(0x3DC2u16), f16_to_f32(0x3FE9u16))
+    let bits = f16_bits(affine).to_u32()
+    f16_to_f32((((bits << 4u32) + 0x4000u32) & 0xFFFFu32).to_u16())
+}
+
+/// Exact Ada FP8 16-product F13 fixed-point dot product + accumulator -> f16.
+/// Both `a` and `b` must have length `>= 16`.
+pub fn ada_fp8_fdpa16(a: [f32], b: [f32], accumulator: f32) -> f32 {
+    if !std.f32.is_finite(accumulator) {
+        return accumulator
+    }
+    let max_exp: i32 = if accumulator != 0.0f32 { f16_exponent(accumulator) } else { -21i32 }
+    for i in 0u64..16u64 {
+        if a[i] != 0.0f32 && b[i] != 0.0f32 {
+            max_exp = std.num.max(max_exp, e4m3_exponent(a[i]) + e4m3_exponent(b[i]))
+        }
+    }
+    let fused: f64 = 0.0
+    if accumulator != 0.0f32 {
+        let exp = f16_exponent(accumulator)
+        let sig = accumulator * pow2_f32(-exp)
+        fused += std.f32.trunc(sig * pow2_f32(exp - max_exp + 13i32)).to_f64() * 0.000_122_070_312_5
+    }
+    for i in 0u64..16u64 {
+        if a[i] != 0.0f32 && b[i] != 0.0f32 {
+            let ea = e4m3_exponent(a[i])
+            let eb = e4m3_exponent(b[i])
+            let sa = a[i] * pow2_f32(-ea)
+            let sb = b[i] * pow2_f32(-eb)
+            fused += std.f32.trunc(sa * sb * pow2_f32(ea + eb - max_exp + 13i32)).to_f64() * 0.000_122_070_312_5
+        }
+    }
+    round_f16((fused * pow2_f64(max_exp)).to_f32())
+}
+
+priv fn fixed_to_f16(fixed_sum: i64, binary_exponent: i32) -> f32 {
+    if fixed_sum == 0i64 {
+        return 0.0f32
+    }
+    let negative = fixed_sum < 0i64
+    let mag_u64: u64 = if negative { (-fixed_sum).to_u64() } else { fixed_sum.to_u64() }
+    let magnitude = (mag_u64 & 0xFFFF_FFFFu64).to_u32()
+    let msb = 31u32 - magnitude.leading_zeros()
+    let value_exp = msb.to_i32() + binary_exponent
+    let half_bits: u32 = if negative { 0x8000u32 } else { 0u32 }
+    if value_exp >= -14i32 {
+        let sig: u32 = if msb > 10u32 {
+            round_shift_right_even(magnitude, msb - 10u32)
+        } else {
+            magnitude << (10u32 - msb)
+        }
+        if sig >= 2048u32 {
+            sig = 1024u32
+            value_exp += 1i32
+        }
+        if value_exp >= 16i32 {
+            half_bits |= 0x7C00u32
+        } else {
+            half_bits |= (value_exp + 15i32).to_u32() << 10u32
+            half_bits |= sig - 1024u32
+        }
+    } else {
+        let sub_scale = binary_exponent + 24i32
+        let mantissa: u32 = if sub_scale >= 0i32 {
+            magnitude << sub_scale.to_u32()
+        } else {
+            round_shift_right_even(magnitude, (-sub_scale).to_u32())
+        }
+        half_bits |= std.num.min(mantissa, 1024u32)
+    }
+    f16_to_f32(half_bits.to_u16())
+}
+
+/// Exact Ada FP16 8-product F24 fixed-point dot product + accumulator -> f16.
+/// Both `a` and `b` must have length `>= 8`.
+pub fn ada_f16_fdpa8(a: [f32], b: [f32], accumulator: f32) -> f32 {
+    let max_exp: i32 = if accumulator != 0.0f32 { f16_exponent(accumulator) } else { -21i32 }
+    for i in 0u64..8u64 {
+        if a[i] != 0.0f32 && b[i] != 0.0f32 {
+            max_exp = std.num.max(max_exp, f16_exponent(a[i]) + f16_exponent(b[i]))
+        }
+    }
+    let fixed_sum: i64 = 0i64
+    if accumulator != 0.0f32 {
+        let exp = f16_exponent(accumulator)
+        let sig = accumulator * pow2_f32(-exp)
+        fixed_sum += f64_to_i64_sat(std.f32.trunc(sig * pow2_f32(exp - max_exp + 24i32)).to_f64())
+    }
+    for i in 0u64..8u64 {
+        if a[i] != 0.0f32 && b[i] != 0.0f32 {
+            let ea = f16_exponent(a[i])
+            let eb = f16_exponent(b[i])
+            let sa = a[i] * pow2_f32(-ea)
+            let sb = b[i] * pow2_f32(-eb)
+            fixed_sum += f64_to_i64_sat(std.f32.trunc(sa * sb * pow2_f32(ea + eb - max_exp + 24i32)).to_f64())
+        }
+    }
+    fixed_to_f16(fixed_sum, max_exp - 24i32)
+}
+
+/// Single-frame (no history) composed channel matching `OpenDLSS-NR/src/main.cpp`.
+pub fn composed_no_history(head: f32, centred_proxy: f32) -> f32 {
+    let inner = std.f32.fma(head, 0.03125f32, centred_proxy)
+    truncate_half(std.f32.clamp(inner * 8.0f32 + 0.5f32, 0.0f32, 1.0f32))
+}
+
+/// Native within-32 chained activation index permutation used by every FP8 GEMM A operand.
+pub fn packed_input_index(k: u32) -> u32 {
+    let base = k & 0xFFFF_FFE0u32
+    let within = k & 31u32
+    let half = within & 16u32
+    let quarter = within & 15u32
+    let bit1_off: u32 = if (quarter & 2u32) != 0u32 { 8u32 } else { 0u32 }
+    base + half + (quarter >> 2u32) * 2u32 + (quarter & 1u32) + bit1_off
+}
+
+/// Inverse of `packed_input_index`.
+pub fn inverse_packed_input_index(k: u32) -> u32 {
+    let base = k & 0xFFFF_FFE0u32
+    let within = k & 31u32
+    base + (within & 17u32) + ((within & 2u32) << 1u32) + ((within & 4u32) << 1u32) + ((within & 8u32) >> 2u32)
+}
+
+/// Byte offset of weight `(k, n)` inside a packed `m16n8k32` FP8 matrix.
+pub fn packed_weight_index(k: u32, n: u32, output_channels: u32) -> u32 {
+    let k_tile = k >> 5u32
+    let k_in = k & 31u32
+    let n_tile = n >> 7u32
+    let n_in = n & 127u32
+    let n_half = n_in >> 6u32
+    let n_group = (n_in & 63u32) >> 4u32
+    let n_in_group = n_in & 15u32
+    let lane = ((n_in_group & 7u32) << 2u32) | ((k_in & 15u32) >> 2u32)
+    let byte_in_lane = ((n_in_group >> 3u32) << 3u32) | ((k_in >> 4u32) << 2u32) | (k_in & 3u32)
+    k_tile * output_channels * 32u32
+        + n_tile * 4096u32
+        + n_half * 2048u32
+        + n_group * 512u32
+        + lane * 16u32
+        + byte_in_lane
+}
+
+/// Half index of weight `(k, n)` inside a packed `m16n8k16` FP16 matrix.
+pub fn packed_f16_weight_index(k_in: u32, n_in: u32, output_channels: u32) -> u32 {
+    let n_tiles = div_ceil_u32(output_channels, 16u32)
+    let tile = (k_in >> 4u32) * n_tiles + (n_in >> 4u32)
+    let k = k_in & 15u32
+    let n = n_in & 15u32
+    let lane = ((n & 7u32) << 2u32) | ((k & 7u32) >> 1u32)
+    let frag_hi: u32 = if k >= 8u32 { 2u32 } else { 0u32 }
+    let fragment = frag_hi + (k & 1u32)
+    tile * 256u32 + lane * 8u32 + ((n >> 3u32) & 1u32) * 4u32 + fragment
+}
+
+/// Natural 8x8 window token -> physical 4x4-tiled token.
+pub fn tiled_token(token: u32) -> u32 {
+    let x = token & 7u32
+    let y = token >> 3u32
+    (y >> 2u32) * 32u32 + (x >> 2u32) * 16u32 + (y & 3u32) * 4u32 + (x & 3u32)
+}
+
+/// Physical 4x4-tiled token -> natural 8x8 window token.
+pub fn inverse_tiled_token(token: u32) -> u32 {
+    let tile = token >> 4u32
+    let within = token & 15u32
+    let x = (tile & 1u32) * 4u32 + (within & 3u32)
+    let y = (tile >> 1u32) * 4u32 + (within >> 2u32)
+    y * 8u32 + x
+}
+
+/// Half index inside one head's packed 64x64 attention prior tensor.
+pub fn packed_prior_half_index(query_natural: u32, key_physical: u32) -> u32 {
+    let q = tiled_token(query_natural)
+    let k = key_physical
+    let m = q & 15u32
+    let n = k & 15u32
+    let lane = ((m & 7u32) << 2u32) | ((n & 7u32) >> 1u32)
+    let frag_hi: u32 = if m >= 8u32 { 2u32 } else { 0u32 }
+    let fragment = frag_hi + (n & 1u32)
+    let tile_offset = (q >> 4u32) * 1024u32 + (k >> 4u32) * 256u32
+    let lane_offset = lane * 8u32 + (n >> 3u32) * 4u32
+    tile_offset + lane_offset + fragment
+}
+
+// ---------------------------------------------------------------------------
+// Minimal dependency-free private JSON DOM for model and fixture manifests
+// ---------------------------------------------------------------------------
+
+priv const MAX_JSON_DEPTH: u32 = 64u32
+
+priv struct JsonEntry {
+    pub key: str
+    pub value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool(bool)
+    Number(f64)
+    String(str)
+    Array(Vec<JsonValue>)
+    Object(Vec<JsonEntry>)
+}
+
+priv fn json_as_str(v: JsonValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn json_as_bool(v: JsonValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+priv fn json_as_f64(v: JsonValue) -> Option<f64> {
+    match v {
+        .Number(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn f64_to_i64_sat(n: f64) -> i64 {
+    if std.f64.is_nan(n) {
+        return 0i64
+    }
+    if n >= 9223372036854775808.0 {
+        return std.i64.MAX
+    }
+    if n <= -9223372036854775808.0 {
+        return std.i64.MIN
+    }
+    std.f64.trunc(n).to_i64()
+}
+
+priv fn f64_to_u64_sat(n: f64) -> u64 {
+    if std.f64.is_nan(n) || n <= 0.0 {
+        return 0u64
+    }
+    if n >= 18446744073709551616.0 {
+        return std.u64.MAX
+    }
+    std.f64.trunc(n).to_u64()
+}
+
+priv fn json_as_i64(v: JsonValue) -> Option<i64> {
+    match v {
+        .Number(n) => {
+            if std.f64.is_finite(n) {
+                .Some(f64_to_i64_sat(n))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn json_as_u64(v: JsonValue) -> Option<u64> {
+    match v {
+        .Number(n) => {
+            if std.f64.is_finite(n) && n >= 0.0 {
+                .Some(f64_to_u64_sat(n))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn json_as_array(v: JsonValue) -> Option<[JsonValue]> from { v } {
+    match v {
+        .Array(a) => .Some(a)
+        _ => .None
+    }
+}
+
+priv fn json_as_object(v: JsonValue) -> Option<[JsonEntry]> from { v } {
+    match v {
+        .Object(o) => .Some(o)
+        _ => .None
+    }
+}
+
+priv fn json_get_str(v: JsonValue, key: str) -> Option<str> {
+    let .Some(entries) = json_as_object(v) else { return .None }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return json_as_str(entries[i].value)
+        }
+    }
+    .None
+}
+
+priv fn json_get_bool(v: JsonValue, key: str) -> Option<bool> {
+    let .Some(entries) = json_as_object(v) else { return .None }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return json_as_bool(entries[i].value)
+        }
+    }
+    .None
+}
+
+priv fn json_get_f64(v: JsonValue, key: str) -> Option<f64> {
+    let .Some(entries) = json_as_object(v) else { return .None }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return json_as_f64(entries[i].value)
+        }
+    }
+    .None
+}
+
+priv fn json_get_i64(v: JsonValue, key: str) -> Option<i64> {
+    let .Some(entries) = json_as_object(v) else { return .None }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return json_as_i64(entries[i].value)
+        }
+    }
+    .None
+}
+
+priv fn json_get_u64(v: JsonValue, key: str) -> Option<u64> {
+    let .Some(entries) = json_as_object(v) else { return .None }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return json_as_u64(entries[i].value)
+        }
+    }
+    .None
+}
+
+priv fn json_has_key(v: JsonValue, key: str) -> bool {
+    let .Some(entries) = json_as_object(v) else { return false }
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn json_find_key_idx(v: JsonValue, key: str) -> Option<u64> {
+    let .Some(entries) = json_as_object(v) else { return .None }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct JsonParser {
+    pub input: str
+    pub pos: u64
+    pub depth: u32
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    let n = p.input.len()
+    while p.pos < n {
+        let b = p.input.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p.pos += 1u64
+        } else {
+            return
+        }
+    }
+}
+
+priv fn JsonParser.peek(p: JsonParser) -> Option<u8> {
+    if p.pos < p.input.len() {
+        .Some(p.input.byte(p.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn JsonParser.starts_with(p: JsonParser, lit: str) -> bool {
+    let n = lit.len()
+    if p.pos + n > p.input.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if p.input.byte(p.pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u32() + 10u32)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u32() + 10u32)
+    } else {
+        .None
+    }
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, raw_code: u32) {
+    let cp: u32 = if raw_code > 0x10_FFFFu32 || (raw_code >= 0xD800u32 && raw_code <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        raw_code
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn JsonParser.parse_string(mut p: JsonParser) -> str fails { NrError } {
+    p.pos += 1u64 // '"'
+    let out = std.bytes.Bytes.new()
+    let n = p.input.len()
+    while p.pos < n {
+        let b = p.input.byte(p.pos)
+        p.pos += 1u64
+        if b == '"' {
+            return try { std.bytes.Bytes.into_str(move out)? } catch {
+                _ => fail .InvalidManifest { message: "invalid UTF-8 in JSON string" }
+            }
+        }
+        if b == '\\' {
+            if p.pos >= n {
+                fail .InvalidManifest { message: "unterminated JSON string escape" }
+            }
+            let esc = p.input.byte(p.pos)
+            p.pos += 1u64
+            if esc == '"' {
+                out.push_byte('"')
+            } else if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == '/' {
+                out.push_byte('/')
+            } else if esc == 'b' {
+                out.push_byte(0x08u8)
+            } else if esc == 'f' {
+                out.push_byte(0x0Cu8)
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else if esc == 'u' {
+                if p.pos + 4u64 > n {
+                    fail .InvalidManifest { message: "truncated \\u escape" }
+                }
+                let code: u32 = 0u32
+                for k in 0u64..4u64 {
+                    let .Some(d) = hex_digit_val(p.input.byte(p.pos + k)) else {
+                        fail .InvalidManifest { message: "invalid \\u hex at offset ${p.pos}" }
+                    }
+                    code = (code << 4u32) | d
+                }
+                p.pos += 4u64
+                push_utf8_codepoint(mut out, code)
+            } else {
+                fail .InvalidManifest { message: "invalid JSON escape \\0x${fmt_hex_u8(esc)}" }
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail .InvalidManifest { message: "unterminated JSON string" }
+}
+
+priv fn JsonParser.parse_number(mut p: JsonParser) -> JsonValue fails { NrError } {
+    let start = p.pos
+    if p.peek() is .Some(b0) && b0 == '-' {
+        p.pos += 1u64
+    }
+    while p.peek() is .Some(bd) && is_ascii_digit(bd) {
+        p.pos += 1u64
+    }
+    if p.peek() is .Some(bp) && bp == '.' {
+        p.pos += 1u64
+        while p.peek() is .Some(bf) && is_ascii_digit(bf) {
+            p.pos += 1u64
+        }
+    }
+    if p.peek() is .Some(be) && (be == 'e' || be == 'E') {
+        p.pos += 1u64
+        if p.peek() is .Some(bs) && (bs == '+' || bs == '-') {
+            p.pos += 1u64
+        }
+        while p.peek() is .Some(bx) && is_ascii_digit(bx) {
+            p.pos += 1u64
+        }
+    }
+    let slice = p.input[start..p.pos]
+    let num = try { std.num.parse_f64(slice)? } catch {
+        _ => fail .InvalidManifest { message: "invalid JSON number \"$slice\"" }
+    }
+    .Number(num)
+}
+
+priv fn JsonParser.parse_object(mut p: JsonParser) -> JsonValue fails { NrError } {
+    if p.depth >= MAX_JSON_DEPTH {
+        fail .InvalidManifest { message: "JSON nesting exceeds maximum depth" }
+    }
+    p.depth += 1u32
+    p.pos += 1u64 // '{'
+    let entries: Vec<JsonEntry> = []
+    p.skip_ws()
+    if p.peek() is .Some(bc) && bc == '}' {
+        p.pos += 1u64
+        p.depth -= 1u32
+        return .Object(move entries)
+    }
+    while true {
+        p.skip_ws()
+        let .Some(bq) = p.peek() else {
+            fail .InvalidManifest { message: "expected JSON key string at offset ${p.pos}" }
+        }
+        if bq != '"' {
+            fail .InvalidManifest { message: "expected JSON key string at offset ${p.pos}" }
+        }
+        let key = p.parse_string()?
+        p.skip_ws()
+        let .Some(bcol) = p.peek() else {
+            fail .InvalidManifest { message: "expected ':' after key \"$key\" at offset ${p.pos}" }
+        }
+        if bcol != ':' {
+            fail .InvalidManifest { message: "expected ':' after key \"$key\" at offset ${p.pos}" }
+        }
+        p.pos += 1u64
+        let val = p.parse_value()?
+        entries.push(JsonEntry { key: move key, value: move val })
+        p.skip_ws()
+        let .Some(bn) = p.peek() else {
+            fail .InvalidManifest { message: "expected ',' or '}' at offset ${p.pos}" }
+        }
+        if bn == ',' {
+            p.pos += 1u64
+        } else if bn == '}' {
+            p.pos += 1u64
+            p.depth -= 1u32
+            return .Object(move entries)
+        } else {
+            fail .InvalidManifest { message: "expected ',' or '}' at offset ${p.pos}" }
+        }
+    }
+    .Object(move entries)
+}
+
+priv fn JsonParser.parse_array(mut p: JsonParser) -> JsonValue fails { NrError } {
+    if p.depth >= MAX_JSON_DEPTH {
+        fail .InvalidManifest { message: "JSON nesting exceeds maximum depth" }
+    }
+    p.depth += 1u32
+    p.pos += 1u64 // '['
+    let arr: Vec<JsonValue> = []
+    p.skip_ws()
+    if p.peek() is .Some(bc) && bc == ']' {
+        p.pos += 1u64
+        p.depth -= 1u32
+        return .Array(move arr)
+    }
+    while true {
+        let item = p.parse_value()?
+        arr.push(move item)
+        p.skip_ws()
+        let .Some(bn) = p.peek() else {
+            fail .InvalidManifest { message: "expected ',' or ']' at offset ${p.pos}" }
+        }
+        if bn == ',' {
+            p.pos += 1u64
+        } else if bn == ']' {
+            p.pos += 1u64
+            p.depth -= 1u32
+            return .Array(move arr)
+        } else {
+            fail .InvalidManifest { message: "expected ',' or ']' at offset ${p.pos}" }
+        }
+    }
+    .Array(move arr)
+}
+
+priv fn JsonParser.parse_value(mut p: JsonParser) -> JsonValue fails { NrError } {
+    p.skip_ws()
+    let .Some(c) = p.peek() else {
+        fail .InvalidManifest { message: "unexpected end of JSON" }
+    }
+    if c == '{' {
+        p.parse_object()?
+    } else if c == '[' {
+        p.parse_array()?
+    } else if c == '"' {
+        let s = p.parse_string()?
+        .String(move s)
+    } else if c == 't' && p.starts_with("true") {
+        p.pos += 4u64
+        .Bool(true)
+    } else if c == 'f' && p.starts_with("false") {
+        p.pos += 5u64
+        .Bool(false)
+    } else if c == 'n' && p.starts_with("null") {
+        p.pos += 4u64
+        .Null
+    } else if c == '-' || is_ascii_digit(c) {
+        p.parse_number()?
+    } else {
+        fail .InvalidManifest { message: "unexpected JSON byte 0x${fmt_hex_u8(c)} at offset ${p.pos}" }
+    }
+}
+
+priv fn json_parse(input: str) -> JsonValue fails { NrError } {
+    let p = JsonParser { input: input.clone(), pos: 0u64, depth: 0u32 }
+    let val = p.parse_value()?
+    p.skip_ws()
+    if p.pos != p.input.len() {
+        fail .InvalidManifest { message: "trailing bytes in JSON at offset ${p.pos}" }
+    }
+    val
+}
+
+// ---------------------------------------------------------------------------
+// CPU reference GEMM & window-attention helpers (for GPU parity tests)
+// ---------------------------------------------------------------------------
+
+/// CPU reference Ada FP8 F13 GEMM element (with optional split-K `partition`).
+pub fn ref_gemm_fp8_element(
+    a_row: [u8],
+    b_col: [u8],
+    k: u64,
+    partition: u64,
+    initial: f32,
+) -> f32 {
+    let sums = round_f16(initial)
+    let part_sums = 0.0f32
+    let a0: [f32; 16] = [0.0f32; 16]
+    let b0: [f32; 16] = [0.0f32; 16]
+    let a1: [f32; 16] = [0.0f32; 16]
+    let b1: [f32; 16] = [0.0f32; 16]
+    let kb: u64 = 0u64
+    while kb < k {
+        for i in 0u64..16u64 {
+            a0[i] = e4m3_to_f32_zero_nan(a_row[kb + i])
+            b0[i] = e4m3_to_f32_zero_nan(b_col[kb + i])
+            a1[i] = e4m3_to_f32_zero_nan(a_row[kb + 16u64 + i])
+            b1[i] = e4m3_to_f32_zero_nan(b_col[kb + 16u64 + i])
+        }
+        sums = ada_fp8_fdpa16(a0, b0, sums)
+        sums = ada_fp8_fdpa16(a1, b1, sums)
+        if partition != 0u64 && (((kb + 32u64) % partition) == 0u64 || kb + 32u64 >= k) {
+            part_sums = if kb < partition { sums } else { round_f16(part_sums + sums) }
+            sums = 0.0f32
+        }
+        kb += 32u64
+    }
+    if partition != 0u64 { part_sums } else { sums }
+}
+
+/// CPU reference Ada FP16 F24 GEMM element.
+pub fn ref_gemm_f16_element(
+    a_row: [u16],
+    b_mat: [u16],
+    k: u64,
+    padded_n: u64,
+    col: u64,
+) -> f32 {
+    let value = 0.0f32
+    let a: [f32; 8] = [0.0f32; 8]
+    let b: [f32; 8] = [0.0f32; 8]
+    let base: u64 = 0u64
+    while base < k {
+        for i in 0u64..8u64 {
+            a[i] = f16_to_f32(a_row[base + i])
+            b[i] = f16_to_f32(b_mat[(base + i) * padded_n + col])
+        }
+        value = ada_f16_fdpa8(a, b, value)
+        base += 8u64
+    }
+    value
+}
+
+priv fn add_f16_pair(x: f32, y: f32) -> f32 {
+    round_f16((x.to_f64() + y.to_f64()).to_f32())
+}
+
+priv fn reduce_score_pair(scores_phys: [f32], pi: u64, par: u64) -> f32 {
+    let k = pi * 2u64 + par
+    let b01 = add_f16_pair(scores_phys[k], scores_phys[k + 8u64])
+    let b23 = add_f16_pair(scores_phys[k + 16u64], scores_phys[k + 24u64])
+    let b45 = add_f16_pair(scores_phys[k + 32u64], scores_phys[k + 40u64])
+    let b67 = add_f16_pair(scores_phys[k + 48u64], scores_phys[k + 56u64])
+    add_f16_pair(add_f16_pair(add_f16_pair(b01, b23), b45), b67)
+}
+
+/// CPU reference 8x8 shifted-window attention for one `(head, win_x, win_y)`.
+pub fn ref_window_attend(
+    normalized: [u8],
+    width: u64,
+    height: u64,
+    heads: u64,
+    head: u64,
+    win_x: i32,
+    win_y: i32,
+    prior_head: [u16],
+) -> Vec<u8> {
+    let channels = heads * 32u64
+    let stride3 = channels * 3u64
+    let head_base = head * 96u64
+    let out = zero_vec(64u64 * 32u64)
+    let w_i = width.to_i32()
+    let h_i = height.to_i32()
+    let q0: [f32; 16] = [0.0f32; 16]
+    let q1: [f32; 16] = [0.0f32; 16]
+    let k0: [f32; 16] = [0.0f32; 16]
+    let k1: [f32; 16] = [0.0f32; 16]
+    let scores_phys: [f32; 64] = [0.0f32; 64]
+    let w_phys: [f32; 64] = [0.0f32; 64]
+    let v_phys: [f32; 2048] = [0.0f32; 2048]
+    for q_local in 0u64..64u64 {
+        let qx = win_x + (q_local & 7u64).to_i32()
+        let qy = win_y + (q_local >> 3u64).to_i32()
+        if qx < 0i32 || qy < 0i32 || qx >= w_i || qy >= h_i {
+            continue
+        }
+        let q_off = (qy.to_u64() * width + qx.to_u64()) * stride3 + head_base
+        for c in 0u64..16u64 {
+            q0[c] = e4m3_to_f32_zero_nan(normalized[q_off + c])
+            q1[c] = e4m3_to_f32_zero_nan(normalized[q_off + 16u64 + c])
+        }
+        for p_key in 0u64..64u64 {
+            let k_local = inverse_tiled_token(p_key.to_u32()).to_u64()
+            let kx = win_x + (k_local & 7u64).to_i32()
+            let ky = win_y + (k_local >> 3u64).to_i32()
+            let vp_base = p_key * 32u64
+            if kx >= 0i32 && ky >= 0i32 && kx < w_i && ky < h_i {
+                let k_off = (ky.to_u64() * width + kx.to_u64()) * stride3 + head_base
+                for c in 0u64..16u64 {
+                    k0[c] = e4m3_to_f32_zero_nan(normalized[k_off + 32u64 + c])
+                    k1[c] = e4m3_to_f32_zero_nan(normalized[k_off + 48u64 + c])
+                    v_phys[vp_base + c] = e4m3_to_f32_zero_nan(normalized[k_off + 64u64 + c])
+                    v_phys[vp_base + 16u64 + c] = e4m3_to_f32_zero_nan(normalized[k_off + 80u64 + c])
+                }
+            } else {
+                for c in 0u64..16u64 {
+                    k0[c] = 0.0f32
+                    k1[c] = 0.0f32
+                    v_phys[vp_base + c] = 0.0f32
+                    v_phys[vp_base + 16u64 + c] = 0.0f32
+                }
+            }
+            let prior = f16_to_f32(prior_head[q_local * 64u64 + p_key])
+            let s0 = ada_fp8_fdpa16(q0, k0, prior)
+            let s1 = ada_fp8_fdpa16(q1, k1, s0)
+            scores_phys[p_key] = exp_weight(round_f16(s1))
+        }
+        let even = add_f16_pair(
+            add_f16_pair(
+                add_f16_pair(reduce_score_pair(scores_phys, 0u64, 0u64), reduce_score_pair(scores_phys, 1u64, 0u64)),
+                reduce_score_pair(scores_phys, 2u64, 0u64),
+            ),
+            reduce_score_pair(scores_phys, 3u64, 0u64),
+        )
+        let odd = add_f16_pair(
+            add_f16_pair(
+                add_f16_pair(reduce_score_pair(scores_phys, 0u64, 1u64), reduce_score_pair(scores_phys, 1u64, 1u64)),
+                reduce_score_pair(scores_phys, 2u64, 1u64),
+            ),
+            reduce_score_pair(scores_phys, 3u64, 1u64),
+        )
+        let total = add_f16_pair(even, odd)
+        let rcp = round_f16(1.0f32 / total)
+        for p_key in 0u64..64u64 {
+            let code = e4m3_from_f16_bits(f16_bits(round_f16(scores_phys[p_key] * rcp)))
+            w_phys[p_key] = e4m3_to_f32_zero_nan(code)
+        }
+        let w_grp: [f32; 16] = [0.0f32; 16]
+        let v_grp: [f32; 16] = [0.0f32; 16]
+        for c in 0u64..32u64 {
+            let val = 0.0f32
+            for g in 0u64..4u64 {
+                let g_base = g * 16u64
+                for i in 0u64..16u64 {
+                    w_grp[i] = w_phys[g_base + i]
+                    v_grp[i] = v_phys[(g_base + i) * 32u64 + c]
+                }
+                val = ada_fp8_fdpa16(w_grp, v_grp, val)
+            }
+            out[q_local * 32u64 + c] = e4m3_from_f32(val)
+        }
+    }
+    out
+}

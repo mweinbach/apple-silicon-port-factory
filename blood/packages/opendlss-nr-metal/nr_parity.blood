@@ -1,0 +1,702 @@
+// SPDX-License-Identifier: MIT
+/// OpenDLSS-NR fixture manifest validation (bytes-based, `caps: []`),
+/// bit-exact parity comparisons, and fast-vs-exact statistical metrics
+/// (PSNR / RMSE / max-abs).
+///
+/// Matches the strict fixture contract of `maanHimself/OpenDLSS-NR`
+/// (MIT License, `src/main.cpp`) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/parity.rs`.
+namespace opendlss_nr_metal
+
+/// Reference boundary tensor descriptor from a fixture `manifest.json`.
+@derive(Eq, Show)
+pub struct BoundaryRef {
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub channels: u32
+    pub file: str
+}
+
+/// Conditioning scalars passed when running from a raw proxy RGBA32F image
+/// (24 bytes, `Copy`).
+@derive(Copy, Show)
+pub struct Conditioning {
+    pub local_tone: f32
+    pub local_structure: f32
+    pub skin_structure: f32
+    pub style: f32
+    pub auto_mask: bool
+    pub seed: u32
+}
+
+/// Proxy input descriptor parsed from a fixture `manifest.json`.
+@derive(Show)
+pub struct ProxySpec {
+    pub file: str
+    pub width: u32
+    pub height: u32
+    pub conditioning: Conditioning
+}
+
+/// Validated fixture execution plan (relative file names only; zero `.Fs`).
+@derive(Show)
+pub struct NrFixturePlan {
+    pub valid_width: u32
+    pub valid_height: u32
+    pub full_width: u32
+    pub full_height: u32
+    pub proxy: Option<ProxySpec>
+    pub features: Option<str>
+    pub check_boundaries: bool
+    pub check_head: bool
+    pub check_output: bool
+    pub boundaries: Vec<BoundaryRef>
+    pub omitted: Vec<(str, str)>
+    pub head_file: Option<str>
+    pub output_file: Option<str>
+    pub output_is_u8: bool
+}
+
+/// Classification of a parity comparison `Tally`.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    BitExact
+    SignedZeroOnly
+    WithinTolerance
+    Mismatch
+}
+
+/// Element-wise comparison accumulator (64 bytes, `Copy`).
+@derive(Copy, Show)
+pub struct Tally {
+    pub count: u64
+    pub differing: u64
+    pub signed_zeros: u64
+    pub tolerated: u64
+    pub first: Option<u64>
+    pub max_abs: f64
+    pub sum_squares: f64
+}
+
+/// Create a zeroed `Tally` for `count` expected elements.
+pub fn Tally.zero(count: u64) -> Tally {
+    Tally {
+        count: count
+        differing: 0u64
+        signed_zeros: 0u64
+        tolerated: 0u64
+        first: .None
+        max_abs: 0.0
+        sum_squares: 0.0
+    }
+}
+
+priv fn Tally.miss(mut t: Tally, index: u64, diff: f64) {
+    if t.first.is_none() {
+        t.first = .Some(index)
+    }
+    t.differing += 1u64
+    let a = std.f64.abs(diff)
+    if std.f64.is_finite(a) && a > t.max_abs {
+        t.max_abs = a
+    }
+    if std.f64.is_finite(diff) {
+        t.sum_squares += diff * diff
+    }
+}
+
+/// Return the aggregate `Verdict` for `t`.
+pub fn Tally.verdict(t: Tally) -> Verdict {
+    if t.differing > 0u64 {
+        .Mismatch
+    } else if t.signed_zeros > 0u64 {
+        .SignedZeroOnly
+    } else if t.tolerated > 0u64 {
+        .WithinTolerance
+    } else {
+        .BitExact
+    }
+}
+
+/// Return the root-mean-square error over `t.count` elements (`0.0` if empty).
+pub fn Tally.rmse(t: Tally) -> f64 {
+    if t.count == 0u64 {
+        0.0
+    } else {
+        std.f64.sqrt(t.sum_squares / t.count.to_f64())
+    }
+}
+
+/// Format a human-readable one-line summary matching upstream `Tally::describe`.
+pub fn Tally.describe(t: Tally) -> str {
+    match t.verdict() {
+        .BitExact => "bit-exact (${t.count}/${t.count})"
+        .SignedZeroOnly => "FAIL signed-zero-only (${t.signed_zeros} of ${t.count})"
+        .WithinTolerance => {
+            let exact = t.count - t.tolerated
+            "within tolerance ($exact exact, ${t.tolerated} +/-1 of ${t.count})"
+        }
+        .Mismatch => "MISMATCH (${t.differing} differing, ${t.signed_zeros} signed-zero, max_abs=${fmt_f64_6(t.max_abs)}, rmse=${fmt_f64_6(t.rmse())})"
+    }
+}
+
+/// Summary of running `NrSession.verify_fixture`.
+@derive(Show)
+pub struct NrParityReport {
+    pub block_count: u32
+    pub geometry: NrGeometry
+    pub dispatches: u32
+    pub min_ms: f64
+    pub repeatable: bool
+    pub instrumented_matches_production: bool
+    pub nan_weights_replaced: u64
+    pub bit_exact: u64
+    pub tolerated: u64
+    pub failures: u64
+    pub lines: Vec<str>
+}
+
+/// Comparison stats between a candidate precision (e.g. `fast`) and `exact`.
+@derive(Show)
+pub struct NrCompareReport {
+    pub count: u64
+    pub exact_bits: u64
+    pub signed_zeros: u64
+    pub non_finite_fast: u64
+    pub non_finite_exact: u64
+    pub max_abs: f64
+    pub mean_abs: f64
+    pub rmse: f64
+    pub psnr_db: f64
+    pub fast_ms: f64
+    pub exact_ms: f64
+}
+
+priv fn check_file_size(sizes: Map<str, u64>, file: str, expected: u64) -> Option<str> {
+    let .Some(got) = sizes.lookup(file) else {
+        return .Some("cannot read $file: missing file size entry")
+    }
+    if got != expected {
+        return .Some("$file holds $got bytes, its shape needs $expected")
+    }
+    .None
+}
+
+priv fn read_dims_field(root: JsonValue, key: str, mut problems: Vec<str>) -> (u32, u32) {
+    let .Some(entries) = json_as_object(root) else {
+        problems.push("\"$key\" must be [width, height]")
+        return (0u32, 0u32)
+    }
+    let .Some(idx) = json_find_key_idx(root, key) else {
+        problems.push("\"$key\" must be [width, height]")
+        return (0u32, 0u32)
+    }
+    let .Some(arr) = json_as_array(entries[idx].value) else {
+        problems.push("\"$key\" must be [width, height]")
+        return (0u32, 0u32)
+    }
+    if arr.len() != 2u64 {
+        problems.push("\"$key\" must be [width, height]")
+        return (0u32, 0u32)
+    }
+    let w = (json_as_u64(arr[0u64]) ?? 0u64)
+    let h = (json_as_u64(arr[1u64]) ?? 0u64)
+    ((w & 0xFFFF_FFFFu64).to_u32(), (h & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn add_boundary_entry(
+    name: str,
+    entry: JsonValue,
+    sizes: Map<str, u64>,
+    mut by_name: Map<str, BoundaryRef>,
+    mut problems: Vec<str>,
+) {
+    let w = ((json_get_u64(entry, "width") ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+    let h = ((json_get_u64(entry, "height") ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+    let c = ((json_get_u64(entry, "channels") ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+    let file = json_get_str(entry, "file") ?? ""
+    if w == 0u32 || h == 0u32 || c == 0u32 {
+        problems.push("$name: width/height/channels must be positive")
+    }
+    if file.is_empty() {
+        problems.push("$name: missing \"file\"")
+    } else if check_file_size(sizes, file, w.to_u64() * h.to_u64() * c.to_u64()) is .Some(err) {
+        problems.push("$name: $err")
+    }
+    if by_name.contains(name) {
+        problems.push("$name listed twice")
+    }
+    by_name.insert(
+        name.clone(),
+        BoundaryRef { name: name.clone(), width: w, height: h, channels: c, file: move file },
+    )
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate a fixture `manifest.json` against `block_count` (`71` or `31`) and
+/// caller-supplied `file_sizes`, returning an `NrFixturePlan` without performing
+/// any filesystem I/O.
+pub fn nr_plan_fixture(
+    manifest_json: str,
+    block_count: u32,
+    file_sizes: [NrFileSize],
+) -> NrFixturePlan fails { NrError } {
+    let tp = NrTopology.for_block_count(block_count)?
+    let m = try { json_parse(manifest_json)? } catch {
+        e => fail .InvalidFixture { message: "invalid manifest.json: ${e.message()}" }
+    }
+    let sizes: Map<str, u64> = Map.new()
+    for i in 0u64..file_sizes.len() {
+        sizes.insert(file_sizes[i].name.clone(), file_sizes[i].byte_len)
+    }
+
+    let problems: Vec<str> = []
+    let (valid_width, valid_height) = read_dims_field(m, "sourceDimensions", mut problems)
+    let (full_width, full_height) = read_dims_field(m, "fullDimensions", mut problems)
+    let full_rows = full_width.to_u64() * full_height.to_u64()
+
+    let has_proxy = json_has_key(m, "proxy")
+    let has_feat = json_has_key(m, "inputFeatures")
+    if has_proxy == has_feat {
+        problems.push("exactly one of \"proxy\" and \"inputFeatures\" is required")
+    }
+
+    let proxy: Option<ProxySpec> = .None
+    let features: Option<str> = .None
+    let .Some(root_entries) = json_as_object(m) else {
+        fail .InvalidFixture { message: "fixture manifest root must be a JSON object" }
+    }
+
+    if json_find_key_idx(m, "proxy") is .Some(p_idx) {
+        let p = root_entries[p_idx].value
+        let pw = ((json_get_u64(p, "width") ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+        let ph = ((json_get_u64(p, "height") ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+        if pw == 0u32 || ph == 0u32 {
+            problems.push("proxy width/height must be positive")
+        }
+        let file = json_get_str(p, "file") ?? ""
+        if file.is_empty() {
+            problems.push("proxy missing \"file\"")
+        } else if check_file_size(sizes, file, pw.to_u64() * ph.to_u64() * 16u64) is .Some(err) {
+            problems.push("proxy: $err")
+        }
+        let cond_idx = json_find_key_idx(m, "conditioning")
+        let seed_v = json_get_u64(m, "seed")
+        let auto_v = json_get_bool(m, "autoMask")
+        if cond_idx.is_none() || seed_v.is_none() || auto_v.is_none() {
+            problems.push("proxy fixture requires \"conditioning\", \"seed\", and \"autoMask\"")
+        } else if cond_idx is .Some(ci) && seed_v is .Some(sv) && auto_v is .Some(av) {
+            let c = root_entries[ci].value
+            proxy = .Some(ProxySpec {
+                file: move file
+                width: pw
+                height: ph
+                conditioning: Conditioning {
+                    local_tone: (json_get_f64(c, "localTone") ?? 1.0).to_f32()
+                    local_structure: (json_get_f64(c, "localStructure") ?? 1.0).to_f32()
+                    skin_structure: (json_get_f64(c, "skinStructure") ?? -1.0).to_f32()
+                    style: (json_get_f64(c, "style") ?? 0.0).to_f32()
+                    auto_mask: av
+                    seed: (sv & 0xFFFF_FFFFu64).to_u32()
+                }
+            })
+        }
+    } else if json_find_key_idx(m, "inputFeatures") is .Some(f_idx) {
+        let f = root_entries[f_idx].value
+        let file = json_get_str(f, "file") ?? ""
+        if file.is_empty() {
+            problems.push("inputFeatures missing \"file\"")
+        } else if check_file_size(sizes, file, full_rows * 16u64 * 4u64) is .Some(err) {
+            problems.push("inputFeatures: $err")
+        } else {
+            features = .Some(move file)
+        }
+    }
+
+    let checks: Set<str> = Set.new()
+    let valid_checks_arr = false
+    if json_find_key_idx(m, "checks") is .Some(c_idx) {
+        if json_as_array(root_entries[c_idx].value) is .Some(arr) && !arr.is_empty() {
+            valid_checks_arr = true
+            for i in 0u64..arr.len() {
+                let s = json_as_str(arr[i]) ?? ""
+                if s != "boundaries" && s != "head" && s != "output" {
+                    problems.push("unknown check \"$s\"")
+                } else if !checks.insert(move s) {
+                    let dup = json_as_str(arr[i]) ?? ""
+                    problems.push("check \"$dup\" listed twice")
+                }
+            }
+        }
+    }
+    if !valid_checks_arr {
+        problems.push("\"checks\" must be a non-empty array of boundaries/head/output")
+    }
+    let check_boundaries = checks.contains("boundaries")
+    let check_head = checks.contains("head")
+    let check_output = checks.contains("output")
+
+    let has_blocks = false
+    if json_find_key_idx(m, "blocks") is .Some(bi) {
+        if json_as_array(root_entries[bi].value) is .Some(ba) && !ba.is_empty() {
+            has_blocks = true
+        }
+    }
+    let has_trans = false
+    if json_find_key_idx(m, "transitions") is .Some(ti) {
+        if json_as_array(root_entries[ti].value) is .Some(ta) && !ta.is_empty() {
+            has_trans = true
+        }
+    }
+    let has_boundary_keys = has_blocks || has_trans || json_has_key(m, "omittedBoundaries")
+
+    let boundaries: Vec<BoundaryRef> = []
+    let omitted: Vec<(str, str)> = []
+    if check_boundaries {
+        let by_name: Map<str, BoundaryRef> = Map.new()
+        if json_find_key_idx(m, "blocks") is .Some(bi) {
+            if json_as_array(root_entries[bi].value) is .Some(arr) {
+                for i in 0u64..arr.len() {
+                    if json_get_u64(arr[i], "block") is .Some(b) {
+                        add_boundary_entry("block-$b", arr[i], sizes, mut by_name, mut problems)
+                    } else {
+                        problems.push("a \"blocks\" entry has no \"block\"")
+                    }
+                }
+            }
+        }
+        if json_find_key_idx(m, "transitions") is .Some(ti) {
+            if json_as_array(root_entries[ti].value) is .Some(arr) {
+                for i in 0u64..arr.len() {
+                    if json_get_str(arr[i], "id") is .Some(id) {
+                        add_boundary_entry("transition-$id", arr[i], sizes, mut by_name, mut problems)
+                    } else {
+                        problems.push("a \"transitions\" entry has no \"id\"")
+                    }
+                }
+            }
+        }
+        let omitted_map: Map<str, str> = Map.new()
+        if json_find_key_idx(m, "omittedBoundaries") is .Some(oi) {
+            if json_as_object(root_entries[oi].value) is .Some(obj) {
+                for i in 0u64..obj.len() {
+                    let k = obj[i].key
+                    let reason = json_as_str(obj[i].value) ?? ""
+                    if reason.is_empty() {
+                        problems.push("omitted boundary $k gives no reason")
+                    }
+                    omitted_map.insert(k.clone(), move reason)
+                }
+            }
+        }
+        let names = tp.reference_boundary_names()
+        let bkeys = by_name.keys_view()
+        for i in 0u64..bkeys.len() {
+            let k = bkeys[i]
+            if !vec_contains_str(names, k) {
+                problems.push("$k is not a boundary of this ${block_count}-block graph")
+            }
+        }
+        let okeys = omitted_map.keys_view()
+        for i in 0u64..okeys.len() {
+            let k = okeys[i]
+            if !vec_contains_str(names, k) {
+                problems.push("omitted $k is not a boundary of this ${block_count}-block graph")
+            }
+            if by_name.contains(k) {
+                problems.push("$k is both compared and omitted")
+            }
+        }
+        let unaccounted: Vec<str> = []
+        for i in 0u64..names.len() {
+            let name = names[i]
+            if by_name.remove(name) is .Some(r) {
+                boundaries.push(move r)
+            } else if omitted_map.remove(name) is .Some(reason) {
+                omitted.push((name.clone(), move reason))
+            } else {
+                unaccounted.push(name.clone())
+            }
+        }
+        if !unaccounted.is_empty() {
+            let preview_n = std.num.min(unaccounted.len(), 8u64)
+            let preview_list: Vec<str> = Vec.with_capacity(preview_n)
+            for i in 0u64..preview_n {
+                preview_list.push(unaccounted[i].clone())
+            }
+            let preview = std.text.join(preview_list, ", ")
+            problems.push("${unaccounted.len()} of ${names.len()} boundaries unaccounted for ($preview)")
+        }
+    } else if has_boundary_keys {
+        problems.push("fixture carries boundary references without declaring \"boundaries\" check")
+    }
+
+    let head_file: Option<str> = .None
+    let has_head = json_has_key(m, "referenceHead")
+    if check_head != has_head {
+        if check_head {
+            problems.push("\"head\" check requires \"referenceHead\"")
+        } else {
+            problems.push("\"referenceHead\" present without \"head\" check")
+        }
+    } else if json_find_key_idx(m, "referenceHead") is .Some(hi) {
+        let h = root_entries[hi].value
+        let file = json_get_str(h, "file") ?? ""
+        if file.is_empty() {
+            problems.push("referenceHead missing \"file\"")
+        } else if check_file_size(sizes, file, full_rows * 16u64) is .Some(err) {
+            problems.push("referenceHead: $err")
+        } else {
+            head_file = .Some(move file)
+        }
+    }
+
+    let output_file: Option<str> = .None
+    let output_is_u8 = false
+    let has_output = json_has_key(m, "nativeOutput")
+    if check_output != has_output {
+        if check_output {
+            problems.push("\"output\" check requires \"nativeOutput\"")
+        } else {
+            problems.push("\"nativeOutput\" present without \"output\" check")
+        }
+    } else if json_find_key_idx(m, "nativeOutput") is .Some(oi) {
+        let o = root_entries[oi].value
+        let dtype = json_get_str(o, "dtype") ?? ""
+        let w = ((json_get_u64(o, "width") ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+        let h = ((json_get_u64(o, "height") ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+        let file = json_get_str(o, "file") ?? ""
+        if w != valid_width || h != valid_height {
+            problems.push("nativeOutput dimensions do not match sourceDimensions")
+        }
+        if dtype == "f32" {
+            if !has_proxy {
+                problems.push("f32 nativeOutput requires a proxy input")
+            }
+            if check_file_size(sizes, file, w.to_u64() * h.to_u64() * 16u64) is .Some(err) {
+                problems.push("nativeOutput: $err")
+            } else {
+                output_file = .Some(move file)
+            }
+        } else if dtype == "u8" {
+            output_is_u8 = true
+            if check_file_size(sizes, file, w.to_u64() * h.to_u64() * 4u64) is .Some(err) {
+                problems.push("nativeOutput: $err")
+            } else {
+                output_file = .Some(move file)
+            }
+        } else {
+            problems.push("nativeOutput \"dtype\" must be \"f32\" or \"u8\"")
+        }
+    }
+
+    if !problems.is_empty() {
+        let n_prob = problems.len()
+        let joined = std.text.join(problems, "\n  - ")
+        fail .InvalidFixture {
+            message: "fixture rejected ($n_prob problems):\n  - $joined"
+        }
+    }
+
+    NrFixturePlan {
+        valid_width: valid_width
+        valid_height: valid_height
+        full_width: full_width
+        full_height: full_height
+        proxy: move proxy
+        features: move features
+        check_boundaries: check_boundaries
+        check_head: check_head
+        check_output: check_output
+        boundaries: move boundaries
+        omitted: move omitted
+        head_file: move head_file
+        output_file: move output_file
+        output_is_u8: output_is_u8
+    }
+}
+
+/// Compare two OCP E4M3FN byte buffers element-wise, distinguishing signed zeros.
+pub fn compare_e4(actual: [u8], expected: [u8]) -> Tally {
+    let t = Tally.zero(expected.len())
+    let n = std.num.min(actual.len(), expected.len())
+    for i in 0u64..n {
+        let a = actual[i]
+        let e = expected[i]
+        if a == e {
+            continue
+        }
+        if (a & 0x7Fu8) == 0u8 && (e & 0x7Fu8) == 0u8 {
+            t.signed_zeros += 1u64
+            continue
+        }
+        t.miss(i, e4m3_to_f32(a).to_f64() - e4m3_to_f32(e).to_f64())
+    }
+    t
+}
+
+/// Compare two `f32` slices by exact IEEE-754 bit pattern, distinguishing signed zeros.
+pub fn compare_f32_bits(actual: [f32], expected: [f32]) -> Tally {
+    let t = Tally.zero(expected.len())
+    let n = std.num.min(actual.len(), expected.len())
+    for i in 0u64..n {
+        let af = actual[i]
+        let ef = expected[i]
+        let a = std.f32.to_bits(af)
+        let e = std.f32.to_bits(ef)
+        if a == e {
+            continue
+        }
+        if ((a | e) & 0x7FFF_FFFFu32) == 0u32 {
+            t.signed_zeros += 1u64
+            continue
+        }
+        t.miss(i, af.to_f64() - ef.to_f64())
+    }
+    t
+}
+
+/// Compare composed RGB output (single-frame, no history) against `expected`
+/// (`u8` RGBA with `+/-1` tolerated, or `f32` RGBA bit-exact).
+pub fn compare_output(plan: NrFixturePlan, head: [f32], input_f32: [f32], expected: [u8]) -> Tally {
+    let vw = plan.valid_width.to_u64()
+    let vh = plan.valid_height.to_u64()
+    let fw = plan.full_width.to_u64()
+    let t = Tally.zero(vw * vh * 3u64)
+    let idx: u64 = 0u64
+    for y in 0u64..vh {
+        for x in 0u64..vw {
+            let full_pix = y * fw + x
+            let pixel = y * vw + x
+            for c in 0u64..3u64 {
+                let h = head[full_pix * 4u64 + c]
+                if plan.output_is_u8 {
+                    let centred = input_f32[full_pix * 16u64 + 4u64 + c]
+                    let pub_u8 = std.f32.to_i32_sat(
+                        std.f32.clamp(
+                            std.f32.floor(composed_no_history(h, centred) * 255.0f32 + 0.5f32),
+                            0.0f32,
+                            255.0f32,
+                        ),
+                    )
+                    let exp_u8 = expected[pixel * 4u64 + c].to_i32()
+                    let delta = pub_u8 - exp_u8
+                    if delta == 0i32 {
+                        // exact
+                    } else if delta == 1i32 || delta == -1i32 {
+                        t.tolerated += 1u64
+                    } else {
+                        t.miss(idx, delta.to_f64())
+                    }
+                } else {
+                    let centred = std.f32.fma(input_f32[pixel * 4u64 + c], 0.125f32, -0.0625f32)
+                    let pub_f = composed_no_history(h, centred)
+                    let off = (pixel * 4u64 + c) * 4u64
+                    let exp_bits = std.bytes.load_u32_le(expected, off)
+                    let pub_bits = std.f32.to_bits(pub_f)
+                    if pub_bits == exp_bits {
+                        // exact
+                    } else if ((pub_bits | exp_bits) & 0x7FFF_FFFFu32) == 0u32 {
+                        t.signed_zeros += 1u64
+                    } else {
+                        t.miss(idx, pub_f.to_f64() - std.f32.from_bits(exp_bits).to_f64())
+                    }
+                }
+                idx += 1u64
+            }
+        }
+    }
+    t
+}
+
+/// Compute exact-bit, signed-zero, non-finite, max/mean abs, RMSE, and PSNR
+/// statistics between `fast` and `exact` head buffers.
+pub fn summarize_head_diff(fast: [f32], exact: [f32], fast_ms: f64, exact_ms: f64) -> NrCompareReport {
+    let count = std.num.min(fast.len(), exact.len())
+    let exact_bits: u64 = 0u64
+    let signed_zeros: u64 = 0u64
+    let non_finite_fast: u64 = 0u64
+    let non_finite_exact: u64 = 0u64
+    let max_abs: f64 = 0.0
+    let sum_abs: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 1.0
+    let finite_pairs: u64 = 0u64
+    for i in 0u64..count {
+        let a = fast[i]
+        let b = exact[i]
+        let a_fin = std.f32.is_finite(a)
+        let b_fin = std.f32.is_finite(b)
+        if !a_fin {
+            non_finite_fast += 1u64
+        }
+        if !b_fin {
+            non_finite_exact += 1u64
+        }
+        let ab = std.f32.to_bits(a)
+        let bb = std.f32.to_bits(b)
+        if ab == bb {
+            exact_bits += 1u64
+        } else if ((ab | bb) & 0x7FFF_FFFFu32) == 0u32 {
+            signed_zeros += 1u64
+        }
+        if a_fin && b_fin {
+            let d = std.f64.abs(a.to_f64() - b.to_f64())
+            max_abs = std.f64.max(max_abs, d)
+            sum_abs += d
+            sum_sq += d * d
+            peak = std.f64.max(peak, std.f64.abs(b.to_f64()))
+            finite_pairs += 1u64
+        }
+    }
+    let rmse: f64 = if finite_pairs > 0u64 {
+        std.f64.sqrt(sum_sq / finite_pairs.to_f64())
+    } else {
+        std.f64.NAN
+    }
+    let mean_abs: f64 = if finite_pairs > 0u64 {
+        sum_abs / finite_pairs.to_f64()
+    } else {
+        std.f64.NAN
+    }
+    let psnr_db: f64 = if rmse == 0.0 {
+        std.f64.INFINITY
+    } else if std.f64.is_finite(rmse) {
+        20.0 * std.f64.log10(peak / rmse)
+    } else {
+        std.f64.NAN
+    }
+    NrCompareReport {
+        count: count
+        exact_bits: exact_bits
+        signed_zeros: signed_zeros
+        non_finite_fast: non_finite_fast
+        non_finite_exact: non_finite_exact
+        max_abs: max_abs
+        mean_abs: mean_abs
+        rmse: rmse
+        psnr_db: psnr_db
+        fast_ms: fast_ms
+        exact_ms: exact_ms
+    }
+}
+
+/// Reinterpret little-endian 4-byte chunks of `bytes` as `Vec<f32>` (ignoring
+/// any trailing `1..=3` bytes, matching `chunks_exact(4)`).
+pub fn bytes_to_f32_vec(bytes: [u8]) -> Vec<f32> {
+    let n = bytes.len() / 4u64
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4u64)))
+    }
+    out
+}

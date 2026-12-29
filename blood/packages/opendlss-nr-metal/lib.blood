@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT
+/// Clean-room native Metal 4 OpenDLSS-NR (DLSS 5 Neural Rendering) backend core.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/`. Contains zero NVIDIA
+/// software, headers, model weights, or extraction instructions.
+///
+/// - `nr_geometry.blood`: padded-field geometry, `NrFormat`, 71/31-block
+///   `NrTopology`, `reference_boundary_names`, `FusedLayout`, and 4-phase
+///   shifted-window offsets.
+/// - `nr_numeric.blood`: IEEE binary16/OCP E4M3FN extensions (reusing the five
+///   existing `dlss45_metal` helpers incl. `CommonCrypto` `sha256_hex`), cubic
+///   SiLU, attention exp approximations, Ada F13/F24 FDPA, MMA packing indices,
+///   private minimal `JsonValue` parser, and CPU reference GEMM/window-attend.
+/// - `nr_parity.blood`: bytes-based fixture planner (`nr_plan_fixture`),
+///   `compare_e4`, `compare_f32_bits`, `compare_output`, `summarize_head_diff`,
+///   and `bytes_to_f32_vec`.
+/// - `nr_model.blood`: bytes-based `nr_parse_manifest_stages`, caller-owned
+///   `NrModel` (optional SHA-256 check, single 256 B-aligned GPU weight buffer
+///   via `Buffer.write`, lazy `ensure_int8`/`ensure_mxint8`, idempotent
+///   `.destroy(dev)`), and deterministic synthetic 31/71-block builder.
+/// - `nr_shaders_{common,ops,exact,fast,int8}.blood`: verbatim clean-room MSL.
+namespace opendlss_nr_metal
+
+/// Package ABI version for `opendlss_nr_metal`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// `MTLPixelFormatRG11B10Float` (identical across macOS & iOS Metal SDKs; not
+/// currently re-exported by `port_metal4.consts`).
+pub const PIXEL_FORMAT_RG11B10_FLOAT: u32 = 92u32
+
+/// Typed error returned by `opendlss_nr_metal` operations.
+@derive(Eq, Show)
+pub enum NrError {
+    InvalidArgument { message: str }
+    InvalidManifest { message: str }
+    InvalidModel { message: str }
+    InvalidFixture { message: str }
+    HashMismatch { message: str }
+    Overflow { message: str }
+    Unavailable { message: str }
+    UnsupportedPrecision { message: str }
+    Metal { message: str }
+    Destroyed { message: str }
+}
+
+/// Return a human-readable diagnostic string for `e`.
+pub fn NrError.message(e: NrError) -> str {
+    match e {
+        .InvalidArgument { message } => message.clone()
+        .InvalidManifest { message } => message.clone()
+        .InvalidModel { message } => message.clone()
+        .InvalidFixture { message } => message.clone()
+        .HashMismatch { message } => message.clone()
+        .Overflow { message } => message.clone()
+        .Unavailable { message } => message.clone()
+        .UnsupportedPrecision { message } => message.clone()
+        .Metal { message } => message.clone()
+        .Destroyed { message } => message.clone()
+    }
+}
+
+/// Named binary payload supplied by the caller so this package stays `caps: []`.
+/// For `NrModel.load_bytes`, `name` is the stage's `NrStageSpec.file` (e.g.
+/// `"stage0.bin"`). For fixture files, `name` is the relative `"file"` string
+/// from `manifest.json`.
+@derive(Eq, Show)
+pub struct NrNamedBytes {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// Caller-reported byte length for a relative fixture file path.
+@derive(Eq, Show)
+pub struct NrFileSize {
+    pub name: str
+    pub byte_len: u64
+}
+
+/// Stage descriptor parsed from a model `manifest.json` so callers can read
+/// `model/<file>` via `.Fs` before invoking `NrModel.load_bytes`.
+@derive(Eq, Show)
+pub struct NrStageSpec {
+    pub id: str
+    pub file: str
+    pub packed_byte_len: u64
+    pub sha256: Option<str>
+}
+
+/// Concatenate all five verbatim clean-room MSL sources separated by `'\n'`
+/// (`common`, `ops`, `exact`, `fast`, `int8`), matching `graph.rs:437-449`.
+pub fn combined_msl_source() -> str {
+    let out = std.bytes.Bytes.with_capacity(163_840u64)
+    append_msl_common(mut out)
+    out.push_byte('\n')
+    append_msl_ops(mut out)
+    out.push_byte('\n')
+    append_msl_exact(mut out)
+    out.push_byte('\n')
+    append_msl_fast(mut out)
+    out.push_byte('\n')
+    append_msl_int8(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Convert a `port_metal4.MetalError` into `NrError`.
+priv fn err_from_metal(ctx: str, e: port_metal4.MetalError) -> NrError {
+    let detail = match e {
+        .Unavailable { message } => message.clone()
+        .InvalidArgument { message } => message.clone()
+        .OutOfBounds => "out of bounds"
+        .Failed { message } => message.clone()
+    }
+    .Metal { message: "nr: $ctx: $detail" }
+}
+
+/// Remove `h` from `dev`'s residency set and release it if non-null.
+priv fn retire_resident(
+    dev: metal_core.device.Device,
+    h: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !h.is_null() {
+        dev.remove_resident(h)
+        port_metal4.release(h)
+    }
+}
+
+/// Overflow-free unsigned 32-bit ceiling division (`b` must be non-zero).
+priv fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    if a == 0u32 { 0u32 } else { (a - 1u32) / b + 1u32 }
+}
+
+/// Append `count` zero bytes to `out` in 4 KiB chunks.
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    let zeros: [u8; 4096] = [0u8; 4096]
+    let rem = count
+    while rem >= 4096u64 {
+        out.push_bytes(zeros)
+        rem -= 4096u64
+    }
+    if rem > 0u64 {
+        out.push_bytes(zeros[0u64..rem])
+    }
+}
+
+/// Allocate a zero-initialized `Vec<u8>` of length `len`.
+priv fn zero_vec(len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(len)
+    push_zero_bytes(mut b, len)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Return true when `a` and `b` are equal ignoring ASCII letter case.
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Format an `f64` with 6 decimal digits (ties-to-even), safe on NaN/Inf.
+priv fn fmt_f64_6(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        return if x < 0.0 { "-inf" } else { "inf" }
+    }
+    let v = if x == 0.0 { 0.0 } else { x }
+    let out: str = ""
+    std.text.push_f64_ties_even(mut out, v, 6u8)
+    out
+}
+
+/// Format a byte as two lowercase hexadecimal digits.
+priv fn fmt_hex_u8(b: u8) -> str {
+    let out: str = ""
+    std.text.push_hex_u64(mut out, b.to_u64(), 2u64)
+    out
+}
