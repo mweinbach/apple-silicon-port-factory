@@ -96,6 +96,28 @@ pub fn dx_put_conc(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
+/// Weak per-window identity. The manager is discarded with its last external
+/// reference and never keeps the underlying window alive.
+pub fn dx_current_view(mut st: Winrt1State, out_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo,
+} {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let hwnd = Winrt1Host.core_window_for_thread()
+    if hwnd == 0u64 || !Winrt1Host.is_window(hwnd) { return ret_i32(-2147417842) }
+    if st.dx_current.get_cloned(hwnd) is .Some(va) {
+        let _ = obj_add_ref(mut st, va)
+        wr_u64(out_va, va)
+        return ret_i32(S_OK)
+    }
+    let va = alloc_obj(mut st, OKIND_DX_MANAGER, [VT_DX_MGR])
+    if va == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.dx_managers.insert(va, DxManagerData { hwnd, concurrent: false, handlers: [] })
+    st.dx_current.insert(hwnd, va)
+    wr_u64(out_va, va)
+    ret_i32(S_OK)
+}
+
 pub fn dx_get_for_window(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let ppv = a.r9
     if !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }

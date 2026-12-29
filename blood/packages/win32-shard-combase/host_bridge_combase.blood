@@ -106,8 +106,9 @@ priv fn wb_core_builtin_factory(
         return .Handled { hr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0) }
     }
 
-    // 3. win32-t3-winrt-1 (`0x8B`) HostName / EndpointPair
-    if class_name == "Windows.Networking.HostName" || class_name == "Windows.Networking.EndpointPair" {
+    // 3. win32-t3-winrt-1 (`0x8B`) networking and dataexchange factories
+    let is_drag = class_name == win32_t3_winrt_1.RC_CORE_DRAG_DROP_MANAGER
+    if is_drag || class_name == "Windows.Networking.HostName" || class_name == "Windows.Networking.EndpointPair" {
         if wb_hstring_create_str(class_name) is .Some((hhr, hs)) && hhr >= 0i32 && hs != 0u64 {
             defer { let _ = wb_hstring_delete(hs) }
             port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
@@ -117,7 +118,11 @@ priv fn wb_core_builtin_factory(
                     .Claimed { lease, value } => {
                         let res = if wb_ensure_winrt1_ready(mut value) {
                             let wa = win32_t3_winrt_1.Win64Args.from_host_call(hs, sc.0, 0u64, 0u64, 0u64)
-                            let rv = win32_t3_winrt_1.hn_dll_get_activation_factory_io(mut value[0u64], wa)
+                            let rv = if is_drag {
+                                win32_t3_winrt_1.dx_dll_get_activation_factory(mut value[0u64], wa)
+                            } else {
+                                win32_t3_winrt_1.hn_dll_get_activation_factory_io(mut value[0u64], wa)
+                            }
                             .Some(wb_i32_lo(rv))
                         } else {
                             .None

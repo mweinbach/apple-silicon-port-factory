@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twinapi_appcore/view/window.rs.
+// WinRT DLLs, Wine project authors. See THIRD_PARTY_NOTICES.md.
+namespace win32_shard_combase
+
+// USER32 owns the window, message queue, visibility, and handle lifetime.
+// Start hidden so the framework can choose when to activate it.
+priv fn wb_open_core_window() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return 0u64 }
+    defer wb_scratch_free(sc)
+    let cls = std.bytes.of_str("STATIC")
+    for i in 0u64..cls.len() {
+        port_guest_mem.GuestMemSys.wr_u16(sc.0 + 2u64 * i, cls[i].to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(sc.0 + 2u64 * cls.len(), 0u16)
+    let args: [u64; 12] = [
+        0u64, sc.0, 0u64, 0x00CF_0000u64, 0u64, 0u64, 1280u64, 720u64, 0u64, 0u64, 0u64, 0u64,
+    ]
+    wb_dispatch_dll("user32.dll", "CreateWindowExW", args) ?? 0u64
+}
+
+// One message, including the owning thread's WM_QUIT. Pumping with a blocking
+// GetMessage is only legal for the wait modes of CoreDispatcher.ProcessEvents.
+priv fn wb_pump_core_message(wait: bool) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wb_scratch_alloc(48u64) else { return -1i32 }
+    defer wb_scratch_free(sc)
+    let got = if wait {
+        wb_dispatch_dll("user32.dll", "GetMessageW", [sc.0, 0u64, 0u64, 0u64])
+    } else {
+        wb_dispatch_dll("user32.dll", "PeekMessageW", [sc.0, 0u64, 0u64, 0u64, 1u64])
+    }
+    let .Some(result) = got else { return -1i32 }
+    if wb_i32_lo(result) < 0i32 { return -1i32 }
+    if result == 0u64 { return if wait { -1i32 } else { 0i32 } }
+    if port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64) == 18u32 { return -1i32 }
+    let _ = wb_dispatch_dll("user32.dll", "TranslateMessage", [sc.0])
+    let _ = wb_dispatch_dll("user32.dll", "DispatchMessageW", [sc.0])
+    1i32
+}
+
+priv fn wb_core_bounds(hwnd: u64, out_va: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wb_scratch_alloc(24u64) else { return false }
+    defer wb_scratch_free(sc)
+    if (wb_dispatch_dll("user32.dll", "GetClientRect", [hwnd, sc.0]) ?? 0u64) == 0u64 { return false }
+    let dpi = wb_u32_lo(wb_dispatch_dll("user32.dll", "GetDpiForWindow", [hwnd]) ?? 96u64)
+    let scale = if dpi == 0u32 { 1.0f32 } else { 96.0f32 / dpi.to_f32() }
+    for i in 0u64..4u64 {
+        let v = port_guest_mem.GuestMemSys.rd_u32(sc.0 + i * 4u64).cast_signed().to_f32() * scale
+        port_guest_mem.GuestMemSys.wr_u32(out_va + i * 4u64, std.f32.to_bits(v))
+    }
+    true
+}

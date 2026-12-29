@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twinapi_appcore/view.rs and Wine's
+// windows.applicationmodel.core.idl (Wine project authors). See THIRD_PARTY_NOTICES.md.
+namespace win32_t3_winrt_2
+
+// CoreApplication.Run calls out through Win64, including during failure cleanup.
+// Never keep the shard state leased, an iterator, or an object table borrow across
+// an application callback. The framework may call back into any WinRT object.
+pub const RPC_E_WRONG_THREAD: i32 = -2147417842
+pub const RO_E_CLOSED: i32 = -2147483629
+
+priv fn view_out(
+    mut st: Win32T3Winrt2State, addr: u64, va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
+    if !accessible_bytes(addr, 8u64, true) { return ret_i32(E_POINTER) }
+    if va != 0u64 { let _ = com_call_add_ref(mut st, va) }
+    wr_u64(addr, va)
+    ret_i32(S_OK)
+}
+
+pub fn current_core_view(
+    mut st: Win32T3Winrt2State, out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if st.core_run.view == 0u64 || effective_tid() != st.core_run.owner {
+        return ret_i32(RPC_E_WRONG_THREAD)
+    }
+    let view = st.core_run.view
+    view_out(mut st, out_va, view)
+}
+
+/// The UI.Core statics live in the sibling WinRT domain. Return one owned
+/// reference to the same identity as IFrameworkView.SetWindow.
+pub fn current_core_hwnd(st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+    if effective_tid() != st.core_run.owner || st.core_run.closed { 0u64 } else { st.core_run.hwnd }
+}
+
+pub fn current_core_window(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
+    if current_core_hwnd(st) == 0u64 { return 0u64 }
+    let win = st.core_run.window
+    if win != 0u64 { let _ = com_call_add_ref(mut st, win) }
+    win
+}
+
+pub fn core_guest_call(
+    obj: u64, slot: u64, x: u64, y: u64, z: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return E_UNEXPECTED }
+    let target = check_com_method(st, obj, slot)
+    Win32T3Winrt2StateLease.put(move st)
+    match target {
+        .Ok(fn_va) => match invoke_com_fn_unlocked(fn_va, obj, x, y, z) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_NOTIMPL
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn run_framework(
+    framework: u64, view: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    // Initialize sees the view but no window. SetWindow runs after publication.
+    let init = core_guest_call(framework, 6u64, view, 0u64, 0u64)
+    if init < 0i32 { return init }
+    let hr = run_initialized_view(framework)
+    let cleanup = core_guest_call(framework, 10u64, 0u64, 0u64, 0u64)
+    if hr < 0i32 { hr } else { cleanup }
+}
+
+priv fn run_initialized_view(
+    framework: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    let hwnd = Winrt2Host.open_core_window()
+    if hwnd == 0u64 { return E_FAIL }
+    let old_proc = Winrt2Host.attach_core_window(hwnd, INTERNAL_CORE_WNDPROC)
+    if old_proc == 0u64 {
+        Winrt2Host.close_core_window(hwnd)
+        return E_FAIL
+    }
+    let .Some(st) = Win32T3Winrt2StateLease.take() else {
+        Winrt2Host.close_core_window(hwnd)
+        return E_UNEXPECTED
+    }
+    st.core_run.hwnd = hwnd
+    st.core_run.saved_proc = old_proc
+    let .Some((_, w)) = alloc_com_obj(
+        mut st, OBJ_CORE_WINDOW, [IF_CORE_WINDOW, IF_WINDOW_INTEROP, IF_WINDOW_INTERNAL],
+        [IID_CORE_WINDOW, IID_WINDOW_INTEROP, IID_WINDOW_INTERNAL],
+        false, DLL_OWNER_NONE, 0u32, 0u64, true,
+    ) else {
+        Win32T3Winrt2StateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    st.core_run.window = w
+    let .Some((_, d)) = alloc_com_obj(
+        mut st, OBJ_CORE_DISPATCHER, [IF_CORE_DISPATCHER], [IID_CORE_DISPATCHER],
+        false, DLL_OWNER_NONE, 0u32, 0u64, true,
+    ) else {
+        Win32T3Winrt2StateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    st.core_run.dispatcher = d
+    Win32T3Winrt2StateLease.put(move st)
+    let set = core_guest_call(framework, 7u64, w, 0u64, 0u64)
+    if set < 0i32 { return set }
+    let load_hr = core_guest_call(framework, 8u64, 0u64, 0u64, 0u64)
+    if load_hr < 0i32 { return load_hr }
+    let .Some(ready) = Win32T3Winrt2StateLease.take() else { return E_UNEXPECTED }
+    ready.core_run.pending_launch = true
+    Win32T3Winrt2StateLease.put(move ready)
+    core_guest_call(framework, 9u64, 0u64, 0u64, 0u64)
+}
+
+priv fn run_core_app(
+    source: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    if source == 0u64 { return E_INVALIDARG }
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return E_UNEXPECTED }
+    if st.core_run.view != 0u64 {
+        Win32T3Winrt2StateLease.put(move st)
+        return E_ILLEGAL_METHOD_CALL
+    }
+    let out_va = state_heap_alloc(mut st, 8u64, true)
+    if out_va == 0u64 {
+        Win32T3Winrt2StateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    let .Some((_, view)) = alloc_com_obj(
+        mut st, OBJ_CORE_VIEW, [IF_CORE_VIEW], [IID_CORE_VIEW], false, DLL_OWNER_NONE, 0u32, 0u64, true,
+    ) else {
+        state_heap_free(mut st, out_va)
+        Win32T3Winrt2StateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    st.core_run.owner = effective_tid()
+    st.core_run.view = view
+    Win32T3Winrt2StateLease.put(move st)
+
+    let created = core_guest_call(source, 6u64, out_va, 0u64, 0u64)
+    let framework = rd_u64(out_va)
+    let result = if created < 0i32 {
+        created
+    } else if framework == 0u64 {
+        E_UNEXPECTED
+    } else {
+        let hr = run_framework(framework, view)
+        com_call_ref_unlocked(framework, 2u64)
+        hr
+    }
+
+    let .Some(last) = Win32T3Winrt2StateLease.take() else { return E_UNEXPECTED }
+    state_heap_free(mut last, out_va)
+    let run = std.mem.replace(mut last.core_run, CoreRun.empty())
+    Win32T3Winrt2StateLease.put(move last)
+    close_view_queue(run.hwnd, run.work.view_of())
+    for i in 0u64..run.window_events.len() {
+        com_call_ref_unlocked(run.window_events[i].handler, 2u64)
+    }
+    for i in 0u64..run.handlers.len() { com_call_ref_unlocked(run.handlers[i].handler, 2u64) }
+    com_call_ref_unlocked(run.cursor, 2u64)
+    com_call_ref_unlocked(run.dispatcher, 2u64)
+    com_call_ref_unlocked(run.window, 2u64)
+    com_call_ref_unlocked(run.view, 2u64)
+    result
+}
+
+pub fn deliver_launch() -> i32 needs {
+    port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo,
+} {
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return E_UNEXPECTED }
+    if !st.core_run.pending_launch {
+        Win32T3Winrt2StateLease.put(move st)
+        return S_FALSE
+    }
+    st.core_run.pending_launch = false
+    let sender = st.core_run.view
+    let handlers: Vec<u64> = Vec.with_capacity(st.core_run.handlers.len())
+    for i in 0u64..st.core_run.handlers.len() {
+        handlers.push(st.core_run.handlers[i].handler)
+    }
+    let .Some((_, args)) = alloc_com_obj(
+        mut st, OBJ_ACTIVATED_ARGS, [IF_ACTIVATED_ARGS, IF_LAUNCH_ARGS], [IID_ACTIVATED_ARGS, IID_LAUNCH_ARGS],
+        false, DLL_OWNER_NONE, 0u32, 0u64, true,
+    ) else {
+        Win32T3Winrt2StateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    Win32T3Winrt2StateLease.put(move st)
+    for i in 0u64..handlers.len() { com_call_ref_unlocked(handlers[i], 1u64) }
+    let res = for i in 0u64..handlers.len() {
+        let hr = core_guest_call(handlers[i], 3u64, sender, args, 0u64)
+        if hr < 0i32 { break hr }
+    } else { S_OK }
+    for i in 0u64..handlers.len() { com_call_ref_unlocked(handlers[i], 2u64) }
+    com_call_ref_unlocked(args, 2u64)
+    res
+}
+
+pub fn try_core_dispatch_unlocked_io(
+    slot: u32, a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    // Core exports are infrequent; avoid a lease for all other method bands.
+    if slot.to_u64() < FIRST_CORE_VIEW_SLOT && !is_core_app_run_slot(slot) { return .None }
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return .None }
+    if slot.to_u64() >= st.com_slot_map.len() || st.destroyed {
+        Win32T3Winrt2StateLease.put(move st)
+        return .None
+    }
+    let packed = st.com_slot_map[slot.to_u64()]
+    let iface_id = low_u16((packed >> 16u32).to_u64())
+    let m = low_u16((packed & 0xFFFFu32).to_u64())
+    let valid = if lookup_iface(st, a.rcx) is .Some(ie) { ie.iface_id == iface_id } else { false }
+    Win32T3Winrt2StateLease.put(move st)
+    if !valid { return .None }
+    if iface_id == IF_CORE_WINDOW && (m == 34u16 || m == 35u16 || m == 36u16 || m == 37u16 || m == 56u16 || m == 57u16) {
+        return .Some(ret_i32(core_window_event_io(a.rcx, m, a.rdx, a.r8)))
+    }
+    if iface_id == IF_WINDOW_INTERNAL && (m == 19u16 || m == 20u16) {
+        let event_slot = if m == 19u16 { 58u16 } else { 59u16 }
+        return .Some(ret_i32(core_window_event_io(a.rcx - 16u64, event_slot, a.rdx, a.r8)))
+    }
+    if iface_id == IF_CORE_APP && m == 13u16 {
+        return .Some(ret_i32(run_core_app(a.rdx)))
+    }
+    if iface_id == IF_CORE_VIEW && (m == 7u16 || m == 8u16) {
+        return .Some(ret_i32(view_event_unlocked(a.rcx, m == 7u16, a.rdx, a.r8)))
+    }
+    if iface_id == IF_CORE_WINDOW && (m == 18u16 || m == 19u16) {
+        let .Some(v) = Win32T3Winrt2StateLease.take() else { return .Some(ret_i32(E_UNEXPECTED)) }
+        let handle = v.core_run.hwnd
+        let hr = if a.rcx != v.core_run.window || v.core_run.closed {
+            RO_E_CLOSED
+        } else if v.core_run.owner != effective_tid() {
+            RPC_E_WRONG_THREAD
+        } else {
+            if m == 19u16 { v.core_run.closed = true; v.core_run.hwnd = 0u64 }
+            S_OK
+        }
+        let work: Vec<CoreDispatchWork> = if m == 19u16 && hr == S_OK {
+            std.mem.replace(mut v.core_run.work, [])
+        } else { [] }
+        Win32T3Winrt2StateLease.put(move v)
+        if hr < 0i32 { return .Some(ret_i32(hr)) }
+        if m == 19u16 {
+            close_view_queue(handle, work.view_of())
+        } else {
+            if !Winrt2Host.show_core_window(handle) { return .Some(ret_i32(E_FAIL)) }
+            if Win32T3Winrt2StateLease.take() is .Some(shown) {
+                if shown.core_run.window == a.rcx { shown.core_run.visible = true }
+                Win32T3Winrt2StateLease.put(move shown)
+            }
+        }
+        return .Some(ret_i32(S_OK))
+    }
+    if iface_id == IF_CORE_DISPATCHER && (m == 8u16 || m == 9u16) {
+        let idle = m == 9u16
+        let priority = if idle { -2i32 } else { low_u32(a.rdx).cast_signed() }
+        let callback = if idle { a.rdx } else { a.r8 }
+        let output = if idle { a.r8 } else { a.r9 }
+        return .Some(ret_i32(enqueue_core_work(a.rcx, priority, idle, callback, output)))
+    }
+    if iface_id == IF_CORE_DISPATCHER && m == 7u16 {
+        return .Some(ret_i32(process_core_events(a.rcx, low_u32(a.rdx))))
+    }
+    .None
+}
+
+// Delegate source slot 7 is add_Activated; delegate Invoke is IUnknown slot 3.
+// AddRef, Release, CreateView and all framework/handler calls permit reentry.
+priv fn view_event_unlocked(va: u64, add: bool, handler_or_token: u64, result_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo,
+} {
+    if add {
+        if !accessible_bytes(result_va, 8u64, true) { return E_POINTER }
+        if handler_or_token == 0u64 { return E_INVALIDARG }
+        com_call_ref_unlocked(handler_or_token, 1u64)
+    }
+    let .Some(st) = Win32T3Winrt2StateLease.take() else {
+        if add { com_call_ref_unlocked(handler_or_token, 2u64) }
+        return E_UNEXPECTED
+    }
+    if st.core_run.view != va || st.core_run.owner != effective_tid() {
+        Win32T3Winrt2StateLease.put(move st)
+        if add { com_call_ref_unlocked(handler_or_token, 2u64) }
+        return RPC_E_WRONG_THREAD
+    }
+    if add {
+        let token = next_event_token(mut st)
+        st.core_run.handlers.push(EventEntry { token, handler: handler_or_token })
+        wr_i64(result_va, token)
+        Win32T3Winrt2StateLease.put(move st)
+    } else {
+        let (left, handler) = ev_remove_by_token(st.core_run.handlers.view_of(), handler_or_token.cast_signed())
+        st.core_run.handlers = move left
+        Win32T3Winrt2StateLease.put(move st)
+        com_call_ref_unlocked(handler, 2u64)
+    }
+    S_OK
+}
+
+priv fn process_core_events(
+    dispatcher: u64, mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    if mode > 3u32 { return E_INVALIDARG }
+    let did_work = false
+    loop {
+        let .Some(st) = Win32T3Winrt2StateLease.take() else { return E_UNEXPECTED }
+        let closed = st.core_run.closed || st.core_run.dispatcher != dispatcher
+        let owner = st.core_run.owner
+        let launch = st.core_run.pending_launch
+        Win32T3Winrt2StateLease.put(move st)
+        if closed { return if did_work { S_OK } else { RO_E_CLOSED } }
+        if owner != effective_tid() { return RPC_E_WRONG_THREAD }
+        if launch {
+            let hr = deliver_launch()
+            if hr < 0i32 { return hr }
+        } else if !drain_one_core_task(dispatcher, false) {
+            let result = Winrt2Host.pump_core_message(false)
+            if result < 0i32 { return S_OK }
+            if result == 0i32 && !drain_one_core_task(dispatcher, true) {
+                if mode != 2u32 && (mode != 0u32 || did_work) { return S_OK }
+                if Winrt2Host.pump_core_message(true) <= 0i32 { return S_OK }
+            }
+        }
+        did_work = true
+        if mode == 1u32 { return S_OK }
+    }
+}

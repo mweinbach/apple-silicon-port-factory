@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twinapi_appcore/view.rs, view/activation.rs,
+// and view/window.rs. Wine project authors. See THIRD_PARTY_NOTICES.md.
+namespace win32_t3_winrt_2
+
+/// Accessors with no external delegate calls. Run and the pump go through the
+/// unlocked entry so guest code can obtain the current view and window.
+pub fn dispatch_core_view(
+    mut st: Win32T3Winrt2State, obj_id: u32, obj: ComObj, iface_id: u16, m: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
+    if iface_id >= IF_WINDOW_INTERNAL {
+        return dispatch_window_args(mut st, obj_id, obj, iface_id, m, a)
+    }
+    if iface_id == IF_CORE_CURSOR_FACTORY && m == 6u16 {
+        if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
+        wr_u64(a.r9, 0u64)
+        let kind = low_u32(a.rdx)
+        if kind > 15u32 { return ret_i32(E_INVALIDARG) }
+        let .Some((_, va)) = alloc_com_obj(mut st, OBJ_CORE_CURSOR, [IF_CORE_CURSOR], [IID_CORE_CURSOR],
+            false, DLL_OWNER_NONE, kind, low_u32(a.r8).to_u64(), true) else { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(a.r9, va)
+        return ret_i32(S_OK)
+    }
+    if iface_id == IF_CORE_CURSOR && (m == 6u16 || m == 7u16) {
+        if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+        wr_u32(a.rdx, if m == 6u16 { low_u32(obj.aux) } else { obj.meta })
+        return ret_i32(S_OK)
+    }
+    let run = st.core_run
+    if iface_id == IF_CORE_PRIVATE {
+        // ICoreApplicationPrivate's final error pass is independent of the
+        // public event. Its slots 11 and 12 share the event-handler ABI.
+        if m == 11u16 || m == 12u16 {
+            return dispatch_twinapi_com(mut st, obj_id, obj, iface_id, m, a) ?? ret_i32(E_NOTIMPL)
+        }
+        return ret_i32(E_NOTIMPL)
+    }
+    if iface_id == IF_ACTIVATED_ARGS {
+        if m == 6u16 || m == 7u16 {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            // Launch, NotRunning.
+            wr_i32(a.rdx, 0i32)
+            return ret_i32(S_OK)
+        }
+        if m == 8u16 { return view_out(mut st, a.rdx, 0u64) }
+    }
+    if iface_id == IF_LAUNCH_ARGS {
+        if m == 6u16 { return write_hstring_out(mut st, a.rdx, "") }
+        if m == 7u16 { return write_hstring_out(mut st, a.rdx, "App") }
+    }
+    if iface_id == IF_CORE_IDLE_ARGS && m == 6u16 {
+        return core_bool(a.rdx, st.core_run.work.is_empty())
+    }
+    let is_owner = effective_tid() == run.owner
+    if iface_id == IF_CORE_VIEW {
+        if m == 9u16 { return core_bool(a.rdx, true) }
+        if m == 10u16 { return core_bool(a.rdx, false) }
+        if m == 6u16 {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, 0u64)
+            if run.view != obj.base_va || !is_owner { return ret_i32(RPC_E_WRONG_THREAD) }
+            return view_out(mut st, a.rdx, run.window)
+        }
+    }
+    if iface_id == IF_CORE_DISPATCHER && m == 6u16 {
+        return core_bool(a.rdx, is_owner && run.dispatcher == obj.base_va)
+    }
+    if iface_id == IF_CORE_WINDOW || iface_id == IF_WINDOW_INTEROP {
+        if !is_owner && run.window == obj.base_va { return ret_i32(RPC_E_WRONG_THREAD) }
+        if run.window != obj.base_va || run.closed { return ret_i32(RO_E_CLOSED) }
+        if iface_id == IF_WINDOW_INTEROP {
+            if m != 3u16 { return ret_i32(E_NOTIMPL) }
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, run.hwnd)
+            return ret_i32(S_OK)
+        }
+        match m {
+            7u16 => {
+                if !accessible_bytes(a.rdx, 16u64, true) { return ret_i32(E_POINTER) }
+                if !Winrt2Host.core_bounds(run.hwnd, a.rdx) { return ret_i32(E_FAIL) }
+                return ret_i32(S_OK)
+            }
+            8u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                wr_u64(a.rdx, 0u64)
+                Winrt2Host.originate_core_error(E_NOTIMPL, "Windows.UI.Core.CoreWindow.CustomProperties is unavailable")
+                return ret_i32(E_NOTIMPL)
+            }
+            9u16 => {
+                let dispatcher = run.dispatcher
+                return view_out(mut st, a.rdx, dispatcher)
+            }
+            14u16 => {
+                let cursor = st.core_run.cursor
+                return view_out(mut st, a.rdx, cursor)
+            }
+            15u16 => {
+                if a.rdx != 0u64 {
+                    let .Some(ie) = lookup_iface(st, a.rdx) else { return ret_i32(E_NOINTERFACE) }
+                    if ie.iface_id != IF_CORE_CURSOR { return ret_i32(E_NOINTERFACE) }
+                    let _ = com_add_ref_id(mut st, ie.obj_id)
+                }
+                let old = st.core_run.cursor
+                st.core_run.cursor = a.rdx
+                if old != 0u64 { let _ = com_release_va(mut st, old) }
+                return ret_i32(S_OK)
+            }
+            17u16 => return core_bool(a.rdx, run.visible)
+            _ => {}
+        }
+    }
+    ret_i32(E_NOTIMPL)
+}
+
+pub fn core_bool(out_va: u64, value: bool) -> u64 needs { Winrt2Host, win32_rt_base.GuestIo } {
+    if !accessible_bytes(out_va, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(out_va, if value { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}

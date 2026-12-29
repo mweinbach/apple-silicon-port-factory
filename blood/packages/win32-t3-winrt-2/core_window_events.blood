@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twinapi_appcore/view/window/events.rs
+// and Wine windows.ui.core.idl. See THIRD_PARTY_NOTICES.md.
+namespace win32_t3_winrt_2
+
+// Subscription keys use the add slot; internal movement has a separate ABI.
+priv const CORE_KEY_DOWN: u16 = 34u16
+priv const CORE_KEY_UP: u16 = 36u16
+priv const CORE_VISIBLE: u16 = 56u16
+priv const CORE_MOVED: u16 = 58u16
+
+pub fn core_window_event_io(
+    window: u64, m: u16, handler_or_token: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    let add = (m & 1u16) == 0u16
+    if add {
+        if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+        wr_i64(out_va, 0i64)
+        if handler_or_token == 0u64 { return E_INVALIDARG }
+        com_call_ref_unlocked(handler_or_token, 1u64)
+    }
+    let drop_handler = if add { handler_or_token } else { 0u64 }
+    let .Some(st) = Win32T3Winrt2StateLease.take() else {
+        com_call_ref_unlocked(drop_handler, 2u64)
+        return E_UNEXPECTED
+    }
+    let hr = if st.core_run.window != window || st.core_run.closed {
+        RO_E_CLOSED
+    } else if st.core_run.owner != effective_tid() {
+        RPC_E_WRONG_THREAD
+    } else if add {
+        let token = next_event_token(mut st)
+        st.core_run.window_events.push(CoreWindowHandler { slot: m, token, handler: handler_or_token })
+        drop_handler = 0u64
+        wr_i64(out_va, token)
+        S_OK
+    } else {
+        let keep: Vec<CoreWindowHandler> = []
+        for i in 0u64..st.core_run.window_events.len() {
+            let entry = st.core_run.window_events[i]
+            if entry.slot + 1u16 == m && entry.token == handler_or_token.cast_signed() {
+                drop_handler = entry.handler
+            } else {
+                keep.push(entry)
+            }
+        }
+        st.core_run.window_events = move keep
+        S_OK
+    }
+    Win32T3Winrt2StateLease.put(move st)
+    com_call_ref_unlocked(drop_handler, 2u64)
+    hr
+}
+
+pub fn dispatch_window_args(
+    mut st: Win32T3Winrt2State, obj_id: u32, obj: ComObj, iface_id: u16, m: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
+    if iface_id == IF_WINDOW_HANDLED {
+        if m == 6u16 { return core_bool(a.rdx, st.event_handled.get_cloned(obj_id) ?? false) }
+        if m == 7u16 {
+            st.event_handled.insert(obj_id, low_u8(a.rdx) != 0u8)
+            return ret_i32(S_OK)
+        }
+    }
+    if iface_id == IF_VISIBILITY_EVENT && m == 6u16 { return core_bool(a.rdx, obj.meta != 0u32) }
+    if iface_id == IF_KEY_EVENT {
+        if m == 6u16 {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            wr_u32(a.rdx, obj.meta)
+            return ret_i32(S_OK)
+        }
+        if m == 7u16 {
+            if !accessible_bytes(a.rdx, 12u64, true) { return ret_i32(E_POINTER) }
+            // CorePhysicalKeyStatus has two UINT32 fields followed by four
+            // booleans: IsExtendedKey, IsMenuKeyDown, WasKeyDown, IsKeyReleased.
+            let l = low_u32(obj.aux)
+            wr_u32(a.rdx, l & 0xFFFFu32)
+            wr_u32(a.rdx + 4u64, (l >> 16u32) & 255u32)
+            wr_u8(a.rdx + 8u64, low_u8(((l >> 24u32) & 1u32).to_u64()))
+            for i in 0u64..3u64 {
+                wr_u8(a.rdx + 9u64 + i, low_u8(((l >> (29u32 + i.to_u32())) & 1u32).to_u64()))
+            }
+            return ret_i32(S_OK)
+        }
+        if m == 8u16 { return core_bool(a.rdx, st.event_handled.get_cloned(obj_id) ?? false) }
+        if m == 9u16 {
+            st.event_handled.insert(obj_id, low_u8(a.rdx) != 0u8)
+            return ret_i32(S_OK)
+        }
+    }
+    ret_i32(E_NOTIMPL)
+}
+
+/// Snapshot before invoking guest code. A delegate can remove its own token,
+/// release the sender or close the view without invalidating the iteration.
+pub fn core_window_message_io(
+    hwnd: u64, message: u64, wp: u64, lp: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    let slot = match low_u32(message) {
+        0x0100u32 | 0x0104u32 => CORE_KEY_DOWN
+        0x0101u32 | 0x0105u32 => CORE_KEY_UP
+        0x0018u32 => CORE_VISIBLE
+        0x0003u32 => CORE_MOVED
+        _ => return false
+    }
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return false }
+    if hwnd == 0u64 || current_core_hwnd(st) != hwnd {
+        Win32T3Winrt2StateLease.put(move st)
+        return false
+    }
+    if slot == CORE_VISIBLE { st.core_run.visible = wp != 0u64 }
+    let snapshot: Vec<u64> = []
+    for i in 0u64..st.core_run.window_events.len() {
+        let entry = st.core_run.window_events[i]
+        if entry.slot == slot { snapshot.push(entry.handler) }
+    }
+    if snapshot.is_empty() {
+        Win32T3Winrt2StateLease.put(move st)
+        return false
+    }
+    let args = if slot == CORE_MOVED {
+        0u64
+    } else if slot == CORE_VISIBLE {
+        if alloc_com_obj(mut st, OBJ_CORE_VISIBILITY_ARGS, [IF_VISIBILITY_EVENT], [IID_VISIBILITY_EVENT],
+            false, DLL_OWNER_NONE, if wp == 0u64 { 0u32 } else { 1u32 }, 0u64, true) is .Some((_, va)) { va } else { 0u64 }
+    } else {
+        if alloc_com_obj(mut st, OBJ_CORE_KEY_ARGS, [IF_KEY_EVENT, IF_WINDOW_HANDLED],
+            [IID_KEY_EVENT, IID_WINDOW_HANDLED], false, DLL_OWNER_NONE, low_u32(wp), lp, true) is .Some((_, va)) { va } else { 0u64 }
+    }
+    if slot != CORE_MOVED && args == 0u64 {
+        Win32T3Winrt2StateLease.put(move st)
+        return false
+    }
+    let sender = st.core_run.window
+    let _ = com_call_add_ref(mut st, sender)
+    Win32T3Winrt2StateLease.put(move st)
+    for i in 0u64..snapshot.len() { com_call_ref_unlocked(snapshot[i], 1u64) }
+    for i in 0u64..snapshot.len() {
+        let _ = core_guest_call(snapshot[i], 3u64, sender, args, 0u64)
+    }
+    for i in 0u64..snapshot.len() { com_call_ref_unlocked(snapshot[i], 2u64) }
+    let handled = false
+    if Win32T3Winrt2StateLease.take() is .Some(done) {
+        if lookup_iface(done, args) is .Some(ie) {
+            handled = done.event_handled.get_cloned(ie.obj_id) ?? false
+        }
+        let _ = com_release_va(mut done, args)
+        let _ = com_release_va(mut done, sender)
+        Win32T3Winrt2StateLease.put(move done)
+    }
+    handled
+}

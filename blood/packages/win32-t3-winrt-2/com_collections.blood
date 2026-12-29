@@ -98,6 +98,16 @@ pub fn create_completed_async_action(
     result_hr: i32,
     dll_owner: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let status = if result_hr < 0i32 { ASYNC_STATUS_ERROR } else { ASYNC_STATUS_COMPLETED }
+    create_async_action(mut st, status, result_hr, dll_owner)
+}
+
+pub fn create_async_action(
+    mut st: Win32T3Winrt2State,
+    status: u32,
+    result_hr: i32,
+    dll_owner: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_ASYNC_ACTION,
@@ -110,7 +120,6 @@ pub fn create_completed_async_action(
         false,
     ) else { return 0u64 }
     let aid = next_async_id(mut st)
-    let status = if result_hr < 0i32 { ASYNC_STATUS_ERROR } else { ASYNC_STATUS_COMPLETED }
     st.async_ops.insert(id, AsyncObjData {
         async_id: aid
         op_iid: IID_IASYNCACTION
@@ -354,7 +363,7 @@ priv fn dispatch_async_op(
             return ret_i32(E_INVALIDARG)
         }
         if iface_id == IF_ASYNC_ACTION {
-            if !closed && (status == ASYNC_STATUS_COMPLETED || status == ASYNC_STATUS_ERROR) {
+            if !closed && (status == ASYNC_STATUS_COMPLETED || status == ASYNC_STATUS_ERROR || status == ASYNC_STATUS_CANCELED) {
                 return ret_i32(err)
             }
             return ret_i32(E_ILLEGAL_METHOD_CALL)

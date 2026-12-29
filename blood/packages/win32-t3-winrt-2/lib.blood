@@ -36,16 +36,22 @@ pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
 /// Default base VA of internal COM/WinRT vtable method tokens (`0xFFFF_4000_8C01_0000`).
 pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
 /// Number of distinct COM/WinRT interface vtables.
-pub const IFACE_COUNT: u64 = 118u64
-/// Total internal COM/WinRT vtable method tokens (`6` shared `IInspectable` + `699` per-interface).
-pub const COM_METHOD_COUNT: u64 = 705u64
+pub const IFACE_COUNT: u64 = 132u64
+/// First non-shared slot of IF_CORE_PRIVATE. The vtable test verifies this
+/// boundary and the Run token against the generated method map.
+pub const FIRST_CORE_VIEW_SLOT: u64 = 705u64
+/// Total internal COM/WinRT vtable method tokens (`6` shared `IInspectable` + `800` per-interface).
+pub const COM_METHOD_COUNT: u64 = 806u64
 /// Exclusive upper token index covering public exports and internal COM/WinRT vtable tokens.
 pub const COM_DISPATCH_END_INDEX: u64 = COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT
-/// Exclusive upper bound of internal COM/WinRT vtable tokens (`0xFFFF_4000_8C01_2C10`).
+/// Exclusive upper bound of internal COM/WinRT vtable tokens (`0xFFFF_4000_8C01_3260`).
 pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
 /// Exclusive upper bound of all populated synthetic tokens in slot `0x8C` (`COM_DISPATCH_END`).
 pub const DISPATCH_END: u64 = COM_DISPATCH_END
 /// Internal (non-exported) dispatch VA for `coremessaging.dispatcher_completion(action)`.
+/// Private window procedure, a separate token from the dispatcher completion.
+pub const INTERNAL_CORE_WNDPROC: u64 = DISPATCH_BASE + 0x0002_0010u64
+
 pub const INTERNAL_W25_DQ_COMP_VA: u64 = DISPATCH_BASE + 0x0002_0000u64
 
 /// Offset from `HostCall` `rsp` to the 5th Win64 argument (`index == 4`).
@@ -354,6 +360,20 @@ pub const IF_FFB_RAMP: u16 = 114u16
 pub const IF_FFB_PERIODIC: u16 = 115u16
 pub const IF_FFB_CONDITION: u16 = 116u16
 pub const IF_FFB_SPEC_FACTORY: u16 = 117u16
+pub const IF_CORE_PRIVATE: u16 = 118u16
+pub const IF_CORE_VIEW: u16 = 119u16
+pub const IF_CORE_WINDOW: u16 = 120u16
+pub const IF_WINDOW_INTEROP: u16 = 121u16
+pub const IF_CORE_DISPATCHER: u16 = 122u16
+pub const IF_ACTIVATED_ARGS: u16 = 123u16
+pub const IF_LAUNCH_ARGS: u16 = 124u16
+pub const IF_CORE_IDLE_ARGS: u16 = 125u16
+pub const IF_CORE_CURSOR_FACTORY: u16 = 126u16
+pub const IF_CORE_CURSOR: u16 = 127u16
+pub const IF_WINDOW_INTERNAL: u16 = 128u16
+pub const IF_KEY_EVENT: u16 = 129u16
+pub const IF_WINDOW_HANDLED: u16 = 130u16
+pub const IF_VISIBILITY_EVENT: u16 = 131u16
 
 // ---------------------------------------------------------------------------
 // COM object kinds (`0..=66`)
@@ -441,6 +461,15 @@ pub const OBJ_WHEEL_FAC: u16 = 70u16
 pub const OBJ_MGR_FAC: u16 = 71u16
 pub const OBJ_FFB_EFFECT: u16 = 72u16
 pub const OBJ_FFB_FAC: u16 = 73u16
+pub const OBJ_CORE_VIEW: u16 = 74u16
+pub const OBJ_CORE_WINDOW: u16 = 75u16
+pub const OBJ_CORE_DISPATCHER: u16 = 76u16
+pub const OBJ_ACTIVATED_ARGS: u16 = 77u16
+pub const OBJ_CORE_IDLE_ARGS: u16 = 78u16
+pub const OBJ_CORE_CURSOR_FACTORY: u16 = 79u16
+pub const OBJ_CORE_CURSOR: u16 = 80u16
+pub const OBJ_CORE_KEY_ARGS: u16 = 81u16
+pub const OBJ_CORE_VISIBILITY_ARGS: u16 = 82u16
 
 // ---------------------------------------------------------------------------
 // Object table & subsystem data records (dense u32 IDs, zero globals)
@@ -709,6 +738,41 @@ pub struct FfbEffectData {
 // Caller-owned package state (zero globals, zero new TLS slots)
 // ---------------------------------------------------------------------------
 
+/// State belongs to a single CoreApplication.Run invocation. Outstanding
+/// guest objects are checked by identity so a closed view cannot bind to a new run.
+@derive(Copy, Default)
+pub struct CoreDispatchWork {
+    pub priority: i32
+    pub callback: u64
+    pub action: u64
+    pub idle: bool
+}
+
+@derive(Copy, Default)
+pub struct CoreWindowHandler {
+    pub slot: u16
+    pub token: i64
+    pub handler: u64
+}
+
+pub struct CoreRun {
+    pub window_events: Vec<CoreWindowHandler>
+    pub saved_proc: u64 = 0u64
+    pub cursor: u64 = 0u64
+    pub visible: bool = false
+    pub work: Vec<CoreDispatchWork>
+    pub owner: u32 = 0u32
+    pub view: u64 = 0u64
+    pub window: u64 = 0u64
+    pub dispatcher: u64 = 0u64
+    pub hwnd: u64 = 0u64
+    pub pending_launch: bool = false
+    pub closed: bool = false
+    pub handlers: Vec<EventEntry>
+}
+
+pub fn CoreRun.empty() -> CoreRun { CoreRun { handlers: [], window_events: [], work: [] } }
+
 pub struct Win32T3Winrt2State {
     pub destroyed: bool
     pub dispatch_base: u64
@@ -752,6 +816,9 @@ pub struct Win32T3Winrt2State {
     pub app_views: Map<u32, AppViewData>
     pub terminate_on_close: bool
     pub core_app_events: Vec<EventEntry>
+    pub final_error_handlers: Vec<EventEntry>
+    pub event_handled: Map<u32, bool>
+    pub core_run: CoreRun
     pub unhandled_handlers: Vec<EventEntry>
     pub unhandled_dispatching: bool
     pub unhandled_errs: Map<u32, UnhandledErrData>
@@ -789,6 +856,7 @@ pub struct Win32T3Winrt2State {
     pub fac_analytics: u64
     pub fac_adv_mgr: u64
     pub fac_app_view: u64
+    pub fac_cursor: u64
     pub fac_core_app: u64
     pub fac_dtm: u64
     pub fac_anchor: u64
@@ -845,6 +913,9 @@ pub fn Win32T3Winrt2State.with_band(
         app_views: Map.new()
         terminate_on_close: true
         core_app_events: []
+        final_error_handlers: []
+        event_handled: Map.new()
+        core_run: CoreRun.empty()
         unhandled_handlers: []
         unhandled_dispatching: false
         unhandled_errs: Map.new()
@@ -876,6 +947,7 @@ pub fn Win32T3Winrt2State.with_band(
         fac_analytics: 0u64
         fac_adv_mgr: 0u64
         fac_app_view: 0u64
+        fac_cursor: 0u64
         fac_core_app: 0u64
         fac_dtm: 0u64
         fac_anchor: 0u64
@@ -927,6 +999,9 @@ pub fn Win32T3Winrt2State.destroy_with_host(
     st.thread_queues.clear()
     st.app_views.clear()
     st.core_app_events.clear()
+    st.final_error_handlers.clear()
+    st.event_handled.clear()
+    st.core_run = CoreRun.empty()
     st.unhandled_handlers.clear()
     st.unhandled_dispatching = false
     st.unhandled_errs.clear()
@@ -962,6 +1037,7 @@ pub fn Win32T3Winrt2State.destroy_with_host(
     st.fac_analytics = 0u64
     st.fac_adv_mgr = 0u64
     st.fac_app_view = 0u64
+    st.fac_cursor = 0u64
     st.fac_core_app = 0u64
     st.fac_dtm = 0u64
     st.fac_anchor = 0u64

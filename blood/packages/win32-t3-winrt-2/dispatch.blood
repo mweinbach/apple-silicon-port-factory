@@ -6,7 +6,7 @@
 // (Wine 11.23 / 12.0-rc2 WinRT DLLs; Copyright the Wine project authors).
 
 /// Top-level public export dispatch (`0..287`), internal COM/WinRT vtable slot
-/// dispatch (`0..705`), `IActivationFactory::ActivateInstance` routing, and
+/// dispatch (`0..806`), `IActivationFactory::ActivateInstance` routing, and
 /// `RoGetActivationFactory` helpers (`try_get_activation_factory` /
 /// `try_get_activation_factory_any`).
 namespace win32_t3_winrt_2
@@ -238,10 +238,10 @@ pub fn dispatch_by_id(
 }
 
 // ---------------------------------------------------------------------------
-// Internal COM/WinRT vtable slot dispatch (`0..705`)
+// Internal COM/WinRT vtable slot dispatch (`0..806`)
 // ---------------------------------------------------------------------------
 
-/// Dispatch an internal COM/WinRT vtable method token index (`0..705`).
+/// Dispatch an internal COM/WinRT vtable method token index (`0..806`).
 pub fn dispatch_com_slot_with_host_io(
     mut st: Win32T3Winrt2State,
     slot: u32,
@@ -271,6 +271,9 @@ pub fn dispatch_com_slot_with_host_io(
     let .Some(ie) = lookup_iface(st, a.rcx) else { return .Some(ret_i32(E_INVALIDARG)) }
     let .Some(obj) = get_obj(st, ie.obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
     let obj_id = ie.obj_id
+    if iface_id >= IF_CORE_PRIVATE {
+        return .Some(dispatch_core_view(mut st, obj_id, obj, iface_id, m, a))
+    }
     if iface_id <= 16u16 {
         return dispatch_shared_com(mut st, obj_id, obj, iface_id, m, a)
     }

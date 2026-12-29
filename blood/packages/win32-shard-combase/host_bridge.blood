@@ -330,10 +330,34 @@ priv fn bridge_t3_winrt_1(
 }
 
 priv fn try_bridge_unlocked_t3_winrt_2(
-    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
-    _req: port_wave_abi.WaveCallReq,
-) -> UnlockedDispatchOutcome {
-    .Fallback
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_t3_winrt_2.Win32T3Winrt2StateLease,
+} {
+    if req.va == win32_t3_winrt_2.INTERNAL_CORE_WNDPROC {
+        let handled = provide {
+            WaveWinrt2Host(sh.share()), port_wave_abi.WaveGuestIo,
+        } {
+            win32_t3_winrt_2.core_window_message_io(req.rcx, req.rdx, req.r8, req.r9)
+        }
+        let value = if handled { 0u64 } else {
+            wb_dispatch_dll("user32.dll", "DefWindowProcW", [req.rcx, req.rdx, req.r8, req.r9]) ?? 0u64
+        }
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(value))
+    }
+    let .Some(slot) = win32_t3_winrt_2.com_slot_from_va(req.va) else { return .Fallback }
+    if slot < 6u32 { return .Fallback }
+    let a = win32_t3_winrt_2.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveWinrt2Host(sh.share()), port_wave_abi.WaveGuestIo } {
+        win32_t3_winrt_2.try_core_dispatch_unlocked_io(slot, a)
+    }
+    match res {
+        .Some(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .None => .Fallback
+    }
 }
 
 priv fn bridge_t3_winrt_2(

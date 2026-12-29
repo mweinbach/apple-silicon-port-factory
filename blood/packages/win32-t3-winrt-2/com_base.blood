@@ -21,8 +21,8 @@ pub const ASYNC_STATUS_CANCELED: u32 = 2u32
 pub const ASYNC_STATUS_ERROR: u32 = 3u32
 pub const ASYNC_STATUS_CLOSED: u32 = 4u32
 
-// Total vtable slot count for each of the 118 interfaces (`IF_* = 0..118`).
-priv const IFACE_SLOT_COUNTS: [u16; 118] = [
+// Total vtable slot count for each of the 132 interfaces (`IF_* = 0..132`).
+priv const IFACE_SLOT_COUNTS: [u16; 132] = [
     9u16, 9u16, 9u16, 11u16, 10u16, 7u16, 10u16, 18u16, 10u16, 7u16, 10u16, 9u16, 4u16, 7u16, 7u16, 7u16, 7u16,
     22u16, 16u16,
     12u16, 8u16, 10u16,
@@ -39,17 +39,31 @@ priv const IFACE_SLOT_COUNTS: [u16; 118] = [
     7u16,
     8u16, 9u16, 7u16, 15u16, 7u16, 15u16, 9u16, 11u16, 7u16, 9u16, 12u16, 11u16, 7u16, 9u16, 7u16,
     11u16, 8u16, 8u16, 9u16, 8u16, 7u16,
+    13u16, 11u16, 58u16, 5u16, 10u16, 9u16, 8u16, 7u16,
+    7u16, 8u16,
+    21u16, 10u16, 8u16, 7u16,
 ]
 
+/// Find the vtable token before taking the slot lease. Registration and
+/// matching must use the same table, even when an earlier interface grows.
+pub fn is_core_app_run_slot(slot: u32) -> bool {
+    let index = 6u32
+    for i in 0u64..IF_CORE_APP.to_u64() {
+        let shared = if iface_is_inspectable(low_u16(i)) { 6u32 } else { 3u32 }
+        index += IFACE_SLOT_COUNTS[i].to_u32() - shared
+    }
+    slot == index + 7u32
+}
+
 priv fn iface_is_inspectable(iface_id: u16) -> bool {
-    iface_id != IF_BUFFER_ACCESS && iface_id != IF_DTM_INTEROP
+    iface_id != IF_BUFFER_ACCESS && iface_id != IF_DTM_INTEROP && iface_id != IF_WINDOW_INTEROP
 }
 
 pub fn internal_com_token(st: Win32T3Winrt2State, slot: u32) -> u64 {
     st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
 }
 
-/// Lazily materialize all 118 distinct COM/WinRT vtables in `st.heap`.
+/// Lazily materialize all 132 distinct COM/WinRT vtables in `st.heap`.
 /// Shared slots `0..6` serve `IUnknown` (`0..3`) and `IInspectable` (`3..6`).
 pub fn ensure_com_vtables(mut st: Win32T3Winrt2State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables_ready { return true }
@@ -536,6 +550,7 @@ priv fn destroy_com_obj_payload(
                 ev_release_all(mut st, d.user_changed.view_of())
             }
         }
+        OBJ_CORE_KEY_ARGS => { let _ = st.event_handled.remove(obj_id) }
         72u16 => { let _ = st.ffb_effects.remove(obj_id) }
         _ => {}
     }
@@ -622,6 +637,15 @@ priv fn runtime_class_name_for_kind(kind: u16, meta: u32) -> str {
             24u16 => "Windows.System.Profile.AnalyticsInfo"
             25u16 => "Windows.System.UserProfile.AdvertisingManager"
             26u16 | 27u16 => "Windows.UI.ViewManagement.ApplicationView"
+            79u16 => "Windows.UI.Core.CoreCursor"
+            80u16 => "Windows.UI.Core.CoreCursor"
+            81u16 => "Windows.UI.Core.KeyEventArgs"
+            82u16 => "Windows.UI.Core.VisibilityChangedEventArgs"
+            74u16 => "Windows.ApplicationModel.Core.CoreApplicationView"
+            75u16 => "Windows.UI.Core.CoreWindow"
+            76u16 => "Windows.UI.Core.CoreDispatcher"
+            77u16 => "Windows.ApplicationModel.Activation.LaunchActivatedEventArgs"
+            78u16 => "Windows.UI.Core.IdleDispatchedHandlerArgs"
             28u16 => "Windows.ApplicationModel.Core.CoreApplication"
             29u16 => "Windows.ApplicationModel.Core.UnhandledError"
             30u16 => "Windows.ApplicationModel.Core.UnhandledErrorDetectedEventArgs"

@@ -166,7 +166,7 @@ priv fn get_or_init_pinned_fac(
         }
         4u32 => {
             if st.fac_core_app == 0u64 {
-                if alloc_com_obj(mut st, OBJ_CORE_APP_FAC, [IF_ACTIVATION_FACTORY, IF_CORE_APP, IF_CORE_APP_UNHANDLED], [IID_IACTIVATIONFACTORY, IID_ICORE_APPLICATION, IID_ICORE_APPLICATION_UNHANDLED_ERROR], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
+                if alloc_com_obj(mut st, OBJ_CORE_APP_FAC, [IF_ACTIVATION_FACTORY, IF_CORE_APP, IF_CORE_APP_UNHANDLED, IF_CORE_PRIVATE], [IID_IACTIVATIONFACTORY, IID_ICORE_APPLICATION, IID_ICORE_APPLICATION_UNHANDLED_ERROR, IID_CORE_PRIVATE], true, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, v)) {
                     st.fac_core_app = v
                 }
             }
@@ -190,6 +190,16 @@ pub fn twinapi_try_get_factory(
     riid: Guid,
     out_va: u64,
 ) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
+    if class_name == "Windows.UI.Core.CoreCursor" {
+        if st.fac_cursor == 0u64 {
+            let .Some((_, va)) = alloc_com_obj(mut st, OBJ_CORE_CURSOR_FACTORY,
+                [IF_ACTIVATION_FACTORY, IF_CORE_CURSOR_FACTORY], [IID_IACTIVATIONFACTORY, IID_CORE_CURSOR_FACTORY],
+                true, DLL_OWNER_NONE, 0u32, 0u64, true) else { return .Some(E_OUTOFMEMORY) }
+            st.fac_cursor = va
+        }
+        let fac = st.fac_cursor
+        return .Some(com_qi_with_guid(mut st, fac, riid, out_va))
+    }
     let slot: Option<u32> = match class_name {
         "Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation" => .Some(0u32)
         "Windows.System.Profile.AnalyticsInfo" => .Some(1u32)
@@ -218,13 +228,13 @@ pub fn report_unhandled_error(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return code }
     if st.unhandled_dispatching { return E_UNEXPECTED }
-    if st.unhandled_handlers.is_empty() { return code }
+    if st.unhandled_handlers.is_empty() && st.final_error_handlers.is_empty() { return code }
     st.unhandled_dispatching = true
 
-    let snap: Vec<u64> = Vec.with_capacity(st.unhandled_handlers.len())
-    for i in 0u64..st.unhandled_handlers.len() {
-        snap.push(st.unhandled_handlers[i].handler)
-    }
+    let boundary = st.unhandled_handlers.len()
+    let snap: Vec<u64> = Vec.with_capacity(boundary + st.final_error_handlers.len())
+    for i in 0u64..boundary { snap.push(st.unhandled_handlers[i].handler) }
+    for i in 0u64..st.final_error_handlers.len() { snap.push(st.final_error_handlers[i].handler) }
     for i in 0u64..snap.len() {
         let _ = com_call_add_ref(mut st, snap[i])
     }
@@ -263,34 +273,23 @@ pub fn report_unhandled_error(
         return E_OUTOFMEMORY
     }
 
-    let final_hr = S_OK
-    let failed = false
     for i in 0u64..snap.len() {
-        let h = snap[i]
-        match check_com_method(st, h, 3u64) {
-            .Ok(target) => {
-                let hr = match invoke_com_fn(mut st, target, h, 0u64, args_va, 0u64) {
-                    .Some(v) => low_u32(v).cast_signed()
-                    .None => E_NOTIMPL
-                }
-                if hr < 0i32 {
-                    final_hr = hr
-                    failed = true
-                    break
-                }
+        if i == boundary && boundary != 0u64 {
+            if st.unhandled_errs.get_view(err_id) is .Some(d) {
+                if d.handled { break }
             }
-            .Err(hr) => {
-                final_hr = hr
-                failed = true
-                break
-            }
+        }
+        let hr = com_call_slot(mut st, snap[i], 3u64, 0u64, args_va, 0u64)
+        if hr < 0i32 && st.unhandled_errs.remove(err_id) is .Some(d) {
+            d.handled = false
+            st.unhandled_errs.insert(err_id, move d)
         }
     }
     let was_handled = if st.unhandled_errs.get_view(err_id) is .Some(d) { d.handled } else { false }
     let _ = com_release_va(mut st, args_va)
     for i in 0u64..snap.len() { let _ = com_call_release(mut st, snap[i]) }
     st.unhandled_dispatching = false
-    if failed { final_hr } else if was_handled { S_OK } else { code }
+    if was_handled { S_OK } else { code }
 }
 
 // ---------------------------------------------------------------------------
@@ -475,17 +474,19 @@ pub fn dispatch_twinapi_com(
                     if r != 0u64 { let _ = com_call_release(mut st, r) }
                     .Some(ret_i32(S_OK))
                 }
-                11u16 | 12u16 => {
+                12u16 => .Some(current_core_view(mut st, a.rdx))
+                11u16 => {
                     write_null_out(a.rdx)
                     .Some(ret_i32(E_NOTIMPL))
                 }
+                // Run invokes guest methods via the unlocked bridge in core_run.blood.
                 13u16 | 14u16 => .Some(ret_i32(E_NOTIMPL))
                 _ => .None
             }
         }
-        36u16 => {
-            // IF_CORE_APP_UNHANDLED
-            if m == 6u16 {
+        IF_CORE_APP_UNHANDLED | IF_CORE_PRIVATE => {
+            let final_event = iface_id == IF_CORE_PRIVATE
+            if m == (if final_event { 11u16 } else { 6u16 }) {
                 if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
                 if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
                 for slot in 0u64..4u64 {
@@ -495,13 +496,25 @@ pub fn dispatch_twinapi_com(
                 }
                 let _ = com_call_add_ref(mut st, a.rdx)
                 let tok = next_event_token(mut st)
-                st.unhandled_handlers.push(EventEntry { token: tok, handler: a.rdx })
+                let entry = EventEntry { token: tok, handler: a.rdx }
+                if final_event {
+                    st.final_error_handlers.push(entry)
+                } else {
+                    st.unhandled_handlers.push(entry)
+                }
                 wr_i64(a.r8, tok)
                 return .Some(ret_i32(S_OK))
             }
-            if m == 7u16 {
-                let (k, r) = ev_remove_by_token(st.unhandled_handlers.view_of(), a.rdx.cast_signed())
-                st.unhandled_handlers = move k
+            if m == (if final_event { 12u16 } else { 7u16 }) {
+                let r = if final_event {
+                    let (k, h) = ev_remove_by_token(st.final_error_handlers.view_of(), a.rdx.cast_signed())
+                    st.final_error_handlers = move k
+                    h
+                } else {
+                    let (k, h) = ev_remove_by_token(st.unhandled_handlers.view_of(), a.rdx.cast_signed())
+                    st.unhandled_handlers = move k
+                    h
+                }
                 if r != 0u64 { let _ = com_call_release(mut st, r) }
                 return .Some(ret_i32(S_OK))
             }

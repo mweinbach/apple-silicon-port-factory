@@ -165,6 +165,14 @@ priv layer MockWinrt2Host(sc: u64): Winrt2Host needs { port_guest_mem.GuestMemSy
     }
     fn set_restricted_error_info(_info_va: u64) -> i32 { S_OK }
     fn current_thread_id() -> u32 { rd_u32(sc + TS_TID) }
+    fn originate_core_error(_code: i32, _text: str) {}
+    fn attach_core_window(_hwnd: u64, _wndproc: u64) -> u64 { 0x10002u64 }
+    fn open_core_window() -> u64 { 0x10001u64 }
+    fn core_bounds(_hwnd: u64, _out_va: u64) -> bool { false }
+    fn close_core_window(_hwnd: u64) {}
+    fn show_core_window(_hwnd: u64) -> bool { true }
+    fn pump_core_message(_wait: bool) -> i32 { 0i32 }
+    fn wake_core_dispatcher(_tid: u32) -> bool { true }
     fn monotonic_us() -> Option<u64> {
         let v = rd_u64(sc + TS_MONO_US)
         if v != 0u64 { .Some(v) } else { .None }
@@ -304,14 +312,14 @@ test "winrt2 band constants exports ordinals and registration rules" {
     assert FORWARD_COUNT == 0u64
     assert EXPORT_DISPATCH_END == 0xFFFF_4000_8C00_11F0u64
     assert COM_DISPATCH_BASE == 0xFFFF_4000_8C01_0000u64
-    assert COM_METHOD_COUNT == 705u64
-    assert COM_DISPATCH_END == 0xFFFF_4000_8C01_2C10u64
+    assert COM_METHOD_COUNT == 806u64
+    assert COM_DISPATCH_END == 0xFFFF_4000_8C01_3260u64
     assert DISPATCH_END == COM_DISPATCH_END
     assert DISPATCH_END < BAND_END
     assert data_exports().is_empty()
     assert forward_exports().is_empty()
     assert ordinal_exports().len() == 3u64
-    assert all_internal_dispatch_vas().len() == 705u64
+    assert all_internal_dispatch_vas().len() == 806u64
 
     // Strictly sorted (dll, name) with zero duplicates or #N names, and round-trip lookup.
     for i in 0u64..EXPORT_COUNT {
@@ -374,6 +382,13 @@ test "winrt2 vtables distinct and destroy is idempotent" {
         assert ensure_com_vtables(mut st)
         assert st.vtable_vas.len() == IFACE_COUNT
         assert st.com_slot_map.len() == COM_METHOD_COUNT
+        assert (st.com_slot_map[FIRST_CORE_VIEW_SLOT] >> 16u32) == IF_CORE_PRIVATE.to_u32()
+        for i in 0u64..FIRST_CORE_VIEW_SLOT {
+            let run = (IF_CORE_APP.to_u32() << 16u32) | 13u32
+            assert is_core_app_run_slot(low_u32(i)) == (st.com_slot_map[i] == run)
+        }
+        assert is_dispatch_va(INTERNAL_CORE_WNDPROC)
+        assert com_slot_from_va(INTERNAL_CORE_WNDPROC).is_none()
         for i in 0u64..IFACE_COUNT {
             assert st.vtable_vas[i] != 0u64
             for j in (i + 1u64)..IFACE_COUNT {

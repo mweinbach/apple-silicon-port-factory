@@ -232,6 +232,10 @@ priv layer WaveWinrt1Host(
         }
     }
 
+    fn core_window_for_thread() -> u64 {
+        wb_active_view(sh, false) ?? 0u64
+    }
+
     fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
 
     fn get_desktop_window() -> u64 {
@@ -398,6 +402,30 @@ priv layer WaveWinrt2Host(
     }
 
     fn current_thread_id() -> u32 { wb_current_tid() }
+    fn originate_core_error(code: i32, text: str) {
+        if wb_hstring_create_str(text) is .Some((hr, hs)) && hr >= 0i32 {
+            let _ = wb_combase_core_call(sh, SLOT_T3_WINRT_2, "RoOriginateError", [code.cast_unsigned().to_u64(), hs])
+            let _ = wb_hstring_delete(hs)
+        }
+    }
+    fn attach_core_window(hwnd: u64, wndproc: u64) -> u64 {
+        // GWLP_WNDPROC on the thread-owned host window.
+        wb_dispatch_dll("user32.dll", "SetWindowLongPtrW", [hwnd, 0xFFFF_FFFCu64, wndproc]) ?? 0u64
+    }
+    fn open_core_window() -> u64 { wb_open_core_window() }
+    fn core_bounds(hwnd: u64, out_va: u64) -> bool { wb_core_bounds(hwnd, out_va) }
+    fn close_core_window(hwnd: u64) {
+        let _ = wb_dispatch_dll("user32.dll", "DestroyWindow", [hwnd])
+    }
+    fn show_core_window(hwnd: u64) -> bool {
+        let _ = wb_dispatch_dll("user32.dll", "ShowWindow", [hwnd, 5u64])
+        (wb_dispatch_dll("user32.dll", "IsWindowVisible", [hwnd]) ?? 0u64) != 0u64
+    }
+    fn pump_core_message(wait: bool) -> i32 { wb_pump_core_message(wait) }
+    fn wake_core_dispatcher(tid: u32) -> bool {
+        // WM_NULL wakes the owner without dispatching any application callback.
+        (wb_dispatch_dll("user32.dll", "PostThreadMessageW", [tid.to_u64(), 0u64, 0u64, 0u64]) ?? 0u64) != 0u64
+    }
 
     fn monotonic_us() -> Option<u64> {
         match wb_mono_ns() {
@@ -482,6 +510,8 @@ priv layer WaveWinrt3Host(
         let args: [u64; 4] = [a0, a1, a2, a3]
         wb_call_guest(fn_va, args)
     }
+
+    fn current_core_window() -> Option<u64> { wb_active_view(sh, true) }
 
     fn hstring_create(src_va: u64, length: u32) -> win32_t3_winrt_3.HostHresultU64 {
         match wb_hstring_create_raw(src_va, length) {
@@ -811,5 +841,32 @@ priv layer WaveWinrt3Host(
             }
         }
         wb_computer_name()
+    }
+}
+
+
+/// The CoreWindow object and thread affinity live in the TwinAPI domain.
+/// GetForCurrentThread returns an owned reference; drag/drop sees just the HWND.
+priv fn wb_active_view(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    retain: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWinrt2Host(sh.share()), port_wave_abi.WaveGuestIo } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, 0u64) {
+                .Claimed { lease, value } => {
+                    let current = if value.is_empty() { 0u64 } else {
+                        if retain {
+                        win32_t3_winrt_2.current_core_window(mut value[0u64])
+                    } else {
+                        win32_t3_winrt_2.current_core_hwnd(value[0u64])
+                    }
+                    }
+                    tbl.release<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, move lease, move value)
+                    .Some(current)
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
     }
 }

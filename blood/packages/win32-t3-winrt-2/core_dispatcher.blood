@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twinapi_appcore/view/window/tasks.rs
+// and Wine's windows.ui.core.idl. See THIRD_PARTY_NOTICES.md.
+namespace win32_t3_winrt_2
+
+// A queued entry owns its own action reference and retains the guest delegate
+// until the callback has run or the CoreWindow has closed.
+priv const CORE_E_CANCELLED: i32 = -2147023673 // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+
+pub fn enqueue_core_work(
+    dispatcher: u64, priority: i32, idle: bool, handler: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if priority < -2i32 || priority > 1i32 || handler == 0u64 { return E_INVALIDARG }
+    let .Some(check) = Win32T3Winrt2StateLease.take() else { return E_UNEXPECTED }
+    let valid = check_com_method(check, handler, 3u64)
+    Win32T3Winrt2StateLease.put(move check)
+    if valid is .Err(hr) { return hr }
+    com_call_ref_unlocked(handler, 1u64)
+    let .Some(st) = Win32T3Winrt2StateLease.take() else {
+        com_call_ref_unlocked(handler, 2u64)
+        return E_UNEXPECTED
+    }
+    let owner = st.core_run.owner
+    let hr = if st.core_run.dispatcher != dispatcher || st.core_run.closed {
+        RO_E_CLOSED
+    } else {
+        let action = create_async_action(mut st, ASYNC_STATUS_STARTED, S_OK, DLL_OWNER_NONE)
+        if action == 0u64 {
+            E_OUTOFMEMORY
+        } else {
+            let _ = com_call_add_ref(mut st, action)
+            st.core_run.work.push(CoreDispatchWork { priority, action, callback: handler, idle })
+            wr_u64(out_va, action)
+            S_OK
+        }
+    }
+    Win32T3Winrt2StateLease.put(move st)
+    if hr < 0i32 { com_call_ref_unlocked(handler, 2u64) }
+    if hr == S_OK && owner != effective_tid() {
+        let _ = Winrt2Host.wake_core_dispatcher(owner)
+    }
+    hr
+}
+
+/// Resolve the action before entering its handler. A completion handler
+/// may query GetResults, drop the action and enqueue another operation.
+priv fn finish_core_work(
+    work: CoreDispatchWork, result_hr: i32, canceled: bool,
+) needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
+    let delegate = 0u64
+    let status = if canceled { ASYNC_STATUS_CANCELED } else if result_hr < 0i32 { ASYNC_STATUS_ERROR } else { ASYNC_STATUS_COMPLETED }
+    if Win32T3Winrt2StateLease.take() is .Some(st) {
+        if lookup_iface(st, work.action) is .Some(ie) {
+            if st.async_ops.remove(ie.obj_id) is .Some(d) {
+                if !d.closed && (d.status == ASYNC_STATUS_STARTED || d.status == ASYNC_STATUS_CANCELED) {
+                    if d.status == ASYNC_STATUS_CANCELED { status = ASYNC_STATUS_CANCELED }
+                    d.status = status
+                    d.error_code = if status == ASYNC_STATUS_CANCELED { CORE_E_CANCELLED } else { result_hr }
+                    delegate = d.handler
+                    d.handler = 0u64
+                }
+                st.async_ops.insert(ie.obj_id, move d)
+            }
+        }
+        Win32T3Winrt2StateLease.put(move st)
+    }
+    com_call_ref_unlocked(work.callback, 2u64)
+    if delegate != 0u64 {
+        let _ = core_guest_call(delegate, 3u64, work.action, status.to_u64(), 0u64)
+        com_call_ref_unlocked(delegate, 2u64)
+    }
+    com_call_ref_unlocked(work.action, 2u64)
+}
+
+pub fn close_view_queue(hwnd: u64, pending: [CoreDispatchWork]) needs {
+    port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo,
+} {
+    if hwnd != 0u64 { Winrt2Host.close_core_window(hwnd) }
+    for i in 0u64..pending.len() {
+        finish_core_work(pending[i], CORE_E_CANCELLED, true)
+    }
+}
+
+pub fn drain_one_core_task(dispatcher: u64, idle: bool) -> bool needs {
+    port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo,
+} {
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return false }
+    if st.core_run.dispatcher != dispatcher || st.core_run.closed || st.core_run.owner != effective_tid() {
+        Win32T3Winrt2StateLease.put(move st)
+        return false
+    }
+    let best = st.core_run.work.len()
+    let priority = -3i32
+    for i in 0u64..st.core_run.work.len() {
+        let w = st.core_run.work[i]
+        if w.idle == idle && w.priority > priority {
+            best = i
+            priority = w.priority
+        }
+    }
+    if best == st.core_run.work.len() {
+        Win32T3Winrt2StateLease.put(move st)
+        return false
+    }
+    let task = st.core_run.work[best]
+    let left: Vec<CoreDispatchWork> = Vec.with_capacity(st.core_run.work.len() - 1u64)
+    for i in 0u64..st.core_run.work.len() {
+        if i != best { left.push(st.core_run.work[i]) }
+    }
+    st.core_run.work = move left
+    let active = if lookup_iface(st, task.action) is .Some(ie) {
+        if st.async_ops.get_view(ie.obj_id) is .Some(d) { !d.closed && d.status == ASYNC_STATUS_STARTED } else { false }
+    } else { false }
+    let args = if task.idle && active {
+        if alloc_com_obj(mut st, OBJ_CORE_IDLE_ARGS, [IF_CORE_IDLE_ARGS], [IID_CORE_IDLE_ARGS],
+            false, DLL_OWNER_NONE, 0u32, 0u64, true) is .Some((_, p)) { p } else { 0u64 }
+    } else { 0u64 }
+    Win32T3Winrt2StateLease.put(move st)
+    let hr = if !active {
+        CORE_E_CANCELLED
+    } else if task.idle && args == 0u64 {
+        E_OUTOFMEMORY
+    } else {
+        core_guest_call(task.callback, 3u64, args, 0u64, 0u64)
+    }
+    com_call_ref_unlocked(args, 2u64)
+    finish_core_work(task, hr, !active)
+    true
+}

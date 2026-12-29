@@ -12,7 +12,7 @@ pub service Win32T3Winrt2StateLease {
     fn put(move st: Win32T3Winrt2State)
 }
 
-priv fn invoke_com_fn_unlocked(
+pub fn invoke_com_fn_unlocked(
     fn_va: u64,
     rcx: u64,
     rdx: u64,
@@ -39,7 +39,7 @@ priv fn invoke_com_fn_unlocked(
     Winrt2Host.call_guest(fn_va, [rcx, rdx, r8, r9])
 }
 
-priv fn com_call_ref_unlocked(obj_va: u64, slot: u64) needs {
+pub fn com_call_ref_unlocked(obj_va: u64, slot: u64) needs {
     port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease,
     win32_rt_base.GuestIo
 } {
@@ -85,15 +85,15 @@ pub fn report_unhandled_error_unlocked_io(
         Win32T3Winrt2StateLease.put(move st)
         return .Some(E_UNEXPECTED)
     }
-    if st.unhandled_handlers.is_empty() {
+    if st.unhandled_handlers.is_empty() && st.final_error_handlers.is_empty() {
         Win32T3Winrt2StateLease.put(move st)
         return .Some(code)
     }
     st.unhandled_dispatching = true
-    let snap: Vec<u64> = Vec.with_capacity(st.unhandled_handlers.len())
-    for i in 0u64..st.unhandled_handlers.len() {
-        snap.push(st.unhandled_handlers[i].handler)
-    }
+    let boundary = st.unhandled_handlers.len()
+    let snap: Vec<u64> = Vec.with_capacity(boundary + st.final_error_handlers.len())
+    for i in 0u64..boundary { snap.push(st.unhandled_handlers[i].handler) }
+    for i in 0u64..st.final_error_handlers.len() { snap.push(st.final_error_handlers[i].handler) }
     let .Some((err_id, err_va)) = alloc_com_obj(
         mut st, OBJ_UNHANDLED_ERR, [IF_UNHANDLED_ERR], [IID_IUNHANDLED_ERROR],
         false, DLL_OWNER_NONE, 0u32, 0u64, true,
@@ -117,7 +117,14 @@ pub fn report_unhandled_error_unlocked_io(
     for i in 0u64..snap.len() { com_call_ref_unlocked(snap[i], 1u64) }
     if info_va != 0u64 { com_call_ref_unlocked(info_va, 1u64) }
 
-    let failed_hr: Option<i32> = for i in 0u64..snap.len() {
+    for i in 0u64..snap.len() {
+        if i == boundary && boundary != 0u64 {
+            if Win32T3Winrt2StateLease.take() is .Some(s_public) {
+                let done = if s_public.unhandled_errs.get_view(err_id) is .Some(d) { d.handled } else { false }
+                Win32T3Winrt2StateLease.put(move s_public)
+                if done { break }
+            }
+        }
         let h = snap[i]
         let chk: Result<u64, i32> = match Win32T3Winrt2StateLease.take() {
             .Some(st_c) => {
@@ -127,18 +134,20 @@ pub fn report_unhandled_error_unlocked_io(
             }
             .None => .Err(E_UNEXPECTED)
         }
-        match chk {
-            .Ok(target) => {
-                let hr = match invoke_com_fn_unlocked(target, h, 0u64, args_va, 0u64) {
-                    .Some(v) => low_u32(v).cast_signed()
-                    .None => E_NOTIMPL
-                }
-                if hr < 0i32 { break .Some(hr) }
+        let hr = match chk {
+            .Ok(target) => match invoke_com_fn_unlocked(target, h, 0u64, args_va, 0u64) {
+                .Some(v) => low_u32(v).cast_signed()
+                .None => E_NOTIMPL
             }
-            .Err(hr) => break .Some(hr)
+            .Err(v) => v
         }
-    } else {
-        .None
+        if hr < 0i32 && Win32T3Winrt2StateLease.take() is .Some(sf) {
+            if sf.unhandled_errs.remove(err_id) is .Some(d) {
+                d.handled = false
+                sf.unhandled_errs.insert(err_id, move d)
+            }
+            Win32T3Winrt2StateLease.put(move sf)
+        }
     }
     let was_handled = false
     if Win32T3Winrt2StateLease.take() is .Some(st_end) {
@@ -148,10 +157,7 @@ pub fn report_unhandled_error_unlocked_io(
         Win32T3Winrt2StateLease.put(move st_end)
     }
     for i in 0u64..snap.len() { com_call_ref_unlocked(snap[i], 2u64) }
-    .Some(match failed_hr {
-        .Some(hr) => hr
-        .None => if was_handled { S_OK } else { code }
-    })
+    .Some(if was_handled { S_OK } else { code })
 }
 
 /// Legacy `GuestIo.Direct` wrapper for `report_unhandled_error_unlocked_io`.
