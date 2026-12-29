@@ -361,7 +361,9 @@ priv fn fn_nt_user_get_async_key_state(a: Win64Args) -> u64 needs { Win32uCoreHo
 priv fn fn_nt_user_schedule_dispatch_notification(a: Win64Args) -> u64 needs { Win32uCoreHost } {
     let .Some(snap) = Win32uCoreHost.window_snap(a.rcx) else { return 0u64 }
     Win32uCoreHost.queue_notify_dispatch(snap.tid)
-    2u64
+    // The owning queue can dispatch immediately. A remote queue must
+    // receive the scheduling notification on its own thread.
+    if snap.tid == Win32uCoreHost.current_tid() { 2u64 } else { 1u64 }
 }
 
 priv fn fn_nt_user_get_keyboard_state(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetKeyboardState", a.rcx, 0u64) & 0xFFFF_FFFFu64 }

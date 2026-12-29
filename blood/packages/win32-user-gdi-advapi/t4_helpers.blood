@@ -219,6 +219,12 @@ pub fn t4_set_system_gdi_object(mut gdi: Gdi32State, h: u64, is_sys: bool) {
 /// Reparent `hwnd` under `new_parent` (`0` / desktop / `HWND_MESSAGE` / live `HWND`).
 /// Returns `(ok, old_parent_or_0, win32_err)`.
 pub fn t4_set_parent(mut state: UserGdiAdvapiState, hwnd: u64, new_parent_in: u64) -> (bool, u64, u32) {
+    reparent_window(mut state, hwnd, new_parent_in, true)
+}
+
+priv fn reparent_window(
+    mut state: UserGdiAdvapiState, hwnd: u64, new_parent_in: u64, keep_screen_pos: bool,
+) -> (bool, u64, u32) {
     let .Some(raw) = untag_handle(hwnd, HWND_HANDLE_TAG) else {
         return (false, 0u64, ERROR_INVALID_WINDOW_HANDLE)
     }
@@ -239,6 +245,12 @@ pub fn t4_set_parent(mut state: UserGdiAdvapiState, hwnd: u64, new_parent_in: u6
         if walk == hwnd { return (false, 0u64, ERROR_INVALID_PARAMETER) }
         walk = match state.user32.get_window(walk) { .Some(w) => w.parent, .None => 0u64 }
     }
+    // A child stores its creation coordinates relative to its parent's
+    // client area. SetParent preserves the screen rectangle. MoveWindow and
+    // SetWindowPos overrides are already stored in screen coordinates.
+    let old_pos: Option<Rect> = if keep_screen_pos && !state.ext.rect_ov.contains(hwnd) && (effective_window_style(state, hwnd) & WS_CHILD_U32) != 0u32 {
+        effective_window_rect(state, hwnd)
+    } else { Option.None }
     if old_parent != 0u64 && old_parent != HWND_MESSAGE && old_parent != HWND_DESKTOP_PSEUDO {
         if untag_handle(old_parent, HWND_HANDLE_TAG) is .Some(op_raw) {
             let _ = state.user32.windows.get_mut(op_raw) { (mut p: WindowRecord) -> () =>
@@ -255,6 +267,13 @@ pub fn t4_set_parent(mut state: UserGdiAdvapiState, hwnd: u64, new_parent_in: u6
         w.parent = new_parent
         w.is_message_only = is_msg
     }
+    if old_pos is .Some(bounds) {
+        let (ox, oy) = w26_child_parent_client_origin(state, hwnd)
+        let _ = state.user32.windows.get_mut(raw) { (mut w: WindowRecord) -> () =>
+            w.x = bounds.left - ox
+            w.y = bounds.top - oy
+        }
+    }
     if new_parent != 0u64 && new_parent != HWND_MESSAGE {
         if untag_handle(new_parent, HWND_HANDLE_TAG) is .Some(np_raw) {
             let _ = state.user32.windows.get_mut(np_raw) { (mut p: WindowRecord) -> () =>
@@ -266,7 +285,7 @@ pub fn t4_set_parent(mut state: UserGdiAdvapiState, hwnd: u64, new_parent_in: u6
             }
         }
     }
-    let ret_old = if old_parent == HWND_DESKTOP_PSEUDO || old_parent == HWND_MESSAGE { 0u64 } else { old_parent }
+    let ret_old = if old_parent == HWND_DESKTOP_PSEUDO { 0u64 } else { old_parent }
     (true, ret_old, 0u32)
 }
 
