@@ -530,6 +530,10 @@ priv linear struct ExtCallReq {
     x3: u64
     caller_rip: u64
     teb: u64
+    frame_teb: u64
+    stack_limit: u64
+    stack_base: u64
+    active_rsp: u64
     cur_cpu: u64
     call_ctx: u64
     last_err: u32
@@ -540,7 +544,8 @@ priv fn drop_ext_call_req(move r: ExtCallReq) {
     let ExtCallReq {
         is_free_crypt: _, target: _, rcx: _, rdx: _, r8: _, r9: _, rsp: _,
         x0: _, x1: _, x2: _, x3: _, caller_rip: _,
-        teb: _, cur_cpu: _, call_ctx: _, last_err: _, reply,
+        teb: _, frame_teb: _, stack_limit: _, stack_base: _, active_rsp: _,
+        cur_cpu: _, call_ctx: _, last_err: _, reply,
     } = r
     std.sync.Sink.close(reply)
     std.sync.Sink.release(move reply)
@@ -583,6 +588,61 @@ priv layer ExtDispatchEmpty: ExtDispatch {
     fn free_crypt_extra(_va: u64) -> bool { false }
 }
 
+priv fn ext_rsp_in_range(val: u64, stack_limit: u64, stack_base: u64) -> bool {
+    if val == 0u64 { return false }
+    if stack_limit != 0u64 || stack_base != 0u64 {
+        val > stack_limit && val <= stack_base
+    } else {
+        true
+    }
+}
+
+priv fn ext_call_effective_rsp(
+    active_rsp: u64,
+    rsp: u64,
+    stack_limit: u64,
+    stack_base: u64,
+) -> u64 {
+    let a_ok = ext_rsp_in_range(active_rsp, stack_limit, stack_base)
+    let r_ok = ext_rsp_in_range(rsp, stack_limit, stack_base)
+    if a_ok && r_ok {
+        std.num.min(active_rsp, rsp)
+    } else if r_ok {
+        rsp
+    } else if a_ok {
+        active_rsp
+    } else {
+        stack_base
+    }
+}
+
+priv fn ext_resolve_caller_frame(
+    prev: ThreadFrame,
+    frame_teb: u64,
+    tls_teb: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    active_rsp: u64,
+    rsp: u64,
+) -> (u64, u64, u64, u64) {
+    let eff_teb = if frame_teb != 0u64 {
+        frame_teb
+    } else if tls_teb != 0u64 {
+        tls_teb
+    } else {
+        prev.teb_va
+    }
+    let (eff_sl, eff_sb) = if stack_limit != 0u64 || stack_base != 0u64 {
+        (stack_limit, stack_base)
+    } else if active_rsp != 0u64 || rsp != 0u64 {
+        (0u64, 0u64)
+    } else {
+        (prev.stack_limit, prev.stack_base)
+    }
+    let eff_rsp = ext_call_effective_rsp(active_rsp, rsp, eff_sl, eff_sb)
+    (eff_teb, eff_sl, eff_sb, eff_rsp)
+}
+
 priv fn ext_dispatch_send_recv(
     tx: std.sync.Sink<ExtCallReq>,
     is_free_crypt: bool,
@@ -590,6 +650,7 @@ priv fn ext_dispatch_send_recv(
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     x0: u64, x1: u64, x2: u64, x3: u64,
     caller_rip: u64,
+    caller_frame: ThreadFrame,
 ) -> ExtColdOutcome needs { port_guest_mem.GuestMemSys } {
     let rch: std.sync.Channel<ExtCallReply> = std.sync.Channel.new(1u64)
     let rtx = rch.sink()
@@ -597,6 +658,10 @@ priv fn ext_dispatch_send_recv(
         is_free_crypt, target, rcx, rdx, r8, r9, rsp,
         x0, x1, x2, x3, caller_rip,
         teb: win32_rt_base.tls_get_teb()
+        frame_teb: caller_frame.teb_va
+        stack_limit: caller_frame.stack_limit
+        stack_base: caller_frame.stack_base
+        active_rsp: caller_frame.active_rsp
         cur_cpu: win32_rt_base.tls_get_cur_cpu()
         call_ctx: win32_rt_base.tls_get_call_ctx()
         last_err: win32_rt_base.tls_get_last_error()
@@ -633,8 +698,10 @@ priv fn ext_dispatch_send_recv(
 
 priv layer ExtDispatchLive(
     move tx: std.sync.Sink<ExtCallReq>,
+    move tl: ThreadLocalHandle,
 ): ExtDispatch needs { port_guest_mem.GuestMemSys } {
     defer release_ext_sink(move tx)
+    defer close_thread_local_handle(move tl)
 
     fn call_ext_cold(
         target: DispatchTarget,
@@ -642,12 +709,18 @@ priv layer ExtDispatchLive(
         x0: u64, x1: u64, x2: u64, x3: u64,
         caller_rip: u64,
     ) -> ExtColdOutcome {
-        ext_dispatch_send_recv(tx, false, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, caller_rip)
+        ext_dispatch_send_recv(
+            tx, false, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, caller_rip,
+            thread_local_frame(tl),
+        )
     }
 
     fn free_crypt_extra(va: u64) -> bool {
         if va == 0u64 { return false }
-        match ext_dispatch_send_recv(tx, true, .TrapHandler, va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        match ext_dispatch_send_recv(
+            tx, true, .TrapHandler, va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            thread_local_frame(tl),
+        ) {
             .Freed(ok) => ok
             _ => false
         }
@@ -706,42 +779,60 @@ priv fn run_ext_server(
             let ExtCallReq {
                 is_free_crypt, target, rcx, rdx, r8, r9, rsp,
                 x0, x1, x2, x3, caller_rip,
-                teb, cur_cpu, call_ctx, last_err, reply,
+                teb, frame_teb, stack_limit, stack_base, active_rsp,
+                cur_cpu, call_ctx, last_err, reply,
             } = req
-            let prev_teb = win32_rt_base.tls_get_teb()
-            let prev_cpu = win32_rt_base.tls_get_cur_cpu()
-            let prev_ctx = win32_rt_base.tls_get_call_ctx()
-            let prev_err = win32_rt_base.tls_get_last_error()
-            win32_rt_base.tls_set_teb(teb)
-            win32_rt_base.tls_set_cur_cpu(cur_cpu)
-            win32_rt_base.tls_set_call_ctx(call_ctx)
-            win32_rt_base.tls_set_last_error(last_err)
-            let out: ExtColdOutcome = if is_free_crypt {
-                .Freed(try_free_crypt_extra_local(ext, rcx))
-            } else {
-                let cpu = x86_cpu.Cpu.new()
-                cpu.gpr[x86_cpu.GPR_RSP] = rsp
-                cpu.rip = caller_rip
-                // Sentinel in `xmm0.hi` detects scalar XMM0 returns (`xmm_set(0, lo, 0)`).
-                cpu.xmm_set(0u8, x0, 1u64)
-                match dispatch_ext_cold_direct(h, ext, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu) {
-                    .Continue { rax } => {
-                        let xout = cpu.xmm_get(0u8)
-                        if xout.1 == 0u64 {
-                            .ContinueXmm { rax, xmm0: xout.0 }
-                        } else {
-                            .Continue(rax)
-                        }
-                    }
-                    .ContinueCpu => .Stop(.Fault { exit_code: EXIT_FAULT, reason: "unexpected ContinueCpu in ext cold dispatch" })
-                    .Stop(ps) => .Stop(move ps)
+            let (out, new_err): (ExtColdOutcome, u32) = {
+                let prev_frame = thread_local_frame(tl)
+                let prev_teb = win32_rt_base.tls_get_teb()
+                let prev_cpu = win32_rt_base.tls_get_cur_cpu()
+                let prev_ctx = win32_rt_base.tls_get_call_ctx()
+                let prev_err = win32_rt_base.tls_get_last_error()
+                defer {
+                    thread_local_set_frame(
+                        tl,
+                        prev_frame.teb_va,
+                        prev_frame.stack_limit,
+                        prev_frame.stack_base,
+                        prev_frame.active_rsp,
+                    )
+                    win32_rt_base.tls_set_teb(prev_teb)
+                    win32_rt_base.tls_set_cur_cpu(prev_cpu)
+                    win32_rt_base.tls_set_call_ctx(prev_ctx)
+                    win32_rt_base.tls_set_last_error(prev_err)
                 }
+                win32_rt_base.tls_set_teb(teb)
+                win32_rt_base.tls_set_cur_cpu(cur_cpu)
+                win32_rt_base.tls_set_call_ctx(call_ctx)
+                win32_rt_base.tls_set_last_error(last_err)
+                let res_out: ExtColdOutcome = if is_free_crypt {
+                    .Freed(try_free_crypt_extra_local(ext, rcx))
+                } else {
+                    let (eff_teb, eff_sl, eff_sb, eff_rsp) = ext_resolve_caller_frame(
+                        prev_frame, frame_teb, teb, stack_limit, stack_base, active_rsp, rsp,
+                    )
+                    thread_local_set_frame(tl, eff_teb, eff_sl, eff_sb, eff_rsp)
+                    let cpu = x86_cpu.Cpu.new()
+                    cpu.gpr[x86_cpu.GPR_RSP] = rsp
+                    cpu.rip = caller_rip
+                    // Sentinel in `xmm0.hi` detects scalar XMM0 returns (`xmm_set(0, lo, 0)`).
+                    cpu.xmm_set(0u8, x0, 1u64)
+                    match dispatch_ext_cold_direct(h, ext, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu) {
+                        .Continue { rax } => {
+                            let xout = cpu.xmm_get(0u8)
+                            if xout.1 == 0u64 {
+                                .ContinueXmm { rax, xmm0: xout.0 }
+                            } else {
+                                .Continue(rax)
+                            }
+                        }
+                        .ContinueCpu => .Stop(.Fault { exit_code: EXIT_FAULT, reason: "unexpected ContinueCpu in ext cold dispatch" })
+                        .Stop(ps) => .Stop(move ps)
+                    }
+                }
+                let err_out = win32_rt_base.tls_get_last_error()
+                (move res_out, err_out)
             }
-            let new_err = win32_rt_base.tls_get_last_error()
-            win32_rt_base.tls_set_teb(prev_teb)
-            win32_rt_base.tls_set_cur_cpu(prev_cpu)
-            win32_rt_base.tls_set_call_ctx(prev_ctx)
-            win32_rt_base.tls_set_last_error(prev_err)
             let _ = reply.send(ExtCallReply { outcome: move out, last_err: new_err })
             std.sync.Sink.close(reply)
             std.sync.Sink.release(move reply)
@@ -770,3 +861,4 @@ priv fn dispatch_ext_cold_maybe(
         .Stop(ps) => .Stop(move ps)
     }
 }
+

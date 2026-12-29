@@ -227,7 +227,7 @@ priv struct PendingWaveRaise {
 }
 
 priv struct ThreadLocalState {
-    teb_va: u64
+    teb_va: std.sync.Atomic<u64>
     stack_limit: std.sync.Atomic<u64>
     stack_base: std.sync.Atomic<u64>
     is_worker: bool
@@ -259,7 +259,7 @@ priv fn new_thread_local_state(
     call_shard: u64,
 ) -> ThreadLocalHandle {
     let st = ThreadLocalState {
-        teb_va
+        teb_va: std.sync.Atomic.new(teb_va)
         stack_limit: std.sync.Atomic.new(stack_limit)
         stack_base: std.sync.Atomic.new(stack_base)
         is_worker
@@ -306,12 +306,27 @@ priv fn close_thread_local_handle(move h: ThreadLocalHandle) {
 priv fn thread_local_frame(h: ThreadLocalHandle) -> ThreadFrame {
     std.sync.Shared.with(h.inner) { st =>
         ThreadFrame {
-            teb_va: st.teb_va
+            teb_va: st.teb_va.load(.Relaxed)
             stack_limit: st.stack_limit.load(.Relaxed)
             stack_base: st.stack_base.load(.Relaxed)
             active_rsp: st.active_rsp.load(.Relaxed)
             is_worker: st.is_worker
         }
+    }
+}
+
+priv fn thread_local_set_frame(
+    h: ThreadLocalHandle,
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    active_rsp: u64,
+) {
+    std.sync.Shared.with(h.inner) { st =>
+        st.teb_va.store(teb_va, .Relaxed)
+        st.stack_limit.store(stack_limit, .Relaxed)
+        st.stack_base.store(stack_base, .Relaxed)
+        st.active_rsp.store(active_rsp, .Relaxed)
     }
 }
 
@@ -15601,7 +15616,7 @@ priv fn run_main_guest_body(
         RunnerChainHooks(handle.share()),
         RunnerThreadLocalLive(share_thread_local(tl)),
         W2DispatchLive(share_shard_table(shards)),
-        ExtDispatchLive(std.sync.Sink.share(ext_tx)),
+        ExtDispatchLive(std.sync.Sink.share(ext_tx), share_thread_local(tl)),
     } {
         if jit_enabled || aot_only {
             let (use_lse2, pin_ymm_hi) = with_meta(handle) { mut m => (m.jit_lse2, m.pin_ymm_hi) }

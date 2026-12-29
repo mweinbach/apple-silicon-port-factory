@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Regression tests for `ext_cold.blood` caller-frame propagation across
+/// `run_ext_server` (prevents nested guest callbacks on the ext-cold server
+/// thread from colliding with `main`'s stack/return address or stale TEB).
+namespace port_runner
+
+test "w35c_ext_cold_propagates_caller_frame_and_preserves_return_addr" {
+    // 1. `ext_call_effective_rsp` bounds & zero guards.
+    let sl = 0x10_0000u64
+    let sb = 0x11_0000u64
+    assert ext_call_effective_rsp(0x10_8000u64, 0x10_9000u64, sl, sb) == 0x10_8000u64
+    assert ext_call_effective_rsp(0x10_9000u64, 0x10_8000u64, sl, sb) == 0x10_8000u64
+    assert ext_call_effective_rsp(0u64, 0x10_7000u64, sl, sb) == 0x10_7000u64
+    assert ext_call_effective_rsp(0x10_7000u64, 0u64, sl, sb) == 0x10_7000u64
+    assert ext_call_effective_rsp(sl, 0x10_6000u64, sl, sb) == 0x10_6000u64
+    assert ext_call_effective_rsp(sl, 0u64, sl, sb) == sb
+    assert ext_call_effective_rsp(0x10_5000u64, sb + 8u64, sl, sb) == 0x10_5000u64
+    assert ext_call_effective_rsp(sl - 8u64, sb + 8u64, sl, sb) == sb
+    assert ext_call_effective_rsp(0u64, 0u64, sl, sb) == sb
+    assert ext_call_effective_rsp(0u64, sb, sl, sb) == sb
+    assert ext_call_effective_rsp(0x5000u64, 0x4000u64, 0u64, 0u64) == 0x4000u64
+    assert ext_call_effective_rsp(0x5000u64, 0u64, 0u64, 0u64) == 0x5000u64
+    assert ext_call_effective_rsp(0u64, 0u64, 0u64, 0u64) == 0u64
+
+    // 2. `ext_resolve_caller_frame` fallback & restore semantics.
+    let base_prev = ThreadFrame { teb_va: 0xAA00u64, stack_limit: sl, stack_base: sb, active_rsp: sb, is_worker: true }
+    assert ext_resolve_caller_frame(base_prev, 0xBB00u64, 0xCC00u64, 0x20_0000u64, 0x21_0000u64, 0x20_8000u64, 0u64)
+        == (0xBB00u64, 0x20_0000u64, 0x21_0000u64, 0x20_8000u64)
+    assert ext_resolve_caller_frame(base_prev, 0u64, 0xCC00u64, 0u64, 0u64, 0x9000u64, 0u64)
+        == (0xCC00u64, 0u64, 0u64, 0x9000u64)
+    assert ext_resolve_caller_frame(base_prev, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        == (0xAA00u64, sl, sb, sb)
+
+    let tmp_tl = new_thread_local_state(0xAA00u64, sl, sb, true, 0u64)
+    defer close_thread_local_handle(move tmp_tl)
+    thread_local_set_frame(tmp_tl, 0xBB00u64, 0x20_0000u64, 0x21_0000u64, 0x20_8000u64)
+    let mod_f = thread_local_frame(tmp_tl)
+    assert mod_f.teb_va == 0xBB00u64 && mod_f.stack_limit == 0x20_0000u64
+        && mod_f.stack_base == 0x21_0000u64 && mod_f.active_rsp == 0x20_8000u64
+    thread_local_set_frame(tmp_tl, base_prev.teb_va, base_prev.stack_limit, base_prev.stack_base, base_prev.active_rsp)
+    assert thread_local_frame(tmp_tl) == base_prev
+
+    // 3. End-to-end `run_ext_server` + `ExtDispatchLive`: guest callback in `MFCreateAsyncResult`
+    //    must execute below the caller's `active_rsp` with the caller's TEB on both main and
+    //    worker frames, leaving `[stack_base - 0xB8]` (main return addr in `zero_nsc234`) intact.
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let was_sig = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was_sig {
+            port_signals.install()?
+        }
+        defer {
+            if !was_sig {
+                let _ = (try port_signals.restore()).is_ok()
+            }
+        }
+        let tmp = std.r#test.TempDir.with_prefix("pr-extc-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ext = new_ext_handle()
+        defer close_ext_handle(move ext)
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+
+        let ps = std.num.max(host_page_bytes(), 16384u64)
+        let stack_sz = 65536u64
+        let main_stk = port_guest_mem.vm_alloc(0u64, stack_sz, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(main_stk, stack_sz)).is_ok() }
+        let wrk_stk = port_guest_mem.vm_alloc(0u64, stack_sz, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(wrk_stk, stack_sz)).is_ok() }
+        let main_teb = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(main_teb, ps)).is_ok() }
+        let wrk_teb = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(wrk_teb, ps)).is_ok() }
+        let scratch = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps)).is_ok() }
+        let code_va = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(code_va, ps)).is_ok() }
+
+        port_guest_mem.GuestMemSys.zero(main_teb, ps)
+        port_guest_mem.GuestMemSys.zero(wrk_teb, ps)
+        port_guest_mem.GuestMemSys.zero(scratch, ps)
+        port_guest_mem.GuestMemSys.zero(code_va, ps)
+        port_guest_mem.GuestMemSys.wr_u64(main_teb + 0x30u64, main_teb)
+        port_guest_mem.GuestMemSys.wr_u64(wrk_teb + 0x30u64, wrk_teb)
+
+        // AddRef stub: push rbp; push rsi; mov [rcx+0x10], rsp; mov rax, gs:[0x30];
+        //              mov [rcx+0x18], rax; mov eax, 2; pop rsi; pop rbp; ret
+        let addref_bytes: [u8; 25] = [
+            0x55u8, 0x56u8,
+            0x48u8, 0x89u8, 0x61u8, 0x10u8,
+            0x65u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x30u8, 0x00u8, 0x00u8, 0x00u8,
+            0x48u8, 0x89u8, 0x41u8, 0x18u8,
+            0xB8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+            0x5Eu8,
+        ]
+        for i in 0u64..addref_bytes.len() {
+            port_guest_mem.GuestMemSys.wr_u8(code_va + i, addref_bytes[i])
+        }
+        port_guest_mem.GuestMemSys.wr_u8(code_va + 25u64, 0x5Du8)
+        port_guest_mem.GuestMemSys.wr_u8(code_va + 26u64, 0xC3u8)
+        // Release stub at code_va + 0x40: mov eax, 1; ret
+        let rel_va = code_va + 0x40u64
+        port_guest_mem.GuestMemSys.wr_u8(rel_va + 0u64, 0xB8u8)
+        port_guest_mem.GuestMemSys.wr_u8(rel_va + 1u64, 0x01u8)
+        port_guest_mem.GuestMemSys.wr_u8(rel_va + 5u64, 0xC3u8)
+
+        let b_slot = scratch + 0x100u64
+        let s_slot = scratch + 0x108u64
+        let o_slot = scratch + 0x110u64
+        port_guest_mem.GuestMemSys.wr_u64(b_slot, code_va)
+        port_guest_mem.GuestMemSys.wr_u64(s_slot, ps)
+        let .Some(nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+            assert false
+            return
+        }
+        let reg_ok = nt.vm.register_private_rw(code_va, ps, ps)
+        let prot_st = win32_ntdll.nt_protect_virtual_memory(
+            mut nt, std.u64.MAX, b_slot, s_slot, win32_ntdll.PAGE_EXECUTE_READ, o_slot,
+        )
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        assert reg_ok && prot_st >= 0i32
+        defer {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt2) {
+                let _ = nt2.vm.unregister_private_rw(code_va)
+                put_slot_with(h, SLOT_NT, move nt2) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            }
+        }
+
+        let vtbl_va = scratch + 0x200u64
+        let cb_va = scratch + 0x240u64
+        let out_va = scratch + 0x280u64
+        port_guest_mem.GuestMemSys.wr_u64(vtbl_va + 8u64, code_va)
+        port_guest_mem.GuestMemSys.wr_u64(vtbl_va + 16u64, rel_va)
+        port_guest_mem.GuestMemSys.wr_u64(cb_va, vtbl_va)
+
+        let main_sb = main_stk + stack_sz
+        let main_active = main_sb - 0xC00u64
+        let wrk_sb = wrk_stk + stack_sz
+        let wrk_active = wrk_sb - 0x800u64
+        port_guest_mem.GuestMemSys.wr_u64(main_sb - 0xB8u64, 0x1400_05EDDu64)
+        port_guest_mem.GuestMemSys.wr_u64(main_sb - 0xA8u64, 0xCAFE_0001u64)
+        port_guest_mem.GuestMemSys.wr_u64(wrk_sb - 0xB8u64, 0xDEAD_BEEF_1234_5678u64)
+        port_guest_mem.GuestMemSys.wr_u64(wrk_sb - 0xA8u64, 0xCAFE_0002u64)
+
+        with_meta(h) { mut m =>
+            m.teb_va = main_teb
+            m.stack_limit = main_stk
+            m.stack_base = main_sb
+            m.active_rsp = main_sb
+        }
+
+        let tl_main = new_thread_local_state(main_teb, main_stk, main_sb, false, 0u64)
+        defer close_thread_local_handle(move tl_main)
+        thread_local_set_frame(tl_main, main_teb, main_stk, main_sb, main_active)
+        let tl_wrk = new_thread_local_state(wrk_teb, wrk_stk, wrk_sb, true, 1u64)
+        defer close_thread_local_handle(move tl_wrk)
+        thread_local_set_frame(tl_wrk, wrk_teb, wrk_stk, wrk_sb, wrk_active)
+
+        let ext_ch: std.sync.Channel<ExtCallReq> = std.sync.Channel.new(0u64)
+        defer close_and_drop_ext_ch(move ext_ch)
+        let ext_tx = ext_ch.sink()
+        defer {
+            std.sync.Sink.close(ext_tx)
+            std.sync.Sink.release(move ext_tx)
+        }
+        let h_mu = std.sync.Mutex.new(share_runner_handle(h))
+        defer close_runner_handle(std.sync.Mutex.into_inner(move h_mu))
+        let ext_mu = std.sync.Mutex.new(share_ext_handle(ext))
+        defer close_ext_handle(std.sync.Mutex.into_inner(move ext_mu))
+        let ch_mu = std.sync.Mutex.new(crt_heap.share())
+        defer std.sync.Mutex.into_inner(move ch_mu).destroy()
+        let sh_mu = std.sync.Mutex.new(share_shard_table(shards))
+        defer close_w2_shard_handle(std.sync.Mutex.into_inner(move sh_mu))
+
+        let saved_teb = win32_rt_base.tls_get_teb()
+        defer win32_rt_base.tls_set_teb(saved_teb)
+        let mf_create_ar = win32_mf.DISPATCH_BASE + 9u64 * win32_mf.DISPATCH_STRIDE
+
+        scope {
+            let srv = fork {
+                let eh = h_mu.with { x => share_runner_handle(x) }
+                let eext = ext_mu.with { x => share_ext_handle(x) }
+                let ech = ch_mu.with { x => x.share() }
+                let esh = sh_mu.with { x => share_shard_table(x) }
+                run_ext_server(move eh, move eext, move ech, move esh, ext_ch)
+            }
+            // Main thread call with `rsp == 0` must use `main_active` and `main_teb`.
+            win32_rt_base.tls_set_teb(main_teb)
+            provide { ExtDispatchLive(std.sync.Sink.share(ext_tx), share_thread_local(tl_main)) } {
+                let r = ExtDispatch.call_ext_cold(.Mf(mf_create_ar), 0u64, cb_va, 0u64, out_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                assert r is .Continue(0u64)
+            }
+            let main_obs_rsp = port_guest_mem.GuestMemSys.rd_u64(cb_va + 0x10u64)
+            let main_obs_teb = port_guest_mem.GuestMemSys.rd_u64(cb_va + 0x18u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(out_va) != 0u64
+            assert with_meta(h) { mut m => m.pending_stop is .None }
+            assert main_obs_rsp > main_stk && main_obs_rsp < main_active - CALLBACK_RSP_HEADROOM
+            assert main_obs_teb == main_teb
+            assert port_guest_mem.GuestMemSys.rd_u64(main_sb - 0xB8u64) == 0x1400_05EDDu64
+            assert port_guest_mem.GuestMemSys.rd_u64(main_sb - 0xA8u64) == 0xCAFE_0001u64
+
+            // Worker thread call with lower `rsp` must use `min(wrk_active, rsp)` and `wrk_teb`.
+            port_guest_mem.GuestMemSys.wr_u64(cb_va + 0x10u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(cb_va + 0x18u64, 0u64)
+            win32_rt_base.tls_set_teb(wrk_teb)
+            let wrk_call_rsp = wrk_active - 0x40u64
+            provide { ExtDispatchLive(std.sync.Sink.share(ext_tx), share_thread_local(tl_wrk)) } {
+                let r = ExtDispatch.call_ext_cold(.Mf(mf_create_ar), 0u64, cb_va, 0u64, out_va, wrk_call_rsp, 0u64, 0u64, 0u64, 0u64, 0u64)
+                assert r is .Continue(0u64)
+                assert !ExtDispatch.free_crypt_extra(0x1234u64)
+            }
+            let wrk_obs_rsp = port_guest_mem.GuestMemSys.rd_u64(cb_va + 0x10u64)
+            let wrk_obs_teb = port_guest_mem.GuestMemSys.rd_u64(cb_va + 0x18u64)
+            assert wrk_obs_rsp > wrk_stk && wrk_obs_rsp < wrk_call_rsp - CALLBACK_RSP_HEADROOM
+            assert wrk_obs_teb == wrk_teb
+            assert port_guest_mem.GuestMemSys.rd_u64(wrk_sb - 0xB8u64) == 0xDEAD_BEEF_1234_5678u64
+            assert port_guest_mem.GuestMemSys.rd_u64(wrk_sb - 0xA8u64) == 0xCAFE_0002u64
+
+            // Subsequent error + empty-frame call must see restored `main` default frame, not worker's.
+            let empty_tl = new_thread_local_state(0u64, 0u64, 0u64, false, 0u64)
+            defer close_thread_local_handle(move empty_tl)
+            port_guest_mem.GuestMemSys.wr_u64(cb_va + 0x10u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(cb_va + 0x18u64, 0u64)
+            win32_rt_base.tls_set_teb(0u64)
+            provide { ExtDispatchLive(std.sync.Sink.share(ext_tx), share_thread_local(empty_tl)) } {
+                let err_r = ExtDispatch.call_ext_cold(.Mf(mf_create_ar), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                assert !(err_r is .Continue(0u64))
+                let r2 = ExtDispatch.call_ext_cold(.Mf(mf_create_ar), 0u64, cb_va, 0u64, out_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                assert r2 is .Continue(0u64)
+            }
+            let rest_obs_rsp = port_guest_mem.GuestMemSys.rd_u64(cb_va + 0x10u64)
+            let rest_obs_teb = port_guest_mem.GuestMemSys.rd_u64(cb_va + 0x18u64)
+            assert rest_obs_rsp > main_stk && rest_obs_rsp <= main_sb
+            assert rest_obs_teb == main_teb
+
+            std.sync.Sink.close(ext_tx)
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

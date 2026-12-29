@@ -36,6 +36,7 @@ TARGET_SET=0
 EXTRA_ARGS=()
 HAS_TEST_TARGET=0
 WORK_TMP=""
+CLANG_SHIM_TMP=""
 
 usage() {
     cat <<'EOF'
@@ -79,6 +80,9 @@ cleanup() {
     if [ -n "$WORK_TMP" ] && [ -d "$WORK_TMP" ]; then
         rm -rf "$WORK_TMP" || true
     fi
+    if [ -n "$CLANG_SHIM_TMP" ] && [ -d "$CLANG_SHIM_TMP" ]; then
+        rm -rf "$CLANG_SHIM_TMP" || true
+    fi
     return "$rc"
 }
 trap cleanup EXIT
@@ -92,7 +96,13 @@ abs_path_from_cwd() {
 
 now_ms() {
     if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import time; print(int(time.monotonic() * 1000))'
+        # Avoid time.monotonic(): Apple /usr/bin/python3 (3.9.6) resets its epoch
+        # per subprocess (~4-10 ms), collapsing elapsed deltas to 0.00s.
+        python3 -c 'import time
+try:
+    print(time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000000)
+except (AttributeError, OSError):
+    print(int(time.time() * 1000))'
     else
         printf '%s000\n' "$(date +%s)"
     fi
@@ -100,6 +110,9 @@ now_ms() {
 
 fmt_elapsed() {
     local ms="$1"
+    if [ "$ms" -lt 0 ]; then
+        ms=0
+    fi
     printf '%d.%02ds' "$((ms / 1000))" "$(((ms % 1000) / 10))"
 }
 
@@ -160,21 +173,25 @@ ensure_darwin_clang_lto() {
     else
         return 0
     fi
-    local cur_dir fallback_dir new_path="" entry entry_norm inserted=0
+    # Isolate the fallback clang in a single-binary temp shim dir instead of
+    # hoisting all of /usr/bin ahead of caller tools such as python3.
+    if [ -z "$CLANG_SHIM_TMP" ]; then
+        CLANG_SHIM_TMP="$(mktemp -d "${TMPDIR:-/tmp}/port_clang_shim.XXXXXX")"
+    fi
+    ln -sf "$fallback_clang" "$CLANG_SHIM_TMP/clang"
+    local cur_dir new_path="" entry entry_norm inserted=0
     cur_dir="$(dirname "$cur_clang")"
     cur_dir="${cur_dir%/}"
-    fallback_dir="$(dirname "$fallback_clang")"
-    fallback_dir="${fallback_dir%/}"
     local -a path_entries=()
     IFS=':' read -r -a path_entries <<< "${PATH:-}"
     for entry in "${path_entries[@]}"; do
         entry_norm="${entry%/}"
-        if [ "$inserted" -eq 0 ] && [ "$entry_norm" = "$cur_dir" ]; then
-            new_path="${new_path:+$new_path:}$fallback_dir"
-            inserted=1
-        fi
-        if [ "$inserted" -eq 1 ] && [ "$entry_norm" = "$fallback_dir" ]; then
+        if [ "$entry_norm" = "$CLANG_SHIM_TMP" ]; then
             continue
+        fi
+        if [ "$inserted" -eq 0 ] && [ "$entry_norm" = "$cur_dir" ]; then
+            new_path="${new_path:+$new_path:}$CLANG_SHIM_TMP"
+            inserted=1
         fi
         if [ -z "$new_path" ]; then
             new_path="$entry"
@@ -183,7 +200,7 @@ ensure_darwin_clang_lto() {
         fi
     done
     if [ "$inserted" -eq 0 ]; then
-        new_path="$fallback_dir${PATH:+:$PATH}"
+        new_path="$CLANG_SHIM_TMP${PATH:+:$PATH}"
     fi
     export PATH="$new_path"
     export CC="$fallback_clang"
@@ -518,9 +535,7 @@ if [ -n "$DB_DIR" ] && [ -f "$DB_DIR/k2-cache/checkout-root.${STORE_BRANCH}" ]; 
         if [ -d "$recorded_root" ]; then
             recorded_root="$(cd "$recorded_root" && pwd -P)"
         fi
-        actual_root="$(ensure_darwin_clang_lto
-
-cd "$BLOOD_DIR" && pwd -P)"
+        actual_root="$(cd "$BLOOD_DIR" && pwd -P)"
         if [ "$recorded_root" != "$actual_root" ]; then
             echo "error: Blood store '$DB_DIR' is bound to checkout '$recorded_root', not '$actual_root' (use a distinct --db / BLOOD_DB per checkout path)" >&2
             exit 2
@@ -811,9 +826,11 @@ if [ "$RUN_TEST" -eq 1 ]; then
     fi
     echo "[build_port_runner] running port-runner tests (${PROFILE#--})" >&2
     if [ -n "$DB_DIR" ]; then
-        exec env BLOOD_DB="$DB_DIR" "${cmd[@]}"
+        BLOOD_DB="$DB_DIR" "${cmd[@]}"
+    else
+        "${cmd[@]}"
     fi
-    exec "${cmd[@]}"
+    exit $?
 fi
 
 cmd=("$BLOOD")

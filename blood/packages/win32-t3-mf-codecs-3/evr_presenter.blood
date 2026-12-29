@@ -22,6 +22,7 @@ priv struct EvrPresenterObj {
     face_cli: u64
     face_devid: u64
     refs: u32
+    pins: u32
     pstate: u32
     video_window: u64
     src_rect: MfVideoNormalizedRectBits
@@ -69,6 +70,10 @@ priv fn evr_pres_qi_id(
     write_null_out(ppv)
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
     let .Some(obj) = state.evr_presenters.remove(id) else { return E_INVALIDARG }
+    if obj.refs == 0u32 {
+        state.evr_presenters.insert(id, move obj)
+        return E_INVALIDARG
+    }
     let out_va = if iid == IID_IUNKNOWN
         || iid == IID_IMF_VIDEO_PRESENTER
         || iid == IID_IMF_CLOCK_STATE_SINK
@@ -94,6 +99,10 @@ priv fn evr_pres_qi_id(
 
 priv fn evr_pres_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
     let .Some(obj) = state.evr_presenters.remove(id) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.evr_presenters.insert(id, move obj)
+        return 0u32
+    }
     obj.refs = sat_add32(obj.refs, 1u32)
     let r = obj.refs
     state.evr_presenters.insert(id, move obj)
@@ -105,7 +114,16 @@ priv fn evr_pres_release_id(
     id: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.evr_presenters.remove(id) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.evr_presenters.insert(id, move obj)
+        return 0u32
+    }
     if obj.refs <= 1u32 {
+        if obj.pins > 0u32 {
+            obj.refs = 0u32
+            state.evr_presenters.insert(id, move obj)
+            return 0u32
+        }
         free_com_face(mut state, obj.face_pres)
         free_com_face(mut state, obj.face_vdc)
         free_com_face(mut state, obj.face_svc)
@@ -1000,6 +1018,7 @@ priv fn mf_create_video_presenter(
         face_cli: fc
         face_devid: fd
         refs: 1u32
+        pins: 0u32
         pstate: PRES_STATE_INITIAL
         video_window: 0u64
         src_rect: default_norm_rect()
