@@ -2218,3 +2218,350 @@ test "ffx keys backend scaler on drs dimensions formats and retries temporal aft
         st.destroy()
     }
 }
+
+// `MockSlScalerProbe` control/log layout:
+//   +0x00: create_temporal_cnt (u32), +0x04: create_spatial_cnt (u32),
+//   +0x08: create_denoised_cnt (u32), +0x0C: destroy_cnt (u32),
+//   +0x10: color_fmt (u32), +0x14: depth_fmt (u32), +0x18: motion_fmt (u32), +0x1C: out_fmt (u32),
+//   +0x20: in_w (u32), +0x24: in_h (u32), +0x28: out_w (u32), +0x2C: out_h (u32),
+//   +0x30: min_in_w (u32), +0x34: min_in_h (u32), +0x38: flags (u32), +0x3C: eval_reset (u32),
+//   +0x40: next_id (u64), +0x48: last_destroyed (u64), +0x50: last_eval_handle (u64),
+//   +0x58: eval_dyn_res (u32), +0x5C: eval_hr_override (u32; 0 => S_OK, 1 => E_INVALIDARG, 2 => E_FAIL)
+priv layer MockSlScalerProbe(
+    log_va: u64,
+    allow_temporal: bool,
+    allow_spatial: bool,
+    allow_denoised: bool,
+): UpscalerBackendHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available(mode: UpscalerMode) -> bool {
+        match mode {
+            .Temporal => allow_temporal
+            .Spatial => allow_spatial
+            .TemporalDenoised => allow_denoised
+            .FrameInterp => false
+        }
+    }
+    fn create_spatial(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0x04u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x04u64, n)
+        let _ = guest_wr_u32(log_va + 0x10u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 0x14u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 0x18u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 0x1Cu64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 0x20u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 0x24u64, desc.input_height)
+        let _ = guest_wr_u32(log_va + 0x28u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 0x2Cu64, desc.output_height)
+        if desc.color_format == 0u32 || desc.output_format == 0u32
+            || desc.input_width == 0u32 || desc.output_width < desc.input_width
+        {
+            return .Err(E_INVALIDARG)
+        }
+        let next = (guest_rd_u64(log_va + 0x40u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u64(log_va + 0x40u64, next)
+        .Ok(0x5200u64 + next)
+    }
+    fn create_temporal(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0x00u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x00u64, n)
+        let _ = guest_wr_u32(log_va + 0x10u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 0x14u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 0x18u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 0x1Cu64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 0x20u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 0x24u64, desc.input_height)
+        let _ = guest_wr_u32(log_va + 0x28u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 0x2Cu64, desc.output_height)
+        let _ = guest_wr_u32(log_va + 0x30u64, desc.min_input_width)
+        let _ = guest_wr_u32(log_va + 0x34u64, desc.min_input_height)
+        let _ = guest_wr_u32(log_va + 0x38u64, desc.flags)
+        if desc.color_format == 0u32 || desc.depth_format == 0u32
+            || desc.motion_format == 0u32 || desc.output_format == 0u32
+            || desc.input_width == 0u32 || desc.output_width < desc.input_width
+        {
+            return .Err(E_INVALIDARG)
+        }
+        if desc.color_format == 87u32 {
+            return .Err(E_FAIL)
+        }
+        let next = (guest_rd_u64(log_va + 0x40u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u64(log_va + 0x40u64, next)
+        .Ok(0x5100u64 + next)
+    }
+    fn create_temporal_denoised(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0x08u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x08u64, n)
+        let _ = guest_wr_u32(log_va + 0x10u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 0x14u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 0x18u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 0x1Cu64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 0x20u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 0x24u64, desc.input_height)
+        let _ = guest_wr_u32(log_va + 0x28u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 0x2Cu64, desc.output_height)
+        if desc.color_format == 0u32 || desc.depth_format == 0u32
+            || desc.motion_format == 0u32 || desc.output_format == 0u32
+        {
+            return .Err(E_INVALIDARG)
+        }
+        if desc.color_format == 87u32 {
+            return .Err(E_NOTIMPL)
+        }
+        let next = (guest_rd_u64(log_va + 0x40u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u64(log_va + 0x40u64, next)
+        .Ok(0x5300u64 + next)
+    }
+    fn create_frame_interp(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn destroy(handle: u64) {
+        let n = (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x0Cu64, n)
+        let _ = guest_wr_u64(log_va + 0x48u64, handle)
+    }
+    fn evaluate(handle: u64, desc: UpscalerEvalDesc) -> i32 {
+        let _ = guest_wr_u64(log_va + 0x50u64, handle)
+        let _ = guest_wr_u32(log_va + 0x3Cu64, if desc.reset { 1u32 } else { 0u32 })
+        let _ = guest_wr_u32(log_va + 0x58u64, if desc.dynamic_res { 1u32 } else { 0u32 })
+        let ov = guest_rd_u32(log_va + 0x5Cu64) ?? 0u32
+        if ov == 1u32 { E_INVALIDARG } else if ov == 2u32 { E_FAIL } else { S_OK }
+    }
+    fn generate_reactive_mask(_desc: UpscalerReactiveMaskDesc) -> i32 { E_NOTIMPL }
+    fn resource_dxgi_format(resource_va: u64) -> u32 {
+        match resource_va {
+            0xA001u64 => 10u32 // RGBA16F color
+            0xA002u64 => 28u32 // RGBA8_UNORM color
+            0xA003u64 => 87u32 // BGRA8_UNORM (triggers temporal err in probe)
+            0xA004u64 => 0u32  // unknown format
+            0xD001u64 => 40u32 // D32_FLOAT hw depth
+            0xD002u64 => 41u32 // R32_FLOAT linear depth
+            0xD003u64 => 0u32  // unknown depth
+            0xE001u64 => 34u32 // R16G16_FLOAT motion
+            0xE002u64 => 16u32 // R32G32B32A32_FLOAT motion
+            0xB001u64 => 10u32 // RGBA16F output
+            0xB002u64 => 24u32 // R10G10B10A2_UNORM output
+            _ => 0u32
+        }
+    }
+}
+
+priv fn sl_test_write_tag(
+    res_va: u64,
+    tag_va: u64,
+    buf_ty: u32,
+    native: u64,
+    res_w: u32,
+    res_h: u32,
+    ext_w: u32,
+    ext_h: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(res_va, 0x50u64)
+    let _ = guest_wr_u64(res_va + 0x28u64, native)
+    let _ = guest_wr_u32(res_va + 0x44u64, res_w)
+    let _ = guest_wr_u32(res_va + 0x48u64, res_h)
+    let _ = guest_zero(tag_va, 0x40u64)
+    let _ = guest_wr_u64(tag_va + 0x20u64, res_va)
+    let _ = guest_wr_u32(tag_va + 0x28u64, buf_ty)
+    let _ = guest_wr_u32(tag_va + 0x2Cu64, SL_LIFECYCLE_VALID_UNTIL_PRESENT)
+    let _ = guest_wr_u32(tag_va + 0x38u64, ext_w)
+    let _ = guest_wr_u32(tag_va + 0x3Cu64, ext_h)
+}
+
+test "w34c streamline dlss and dlss_rr formats drs lifecycle fallback and invalidarg" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let _ = guest_zero(base, 0xA00u64)
+        let log_va = base + 0x000u64
+        let res_base = base + 0x100u64
+        let tags_va = base + 0x300u64
+        let tok_va = base + 0x500u64
+        let opt_va = base + 0x540u64
+
+        // 1. DLSS populates all 4 DXGI formats, reuses DRS temporal handle across subrect changes,
+        //    recreates on format/output change, falls back to spatial on missing aux format or temporal
+        //    error, recovers temporal when fixed, and destroys cleanly on slFreeResources.
+        let st = GpuVendorState.new()
+        provide { MockSlScalerProbe(log_va, true, true, true) } {
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1920u32, 1080u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x050u64, tags_va + 0x040u64, SL_BUF_DEPTH, 0xD001u64, 1920u32, 1080u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x0A0u64, tags_va + 0x080u64, SL_BUF_MOTION_VECTORS, 0xE001u64, 1920u32, 1080u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x0F0u64, tags_va + 0x0C0u64, SL_BUF_SCALING_OUTPUT_COLOR, 0xB001u64, 1920u32, 1080u32, 1920u32, 1080u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 4u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x10u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 0x14u64) ?? 0u32) == 40u32
+            assert (guest_rd_u32(log_va + 0x18u64) ?? 0u32) == 34u32
+            assert (guest_rd_u32(log_va + 0x1Cu64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u32(log_va + 0x24u64) ?? 0u32) == 1080u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 640u32
+            assert (guest_rd_u32(log_va + 0x34u64) ?? 0u32) == 360u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) != 0u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x58u64) ?? 0u32) == 1u32
+            let h1 = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+
+            // DRS grow 1280x720 -> 1600x900 within 1920x1080 backing texture reuses h1 without reset.
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1920u32, 1080u32, 1600u32, 900u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 0u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 0u32
+
+            // Color format change recreates scaler, destroys h1, and sets reset=true.
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA002u64, 1920u32, 1080u32, 1600u32, 900u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == h1
+            assert (guest_rd_u32(log_va + 0x10u64) ?? 0u32) == 28u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+
+            // Output resize 1920x1080 -> 1280x720 clamps in_w when cw <= ow and recreates.
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1920u32, 1080u32, 960u32, 540u32)
+            sl_test_write_tag(res_base + 0x0F0u64, tags_va + 0x0C0u64, SL_BUF_SCALING_OUTPUT_COLOR, 0xB001u64, 1280u32, 720u32, 1280u32, 720u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 4u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 3u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1280u32
+            assert (guest_rd_u32(log_va + 0x28u64) ?? 0u32) == 1280u32
+
+            // Missing depth format falls back directly to spatial using cw x ch (960x540).
+            sl_test_write_tag(res_base + 0x050u64, tags_va + 0x040u64, SL_BUF_DEPTH, 0xD003u64, 1920u32, 1080u32, 960u32, 540u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 4u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 3u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 960u32
+
+            // Temporal create failure (format 87) falls back to spatial and caches without retrying;
+            // restoring format 10 recovers temporal.
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA003u64, 1280u32, 720u32, 960u32, 540u32)
+            sl_test_write_tag(res_base + 0x050u64, tags_va + 0x040u64, SL_BUF_DEPTH, 0xD001u64, 1280u32, 720u32, 960u32, 540u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 4u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 4u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 2u32
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 4u32
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1280u32, 720u32, 960u32, 540u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 5u32
+
+            // `slDLSSSetOptions` mode change resets DRS latch when switching to full-res DLAA.
+            let _ = guest_zero(opt_va, 0x60u64)
+            let _ = guest_wr_u64(opt_va + 0x18u64, 3u64)
+            let _ = guest_wr_u32(opt_va + 0x20u64, 6u32)
+            let _ = guest_wr_u32(opt_va + 0x24u64, 1280u32)
+            let _ = guest_wr_u32(opt_va + 0x28u64, 720u32)
+            let _ = dispatch_sl_feature_fn(mut st, SL_FN_DLSS_SET_OPT, Win64Args.from_host_call(0u64, opt_va, 0u64, 0u64, 0u64))
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1280u32, 720u32, 1280u32, 720u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 6u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) == 0u32
+
+            // `E_INVALIDARG` from create (unknown color format 0) maps to INVALID_PARAMETER, not FEATURE_NOT_SUPPORTED.
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA004u64, 1280u32, 720u32, 1280u32, 720u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_ERROR_INVALID_PARAMETER
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 7u32
+
+            // 2. DLSS-RR prefers hw depth over linear depth for `mfx_depth_t`, populates all 4 formats,
+            //    recreates on resize/format change, maps E_INVALIDARG vs E_NOTIMPL, and destroys on free.
+            let _ = guest_zero(log_va, 0x60u64)
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1280u32, 720u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x050u64, tags_va + 0x040u64, SL_BUF_DEPTH, 0xD001u64, 1280u32, 720u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x140u64, tags_va + 0x100u64, SL_BUF_LINEAR_DEPTH, 0xD002u64, 1280u32, 720u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x0A0u64, tags_va + 0x080u64, SL_BUF_MOTION_VECTORS, 0xE001u64, 1280u32, 720u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x0F0u64, tags_va + 0x0C0u64, SL_BUF_SCALING_OUTPUT_COLOR, 0xB001u64, 1920u32, 1080u32, 1920u32, 1080u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 5u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS_RR, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x10u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 0x14u64) ?? 0u32) == 40u32
+            assert (guest_rd_u32(log_va + 0x18u64) ?? 0u32) == 34u32
+            assert (guest_rd_u32(log_va + 0x1Cu64) ?? 0u32) == 10u32
+            let rr_h1 = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+
+            // Removing hw depth switches `mfx_depth_t` to linear depth (41) and recreates.
+            let _ = guest_wr_u64(tags_va + 0x040u64 + 0x20u64, 0u64)
+            assert sl_set_tag(mut st, 0u64, tags_va + 0x040u64, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS_RR, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x14u64) ?? 0u32) == 41u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == rr_h1
+
+            // Input resize recreates RR scaler; `evaluate` E_INVALIDARG propagates as INVALID_PARAMETER.
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1600u32, 900u32, 1600u32, 900u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 1u32)
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS_RR, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_ERROR_INVALID_PARAMETER
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 0u32) == 3u32
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 0u32)
+
+            // `slFreeResources` destroys the active RR scaler cleanly; next unknown format -> INVALID_PARAMETER.
+            assert sl_free_resources(mut st, SL_FEATURE_DLSS_RR, 0u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 3u32
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA004u64, 1600u32, 900u32, 1600u32, 900u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS_RR, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_ERROR_INVALID_PARAMETER
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA003u64, 1600u32, 900u32, 1600u32, 900u32)
+            assert sl_set_tag(mut st, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS_RR, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+        }
+        st.destroy()
+
+        // 3. DLSS with missing depth format and NO spatial backend maps E_INVALIDARG -> INVALID_PARAMETER.
+        let _ = guest_zero(log_va, 0x60u64)
+        let st2 = GpuVendorState.new()
+        provide { MockSlScalerProbe(log_va, true, false, false) } {
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 1280u32, 720u32, 0u32, 0u32)
+            sl_test_write_tag(res_base + 0x050u64, tags_va + 0x040u64, SL_BUF_DEPTH, 0xD003u64, 1280u32, 720u32, 0u32, 0u32)
+            sl_test_write_tag(res_base + 0x0A0u64, tags_va + 0x080u64, SL_BUF_MOTION_VECTORS, 0xE001u64, 1280u32, 720u32, 0u32, 0u32)
+            sl_test_write_tag(res_base + 0x0F0u64, tags_va + 0x0C0u64, SL_BUF_SCALING_OUTPUT_COLOR, 0xB001u64, 1920u32, 1080u32, 0u32, 0u32)
+            assert sl_set_tag(mut st2, 0u64, tags_va, 4u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st2, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_ERROR_INVALID_PARAMETER
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+        }
+        st2.destroy()
+
+        // 4. DLSS with omitted resource dimensions (res_w=0) promotes to DRS on extent growth and reuses afterward.
+        let _ = guest_zero(log_va, 0x60u64)
+        let st3 = GpuVendorState.new()
+        provide { MockSlScalerProbe(log_va, true, false, false) } {
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 0u32, 0u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x050u64, tags_va + 0x040u64, SL_BUF_DEPTH, 0xD001u64, 0u32, 0u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x0A0u64, tags_va + 0x080u64, SL_BUF_MOTION_VECTORS, 0xE001u64, 0u32, 0u32, 1280u32, 720u32)
+            sl_test_write_tag(res_base + 0x0F0u64, tags_va + 0x0C0u64, SL_BUF_SCALING_OUTPUT_COLOR, 0xB001u64, 1920u32, 1080u32, 1920u32, 1080u32)
+            assert sl_set_tag(mut st3, 0u64, tags_va, 4u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st3, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1280u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) == 0u32
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 0u32, 0u32, 1600u32, 900u32)
+            assert sl_set_tag(mut st3, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st3, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 640u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) != 0u32
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 1u32
+            sl_test_write_tag(res_base + 0x000u64, tags_va + 0x000u64, SL_BUF_SCALING_INPUT_COLOR, 0xA001u64, 0u32, 0u32, 1440u32, 810u32)
+            assert sl_set_tag(mut st3, 0u64, tags_va, 1u32, 0x9000u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st3, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            assert sl_free_resources(mut st3, SL_FEATURE_DLSS, 0u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 2u32
+            assert sl_evaluate_feature(mut st3, SL_FEATURE_DLSS, tok_va, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 3u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) == 0u32
+            assert sl_shutdown(mut st3) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 3u32
+        }
+        st3.destroy()
+    }
+}

@@ -331,6 +331,38 @@ priv fn SlViewportTags.new() -> SlViewportTags {
     SlViewportTags { entries: Map.new() }
 }
 
+/// Cached creation key for a Streamline DLSS / DLSS-RR backend scaler (56 B <= 64 B).
+@derive(Copy, Default, Eq)
+priv struct SlScalerKey {
+    input_width: u32 = 0
+    input_height: u32 = 0
+    output_width: u32 = 0
+    output_height: u32 = 0
+    color_format: u32 = 0
+    depth_format: u32 = 0
+    motion_format: u32 = 0
+    output_format: u32 = 0
+    flags: u32 = 0
+    min_input_width: u32 = 0
+    min_input_height: u32 = 0
+    render_preset: u32 = 0
+    device_va: u64 = 0
+}
+
+/// Companion DRS and spatial-fallback state for a Streamline DLSS viewport (24 B <= 64 B).
+@derive(Copy, Default, Eq)
+priv struct SlDlssScalerMeta {
+    spatial_width: u32 = 0
+    spatial_height: u32 = 0
+    last_cw: u32 = 0
+    last_ch: u32 = 0
+    want_temporal: bool = false
+    backend_temporal: bool = false
+    temporal_failed: bool = false
+    saw_dynamic_res: bool = false
+    has_last: bool = false
+}
+
 priv struct StreamlineState {
     initialized: bool
     render_api: u32
@@ -358,7 +390,10 @@ priv struct StreamlineState {
     pending_fg_jobs: Vec<PendingDlssgJob>
     pending_fg_head: u64
     dlss_handles: Map<u32, u64>
+    dlss_scaler_keys: Map<u32, SlScalerKey>
+    dlss_scaler_meta: Map<u32, SlDlssScalerMeta>
     dlss_rr_handles: Map<u32, u64>
+    dlss_rr_scaler_keys: Map<u32, SlScalerKey>
     dlss_g_handles: Map<u32, u64>
     reflex_mode: u32
     reflex_frame_limit_us: u32
@@ -394,7 +429,10 @@ priv fn new_streamline_state() -> StreamlineState {
         pending_fg_jobs: Vec.new()
         pending_fg_head: 0u64
         dlss_handles: Map.new()
+        dlss_scaler_keys: Map.new()
+        dlss_scaler_meta: Map.new()
         dlss_rr_handles: Map.new()
+        dlss_rr_scaler_keys: Map.new()
         dlss_g_handles: Map.new()
         reflex_mode: 0u32
         reflex_frame_limit_us: 0u32
@@ -829,7 +867,10 @@ priv fn sl_release_all_viewports(mut state: GpuVendorState) needs { UpscalerBack
         NgxDllHostHook.release_viewport(.RayReconstruction, vp)
     }
     sl_destroy_handle_map(mut state.sl.dlss_handles)
+    state.sl.dlss_scaler_keys.clear()
+    state.sl.dlss_scaler_meta.clear()
     sl_destroy_handle_map(mut state.sl.dlss_rr_handles)
+    state.sl.dlss_rr_scaler_keys.clear()
     sl_destroy_handle_map(mut state.sl.dlss_g_handles)
     state.sl.tags.clear()
     state.sl.fg_tags.clear()
@@ -1033,6 +1074,8 @@ pub fn sl_free_resources_with_ngx(
             if state.sl.dlss_handles.remove(vp_id) is .Some(h) && h != 0u64 {
                 UpscalerBackendHook.destroy(h)
             }
+            let _ = state.sl.dlss_scaler_keys.remove(vp_id)
+            let _ = state.sl.dlss_scaler_meta.remove(vp_id)
             NgxDllHostHook.release_viewport(.SuperResolution, vp_id)
             let _ = state.sl.dlss_opts.remove(vp_id)
             state.sl.dlss_first_eval.insert(vp_id, true)
@@ -1042,6 +1085,7 @@ pub fn sl_free_resources_with_ngx(
             if state.sl.dlss_rr_handles.remove(vp_id) is .Some(h) && h != 0u64 {
                 UpscalerBackendHook.destroy(h)
             }
+            let _ = state.sl.dlss_rr_scaler_keys.remove(vp_id)
             NgxDllHostHook.release_viewport(.RayReconstruction, vp_id)
             let _ = state.sl.dlss_d_opts.remove(vp_id)
             state.sl.dlss_first_eval.insert(vp_id, true)
@@ -1761,6 +1805,267 @@ priv fn sl_is_out_res_mv(mvec: SlTaggedBuf, rw: u32, rh: u32, ow: u32, oh: u32) 
     mw > rw || mh > rh
 }
 
+priv fn sl_create_hr_to_result(hr: i32) -> i32 {
+    if hr == E_INVALIDARG {
+        SL_RESULT_ERROR_INVALID_PARAMETER
+    } else {
+        SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+    }
+}
+
+priv fn sl_ensure_dlss_scaler(
+    mut state: GpuVendorState,
+    vp_id: u32,
+    color_t: SlTaggedBuf,
+    hw_depth_t: SlTaggedBuf,
+    mv_t: SlTaggedBuf,
+    out_t: SlTaggedBuf,
+    cw: u32,
+    ch: u32,
+    ow: u32,
+    oh: u32,
+    base_flags: u32,
+    render_preset: u32,
+    has_temporal: bool,
+) -> Result<(u64, bool, bool), i32> needs { UpscalerBackendHook } {
+    let meta = state.sl.dlss_scaler_meta.lookup(vp_id) ?? SlDlssScalerMeta.default()
+    let prev_key_opt = state.sl.dlss_scaler_keys.lookup(vp_id)
+    let out_resized = match prev_key_opt {
+        .Some(pk) => pk.output_width != ow || pk.output_height != oh
+        .None => false
+    }
+    let subrect_smaller = (color_t.res_w != 0u32 && cw != 0u32 && cw < color_t.res_w)
+        || (color_t.res_h != 0u32 && ch != 0u32 && ch < color_t.res_h)
+    let size_changed = meta.has_last && (cw != meta.last_cw || ch != meta.last_ch)
+    let saw_drs = if out_resized {
+        subrect_smaller
+    } else {
+        meta.saw_dynamic_res || subrect_smaller || size_changed
+    }
+    let temporal_avail = UpscalerBackendHook.is_available(.Temporal)
+    let spatial_avail = UpscalerBackendHook.is_available(.Spatial)
+    let want_temporal = has_temporal && temporal_avail
+    let color_fmt = UpscalerBackendHook.resource_dxgi_format(color_t.native)
+    let depth_fmt = if want_temporal && hw_depth_t.native != 0u64 {
+        UpscalerBackendHook.resource_dxgi_format(hw_depth_t.native)
+    } else {
+        0u32
+    }
+    let motion_fmt = if want_temporal && mv_t.native != 0u64 {
+        UpscalerBackendHook.resource_dxgi_format(mv_t.native)
+    } else {
+        0u32
+    }
+    let out_fmt = UpscalerBackendHook.resource_dxgi_format(out_t.native)
+    let in_w = cw
+    let in_h = ch
+    if want_temporal {
+        if color_t.res_w != 0u32 && color_t.res_h != 0u32 {
+            in_w = if color_t.res_w >= cw { color_t.res_w } else { cw }
+            in_h = if color_t.res_h >= ch { color_t.res_h } else { ch }
+        } else if saw_drs {
+            if !out_resized {
+                if prev_key_opt is .Some(pk) {
+                    if pk.input_width > in_w { in_w = pk.input_width }
+                    if pk.input_height > in_h { in_h = pk.input_height }
+                }
+            }
+            if ow != 0u32 && cw <= ow && ow > in_w { in_w = ow }
+            if oh != 0u32 && ch <= oh && oh > in_h { in_h = oh }
+        }
+        if ow != 0u32 && in_w > ow && cw <= ow { in_w = ow }
+        if oh != 0u32 && in_h > oh && ch <= oh { in_h = oh }
+    }
+    let uflags = if want_temporal && saw_drs {
+        base_flags | UPSCALER_FLAG_DYNAMIC_RES
+    } else {
+        base_flags
+    }
+    let min_in_w = if want_temporal && saw_drs && in_w >= 3u32 { (in_w - 1u32) / 3u32 + 1u32 } else { in_w }
+    let min_in_h = if want_temporal && saw_drs && in_h >= 3u32 { (in_h - 1u32) / 3u32 + 1u32 } else { in_h }
+    let key = SlScalerKey {
+        input_width: in_w
+        input_height: in_h
+        output_width: ow
+        output_height: oh
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        flags: uflags
+        min_input_width: min_in_w
+        min_input_height: min_in_h
+        render_preset
+        device_va: state.sl.d3d_device_va
+    }
+    let old_handle = state.sl.dlss_handles.lookup(vp_id) ?? 0u64
+    let base_matches = prev_key_opt == .Some(key) && meta.want_temporal == want_temporal
+    let spatial_matches = meta.backend_temporal || (meta.spatial_width == cw && meta.spatial_height == ch)
+    if old_handle != 0u64 && base_matches && spatial_matches {
+        state.sl.dlss_scaler_meta.insert(vp_id, SlDlssScalerMeta {
+            last_cw: cw
+            last_ch: ch
+            saw_dynamic_res: saw_drs
+            has_last: true
+            ..meta
+        })
+        return .Ok((old_handle, false, saw_drs))
+    }
+    let temporal_failed = if base_matches { meta.temporal_failed } else { false }
+    let missing_aux_fmt = (depth_fmt == 0u32 || motion_fmt == 0u32) && color_fmt != 0u32 && out_fmt != 0u32
+    let eff_temporal = want_temporal && !temporal_failed && (!missing_aux_fmt || !spatial_avail)
+    let cdesc = UpscalerCreateDesc {
+        input_width: in_w
+        input_height: in_h
+        output_width: ow
+        output_height: oh
+        color_format: color_fmt
+        depth_format: if eff_temporal { depth_fmt } else { 0u32 }
+        motion_format: if eff_temporal { motion_fmt } else { 0u32 }
+        output_format: out_fmt
+        flags: uflags
+        min_input_width: min_in_w
+        min_input_height: min_in_h
+        render_preset
+        device_va: state.sl.d3d_device_va
+        ..UpscalerCreateDesc.default()
+    }
+    let spatial_desc = UpscalerCreateDesc {
+        input_width: cw
+        input_height: ch
+        depth_format: 0u32
+        motion_format: 0u32
+        min_input_width: cw
+        min_input_height: ch
+        ..cdesc
+    }
+    let used_temporal = false
+    let created: Result<u64, i32> = if eff_temporal {
+        match UpscalerBackendHook.create_temporal(cdesc) {
+            .Ok(h) => {
+                used_temporal = true
+                .Ok(h)
+            }
+            .Err(e) => {
+                temporal_failed = true
+                if spatial_avail {
+                    UpscalerBackendHook.create_spatial(spatial_desc)
+                } else {
+                    .Err(e)
+                }
+            }
+        }
+    } else if spatial_avail {
+        UpscalerBackendHook.create_spatial(spatial_desc)
+    } else {
+        .Err(E_NOTIMPL)
+    }
+    if old_handle != 0u64 {
+        UpscalerBackendHook.destroy(old_handle)
+    }
+    match created {
+        .Ok(nh) => {
+            state.sl.dlss_handles.insert(vp_id, nh)
+            state.sl.dlss_scaler_keys.insert(vp_id, key)
+            state.sl.dlss_scaler_meta.insert(vp_id, SlDlssScalerMeta {
+                spatial_width: if used_temporal { 0u32 } else { cw }
+                spatial_height: if used_temporal { 0u32 } else { ch }
+                last_cw: cw
+                last_ch: ch
+                want_temporal
+                backend_temporal: used_temporal
+                temporal_failed
+                saw_dynamic_res: saw_drs
+                has_last: true
+            })
+            .Ok((nh, true, saw_drs))
+        }
+        .Err(hr) => {
+            let _ = state.sl.dlss_handles.remove(vp_id)
+            let _ = state.sl.dlss_scaler_keys.remove(vp_id)
+            let _ = state.sl.dlss_scaler_meta.remove(vp_id)
+            .Err(sl_create_hr_to_result(hr))
+        }
+    }
+}
+
+priv fn sl_ensure_dlss_rr_scaler(
+    mut state: GpuVendorState,
+    vp_id: u32,
+    color_t: SlTaggedBuf,
+    mfx_depth_t: SlTaggedBuf,
+    mv_t: SlTaggedBuf,
+    out_t: SlTaggedBuf,
+    cw: u32,
+    ch: u32,
+    ow: u32,
+    oh: u32,
+    flags: u32,
+    render_preset: u32,
+) -> Result<(u64, bool), i32> needs { UpscalerBackendHook } {
+    let color_fmt = UpscalerBackendHook.resource_dxgi_format(color_t.native)
+    let depth_fmt = if mfx_depth_t.native != 0u64 {
+        UpscalerBackendHook.resource_dxgi_format(mfx_depth_t.native)
+    } else {
+        0u32
+    }
+    let motion_fmt = if mv_t.native != 0u64 {
+        UpscalerBackendHook.resource_dxgi_format(mv_t.native)
+    } else {
+        0u32
+    }
+    let out_fmt = UpscalerBackendHook.resource_dxgi_format(out_t.native)
+    let key = SlScalerKey {
+        input_width: cw
+        input_height: ch
+        output_width: ow
+        output_height: oh
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        flags
+        min_input_width: 0u32
+        min_input_height: 0u32
+        render_preset
+        device_va: state.sl.d3d_device_va
+    }
+    let old_handle = state.sl.dlss_rr_handles.lookup(vp_id) ?? 0u64
+    if old_handle != 0u64 && state.sl.dlss_rr_scaler_keys.lookup(vp_id) == .Some(key) {
+        return .Ok((old_handle, false))
+    }
+    let cdesc = UpscalerCreateDesc {
+        input_width: cw
+        input_height: ch
+        output_width: ow
+        output_height: oh
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        flags
+        render_preset
+        device_va: state.sl.d3d_device_va
+        ..UpscalerCreateDesc.default()
+    }
+    let created = UpscalerBackendHook.create_temporal_denoised(cdesc)
+    if old_handle != 0u64 {
+        UpscalerBackendHook.destroy(old_handle)
+    }
+    match created {
+        .Ok(nh) => {
+            state.sl.dlss_rr_handles.insert(vp_id, nh)
+            state.sl.dlss_rr_scaler_keys.insert(vp_id, key)
+            .Ok((nh, true))
+        }
+        .Err(hr) => {
+            let _ = state.sl.dlss_rr_handles.remove(vp_id)
+            let _ = state.sl.dlss_rr_scaler_keys.remove(vp_id)
+            .Err(sl_create_hr_to_result(hr))
+        }
+    }
+}
+
 pub fn sl_evaluate_feature_with_ngx(
     mut state: GpuVendorState,
     feature: u32,
@@ -1978,34 +2283,17 @@ pub fn sl_evaluate_feature_with_ngx(
                     return SL_RESULT_OK
                 }
             }
-            let cdesc = UpscalerCreateDesc {
-                input_width: cw
-                input_height: ch
-                output_width: ow
-                output_height: oh
-                flags: (if opts.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
-                    | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
-                    | (if opts.use_auto_exposure { UPSCALER_FLAG_AUTO_EXPOSURE } else { 0u32 })
-                    | (if out_res_mv { UPSCALER_FLAG_OUTPUT_RES_MV } else { 0u32 })
-                    | (if consts.mv_jittered { UPSCALER_FLAG_JITTERED_MV } else { 0u32 })
-                render_preset: opts.render_preset
-                device_va: state.sl.d3d_device_va
-                ..UpscalerCreateDesc.default()
-            }
-            let bh = match state.sl.dlss_handles.lookup(vp_id) {
-                .Some(h) => h
-                .None => {
-                    let res: Result<u64, i32> = if UpscalerBackendHook.is_available(.Temporal) && has_temporal {
-                        UpscalerBackendHook.create_temporal(cdesc)
-                    } else if UpscalerBackendHook.is_available(.Spatial) {
-                        UpscalerBackendHook.create_spatial(cdesc)
-                    } else {
-                        .Err(E_NOTIMPL)
-                    }
-                    let .Ok(nh) = res else { return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED }
-                    state.sl.dlss_handles.insert(vp_id, nh)
-                    nh
-                }
+            let base_flags = (if opts.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
+                | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                | (if opts.use_auto_exposure { UPSCALER_FLAG_AUTO_EXPOSURE } else { 0u32 })
+                | (if out_res_mv { UPSCALER_FLAG_OUTPUT_RES_MV } else { 0u32 })
+                | (if consts.mv_jittered { UPSCALER_FLAG_JITTERED_MV } else { 0u32 })
+            let (bh, recreated, dynamic_res) = match sl_ensure_dlss_scaler(
+                mut state, vp_id, color_t, hw_depth_t, mv_t, out_t,
+                cw, ch, ow, oh, base_flags, opts.render_preset, has_temporal,
+            ) {
+                .Ok(res) => res
+                .Err(code) => return code
             }
             let eval = UpscalerEvalDesc {
                 context_id: vp_id.to_u64()
@@ -2038,18 +2326,22 @@ pub fn sl_evaluate_feature_with_ngx(
                 reactive_origin_y: react_t.extent_top
                 output_origin_x: out_t.extent_left
                 output_origin_y: out_t.extent_top
-                reset: consts.reset || first_eval
+                reset: consts.reset || first_eval || recreated
                 depth_reversed: consts.depth_inverted
                 is_hdr: opts.is_hdr
                 auto_exposure: opts.use_auto_exposure
+                dynamic_res
                 output_res_mv: out_res_mv
                 jittered_mv: consts.mv_jittered
                 auto_dlss45: use_native_45
                 ..UpscalerEvalDesc.default()
             }
-            if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 {
+            let hr = UpscalerBackendHook.evaluate(bh, eval)
+            if hr >= 0i32 {
                 state.sl.dlss_first_eval.insert(vp_id, false)
                 SL_RESULT_OK
+            } else if hr == E_INVALIDARG {
+                SL_RESULT_ERROR_INVALID_PARAMETER
             } else {
                 SL_RESULT_ERROR_D3D_API
             }
@@ -2133,28 +2425,16 @@ pub fn sl_evaluate_feature_with_ngx(
                     return SL_RESULT_OK
                 }
             }
-            let cdesc = UpscalerCreateDesc {
-                input_width: cw
-                input_height: ch
-                output_width: ow
-                output_height: oh
-                flags: (if opts_d.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
-                    | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
-                    | (if out_res_mv { UPSCALER_FLAG_OUTPUT_RES_MV } else { 0u32 })
-                    | (if consts.mv_jittered { UPSCALER_FLAG_JITTERED_MV } else { 0u32 })
-                render_preset: opts_d.render_preset
-                device_va: state.sl.d3d_device_va
-                ..UpscalerCreateDesc.default()
-            }
-            let bh = match state.sl.dlss_rr_handles.lookup(vp_id) {
-                .Some(h) => h
-                .None => {
-                    let .Ok(nh) = UpscalerBackendHook.create_temporal_denoised(cdesc) else {
-                        return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
-                    }
-                    state.sl.dlss_rr_handles.insert(vp_id, nh)
-                    nh
-                }
+            let rr_flags = (if opts_d.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
+                | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                | (if out_res_mv { UPSCALER_FLAG_OUTPUT_RES_MV } else { 0u32 })
+                | (if consts.mv_jittered { UPSCALER_FLAG_JITTERED_MV } else { 0u32 })
+            let (bh, recreated) = match sl_ensure_dlss_rr_scaler(
+                mut state, vp_id, color_t, mfx_depth_t, mv_t, out_t,
+                cw, ch, ow, oh, rr_flags, opts_d.render_preset,
+            ) {
+                .Ok(res) => res
+                .Err(code) => return code
             }
             let eval = UpscalerEvalDesc {
                 context_id: vp_id.to_u64()
@@ -2191,16 +2471,19 @@ pub fn sl_evaluate_feature_with_ngx(
                 reactive_origin_y: react_t.extent_top
                 output_origin_x: out_t.extent_left
                 output_origin_y: out_t.extent_top
-                reset: consts.reset || first_eval
+                reset: consts.reset || first_eval || recreated
                 depth_reversed: consts.depth_inverted
                 is_hdr: opts_d.is_hdr
                 output_res_mv: out_res_mv
                 jittered_mv: consts.mv_jittered
                 ..UpscalerEvalDesc.default()
             }
-            if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 {
+            let hr = UpscalerBackendHook.evaluate(bh, eval)
+            if hr >= 0i32 {
                 state.sl.dlss_first_eval.insert(vp_id, false)
                 SL_RESULT_OK
+            } else if hr == E_INVALIDARG {
+                SL_RESULT_ERROR_INVALID_PARAMETER
             } else {
                 SL_RESULT_ERROR_D3D_API
             }
@@ -2463,6 +2746,15 @@ priv fn dispatch_sl_feature_fn_with_host(
                 let prev = state.sl.dlss_opts.lookup(vp_id) ?? sl_default_dlss_opts()
                 if prev.mode != o.mode || prev.output_w != o.output_w || prev.output_h != o.output_h || prev.render_preset != o.render_preset {
                     state.sl.dlss_first_eval.insert(vp_id, true)
+                }
+                if prev.mode != o.mode || prev.output_w != o.output_w || prev.output_h != o.output_h {
+                    if state.sl.dlss_scaler_meta.lookup(vp_id) is .Some(m) {
+                        state.sl.dlss_scaler_meta.insert(vp_id, SlDlssScalerMeta {
+                            saw_dynamic_res: false
+                            has_last: false
+                            ..m
+                        })
+                    }
                 }
                 state.sl.dlss_opts.insert(vp_id, o)
                 SL_RESULT_OK

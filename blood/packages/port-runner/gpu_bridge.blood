@@ -529,6 +529,27 @@ priv fn record_dlss45_load_failure(ext: ExtHandle, msg: str) needs { OutputSink 
     }
 }
 
+priv fn format_dlss45_summary_line(evals: u64, attempted: bool) -> Option<str> {
+    if evals > 0u64 || attempted {
+        .Some("[dlss45] summary evals=$evals")
+    } else {
+        .None
+    }
+}
+
+priv fn emit_dlss45_summary(ext: ExtHandle, nonblocking: bool) needs { OutputSink } {
+    let (evals, attempted) = std.sync.Shared.with(ext.inner) { ex =>
+        if nonblocking {
+            ex.dlss_cubin.try_with { mut dc => (dc.dlss45_eval_count, dc.dlss45_load_attempted) } ?? (0u64, false)
+        } else {
+            ex.dlss_cubin.with { mut dc => (dc.dlss45_eval_count, dc.dlss45_load_attempted) }
+        }
+    }
+    if format_dlss45_summary_line(evals, attempted) is .Some(line) {
+        emit_stderr_line(line)
+    }
+}
+
 priv enum Dlss45LoadPlan {
     Skip
     Ready
