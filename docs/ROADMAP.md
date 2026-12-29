@@ -74,9 +74,11 @@ offline `.aot` prewarming, and general Win32/graphics fixes.
   DLSS / XeSS input/output resource patterns), expand temporal upscaling evaluation if MetalFX
   temporal inputs (depth + motion vectors + jitter) are available cleanly, and keep barrier
   coalescing sound across all engines.
-- **Shaders:** Expand native DXIL/DXBC/SM 1–3/SPIR-V coverage, implement
-  `create_raytracing_pipeline()` (currently `NotImplemented`), and smooth out `port-runner-cli`'s
-  async `xcrun metal`/`metallib` worker pool.
+- **Shaders:** Expand native DXIL/DXBC/SM 1–3/SPIR-V coverage, wire the remaining DXR gaps
+  (`ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR; live DXR 1.0/1.1 `CreateStateObject` /
+  `AddToStateObject` / `SetPipelineState1` / `DispatchRays` is wired via `d3d12-extras` →
+  `d3d12-cmdlist` → `win32-d3d12-com`, gated behind `PORT_DXR=1` in `CheckFeatureSupport`), and
+  smooth out `port-runner-cli`'s async `xcrun metal`/`metallib` worker pool.
 - **Exit:** Zero Metal validation layer errors across all D3D12, D3D11, and MetalFX GPU tests,
   plus verified live Vulkan rendering.
 

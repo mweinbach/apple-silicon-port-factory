@@ -750,9 +750,12 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       `spirv`; sole `1` = `C5c` empty metadata-only `lib_6_6` stub `"empty DXIL library (0
       functions, no RDAT function table)"`; `dstoragecore.dll` `30/30` live Metal 4.0 `.metallib`),
       OW **`736 / 892`** (`82.51%`, `+4`, `156` AMD AGS `0x7fff0ade`, `100.0%` non-AGS), and AW2
-      **`1,437 / 1,767`** (`330` AMD AGS UAV shaders: `174` upscaler + `156` framegen). Note
-      `create_raytracing_pipeline()` remains `NotImplemented` (`lib_6_6` is translation/compile
-      only). In `cubin-metal` (`v22`, `cbb7d5474` + `b6d2d3825`), the `3` legacy OW
+      **`1,437 / 1,767`** (`330` AMD AGS UAV shaders: `174` upscaler + `156` framegen). Note live
+      DXR 1.0/1.1 `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is wired
+      via `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com` (gated behind `PORT_DXR=1` in
+      `CheckFeatureSupport`; `shader-hub` precompile remains offline translation/compile only, and
+      `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented). In
+      `cubin-metal` (`v22`, `cbb7d5474` + `b6d2d3825`), the `3` legacy OW
       `3.7.10.0/sl/nvngx_dlssg.dll` `sured.p.{max,min}.2d.b64.zero` kernels are **closed in Wave 29
       (`1,120/1,120` & `1,566/1,566`; `--nax both`: `2,240/2,240` & `3,132/3,132`)**.
 - [x] Complete deferred `port-factory` CLI & PSPC/process hooks (`d42f70b17`, `a00bfdb46`):
@@ -766,8 +769,10 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [ ] Implement remaining honestly deferred runtime/tool items only where needed: raw SASS-only
       ELF `cubin` (`0` on disk across all `13` distinct DLLs), OpenDLSS-NR (excluded except `5`
       numeric helpers in `dlss45-metal/numeric.blood`; `--nr-*` stay exit-`2` in `d3d12-replay`),
-      and runtime `create_raytracing_pipeline()` (remains `NotImplemented`; SM 6.6 `lib_6_6` is
-      translation/compile only). *(All **`15/15`** deferred `(B)` 19-shard bridge methods are now
+      and `ExecuteIndirect(DispatchRays)` plus offline `d3d12-replay` DXR (live DXR 1.0/1.1
+      `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is wired via
+      `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com`, gated behind `PORT_DXR=1` in
+      `CheckFeatureSupport`). *(All **`15/15`** deferred `(B)` 19-shard bridge methods are now
       **closed** â€” `12/15` in Wave 28 + the final `3/15` in Wave 29 [`b79f3b864`, `8eb833c66`,
       `161ad5515`: `initiate_system_shutdown`, `wlan_enum_interfaces`, `winusb_open_device`],
       raising `s25_calibrate.py` from `10,954` to **`10,957 / 10,991` (`99.69%`)** [`0` deferred,

@@ -18,7 +18,7 @@ DirectML), DXGI driver version & fullscreen state rules, and CS-thread zero-allo
 2. **Keep barriers conservative by default.** Engine-specific barrier shortcuts (such as
    `AW2_IB_BINDLESS_WAR`) must stay **OFF by default** so hazard ordering stays sound across engines.
 3. **Never substitute game shaders or fake GPU passes.** Unsupported stages/features (e.g.,
-   `create_raytracing_pipeline()` which remains `NotImplemented`, D3D11 hull/domain/stream-out GS,
+   `ExecuteIndirect(DispatchRays)`, offline `d3d12-replay` DXR, D3D11 hull/domain/stream-out GS,
    or unimplemented vendor features) must fail honestly with documented error codes (`E_NOTIMPL`,
    `DXGI_ERROR_UNSUPPORTED`, `FFX_API_RETURN_NO_PROVIDER`,
    `NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED`, `VK_ERROR_INCOMPATIBLE_DRIVER`).
@@ -33,7 +33,7 @@ DirectML), DXGI driver version & fullscreen state rules, and CS-thread zero-allo
 | Layer | Key Blood Packages | Key Notes |
 |---|---|---|
 | **Shared Metal 4** | `port-metal4`, `metal-core` | `MTL4CommandQueue`, `MTLResidencySet`, shared events, lifecycle. |
-| **D3D12 → Metal 4** | `d3d12-{types,resources,pipeline,cmdlist,extras}`, `win32-d3d12-com`, `win32-dxgi` | 24-byte `IRDescriptorTableEntry`, planar `D32_FLOAT_S8X24_UINT` companion `R8Uint` stencil, inline ray query (`create_raytracing_pipeline()` remains `NotImplemented`), Mesh & Geometry Shader emulation, GPU ICB `ExecuteIndirect`. |
+| **D3D12 → Metal 4** | `d3d12-{types,resources,pipeline,cmdlist,extras}`, `win32-d3d12-com`, `win32-dxgi` | 24-byte `IRDescriptorTableEntry`, planar `D32_FLOAT_S8X24_UINT` companion `R8Uint` stencil, inline ray query & DXR 1.0/1.1 `CreateStateObject`/`DispatchRays` (via `d3d12-extras`, `PORT_DXR=1`; `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented), Mesh & Geometry Shader emulation, GPU ICB `ExecuteIndirect`. |
 | **MetalFX & Upscalers** | `d3d12-extras`, `cubin-metal`, `dlss45-metal`, `win32-gpu-vendor` | Fallback chain: `MTL4FXTemporalScaler` → `MTL4FXSpatialScaler` → bilinear compute; PTX-to-MSL `cubin-metal` / `dlss45-metal` for user-supplied DLSS DLLs. Knobs: `PORT_METALFX=0`, `PORT_METALFX_TEMPORAL=0`, `PORT_DLSS=0`, `PORT_DLSS45=1`. |
 | **D3D10 / D3D11 → Metal 4** | `win32-d3d10`, `win32-d3d11` | D3D10/10.1 and D3D11.0/11.1 COM runtimes (immediate + deferred contexts, `GenerateMips`, geometry shader on Metal 4, pooled timestamps, indirect draw/dispatch + UAV counters, `SetFullscreenState`). Opt out via `PORT_D3D11=0`. |
 | **Vulkan** | `vulkan-{types,resources,pipeline,ext,shader-hub}`, `win32-vulkan*`, `win32-winevulkan` | Native Metal 4 `vulkan-*` runtime by default; optional MoltenVK via `PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB` (build scripts & patches in `tools/moltenvk/`). |

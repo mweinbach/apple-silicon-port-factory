@@ -50,9 +50,12 @@ When you run `port-runner` on a Windows `.exe`, five layers do the work:
    tags containing legacy crate names in `shader-types` or `pso-manifest`).
 5. **GPU execution (`blood/packages/metal-core`, `port-metal4`, `d3d12-*`, `vulkan-*`, `opengl-metal`, `sm13-metal`, `cubin-metal`, `dlss45-metal`)** —
    Drives Metal 4 directly: command queues/lists, residency sets, descriptor tables, mesh shaders,
-   geometry shader emulation, inline ray query (`create_raytracing_pipeline()` remains
-   `NotImplemented`), GPU indirect command buffers, `MTL4FXSpatialScaler` /
-   `MTL4FXTemporalScaler` MetalFX upscaling, and PTX-to-MSL `cubin-metal` / `dlss45-metal`.
+   geometry shader emulation, inline ray query and DXR 1.0/1.1 `CreateStateObject` /
+   `AddToStateObject` / `SetPipelineState1` / `DispatchRays` (wired via `d3d12-extras` →
+   `d3d12-cmdlist` → `win32-d3d12-com`, gated behind `PORT_DXR=1` in `CheckFeatureSupport`;
+   `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented), GPU indirect
+   command buffers, `MTL4FXSpatialScaler` / `MTL4FXTemporalScaler` MetalFX upscaling, and
+   PTX-to-MSL `cubin-metal` / `dlss45-metal`.
 
 Per-game overrides sit on top of this stack via declarative `games/<id>/game.toml` manifests
 (see `games/overwatch/game.toml`, `games/alan-wake-2/game.toml`, `games/spider-man-2/game.toml`).

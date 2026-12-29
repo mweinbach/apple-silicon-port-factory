@@ -19,7 +19,10 @@ what still has gaps.
 >   (Alan Wake 2 runs on universal `port-runner` via `games/alan-wake-2/game.toml`).
 > - `OpenDLSS-NR` (except `5` numeric helpers) and `5` specialist `d3d12-replay` flags
 >   (`--dispatch`, `--measure-dispatch`, `--nr-bench`, `--nr-parity`, `--nr-compare`) exit `2`.
-> - `create_raytracing_pipeline()` remains `NotImplemented` (SM 6.6 `lib_6_6` is translation/compile only).
+> - Live DXR 1.0/1.1 `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is
+>   wired via `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com` (gated behind `PORT_DXR=1` in
+>   `CheckFeatureSupport`); `ExecuteIndirect(DispatchRays)` and offline `d3d12-replay` DXR remain
+>   unimplemented.
 > - `dxil-metald` daemon, `port-game-launcher`, and `9` Rust-only offline shader-kit tools
 >   (`vulkan-program`, `vulkan-store`, `native-coverage`, `standalone-coverage`, `vulkan-coverage`,
 >   `portable_selection`, `shader_inputs`, plus `dxil-metald` and `port-game-launcher` in the SDK)
@@ -467,8 +470,12 @@ runtime** under [`blood/`](../blood/README.md)
      intentional `.dxil` negative controls (`split_sync.dxil`, `include_helpers.dxil`). Game scans
      leave **`486` AMD AGS `0x7fff0ade` shaders** (`330` AW2 + `156` OW) declined and **`1`** SM2
      unsupported entry (`C5c` empty metadata-only `lib_6_6` stub `"empty DXIL library (0 functions,
-     no RDAT function table)"`); `create_raytracing_pipeline()` remains `NotImplemented` (`lib_6_6`
-     is translation/compile only). In `cubin-metal` (`v22`), all `3` legacy OW `sured` kernels are
+     no RDAT function table)"`). Live DXR 1.0/1.1
+     `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is wired via
+     `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com` (gated behind `PORT_DXR=1` in
+     `CheckFeatureSupport`; `shader-hub` precompile stays offline translation/compile only, and
+     `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented). In `cubin-metal`
+     (`v22`), all `3` legacy OW `sured` kernels are
      now closed (`1,120/1,120` & `1,566/1,566`), while raw SASS-only ELF remains declined (`0` on
      disk across all `13` distinct DLLs). OpenDLSS-NR is excluded except `5` numeric helpers
      `--nr-*` stay exit-`2` in `d3d12-replay`, along with `--dispatch` and `--measure-dispatch`).

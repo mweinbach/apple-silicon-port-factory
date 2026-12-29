@@ -1201,8 +1201,11 @@ as `THREAD_HANDLE_TAG`):
    `tests/fixtures/dxil-metal/` and **`588/590`** repo-wide (`2` intentional negative controls —
    `split_sync.dxil`, `include_helpers.dxil`). Game scans leave `486` AMD AGS `0x7fff0ade` shaders
    (`330` AW2 + `156` OW) declined and `1` SM2 unsupported entry (`C5c` empty metadata-only
-   `lib_6_6` stub `"empty DXIL library (0 functions, no RDAT function table)"`); `lib_6_6` support
-   is translation/compile only (`create_raytracing_pipeline()` remains `NotImplemented`). Pure
+   `lib_6_6` stub `"empty DXIL library (0 functions, no RDAT function table)"`). Live DXR 1.0/1.1
+   `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is wired via
+   `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com` (gated behind `PORT_DXR=1` in
+   `CheckFeatureSupport`; `shader-hub` precompile stays offline translation/compile only, and
+   `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented). Pure
    zero-FFI `cubin-metal` (`v22`) now translates **`1,120/1,120`** (`9` listed) and
    **`1,566/1,566`** (`13` distinct), while raw SASS-only ELF `cubin` payloads (`0` on disk across
    all `13` distinct DLLs) remain declined; OpenDLSS-NR is excluded except `5` numeric helpers

@@ -56,10 +56,13 @@ and **Marvel's Spider-Man 2**, plus a starter template at
   DualSense/SetupDi, Winsock2, Apple `CryptoKit`/`Security.framework`/`Network.framework`-backed
   cryptography and Schannel TLS, and WASAPI on CoreAudio.
 - **Multi-API Metal 4 graphics (`blood/packages/d3d12-*`, `dxil-*`, `native-*`, `shader-*`, `vulkan-*`, `metal-core`, `win32-d3d*`)** —
-  - **Direct3D 12**: Metal 4 backend with inline ray query (`create_raytracing_pipeline()` remains
-    `NotImplemented`), mesh shaders, geometry shader emulation, GPU indirect command buffers, and
-    native `MTL4FXSpatialScaler` / `MTL4FXTemporalScaler` MetalFX upscaling (plus `cubin-metal` /
-    `dlss45-metal` for user-supplied DLSS DLLs).
+  - **Direct3D 12**: Metal 4 backend with inline ray query and DXR 1.0/1.1 `CreateStateObject` /
+    `AddToStateObject` / `SetPipelineState1` / `DispatchRays` (wired via `d3d12-extras` →
+    `d3d12-cmdlist` → `win32-d3d12-com`, gated behind `PORT_DXR=1` in `CheckFeatureSupport`;
+    `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented), mesh shaders,
+    geometry shader emulation, GPU indirect command buffers, and native `MTL4FXSpatialScaler` /
+    `MTL4FXTemporalScaler` MetalFX upscaling (plus `cubin-metal` / `dlss45-metal` for
+    user-supplied DLSS DLLs).
   - **[Direct3D 10 and 10.1](docs/D3D10.md)** route supported programmable draws through the
     same renderer while preserving guest interfaces and state.
   - **Direct3D 11.0 / 11.1** supports immediate and deferred contexts and feeds original

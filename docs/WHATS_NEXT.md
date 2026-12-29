@@ -48,8 +48,10 @@ into interactive gameplay using only declarative `games/<id>/game.toml` manifest
 
 ## 4. Graphics & runtime gaps
 
-- Implement `create_raytracing_pipeline()` (currently `NotImplemented`; inline ray query is
-  implemented).
+- Implement the remaining DXR gaps: `ExecuteIndirect(DispatchRays)` and offline `d3d12-replay` DXR
+  (inline ray query and live DXR 1.0/1.1 `CreateStateObject` / `AddToStateObject` /
+  `SetPipelineState1` / `DispatchRays` are wired via `d3d12-extras` → `d3d12-cmdlist` →
+  `win32-d3d12-com`, gated behind `PORT_DXR=1` in `CheckFeatureSupport`).
 - Retire or triage the remaining `926` `EXCEPTION_WINE_STUB` entries (`826` named + `100`
   anonymous) as real workloads require them.
 - Implement `OpenDLSS-NR` if needed (currently deferred beyond `5` numeric helpers).
