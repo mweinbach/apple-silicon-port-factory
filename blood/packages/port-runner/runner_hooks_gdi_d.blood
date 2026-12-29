@@ -18,9 +18,9 @@ priv fn w26d_save_hw_dpi_once(
     h: RunnerHandle,
 ) needs { RunnerHostServices, RunnerThreadLocal } {
     if w25_shared_get(W26_SHK_HW_MON_DPI, 0u64) is .Some((v, _)) && v != 0u64 { return }
-    let mons = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.get_monitors(slot[0]) } else { [] }
-    }
+    let mons = with_uga_slot_mt(h) { uga =>
+        win32_user_gdi_advapi.get_monitors(uga)
+    } ?? []
     if mons.is_empty() { return }
     for i in 0u64..mons.len() {
         let m = mons[i]
@@ -137,9 +137,9 @@ priv fn w26d_process_capture_notifies(
         }) ?? .None
         w26d_sync_cap_pending_tids([tid32])
         let .Some((pid, hwnd, fh, sdev)) = popped else { break }
-        let live_ok = with_uga_slot(h) { mut slot =>
-            !slot.is_empty() && win32_user_gdi_advapi.t4_window_owner_tid(slot[0], hwnd) == tid32
-        }
+        let live_ok = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_window_owner_tid(uga, hwnd) == tid32
+        } ?? false
         if !live_ok { continue }
         let _ = w25_call_u32(41u64, 1u64, fh, pid.to_u64(), 0x0020_0000u64, 0u64)
         let prev_fh = w25_call_u32(41u64, 5u64, tid32.to_u64(), 0u64, 0u64, 0u64) ?? 0u64
@@ -177,11 +177,10 @@ priv fn w26d_pump_delegate(
 ) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if out_msg_va == 0u64 { return .None }
     if !w26d_flag_set(T4S_SHK_W26_DELEGATE_QUEUED, tid32.to_u64()) { return .None }
-    let has_normal = with_uga_slot(h) { mut slot =>
-        if slot.is_empty() { return false }
-        win32_user_gdi_advapi.t4_promote_delayed_msgs(mut slot[0].user32)
-        win32_user_gdi_advapi.t4_has_matching_queued_msg(slot[0].user32, tid32.to_u64(), filter_hwnd, min_v, max_v, rm_u32)
-    }
+    let has_normal = with_uga_slot_mut_mt(h) { mut uga =>
+        win32_user_gdi_advapi.t4_promote_delayed_msgs(mut uga.user32)
+        win32_user_gdi_advapi.t4_has_matching_queued_msg(uga.user32, tid32.to_u64(), filter_hwnd, min_v, max_v, rm_u32)
+    } ?? false
     if has_normal { return .None }
     let .Some(pg) = acquire_burst_page(h) else { return .None }
     defer release_burst_page(h, pg)

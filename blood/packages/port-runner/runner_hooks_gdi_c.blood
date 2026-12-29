@@ -117,9 +117,9 @@ priv fn w26_pre_dispatch_extra(
             }
             if w26_sprite_is_active() {
                 if w26_sprite_owns_bitmap(rdx) { return .Some(0u64) }
-                let cur_bm = with_uga_slot(h) { mut slot =>
-                    if !slot.is_empty() { win32_user_gdi_advapi.t4_selected_bitmap(slot[0], rcx) } else { 0u64 }
-                }
+                let cur_bm = with_uga_slot_mt(h) { uga =>
+                    win32_user_gdi_advapi.t4_selected_bitmap(uga, rcx)
+                } ?? 0u64
                 if cur_bm == 0u64 && !win32_user_gdi_advapi.is_hdc_handle(rcx) && !w2d_is_gdi_a_locked() {
                     let saved = win32_rt_base.tls_get_last_error()
                     let rep = port_wave_abi.WaveHostRep.zero()
@@ -190,9 +190,9 @@ priv fn w26_fill_rect_needs_shard(
         return true
     }
     if hbr > 31u64 {
-        let local = with_uga_slot(h) { mut slot =>
-            !slot.is_empty() && win32_user_gdi_advapi.t4_is_local_gdi_brush(slot[0], hbr)
-        }
+        let local = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_is_local_gdi_brush(uga, hbr)
+        } ?? false
         if !local { return true }
     }
     false
@@ -280,17 +280,17 @@ priv fn w26_resolve_next_fg(
         .None => match w25_shared_get(W26_SHK_FALLBACK_FG, 0u64) { .Some((v, _)) => v, .None => 0u64 }
     }
     if fb != 0u64 && fb != exclude {
-        let fb_ok = with_uga_slot(h) { mut slot =>
-            !slot.is_empty() && win32_user_gdi_advapi.t4_is_valid_activate_target(slot[0], fb, exclude)
-        }
+        let fb_ok = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_is_valid_activate_target(uga, fb, exclude)
+        } ?? false
         if fb_ok && !w26_is_filtered_window(fb) {
             chosen = fb
         }
     }
     if chosen == cur_nfg && has_filter && cur_nfg != 0u64 && w26_is_filtered_window(cur_nfg) {
-        let cands = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.t4_activate_candidates(slot[0], exclude) } else { [] }
-        }
+        let cands = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_activate_candidates(uga, exclude)
+        } ?? []
         let picked = 0u64
         for i in 0u64..cands.len() {
             if !w26_is_filtered_window(cands[i]) {
@@ -301,9 +301,9 @@ priv fn w26_resolve_next_fg(
         chosen = picked
     }
     if chosen != cur_nfg {
-        let _ = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.t4_set_fg_focus(mut slot[0], chosen) }
-            0u64
+        let _ = with_uga_slot_mut_mt(h) { mut uga =>
+            win32_user_gdi_advapi.t4_set_fg_focus(mut uga, chosen)
+            true
         }
     }
     win32_rt_base.tls_set_last_error(saved)
@@ -326,9 +326,9 @@ priv fn w26_destroy_window_post(
     let _ = w2d_call_gdi_a(W26_VA_WIN32U_FALLBACK_FG, hwnd, 0u64, 0u64, 0u64, 0u64)
     w26a_clear_ptr_times_for_cur_tid()
     if was_fg {
-        let cur_fg = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) } else { 0u64 }
-        }
+        let cur_fg = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_get_fg_hwnd(uga)
+        } ?? 0u64
         let _ = w26_resolve_next_fg(h, hwnd, cur_fg)
     }
     win32_rt_base.tls_set_last_error(saved)
@@ -421,9 +421,9 @@ priv fn w26_signal_input_event(
     } else if target == 0u64 || target == 0xFFFFu64 {
         (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
     } else {
-        with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.t4_window_owner_tid(slot[0], target) } else { 0u32 }
-        }
+        with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_window_owner_tid(uga, target)
+        } ?? 0u32
     }
     if tid == 0u32 { return }
     let bits = w26_msg_qs_bits((msg_u64 & 0xFFFF_FFFFu64).to_u32())
@@ -470,9 +470,9 @@ priv fn w26_on_xthread_send_exit(
 priv fn w26_drain_retired_clipboard(
     h: RunnerHandle,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
-    let retired = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_drain_retired_clipboard_handles(mut slot[0]) } else { [] }
-    }
+    let retired = with_uga_slot_mut_mt(h) { mut uga =>
+        win32_user_gdi_advapi.t4_drain_retired_clipboard_handles(mut uga)
+    } ?? []
     if retired.is_empty() { return }
     let saved = win32_rt_base.tls_get_last_error()
     let rep = port_wave_abi.WaveHostRep.zero()
@@ -485,9 +485,9 @@ priv fn w26_drain_retired_clipboard(
 priv fn w26_drain_send_input_moves(
     h: RunnerHandle,
 ) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
-    let moves = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_drain_send_input_moves(mut slot[0]) } else { [] }
-    }
+    let moves = with_uga_slot_mut_mt(h) { mut uga =>
+        win32_user_gdi_advapi.t4_drain_send_input_moves(mut uga)
+    } ?? []
     if moves.is_empty() { return }
     let .Some(pg) = acquire_burst_page(h) else { return }
     defer release_burst_page(h, pg)
@@ -560,9 +560,9 @@ priv fn w26_apply_window_band(
     hwnd: u64,
 ) needs { RunnerHostServices, RunnerThreadLocal } {
     if hwnd == 0u64 { return }
-    let info_opt = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_window_band_info(slot[0], hwnd) } else { Option.None }
-    }
+    let info_opt = with_uga_slot_mt(h) { uga =>
+        win32_user_gdi_advapi.t4_window_band_info(uga, hwnd)
+    } ?? .None
     let .Some((is_msg, parent, style, ex_style)) = info_opt else { return }
     if is_msg { return }
     if parent != 0u64 && parent != win32_user_gdi_advapi.HWND_DESKTOP_PSEUDO && parent != win32_user_gdi_advapi.HWND_MESSAGE {
@@ -711,9 +711,9 @@ priv fn w26_wave_op_create_outer_dc(
     let ct = ((req.a2 >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let cr = (req.a3 & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let cb = ((req.a3 >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let hdc = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_create_window_outer_dc(mut slot[0], hwnd, ow, oh, cl, ct, cr, cb) } else { 0u64 }
-    }
+    let hdc = with_uga_slot_mut_mt(h) { mut uga =>
+        win32_user_gdi_advapi.t4_create_window_outer_dc(mut uga, hwnd, ow, oh, cl, ct, cr, cb)
+    } ?? 0u64
     if hdc != 0u64 && !w2d_is_gdi_a_locked() {
         let saved = win32_rt_base.tls_get_last_error()
         w25b_track_window_dc(W2D_ID_GET_DC, hwnd, 0u64, hdc)
@@ -756,12 +756,10 @@ priv fn w26_wave_op_push_raw_hid(
     } else {
         []
     }
-    let hraw = with_uga_slot(h) { mut slot =>
-        if slot.is_empty() {
-            0u64
-        } else if req.flags == 1u16 {
+    let hraw = with_uga_slot_mut_mt(h) { mut uga =>
+        if req.flags == 1u16 {
             win32_user_gdi_advapi.t4_deliver_synthetic_hid_raw(
-                mut slot[0],
+                mut uga,
                 req.a0,
                 (req.a1 & 0xFFFFu64).to_u16(),
                 (req.a2 & 0xFFFFu64).to_u16(),
@@ -769,7 +767,7 @@ priv fn w26_wave_op_push_raw_hid(
             )
         } else {
             win32_user_gdi_advapi.t4_push_raw_hid_event(
-                mut slot[0],
+                mut uga,
                 req.a0,
                 req.a1,
                 req.a2,
@@ -778,7 +776,7 @@ priv fn w26_wave_op_push_raw_hid(
                 data.view_of(),
             )
         }
-    }
+    } ?? 0u64
     if hraw != 0u64 {
         notify_uga_msg_wake(h)
         if req.flags == 0u16 && req.a0 != 0u64 {
@@ -863,9 +861,9 @@ priv fn w26a_def_wm_copy(
     }) ?? false
     if !is_mb { return 0u64 }
     let saved = win32_rt_base.tls_get_last_error()
-    let copied = with_uga_slot(h) { mut slot =>
-        !slot.is_empty() && win32_user_gdi_advapi.t4_clipboard_set_window_text(mut slot[0], hwnd)
-    }
+    let copied = with_uga_slot_mut_mt(h) { mut uga =>
+        win32_user_gdi_advapi.t4_clipboard_set_window_text(mut uga, hwnd)
+    } ?? false
     if copied {
         w26_drain_retired_clipboard(h)
         let _ = w25_with_t4s<u64>({ mut st =>
@@ -899,9 +897,9 @@ priv fn w26a_send_input_if_blocked(
     let any = w25_with_t4s<bool>({ mut st => !st.input_blocked.is_empty() }) ?? false
     if !any { return .None }
     let is_mouse = port_guest_mem.GuestMemSys.rd_u32(inputs_va) == 0u32
-    let tid = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_input_target_tid(slot[0], is_mouse) } else { 0u32 }
-    }
+    let tid = with_uga_slot_mt(h) { uga =>
+        win32_user_gdi_advapi.t4_input_target_tid(uga, is_mouse)
+    } ?? 0u32
     if tid == 0u32 { return .None }
     let blocked = w25_with_t4s<bool>({ mut st => st.input_blocked.contains(tid) }) ?? false
     if blocked { .Some(cnt) } else { .None }
@@ -922,13 +920,11 @@ priv fn w26a_maximize_window_post(
     h: RunnerHandle,
     hwnd: u64,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
-    let (dw, dh, is_child) = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() {
-            let d = win32_user_gdi_advapi.t4_display_info(slot[0])
-            let ch = win32_user_gdi_advapi.t4_child_parent_hwnd(slot[0], hwnd) != 0u64
-            (d.0.cast_signed(), d.1.cast_signed(), ch)
-        } else { (1280i32, 720i32, false) }
-    }
+    let (dw, dh, is_child) = with_uga_slot_mt(h) { uga =>
+        let d = win32_user_gdi_advapi.t4_display_info(uga)
+        let ch = win32_user_gdi_advapi.t4_child_parent_hwnd(uga, hwnd) != 0u64
+        (d.0.cast_signed(), d.1.cast_signed(), ch)
+    } ?? (1280i32, 720i32, false)
     let .Some(pg) = acquire_burst_page(h) else { return }
     defer release_burst_page(h, pg)
     let saved = win32_rt_base.tls_get_last_error()
@@ -999,9 +995,9 @@ priv fn w26_show_cursor_post(
 ) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let cnt = (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let vis = cnt >= 0i32
-    let seed = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_get_active_cursor(slot[0]) } else { 0u64 }
-    }
+    let seed = with_uga_slot_mt(h) { uga =>
+        win32_user_gdi_advapi.t4_get_active_cursor(uga)
+    } ?? 0u64
     let _ = w25_with_t4s<u64>({ mut st =>
         if !st.cur_cursor_has && seed != 0u64 { st.cur_cursor = seed }
         st.cur_cursor_vis = vis
@@ -1020,7 +1016,7 @@ priv fn w26_register_hotkey(
     vk: u32,
 ) -> u64 needs { RunnerHostServices, RunnerThreadLocal } {
     if hwnd != 0u64 {
-        let live = with_uga_slot(h) { mut slot => !slot.is_empty() && slot[0].user32.is_live_window(hwnd) }
+        let live = with_uga_slot_mt(h) { uga => uga.user32.is_live_window(hwnd) } ?? false
         if !live {
             win32_rt_base.tls_set_last_error(1400u32)
             return 0u64
@@ -1057,7 +1053,7 @@ priv fn w26_unregister_hotkey(
     hk_id: i32,
 ) -> u64 needs { RunnerHostServices, RunnerThreadLocal } {
     if hwnd != 0u64 {
-        let live = with_uga_slot(h) { mut slot => !slot.is_empty() && slot[0].user32.is_live_window(hwnd) }
+        let live = with_uga_slot_mt(h) { uga => uga.user32.is_live_window(hwnd) } ?? false
         if !live {
             win32_rt_base.tls_set_last_error(1400u32)
             return 0u64
@@ -1106,9 +1102,9 @@ priv fn w26_mouse_ll_hook_blocks(
     mtime: u32,
     mextra: u64,
 ) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
-    let (cx, cy) = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_cursor_pos(slot[0]) } else { (0i32, 0i32) }
-    }
+    let (cx, cy) = with_uga_slot_mt(h) { uga =>
+        win32_user_gdi_advapi.t4_cursor_pos(uga)
+    } ?? (0i32, 0i32)
     let .Some(pg) = acquire_burst_page(h) else { return false }
     defer release_burst_page(h, pg)
     let saved = win32_rt_base.tls_get_last_error()
@@ -1206,16 +1202,16 @@ priv fn w26_send_input_pre(
                 continue
             }
             if (mflags & 0x1800u32) != 0u32 {
-                let ttid0 = with_uga_slot(h) { mut slot =>
-                    if !slot.is_empty() { win32_user_gdi_advapi.t4_wheel_target_tid(slot[0], wheel_hover) } else { 0u32 }
-                }
+                let ttid0 = with_uga_slot_mt(h) { uga =>
+                    win32_user_gdi_advapi.t4_wheel_target_tid(uga, wheel_hover)
+                } ?? 0u32
                 let ttid = if ttid0 != 0u32 { ttid0 } else { tid32 }
                 if (mflags & 0x0800u32) != 0u32 { w26_enqueue_input_src(ttid, 0x020Au32, wdev, worg) }
                 if (mflags & 0x1000u32) != 0u32 { w26_enqueue_input_src(ttid, 0x020Eu32, wdev, worg) }
             }
-            let r = with_uga_slot(h) { mut slot =>
-                if !slot.is_empty() { win32_user_gdi_advapi.send_input_with_wheel_mode(mut slot[0], 1u32, va, 40i32, wheel_hover) } else { 0u64 }
-            }
+            let r = with_uga_slot_mut_mt(h) { mut uga =>
+                win32_user_gdi_advapi.send_input_with_wheel_mode(mut uga, 1u32, va, 40i32, wheel_hover)
+            } ?? 0u64
             injected += r
             continue
         }
@@ -1235,15 +1231,13 @@ priv fn w26_send_input_pre(
             let is_uni = (kflags & 0x0004u32) != 0u32
             if !is_up && !is_uni && vk32 != 0u32 && vk32 <= 0xFFu32 {
                 let vk8 = vk32.to_u8()
-                let (mods, was_down, focus) = with_uga_slot(h) { mut slot =>
-                    if !slot.is_empty() {
-                        (
-                            win32_user_gdi_advapi.t4_current_modifiers(slot[0]),
-                            win32_user_gdi_advapi.t4_is_key_down(slot[0], vk8),
-                            win32_user_gdi_advapi.t4_get_focus_or_fg_hwnd(slot[0]),
-                        )
-                    } else { (0u32, false, 0u64) }
-                }
+                let (mods, was_down, focus) = with_uga_slot_mt(h) { uga =>
+                    (
+                        win32_user_gdi_advapi.t4_current_modifiers(uga),
+                        win32_user_gdi_advapi.t4_is_key_down(uga, vk8),
+                        win32_user_gdi_advapi.t4_get_focus_or_fg_hwnd(uga),
+                    )
+                } ?? (0u32, false, 0u64)
                 let hit = w25_with_t4s<Option<(u64, i32, u64, bool)>>({ mut st =>
                     let mod_bypass = focus != 0u64
                         && st.win_extra.get_view(focus) is .Some(we)
@@ -1265,11 +1259,10 @@ priv fn w26_send_input_pre(
                         && (w2d_call_gdi_a(W26_VA_WIN32U_CON_KEY_RSV, focus, 0x2Cu64, if (mods & 1u32) != 0u32 { 1u64 } else { 0u64 }, 0u64, 0u64) ?? 0u64) != 0u64
                     if !con_rsv {
                         let dest = if tgt != 0u64 { tgt } else { rhw }
-                        with_uga_slot(h) { mut slot =>
-                            if !slot.is_empty() {
-                                win32_user_gdi_advapi.record_key_event(mut slot[0], vk8, true)
-                                win32_user_gdi_advapi.t4_post_hotkey(mut slot[0], dest, hid, mods, vk32)
-                            }
+                        let _ = with_uga_slot_mut_mt(h) { mut uga =>
+                            win32_user_gdi_advapi.record_key_event(mut uga, vk8, true)
+                            win32_user_gdi_advapi.t4_post_hotkey(mut uga, dest, hid, mods, vk32)
+                            true
                         }
                         injected += 1u64
                         continue
@@ -1277,9 +1270,9 @@ priv fn w26_send_input_pre(
                 }
             }
         }
-        let r = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.send_input_with_wheel_mode(mut slot[0], 1u32, va, 40i32, wheel_hover) } else { 0u64 }
-        }
+        let r = with_uga_slot_mut_mt(h) { mut uga =>
+            win32_user_gdi_advapi.send_input_with_wheel_mode(mut uga, 1u32, va, 40i32, wheel_hover)
+        } ?? 0u64
         injected += r
     }
     if injected > 0u64 {
@@ -1336,17 +1329,17 @@ priv fn w26_notify_dpi_changed(
     }) ?? false
     if !ok_enter { return }
     let saved = win32_rt_base.tls_get_last_error()
-    let cur_dpi = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.t4_display_info(slot[0]).2 } else { 96u32 }
-    }
+    let cur_dpi = with_uga_slot_mt(h) { uga =>
+        win32_user_gdi_advapi.t4_display_info(uga).2
+    } ?? 96u32
     w26_sync_shell_misc_dpi(h, cur_dpi)
     if W2Dispatch.call_w2_shard_contains(WSHARD_SHELL, W26_VA_SHELL_SCALE_NOTIFY) {
         let _ = w26_call_shard_va4(WSHARD_SHELL, W26_VA_SHELL_SCALE_NOTIFY, 0u64, 0u64, 0u64, 0u64)
     }
     if send_setting_change {
-        let hwnds = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.t4_top_level_windows(slot[0].user32) } else { [] }
-        }
+        let hwnds = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_top_level_windows(uga.user32)
+        } ?? []
         let rep = port_wave_abi.WaveHostRep.zero()
         for i in 0u64..hwnds.len() {
             let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnds[i], 0x001Au64, 0x009Fu64, 0u64], mut rep)

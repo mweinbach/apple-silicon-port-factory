@@ -376,7 +376,7 @@ priv fn w25_drain_xthread_send_peek(h: RunnerHandle) needs { RunnerHostServices,
 priv fn w25_window_from_point(h: RunnerHandle, pt_packed: u64) -> u64 needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let px = (pt_packed & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let py = ((pt_packed >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let cands = with_uga_slot(h) { mut slot => if !slot.is_empty() { win32_user_gdi_advapi.t4_hit_test_candidates(slot[0], px, py) } else { [] } }
+    let cands = with_uga_slot_mt(h) { uga => win32_user_gdi_advapi.t4_hit_test_candidates(uga, px, py) } ?? []
     for i in 0u64..cands.len() {
         let (hw, ex) = cands[i]
         if (ex & 0x0008_0000u32) == 0u32 || (w25_call_u32(25u64, hw, pt_packed, 0u64, 0u64, 0u64) ?? 1u64) != 0u64 { return hw }
@@ -386,7 +386,7 @@ priv fn w25_window_from_point(h: RunnerHandle, pt_packed: u64) -> u64 needs { Ru
 
 priv fn w25_sync_dib_palette(h: RunnerHandle, hbm: u64) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if hbm == 0u64 || w2d_is_gdi_a_locked() { return }
-    let .Some(cs) = (with_uga_slot(h) { mut slot => if !slot.is_empty() { win32_user_gdi_advapi.get_dib_colors(slot[0].gdi32, hbm) } else { Option.None } }) else { return }
+    let .Some(cs) = (with_uga_slot_mt(h) { uga => win32_user_gdi_advapi.get_dib_colors(uga.gdi32, hbm) } ?? .None) else { return }
     let n = std.num.min(cs.len(), 256u64)
     if n == 0u64 { return }
     let .Some(pg) = acquire_burst_page(h) else { return }
@@ -521,9 +521,9 @@ priv fn uga_w25_def_wndproc(
     }
     if msg == 0x000Eu32 { // WM_GETTEXTLENGTH
         if wide {
-            return with_uga_slot(h) { mut slot =>
-                if !slot.is_empty() { win32_user_gdi_advapi.t4_window_text_len_w(slot[0], hwnd) } else { 0u64 }
-            }
+            return with_uga_slot_mt(h) { uga =>
+                win32_user_gdi_advapi.t4_window_text_len_w(uga, hwnd)
+            } ?? 0u64
         }
         let rep = port_wave_abi.WaveHostRep.zero()
         let _ = wave_call_export(h, "user32.dll", "GetWindowTextLengthA", [hwnd], mut rep)
@@ -543,9 +543,9 @@ priv fn uga_w25_def_wndproc(
         }
     }
     if msg == 0x0020u32 && (lp & 0xFFFFu64) == 1u64 {
-        let hcur: u64 = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.t4_get_window_class_cursor(slot[0], hwnd) } else { 0u64 }
-        }
+        let hcur: u64 = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_get_window_class_cursor(uga, hwnd)
+        } ?? 0u64
         if hcur != 0u64 {
             let disabled = (w25_call_u32(15u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
             let eff = if disabled {
@@ -555,9 +555,9 @@ priv fn uga_w25_def_wndproc(
                 let dpi: u32 = if ov != 0u32 {
                     ov
                 } else {
-                    with_uga_slot(h) { mut slot =>
-                        if !slot.is_empty() { win32_user_gdi_advapi.t4_display_info(slot[0]).2 } else { 96u32 }
-                    }
+                    with_uga_slot_mt(h) { uga =>
+                        win32_user_gdi_advapi.t4_display_info(uga).2
+                    } ?? 96u32
                 }
                 w25_with_t4s<u64>({ mut st => st.dpi_cursors.lookup("$hcur:$dpi") ?? hcur }) ?? hcur
             }
@@ -819,9 +819,9 @@ priv fn uga_gdi_pre_dispatch(
         return .None
     }
     if id == W25_ID_SEND_INPUT && (w25_with_t4s<u32>({ mut st => st.wheel_routing_mode }) ?? 0u32) != 0u32 {
-        let inj = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.send_input_with_wheel_mode(mut slot[0], (rcx & 0xFFFF_FFFFu64).to_u32(), rdx, a.arg_i32(2), true) } else { 0u64 }
-        }
+        let inj = with_uga_slot_mut_mt(h) { mut uga =>
+            win32_user_gdi_advapi.send_input_with_wheel_mode(mut uga, (rcx & 0xFFFF_FFFFu64).to_u32(), rdx, a.arg_i32(2), true)
+        } ?? 0u64
         if inj > 0u64 {
             notify_uga_msg_wake(h)
             w25b_note_send_input_move(h, inj, rdx)
@@ -863,9 +863,9 @@ priv fn uga_gdi_pre_dispatch(
         && !w2d_shared_exists(W25_SHK_DESTROYING, rcx)
         && !w2d_shared_exists(W25_SHK_U32_DESTROYING, rcx)
     {
-        let (live, was_fg) = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { (slot[0].user32.is_live_window(rcx), win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) == rcx) } else { (false, false) }
-        }
+        let (live, was_fg) = with_uga_slot_mt(h) { uga =>
+            (uga.user32.is_live_window(rcx), win32_user_gdi_advapi.t4_get_fg_hwnd(uga) == rcx)
+        } ?? (false, false)
         if live {
             w2d_shared_set(W25_SHK_DESTROYING, rcx, 1u64, if was_fg { 1u64 } else { 0u64 })
             let saved = win32_rt_base.tls_get_last_error()
@@ -877,19 +877,17 @@ priv fn uga_gdi_pre_dispatch(
         return .None
     }
     if id == W25_ID_ENABLE_WINDOW && (rdx & 0xFFFF_FFFFu64) == 0u64 && rcx != 0u64 {
-        let (was_en, had_cap) = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() {
-                (win32_user_gdi_advapi.t4_is_window_enabled(slot[0], rcx), win32_user_gdi_advapi.t4_get_capture_hwnd(slot[0]) == rcx)
-            } else { (false, false) }
-        }
+        let (was_en, had_cap) = with_uga_slot_mt(h) { uga =>
+            (win32_user_gdi_advapi.t4_is_window_enabled(uga, rcx), win32_user_gdi_advapi.t4_get_capture_hwnd(uga) == rcx)
+        } ?? (false, false)
         if was_en {
             let saved = win32_rt_base.tls_get_last_error()
             let rep = port_wave_abi.WaveHostRep.zero()
             let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x001Fu64, 0u64, 0u64], mut rep)
             if had_cap {
-                let still_cap = with_uga_slot(h) { mut slot =>
-                    !slot.is_empty() && win32_user_gdi_advapi.t4_get_capture_hwnd(slot[0]) == rcx
-                }
+                let still_cap = with_uga_slot_mt(h) { uga =>
+                    win32_user_gdi_advapi.t4_get_capture_hwnd(uga) == rcx
+                } ?? false
                 if still_cap {
                     let ea: [u64; 0] = []
                     let _ = wave_call_export(h, "user32.dll", "ReleaseCapture", ea, mut rep)
@@ -932,9 +930,9 @@ priv fn uga_gdi_pre_dispatch(
             }
         }) ?? (false, false)
         if !brokered && locked {
-            let cur_fg = with_uga_slot(h) { mut slot =>
-                if !slot.is_empty() { win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) } else { 0u64 }
-            }
+            let cur_fg = with_uga_slot_mt(h) { uga =>
+                win32_user_gdi_advapi.t4_get_fg_hwnd(uga)
+            } ?? 0u64
             if cur_fg != 0u64 && cur_fg != rcx {
                 win32_rt_base.tls_set_last_error(5u32)
                 return .Some(0u64)
@@ -1010,9 +1008,9 @@ priv fn uga_gdi_pre_dispatch(
     }
     if id == W25_ID_GET_CLIPBOARD_DATA {
         let fmt = (rcx & 0xFFFF_FFFFu64).to_u32()
-        let (is_del, owner) = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.t4_clipboard_delayed_info(slot[0], fmt) } else { (false, 0u64) }
-        }
+        let (is_del, owner) = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_clipboard_delayed_info(uga, fmt)
+        } ?? (false, 0u64)
         if is_del && owner != 0u64 {
             let saved = win32_rt_base.tls_get_last_error()
             let rep = port_wave_abi.WaveHostRep.zero()
@@ -1023,11 +1021,9 @@ priv fn uga_gdi_pre_dispatch(
     }
     if id == W25_ID_SHOW_WINDOW && rcx != 0u64 {
         let cmd = (rdx & 0xFFFF_FFFFu64).to_u32()
-        let (st_opt, rc_opt): (Option<u32>, Option<win32_user_gdi_advapi.Rect>) = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() {
-                (win32_user_gdi_advapi.t4_window_style(slot[0], rcx), win32_user_gdi_advapi.t4_window_rect(slot[0], rcx))
-            } else { (Option.None, Option.None) }
-        }
+        let (st_opt, rc_opt): (Option<u32>, Option<win32_user_gdi_advapi.Rect>) = with_uga_slot_mt(h) { uga =>
+            (win32_user_gdi_advapi.t4_window_style(uga, rcx), win32_user_gdi_advapi.t4_window_rect(uga, rcx))
+        } ?? (.None, .None)
         if st_opt is .Some(sb) {
             let was_max = (sb & 0x0100_0000u32) != 0u32
             let was_min = (sb & 0x2000_0000u32) != 0u32
@@ -1093,7 +1089,9 @@ priv fn uga_gdi_pre_dispatch(
                 w26_restore_arranged_window(h, rcx)
             }
         }
-        let (sn, ofoc): (Option<(bool, win32_user_gdi_advapi.Rect, u64)>, u64) = with_uga_slot(h) { mut slot => if !slot.is_empty() { (win32_user_gdi_advapi.t4_window_show_snap(slot[0], rcx), slot[0].ext.focus_hwnd) } else { (.None, 0u64) } }
+        let (sn, ofoc): (Option<(bool, win32_user_gdi_advapi.Rect, u64)>, u64) = with_uga_slot_mt(h) { uga =>
+            (win32_user_gdi_advapi.t4_window_show_snap(uga, rcx), uga.ext.focus_hwnd)
+        } ?? (.None, 0u64)
         if sn is .Some((wv, _, ofg)) {
             let tk = w2d_thread_key()
             w2d_shared_set(W25_SHK_SHOW_SNAP, tk, ofg, if wv { 1u64 } else { 0u64 })
@@ -1319,9 +1317,9 @@ priv fn uga_gdi_post_dispatch(
         let ofoc = match w2d_shared_take(W25_SHK_SHOW_FOCUS, tk) { .Some((v, _, _)) => v, .None => 0u64 }
         if w2d_shared_take(W25_SHK_SHOW_SNAP, tk) is .Some((ofg, wv_u, _)) {
             let cmd = (rdx & 0xFFFF_FFFFu64).to_u32()
-            let (nv, nfg) = with_uga_slot(h) { mut slot =>
-                if !slot.is_empty() { (win32_user_gdi_advapi.t4_is_window_visible(slot[0], rcx), win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0])) } else { (wv_u != 0u64, ofg) }
-            }
+            let (nv, nfg) = with_uga_slot_mt(h) { uga =>
+                (win32_user_gdi_advapi.t4_is_window_visible(uga, rcx), win32_user_gdi_advapi.t4_get_fg_hwnd(uga))
+            } ?? (wv_u != 0u64, ofg)
             let sl = win32_rt_base.tls_get_last_error()
             let rep = port_wave_abi.WaveHostRep.zero()
             if nv != (wv_u != 0u64) {
@@ -1408,9 +1406,9 @@ priv fn uga_gdi_post_dispatch(
             port_guest_mem.GuestMemSys.wr_u32(rdx + 32u64, ((hi >> 32u32) & 0xFFFF_FFFFu64).to_u32())
         }
     } else if id == W25_ID_SET_CURSOR {
-        let vis = with_uga_slot(h) { mut slot =>
-            !slot.is_empty() && win32_user_gdi_advapi.t4_is_window_cursor_visible(slot[0])
-        }
+        let vis = with_uga_slot_mt(h) { uga =>
+            win32_user_gdi_advapi.t4_is_window_cursor_visible(uga)
+        } ?? false
         let _ = w25_with_t4s<u64>({ mut st =>
             st.cur_cursor = rcx
             st.cur_cursor_vis = vis
@@ -1428,9 +1426,9 @@ priv fn uga_gdi_post_dispatch(
         let en = (rdx & 0xFFFF_FFFFu64) != 0u64
         let was_dis = (rax & 0xFFFF_FFFFu64) != 0u64
         if was_dis == en {
-            let live = with_uga_slot(h) { mut slot =>
-                !slot.is_empty() && slot[0].user32.is_live_window(rcx)
-            }
+            let live = with_uga_slot_mt(h) { uga =>
+                uga.user32.is_live_window(rcx)
+            } ?? false
             if live {
                 let saved = win32_rt_base.tls_get_last_error()
                 let rep = port_wave_abi.WaveHostRep.zero()

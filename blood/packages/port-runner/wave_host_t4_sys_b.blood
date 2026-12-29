@@ -344,19 +344,17 @@ priv fn t4_sys_cert_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.Wav
         }
         21u64 => {
             if req.flags == 1u16 {
-                let rc: u32 = with_reg_slot(h) { mut slot =>
-                    let reg = std.mem.take(mut slot) ?? win32_registry.RegistryState.new()
-                    let r = win32_registry.RegistryState.override_predef_key(mut reg, req.a0, req.a1)
-                    slot = .Some(move reg)
-                    r
+                let .Some(rc) = (with_reg_slot_mut_mt(h) { mut reg =>
+                    win32_registry.RegistryState.override_predef_key(mut reg, req.a0, req.a1)
+                }) else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                 }
                 return t4_ok(mut rep, rc.to_u64())
             } else if req.flags == 2u16 {
-                let res: Result<u64, u32> = with_reg_slot(h) { mut slot =>
-                    let reg = std.mem.take(mut slot) ?? win32_registry.RegistryState.new()
-                    let r = win32_registry.RegistryState.open_raw_root(mut reg, req.a0, u32_lo(req.a1))
-                    slot = .Some(move reg)
-                    r
+                let .Some(res) = (with_reg_slot_mut_mt(h) { mut reg =>
+                    win32_registry.RegistryState.open_raw_root(mut reg, req.a0, u32_lo(req.a1))
+                }) else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                 }
                 return match res {
                     .Ok(hk) => t4_ok2(mut rep, 1u64, hk)

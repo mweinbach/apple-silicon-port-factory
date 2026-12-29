@@ -495,16 +495,11 @@ priv fn dispatch_enum_display_monitors(
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return .Continue { rax: 0u64 }
     }
-    let (mons, dw, dh, in_uga, is_disp) = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() {
-            let live = hdc != 0u64 && slot[0].gdi32.is_live_dc(hdc)
-            let disp = live && slot[0].gdi32.is_display_dc(hdc)
-            (win32_user_gdi_advapi.get_monitors(slot[0]), slot[0].display.width, slot[0].display.height, live, disp)
-        } else {
-            let empty_mons: Vec<win32_user_gdi_advapi.MonitorDesc> = []
-            (move empty_mons, 1920u32, 1080u32, false, false)
-        }
-    }
+    let (mons, dw, dh, in_uga, is_disp): (Vec<win32_user_gdi_advapi.MonitorDesc>, u32, u32, bool, bool) = with_uga_slot_mt(h) { uga =>
+        let live = hdc != 0u64 && uga.gdi32.is_live_dc(hdc)
+        let disp = live && uga.gdi32.is_display_dc(hdc)
+        (win32_user_gdi_advapi.get_monitors(uga), uga.display.width, uga.display.height, live, disp)
+    } ?? ([], 1920u32, 1080u32, false, false)
     let scratch = win32_crt.CrtAllocator.alloc(80u64, true)
     defer {
         if scratch != 0u64 {

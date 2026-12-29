@@ -107,12 +107,9 @@ priv layer RunnerCrypt32CHost(
         if out_hkey_va == 0u64 || !runner_subpage_probe(h, out_hkey_va, 8u64, true) {
             return WDH_ERR_INVALID_PARAMETER
         }
-        let res: Result<u64, u32> = with_reg_slot(h) { mut slot =>
-            let reg = std.mem.take(mut slot) ?? win32_registry.RegistryState.new()
-            let r = win32_registry.RegistryState.open_raw_root(mut reg, WDH_HKEY_CURRENT_USER, sam)
-            slot = .Some(move reg)
-            r
-        }
+        let res: Result<u64, u32> = with_reg_slot_mut_mt(h) { mut reg =>
+            win32_registry.RegistryState.open_raw_root(mut reg, WDH_HKEY_CURRENT_USER, sam)
+        } ?? .Err(RUNNER_ERROR_BUSY)
         match res {
             .Ok(hk) => {
                 port_guest_mem.GuestMemSys.wr_u64(out_hkey_va, hk)

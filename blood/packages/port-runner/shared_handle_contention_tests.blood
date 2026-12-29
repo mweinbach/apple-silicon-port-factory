@@ -1504,3 +1504,699 @@ test "shared_handle_contention_k32_slot_wait" {
         }
     }
 }
+
+priv fn shc_reg_read_dword(
+    reg: win32_registry.RegistryState,
+    hkey: u64,
+    val_va: u64,
+    scratch_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let ty_va = scratch_va
+    let out_va = scratch_va + 8u64
+    let cb_va = scratch_va + 16u64
+    port_guest_mem.GuestMemSys.wr_u32(ty_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(out_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(cb_va, 4u32)
+    let rc = win32_registry.reg_query_value_ex_w(reg, hkey, val_va, 0u64, ty_va, out_va, cb_va)
+    if rc == win32_registry.ERROR_SUCCESS {
+        .Some(port_guest_mem.GuestMemSys.rd_u32(out_va))
+    } else {
+        .None
+    }
+}
+
+test "shared_handle_contention_reg_slot_wait" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-shc-reg-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(page) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok() }
+
+        let tl = new_thread_local_state(0u64, page, page + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        thread_local_set_wave_ctx(tl, ctx_h)
+        let .Some(t4_ctx) = wave_host_ctx_clone(ctx_h) else { assert false; return }
+        defer close_wave_host_ctx(move t4_ctx)
+
+        let sub_va = page + 0x10u64
+        let val_a_va = page + 0x100u64
+        let val_b_va = page + 0x140u64
+        let hk_out_va = page + 0x200u64
+        let hk_sub_va = page + 0x208u64
+        let data_va = page + 0x210u64
+        let scratch_va = page + 0x240u64
+        let w_sub = win32_rt_base.utf8_to_utf16le_z("Software\\ShcRegWait")
+        let w_a = win32_rt_base.utf8_to_utf16le_z("Marker")
+        let w_b = win32_rt_base.utf8_to_utf16le_z("Contended")
+        assert (try port_guest_mem.write_from(sub_va, w_sub.view_of())).is_ok()
+        assert (try port_guest_mem.write_from(val_a_va, w_a.view_of())).is_ok()
+        assert (try port_guest_mem.write_from(val_b_va, w_b.view_of())).is_ok()
+        port_guest_mem.GuestMemSys.zero(hk_out_va, 128u64)
+
+        let seed_val: u32 = 0x5A5A_1234u32
+        let cont_val: u32 = 0xCAFE_4321u32
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalLive(share_thread_local(tl)),
+            W2DispatchLive(share_shard_table(shards)),
+            ExtDispatchEmpty,
+        } {
+            provide {
+                RunnerCrypt32CHost(share_runner_handle(h)),
+            } {
+                // 1. Uncontended fast path: seed a key/value and verify read/write.
+                assert with_reg_slot_mt(h) { reg =>
+                    shc_reg_read_dword(reg, win32_registry.HKEY_LOCAL_MACHINE, val_a_va, scratch_va)
+                } == .Some(.None)
+                port_guest_mem.GuestMemSys.wr_u32(data_va, seed_val)
+                let hk_seed: u64 = with_reg_slot_mut_mt(h) { mut reg =>
+                    assert win32_registry.reg_create_key_ex_w(
+                        mut reg, win32_registry.HKEY_CURRENT_USER, sub_va, 0u32, 0u64, 0u32, 0xF003Fu32, 0u64, hk_out_va, 0u64,
+                    ) == win32_registry.ERROR_SUCCESS
+                    let hk = port_guest_mem.GuestMemSys.rd_u64(hk_out_va)
+                    assert win32_registry.reg_set_value_ex_w(
+                        mut reg, hk, val_a_va, 0u32, win32_registry.REG_DWORD, data_va, 4u32,
+                    ) == win32_registry.ERROR_SUCCESS
+                    hk
+                } ?? 0u64
+                assert hk_seed != 0u64
+                assert with_reg_slot_mt(h) { reg =>
+                    shc_reg_read_dword(reg, hk_seed, val_a_va, scratch_va)
+                } == .Some(.Some(seed_val))
+
+                let req_open_raw = port_wave_abi.WaveHostReq {
+                    op: port_wave_abi.WAVE_OP_CERT_STORE_OP,
+                    subop: 21u64,
+                    flags: 2u16,
+                    a0: win32_registry.HKEY_CURRENT_USER,
+                    a1: 0x0002_0019u64,
+                }
+                let req_override = port_wave_abi.WaveHostReq {
+                    op: port_wave_abi.WAVE_OP_CERT_STORE_OP,
+                    subop: 21u64,
+                    flags: 1u16,
+                    a0: win32_registry.HKEY_LOCAL_MACHINE,
+                    a1: hk_seed,
+                }
+
+                // 2. Same-thread re-entrancy returns immediately and never synthesizes a fresh RegistryState.
+                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_REG, ri_h.reg_state) }) is .Some(reg) {
+                    let t0 = std.sys.Clock.now()
+                    assert with_reg_slot_mt(h) { r => shc_reg_read_dword(r, hk_seed, val_a_va, scratch_va) }.is_none()
+                    assert with_reg_slot_mut_mt(h) { mut r =>
+                        win32_registry.RegistryState.open_raw_root(mut r, win32_registry.HKEY_CURRENT_USER, 0x0002_0019u32)
+                    }.is_none()
+                    port_guest_mem.GuestMemSys.wr_u64(hk_out_va, 0xDEADu64)
+                    assert win32_crypt32_c.Crypt32CHost.reg_open_current_user(0x0002_0019u32, hk_out_va) == RUNNER_ERROR_BUSY
+                    assert port_guest_mem.GuestMemSys.rd_u64(hk_out_va) == 0u64
+                    assert with_reg_slot(h) { mut s => s.is_none() }
+                    let rep_r = port_wave_abi.WaveHostRep.zero()
+                    assert t4_sys_cert_op(t4_ctx, h, req_open_raw, mut rep_r) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    assert t4_sys_cert_op(t4_ctx, h, req_override, mut rep_r) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    assert with_reg_slot(h) { mut s => s.is_none() }
+                    assert std.u64.saturating_sub(std.sys.Clock.now(), t0) < 1_000_000_000u64
+                    put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+                } else {
+                    assert false
+                }
+                assert with_reg_slot_mt(h) { reg =>
+                    shc_reg_read_dword(reg, hk_seed, val_a_va, scratch_va)
+                } == .Some(.Some(seed_val))
+
+                // 3. Cross-thread `SLOT_REG` hold: waiters see the seeded key and never clobber it.
+                let main_tid = current_nt_tid_u64()
+                let ch_held = std.sync.Channel.new<u8>(1u64)
+                let ch_done = std.sync.Channel.new<u8>(1u64)
+                let holder_tid = std.sync.Shared.new_atomic(0u64)
+                defer std.sync.Channel.release(move ch_held)
+                defer std.sync.Channel.release(move ch_done)
+                defer std.sync.Shared.release_atomic(move holder_tid)
+
+                for step in 0u64..5u64 {
+                    std.sync.Shared.with(holder_tid) { a => a.store(0u64, .Release) }
+                    scope {
+                        let holder = fork {
+                            let ht = current_nt_tid_u64()
+                            std.sync.Shared.with(holder_tid) { a => a.store(ht, .Release) }
+                            if wave_host_ctx_clone(ctx_h) is .Some(cw) {
+                                let ok: u8 = if std.sync.Shared.with(cw.h.inner, { ri_h => take_slot_mt(cw.h, SLOT_REG, ri_h.reg_state) }) is .Some(reg) {
+                                    let _ = ch_held.try_send(1u8)
+                                    sleep_brief_ns(SHC_HOLD_NS)
+                                    put_slot_with(cw.h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+                                    1u8
+                                } else {
+                                    let _ = ch_held.try_send(0u8)
+                                    0u8
+                                }
+                                close_wave_host_ctx(move cw)
+                                let _ = ch_done.try_send(ok)
+                            } else {
+                                let _ = ch_held.try_send(0u8)
+                                let _ = ch_done.try_send(0u8)
+                            }
+                        }
+                        assert (try ch_held.recv()).ok() == .Some(1u8)
+                        assert with_reg_slot(h) { mut s => s.is_none() }
+                        match step {
+                            0u64 => {
+                                assert with_reg_slot_mt(h) { r =>
+                                    shc_reg_read_dword(r, hk_seed, val_a_va, scratch_va)
+                                } == .Some(.Some(seed_val))
+                            }
+                            1u64 => {
+                                port_guest_mem.GuestMemSys.wr_u32(data_va, cont_val)
+                                assert with_reg_slot_mut_mt(h) { mut r =>
+                                    win32_registry.reg_set_value_ex_w(
+                                        mut r, hk_seed, val_b_va, 0u32, win32_registry.REG_DWORD, data_va, 4u32,
+                                    )
+                                } == .Some(win32_registry.ERROR_SUCCESS)
+                            }
+                            2u64 => {
+                                port_guest_mem.GuestMemSys.wr_u64(hk_out_va, 0u64)
+                                assert win32_crypt32_c.Crypt32CHost.reg_open_current_user(0x0002_0019u32, hk_out_va) == 0u32
+                                let hk_cu = port_guest_mem.GuestMemSys.rd_u64(hk_out_va)
+                                assert hk_cu != 0u64
+                                assert with_reg_slot_mut_mt(h) { mut r =>
+                                    port_guest_mem.GuestMemSys.wr_u64(hk_sub_va, 0u64)
+                                    let rc_o = win32_registry.reg_open_key_ex_w(mut r, hk_cu, sub_va, 0u32, 0x0002_0019u32, hk_sub_va)
+                                    let hk_sub = port_guest_mem.GuestMemSys.rd_u64(hk_sub_va)
+                                    let got_a: Option<u32> = if rc_o == 0u32 { shc_reg_read_dword(r, hk_sub, val_a_va, scratch_va) } else { .None }
+                                    let got_b: Option<u32> = if rc_o == 0u32 { shc_reg_read_dword(r, hk_sub, val_b_va, scratch_va) } else { .None }
+                                    if hk_sub != 0u64 { let _ = win32_registry.reg_close_key(mut r, hk_sub) }
+                                    let rc_c = win32_registry.reg_close_key(mut r, hk_cu)
+                                    rc_o == 0u32 && rc_c == 0u32 && got_a == .Some(seed_val) && got_b == .Some(cont_val)
+                                } == .Some(true)
+                            }
+                            3u64 => {
+                                let rep = port_wave_abi.WaveHostRep.zero()
+                                assert t4_sys_cert_op(t4_ctx, h, req_open_raw, mut rep) == port_wave_abi.WAVE_HOST_OK
+                                assert rep.r0 == 1u64 && rep.r1 != 0u64
+                                let hk_raw = rep.r1
+                                assert with_reg_slot_mut_mt(h) { mut r =>
+                                    port_guest_mem.GuestMemSys.wr_u64(hk_sub_va, 0u64)
+                                    let rc_o = win32_registry.reg_open_key_ex_w(mut r, hk_raw, sub_va, 0u32, 0x0002_0019u32, hk_sub_va)
+                                    let hk_sub = port_guest_mem.GuestMemSys.rd_u64(hk_sub_va)
+                                    let got_a: Option<u32> = if rc_o == 0u32 { shc_reg_read_dword(r, hk_sub, val_a_va, scratch_va) } else { .None }
+                                    if hk_sub != 0u64 { let _ = win32_registry.reg_close_key(mut r, hk_sub) }
+                                    let rc_c = win32_registry.reg_close_key(mut r, hk_raw)
+                                    rc_o == 0u32 && rc_c == 0u32 && got_a == .Some(seed_val)
+                                } == .Some(true)
+                            }
+                            _ => {
+                                let rep = port_wave_abi.WaveHostRep.zero()
+                                assert t4_sys_cert_op(t4_ctx, h, req_override, mut rep) == port_wave_abi.WAVE_HOST_OK
+                                assert rep.r0 == 0u64
+                                assert with_reg_slot_mt(h) { r =>
+                                    shc_reg_read_dword(r, win32_registry.HKEY_LOCAL_MACHINE, val_a_va, scratch_va)
+                                } == .Some(.Some(seed_val))
+                                assert with_reg_slot_mut_mt(h) { mut r =>
+                                    win32_registry.RegistryState.override_predef_key(mut r, win32_registry.HKEY_LOCAL_MACHINE, 0u64)
+                                } == .Some(0u32)
+                            }
+                        }
+                        assert (try ch_done.recv()).ok() == .Some(1u8)
+                        std.tasks.Task.join_ok(move holder)
+                    }
+                    let ht_seen = std.sync.Shared.with(holder_tid) { a => a.load(.Acquire) }
+                    assert ht_seen != 0u64 && ht_seen != main_tid
+                }
+
+                // Seeded and contended values remain intact after every holder release.
+                assert with_reg_slot_mt(h) { r =>
+                    (shc_reg_read_dword(r, hk_seed, val_a_va, scratch_va), shc_reg_read_dword(r, hk_seed, val_b_va, scratch_va))
+                } == .Some((.Some(seed_val), .Some(cont_val)))
+
+                // 4. Teardown (`mark_destroying`) returns immediately without blocking or synthesizing state.
+                mark_destroying(h)
+                let .Some(reg_end) = with_reg_slot(h) { mut s => std.mem.take(mut s) } else { assert false; return }
+                let t_d = std.sys.Clock.now()
+                assert with_reg_slot_mt(h) { r => shc_reg_read_dword(r, hk_seed, val_a_va, scratch_va) }.is_none()
+                assert with_reg_slot_mut_mt(h) { mut r => win32_registry.reg_close_key(mut r, hk_seed) }.is_none()
+                port_guest_mem.GuestMemSys.wr_u64(hk_out_va, 0xBEEFu64)
+                assert win32_crypt32_c.Crypt32CHost.reg_open_current_user(0x0002_0019u32, hk_out_va) == RUNNER_ERROR_BUSY
+                assert port_guest_mem.GuestMemSys.rd_u64(hk_out_va) == 0u64
+                let rep_d = port_wave_abi.WaveHostRep.zero()
+                assert t4_sys_cert_op(t4_ctx, h, req_open_raw, mut rep_d) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                assert t4_sys_cert_op(t4_ctx, h, req_override, mut rep_d) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                assert with_reg_slot(h) { mut s => s.is_none() }
+                put_slot_with(h, SLOT_REG, move reg_end) { ri, sg => put_slot_staged(ri.reg_state, sg) }
+                assert std.u64.saturating_sub(std.sys.Clock.now(), t_d) < 1_000_000_000u64
+            }
+        }
+    }
+}
+
+test "shared_handle_contention_crt_slot_wait" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-shc-crt-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let tl = new_thread_local_state(0u64, 0u64, 0u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        thread_local_set_wave_ctx(tl, ctx_h)
+
+        let mod_a: u64 = 0x7FFE_1100_0000u64
+        let mod_b: u64 = 0x7FFE_2200_0000u64
+        let mod_miss: u64 = 0x7FFE_3300_0000u64
+
+        // 1. Uncontended fast path distinguishes present/missing ranges and supports in-place mut.
+        assert with_crt_slot_mt(h) { crt => win32_crt.crt_resolve_module_base(crt, mod_a + 0x10u64) } == .Some(0u64)
+        assert with_crt_slot_mut_mt(h) { mut crt =>
+            win32_crt.crt_register_module_range(mut crt, mod_a, 0x1_0000u64)
+            true
+        } == .Some(true)
+        assert with_crt_slot_mt(h) { crt => win32_crt.crt_resolve_module_base(crt, mod_a + 0x10u64) } == .Some(mod_a)
+
+        // 2. Same-thread re-entrancy returns `.None` immediately (no self-deadlock).
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+            let t0 = std.sys.Clock.now()
+            assert with_crt_slot_mt(h) { c => win32_crt.crt_resolve_module_base(c, mod_a + 0x10u64) }.is_none()
+            assert with_crt_slot_mut_mt(h) { mut c =>
+                win32_crt.crt_register_module_range(mut c, mod_miss, 0x1_0000u64)
+                true
+            }.is_none()
+            assert std.u64.saturating_sub(std.sys.Clock.now(), t0) < 1_000_000_000u64
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        } else {
+            assert false
+        }
+        assert with_crt_slot_mt(h) { crt => win32_crt.crt_resolve_module_base(crt, mod_miss + 0x10u64) } == .Some(0u64)
+
+        // 3. Cross-thread `SLOT_CRT` hold: callers wait instead of returning `.None`.
+        let main_tid = current_nt_tid_u64()
+        let ch_held = std.sync.Channel.new<u8>(1u64)
+        let ch_done = std.sync.Channel.new<u8>(1u64)
+        let holder_tid = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Channel.release(move ch_held)
+        defer std.sync.Channel.release(move ch_done)
+        defer std.sync.Shared.release_atomic(move holder_tid)
+
+        for step in 0u64..3u64 {
+            std.sync.Shared.with(holder_tid) { a => a.store(0u64, .Release) }
+            scope {
+                let holder = fork {
+                    let ht = current_nt_tid_u64()
+                    std.sync.Shared.with(holder_tid) { a => a.store(ht, .Release) }
+                    if wave_host_ctx_clone(ctx_h) is .Some(cw) {
+                        let ok: u8 = if std.sync.Shared.with(cw.h.inner, { ri_h => take_slot_mt(cw.h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+                            let _ = ch_held.try_send(1u8)
+                            sleep_brief_ns(SHC_HOLD_NS)
+                            put_slot_with(cw.h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                            1u8
+                        } else {
+                            let _ = ch_held.try_send(0u8)
+                            0u8
+                        }
+                        close_wave_host_ctx(move cw)
+                        let _ = ch_done.try_send(ok)
+                    } else {
+                        let _ = ch_held.try_send(0u8)
+                        let _ = ch_done.try_send(0u8)
+                    }
+                }
+                assert (try ch_held.recv()).ok() == .Some(1u8)
+                assert with_crt_slot(h) { mut s => s.is_none() }
+                match step {
+                    0u64 => {
+                        assert with_crt_slot_mt(h) { c => win32_crt.crt_resolve_module_base(c, mod_a + 0x10u64) } == .Some(mod_a)
+                    }
+                    1u64 => {
+                        assert with_crt_slot_mut_mt(h) { mut c =>
+                            win32_crt.crt_register_module_range(mut c, mod_b, 0x1_0000u64)
+                            true
+                        } == .Some(true)
+                    }
+                    _ => {
+                        assert with_crt_slot_mt(h) { c => win32_crt.crt_resolve_module_base(c, mod_b + 0x10u64) } == .Some(mod_b)
+                    }
+                }
+                assert (try ch_done.recv()).ok() == .Some(1u8)
+                std.tasks.Task.join_ok(move holder)
+            }
+            let ht_seen = std.sync.Shared.with(holder_tid) { a => a.load(.Acquire) }
+            assert ht_seen != 0u64 && ht_seen != main_tid
+        }
+
+        // 4. Teardown (`mark_destroying`) returns `.None` immediately instead of blocking.
+        mark_destroying(h)
+        let .Some(crt_end) = with_crt_slot(h) { mut s => std.mem.take(mut s) } else { assert false; return }
+        let t_d = std.sys.Clock.now()
+        assert with_crt_slot_mt(h) { c => win32_crt.crt_resolve_module_base(c, mod_a + 0x10u64) }.is_none()
+        assert with_crt_slot_mut_mt(h) { mut c =>
+            win32_crt.crt_register_module_range(mut c, mod_miss, 0x1_0000u64)
+            true
+        }.is_none()
+        put_slot_with(h, SLOT_CRT, move crt_end) { ri, sg => put_slot_staged(ri.crt, sg) }
+        assert std.u64.saturating_sub(std.sys.Clock.now(), t_d) < 1_000_000_000u64
+    }
+}
+
+test "shared_handle_contention_uga_slot_wait" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-shc-uga-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(page) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok() }
+
+        let tl = new_thread_local_state(0u64, page, page + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        thread_local_set_wave_ctx(tl, ctx_h)
+
+        let cls_va = page + 0x10u64
+        let cls_bytes = std.bytes.of_str("ShcUgaWaitCls")
+        for i in 0u64..cls_bytes.len() { port_guest_mem.GuestMemSys.wr_u8(cls_va + i, cls_bytes[i]) }
+        port_guest_mem.GuestMemSys.wr_u8(cls_va + cls_bytes.len(), 0u8)
+        let wc_va = page + 0x40u64
+        port_guest_mem.GuestMemSys.zero(wc_va, 72u64)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, 0x1_4000_9910u64)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+        let atom = with_uga_slot_mut_mt(h) { mut uga =>
+            win32_user_gdi_advapi.register_class_a(mut uga.user32, wc_va)
+        } ?? 0u16
+        assert atom != 0u16
+        let rsp = page + 0x200u64
+        port_guest_mem.GuestMemSys.zero(rsp, 128u64)
+        let log_va = page + 0x400u64
+        port_guest_mem.GuestMemSys.zero(log_va, 64u64)
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalLive(share_thread_local(tl)),
+            W2DispatchLive(share_shard_table(shards)),
+            ExtDispatchEmpty,
+            ShcRecWndProc(log_va),
+        } {
+            let hwnd: u64 = match dispatch_uga_call(
+                h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0x8000_0000u64, rsp,
+            ) {
+                .Continue { rax } => rax
+                _ => 0u64
+            }
+            assert hwnd != 0u64
+
+            // 1. Uncontended fast path supports in-place borrow and mutation.
+            assert with_uga_slot_mut_mt(h) { mut uga =>
+                win32_user_gdi_advapi.t4_set_cursor_pos(mut uga, 123i32, 456i32)
+                win32_user_gdi_advapi.t4_set_fg_focus(mut uga, hwnd)
+                true
+            } == .Some(true)
+            assert with_uga_slot_mt(h) { uga => win32_user_gdi_advapi.t4_get_cursor_pos(uga) } == .Some((123i32, 456i32))
+            assert w25_show_still_active(h, hwnd)
+            let req_clip = port_wave_abi.WaveHostReq {
+                op: port_wave_abi.WAVE_OP_USER32_CLIPBOARD,
+                subop: 8u64,
+            }
+            let open_clip_args = win32_user_gdi_advapi.Win64Args.from_regs(hwnd, 0u64, 0u64, 0u64, 0u64)
+            assert provide { RunnerKeyLayoutHook } {
+                with_uga_slot_mut_mt(h) { mut uga =>
+                    win32_user_gdi_advapi.dispatch_by_id_with_hooks(
+                        mut uga, win32_user_gdi_advapi.BOOT_EXPORT_BASE + 158u32, open_clip_args,
+                    )
+                } ?? .None
+            } == .Some(1u64)
+            let rep_c0 = port_wave_abi.WaveHostRep.zero()
+            assert wave_op_user32(h, req_clip, mut rep_c0) == port_wave_abi.WAVE_HOST_OK
+            assert rep_c0.r0 == 1u64
+
+            // 2. Same-thread re-entrancy returns `.None` immediately (no self-deadlock).
+            if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let t0 = std.sys.Clock.now()
+                assert with_uga_slot_mt(h) { u => win32_user_gdi_advapi.t4_get_cursor_pos(u) }.is_none()
+                assert with_uga_slot_mut_mt(h) { mut u =>
+                    win32_user_gdi_advapi.t4_set_cursor_pos(mut u, 999i32, 888i32)
+                    true
+                }.is_none()
+                assert !w25_show_still_active(h, hwnd)
+                let rep_r = port_wave_abi.WaveHostRep.zero()
+                assert wave_op_user32(h, req_clip, mut rep_r) == port_wave_abi.WAVE_HOST_OK
+                assert rep_r.r0 == 0u64
+                assert std.u64.saturating_sub(std.sys.Clock.now(), t0) < 1_000_000_000u64
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            } else {
+                assert false
+            }
+            assert with_uga_slot_mt(h) { uga => win32_user_gdi_advapi.t4_get_cursor_pos(uga) } == .Some((123i32, 456i32))
+
+            // 3. Cross-thread `SLOT_UGA` hold: waiters see live state instead of `.None`/fallback.
+            let main_tid = current_nt_tid_u64()
+            let ch_held = std.sync.Channel.new<u8>(1u64)
+            let ch_done = std.sync.Channel.new<u8>(1u64)
+            let holder_tid = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Channel.release(move ch_held)
+            defer std.sync.Channel.release(move ch_done)
+            defer std.sync.Shared.release_atomic(move holder_tid)
+
+            for step in 0u64..5u64 {
+                std.sync.Shared.with(holder_tid) { a => a.store(0u64, .Release) }
+                scope {
+                    let holder = fork {
+                        let ht = current_nt_tid_u64()
+                        std.sync.Shared.with(holder_tid) { a => a.store(ht, .Release) }
+                        if wave_host_ctx_clone(ctx_h) is .Some(cw) {
+                            let ok: u8 = if std.sync.Shared.with(cw.h.inner, { ri_h => take_boxed_slot_mt(cw.h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                                let _ = ch_held.try_send(1u8)
+                                sleep_brief_ns(SHC_HOLD_NS)
+                                put_boxed_slot_with(cw.h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                                1u8
+                            } else {
+                                let _ = ch_held.try_send(0u8)
+                                0u8
+                            }
+                            close_wave_host_ctx(move cw)
+                            let _ = ch_done.try_send(ok)
+                        } else {
+                            let _ = ch_held.try_send(0u8)
+                            let _ = ch_done.try_send(0u8)
+                        }
+                    }
+                    assert (try ch_held.recv()).ok() == .Some(1u8)
+                    assert with_uga_slot(h) { mut s => s.is_empty() }
+                    match step {
+                        0u64 => {
+                            assert with_uga_slot_mt(h) { u => win32_user_gdi_advapi.t4_get_cursor_pos(u) } == .Some((123i32, 456i32))
+                        }
+                        1u64 => {
+                            assert with_uga_slot_mut_mt(h) { mut u =>
+                                win32_user_gdi_advapi.t4_set_cursor_pos(mut u, 789i32, 321i32)
+                                true
+                            } == .Some(true)
+                        }
+                        2u64 => {
+                            assert with_uga_slot_mt(h) { u => win32_user_gdi_advapi.t4_get_cursor_pos(u) } == .Some((789i32, 321i32))
+                        }
+                        3u64 => {
+                            assert w25_show_still_active(h, hwnd)
+                        }
+                        _ => {
+                            let rep = port_wave_abi.WaveHostRep.zero()
+                            assert wave_op_user32(h, req_clip, mut rep) == port_wave_abi.WAVE_HOST_OK
+                            assert rep.r0 == 1u64
+                        }
+                    }
+                    assert (try ch_done.recv()).ok() == .Some(1u8)
+                    std.tasks.Task.join_ok(move holder)
+                }
+                let ht_seen = std.sync.Shared.with(holder_tid) { a => a.load(.Acquire) }
+                assert ht_seen != 0u64 && ht_seen != main_tid
+            }
+
+            // 4. Teardown (`mark_destroying`) returns `.None` immediately instead of blocking.
+            mark_destroying(h)
+            let uga_end = with_uga_slot(h) { mut s => std.mem.replace(mut s, []) }
+            assert !uga_end.is_empty()
+            let t_d = std.sys.Clock.now()
+            assert with_uga_slot_mt(h) { u => win32_user_gdi_advapi.t4_get_cursor_pos(u) }.is_none()
+            assert with_uga_slot_mut_mt(h) { mut u =>
+                win32_user_gdi_advapi.t4_set_cursor_pos(mut u, 0i32, 0i32)
+                true
+            }.is_none()
+            put_boxed_slot_with(h, SLOT_UGA, move uga_end) { ri, sg => put_boxed_slot_staged(ri.uga, sg) }
+            assert std.u64.saturating_sub(std.sys.Clock.now(), t_d) < 1_000_000_000u64
+        }
+    }
+}
