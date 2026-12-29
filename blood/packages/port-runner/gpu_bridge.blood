@@ -511,16 +511,22 @@ priv fn resolve_dlss45_dll_candidate(
     .None
 }
 
-priv fn record_dlss45_load_failure(ext: ExtHandle, msg: str) {
+priv fn record_dlss45_load_failure(ext: ExtHandle, msg: str) needs { OutputSink } {
     let staged = std.sync.Mutex.new(Option<str>.Some(msg.clone()))
-    with_dlss_cubin_ext(ext) { mut dc =>
+    let recorded = with_dlss_cubin_ext(ext) { mut dc =>
         if dc.dlss45_engine.is_none() && !dc.dlss45_load_attempted {
             dc.dlss45_load_attempted = true
             dc.dlss45_load_attempts += 1u64
             dc.dlss45_load_error = staged.with { mut s => std.mem.take(mut s) }
+            true
+        } else {
+            false
         }
     }
     let _ = std.sync.Mutex.into_inner(move staged)
+    if recorded {
+        emit_stderr_line("[dlss45] load failed: $msg")
+    }
 }
 
 priv enum Dlss45LoadPlan {
@@ -533,7 +539,7 @@ priv fn plan_dlss45_load(
     h: RunnerHandle,
     ext: ExtHandle,
     auto_dlss45: bool,
-) -> Dlss45LoadPlan {
+) -> Dlss45LoadPlan needs { OutputSink } {
     let (want, ready, attempted, cfg_snap, disc_snap) = with_dlss_cubin_ext(ext) { mut dc =>
         if dc.destroyed {
             (false, false, true, DlssEnvConfig.empty(), Option<str>.None)
@@ -564,7 +570,7 @@ priv fn plan_dlss45_load(
 priv fn read_dlss45_dll_payload(
     ext: ExtHandle,
     path: str,
-) -> Option<(Vec<u8>, str)> needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } {
+) -> Option<(Vec<u8>, str)> needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi, OutputSink } {
     let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(path, DLSS45_MAX_DLL_BYTES)) {
         .Ok(b) => std.bytes.Bytes.into_vec(move b)
         .Err(e) => {
@@ -591,13 +597,14 @@ priv fn install_and_try_dlss45(
     cmd_id: d3d12_cmdlist.CmdListId,
     move pending_bytes: Option<(str, Vec<u8>, str, dlss45_metal.Dlss45Config)>,
     move params: d3d12_extras.Dlss45UpscaleParams,
-) -> (bool, bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> (bool, bool, Option<str>, bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     let staged_load = std.sync.Mutex.new(move pending_bytes)
     let staged_params = std.sync.Mutex.new(Option<d3d12_extras.Dlss45UpscaleParams>.Some(move params))
-    let out = with_dlss_cubin_ext(ext) { mut dc =>
+    let out: (bool, bool, Option<str>, bool) = with_dlss_cubin_ext(ext) { mut dc =>
         if dc.destroyed {
-            (false, false)
+            (false, false, .None, false)
         } else {
+            let log_opt: Option<str> = .None
             if dc.dlss45_engine.is_none() && !dc.dlss45_load_attempted {
                 if (staged_load.with { mut s => std.mem.take(mut s) }) is .Some((path, bytes, sha, cfg)) {
                     dc.dlss45_load_attempted = true
@@ -606,27 +613,32 @@ priv fn install_and_try_dlss45(
                         .Ok(core) => match (try dlss45_metal.Engine.from_bytes_with_sha(core, bytes.view_of(), sha, cfg)) {
                             .Ok(eng) => {
                                 let _ = (try dev.commit_residency()).is_ok()
+                                log_opt = .Some("[dlss45] loaded $path")
                                 dc.dlss45_engine = .Some(move eng)
                                 dc.dlss45_loaded_path = .Some(move path)
                                 dc.dlss45_load_error = .None
                                 dc.has_gpu_resources = true
                             }
                             .Err(e) => {
-                                dc.dlss45_load_error = .Some(e.message())
+                                let msg = e.message()
+                                log_opt = .Some("[dlss45] load failed: $msg")
+                                dc.dlss45_load_error = .Some(move msg)
                             }
                         }
                         .Err(_) => {
-                            dc.dlss45_load_error = .Some("dlss45: Metal device core unavailable")
+                            let msg = "dlss45: Metal device core unavailable"
+                            log_opt = .Some("[dlss45] load failed: $msg")
+                            dc.dlss45_load_error = .Some(move msg)
                         }
                     }
                 }
             }
             match std.mem.replace(mut dc.dlss45_engine, .None) {
-                .None => (false, false)
+                .None => (false, false, move log_opt, false)
                 .Some(eng) => match (staged_params.with { mut s => std.mem.take(mut s) }) {
                     .None => {
                         dc.dlss45_engine = .Some(move eng)
-                        (false, false)
+                        (false, false, move log_opt, false)
                     }
                     .Some(p) => {
                         let e = move eng
@@ -637,12 +649,14 @@ priv fn install_and_try_dlss45(
                             .Err(_) => false
                         }
                         dc.has_gpu_resources = true
+                        let is_first = false
                         if ran {
                             dc.dlss45_eval_count += 1u64
+                            is_first = dc.dlss45_eval_count == 1u64
                         }
                         let has_ret = dc.dlss45_scratch.retired_count() > 0u64
                         dc.dlss45_engine = .Some(move e)
-                        (ran, has_ret)
+                        (ran, has_ret, move log_opt, is_first)
                     }
                 }
             }
@@ -650,7 +664,7 @@ priv fn install_and_try_dlss45(
     }
     let _ = std.sync.Mutex.into_inner(move staged_load)
     let _ = std.sync.Mutex.into_inner(move staged_params)
-    out
+    move out
 }
 
 priv fn extras_err_to_hr(e: d3d12_extras.ExtrasError) -> i32 {
@@ -891,7 +905,7 @@ priv fn evaluate_upscaler_handle(
     ext: ExtHandle,
     handle: u64,
     desc: win32_gpu_vendor.UpscalerEvalDesc,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs, OutputSink } {
     let (sc_opt, tm_opt, td_opt, fm_opt, sdesc_opt) = with_upscalers_ext(ext) { mut tbl =>
         (
             tbl.scalers.lookup(handle),
@@ -937,6 +951,8 @@ priv fn evaluate_upscaler_handle(
     let updated_tm_offsets: Option<bool> = .None
     let new_td_opt: Option<(d3d12_extras.MetalFxScaler, TemporalDenoisedMeta, bool)> = .None
     let mark_retired = false
+    let dlss45_load_log: Option<str> = .None
+    let dlss45_first_eval = false
     let hr: i32 = match sc {
         .Spatial(_) => {
             let .Some(c_rid) = st.resource_id(desc.color_va) else {
@@ -1009,18 +1025,19 @@ priv fn evaluate_upscaler_handle(
                     }
                     let staged_dp = std.sync.Mutex.new(Option<d3d12_extras.Dlss45UpscaleParams>.Some(move dp))
                     let staged_pl = std.sync.Mutex.new(std.mem.take(mut pending_dlss45))
-                    if win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                    let (ran_ok, load_log, first_eval) = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
                         let pl = staged_pl.with { mut s => std.mem.take(mut s) }
                         if (staged_dp.with { mut s => std.mem.take(mut s) }) is .Some(dp_v) {
-                            let (ran, has_ret) = install_and_try_dlss45(ext, be.dev, mut be.cmd, cmd_id, move pl, move dp_v)
+                            let (ran, has_ret, llog, fev) = install_and_try_dlss45(ext, be.dev, mut be.cmd, cmd_id, move pl, move dp_v)
                             if has_ret { mark_retired = true }
-                            ran
+                            (ran, move llog, fev)
                         } else {
-                            false
+                            (false, Option<str>.None, false)
                         }
-                    }) == .Some(true) {
-                        dlss45_ran = true
-                    }
+                    }) ?? (false, Option<str>.None, false)
+                    dlss45_ran = ran_ok
+                    dlss45_load_log = move load_log
+                    dlss45_first_eval = first_eval
                     let _ = std.sync.Mutex.into_inner(move staged_pl)
                     let _ = std.sync.Mutex.into_inner(move staged_dp)
                 }
@@ -1190,6 +1207,8 @@ priv fn evaluate_upscaler_handle(
         }
     }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    if dlss45_load_log is .Some(line) { emit_stderr_line(line) }
+    if dlss45_first_eval { emit_stderr_line("[dlss45] first eval ok") }
     if new_fb_opt is .Some((nfb_desc, nfb)) { store_temporal_spatial_fb(ext, handle, nfb_desc, nfb) }
     if updated_tm_offsets is .Some(nz) {
         with_upscalers_ext(ext) { mut tbl =>
@@ -1252,7 +1271,7 @@ priv fn evaluate_upscaler_handle(
 priv layer RunnerUpscalerBackendHook(
     move h: RunnerHandle,
     move ext: ExtHandle,
-): win32_gpu_vendor.UpscalerBackendHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
+): win32_gpu_vendor.UpscalerBackendHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs, OutputSink } {
     defer close_ext_handle(move ext)
     defer close_runner_handle(move h)
 

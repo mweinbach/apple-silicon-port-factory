@@ -306,7 +306,7 @@ pub fn ComputePipeline.create_v2_cached(
     }
     let t1 = std.sync.wait_clock_ns()
 
-    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, false)?
+    let (stage, store_key, timing) = finish_lowered_stage_cached_timed(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, false)?
     if store_key is .Some(k) {
         insert_stage_cache(stage_cache, k, stage)
     }
@@ -314,6 +314,7 @@ pub fn ComputePipeline.create_v2_cached(
     claimed_key = .None
     let t2 = std.sync.wait_clock_ns()
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
+    add_pso_lib_timing(mut stats, timing)
 
     let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, desc.cache_key())?
     let pso: port_metal4.ComputePipeline = if stage_needs_specialization(prep.stage.reflection) {
@@ -532,7 +533,7 @@ priv fn prepare_compute_with_stage_cache(
     desc: ComputePipelineDesc,
     pso_key: shader_types.Hash128,
     bypass_limiter: bool,
-) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+) -> (PreparedCompute, StageLibTiming) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
     let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
     let lower_opts = shader_types.CompileOptions.default()
@@ -547,11 +548,12 @@ priv fn prepare_compute_with_stage_cache(
             lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
         }
     }
-    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, bypass_limiter)?
+    let (stage, store_key, timing) = finish_lowered_stage_cached_timed(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, bypass_limiter)?
     if store_key is .Some(k) { insert_stage_cache(stage_cache, k, stage) }
     release_stage_claim(stage_cache, claimed_key)
     claimed_key = .None
-    build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
+    let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
+    (move prep, timing)
 }
 
 priv fn create_compute_with_cache_and_stage_opts(
@@ -567,7 +569,7 @@ priv fn create_compute_with_cache_and_stage_opts(
     defer port_metal4.release(compiler.handle())
     let co = sync_stage_cache_only_flag(stage_cache)
     let pso_key = desc.cache_key()
-    let prep = prepare_compute_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, cache.is_warm_compute_key(pso_key))?
+    let (prep, _) = prepare_compute_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, cache.is_warm_compute_key(pso_key))?
     run_with_cache_only_guard(co) { finish_compute_with_cache_and_opts(cache, desc, prep)? }?
 }
 
@@ -700,7 +702,7 @@ pub fn ComputePipeline.create_with_disk_cache(
     }
     let t1 = std.sync.wait_clock_ns()
 
-    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, warm_pso)?
+    let (stage, store_key, timing) = finish_lowered_stage_cached_timed(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, warm_pso)?
     if store_key is .Some(k) {
         insert_stage_cache(stage_cache, k, stage)
     }
@@ -708,6 +710,7 @@ pub fn ComputePipeline.create_with_disk_cache(
     claimed_key = .None
     let t2 = std.sync.wait_clock_ns()
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
+    add_pso_lib_timing(mut stats, timing)
 
     let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
     let matched: Option<(port_metal4.ComputePipeline, shader_types.CacheOutcomeKind)> = .None
@@ -722,9 +725,11 @@ pub fn ComputePipeline.create_with_disk_cache(
                 if flipped {
                     port_metal4.release(prep.stage.lib.handle())
                     let tr = std.sync.wait_clock_ns()
-                    prep = prepare_compute_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, warm_pso)?
+                    let (re_prep, re_timing) = prepare_compute_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, warm_pso)?
+                    prep = move re_prep
                     t2 = std.sync.wait_clock_ns()
                     stats.lib_ns = std.u64.saturating_add(stats.lib_ns, std.u64.saturating_sub(t2, tr))
+                    add_pso_lib_timing(mut stats, re_timing)
                 }
             }
             .Err(e) => {

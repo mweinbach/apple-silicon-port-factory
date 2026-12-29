@@ -621,7 +621,7 @@ priv fn sync_stage_cache_from_pipeline_cache(
     }
 }
 
-/// Per-PSO build breakdown returned by `create_v2_cached`.
+/// Per-PSO build breakdown returned by `create_v2_cached` and `create_with_disk_cache`.
 @derive(Copy, Eq, Show)
 pub struct PsoBuildStats {
     pub archive_hit: bool
@@ -629,6 +629,8 @@ pub struct PsoBuildStats {
     pub stage_misses: u32
     pub lower_ns: u64
     pub lib_ns: u64
+    pub lib_wait_ns: u64 = 0u64
+    pub lib_compile_ns: u64 = 0u64
     pub pso_ns: u64
 }
 
@@ -639,8 +641,25 @@ pub fn PsoBuildStats.zero() -> PsoBuildStats {
         stage_misses: 0u32
         lower_ns: 0u64
         lib_ns: 0u64
+        lib_wait_ns: 0u64
+        lib_compile_ns: 0u64
         pso_ns: 0u64
     }
+}
+
+@derive(Copy, Eq)
+priv struct StageLibTiming {
+    wait_ns: u64
+    compile_ns: u64
+}
+
+priv fn StageLibTiming.zero() -> StageLibTiming {
+    StageLibTiming { wait_ns: 0u64, compile_ns: 0u64 }
+}
+
+priv fn add_pso_lib_timing(mut s: PsoBuildStats, t: StageLibTiming) {
+    s.lib_wait_ns = std.u64.saturating_add(s.lib_wait_ns, t.wait_ns)
+    s.lib_compile_ns = std.u64.saturating_add(s.lib_compile_ns, t.compile_ns)
 }
 
 /// Resolve the configured Tier-2 PSO archive root directory from `std.sys.Env`
@@ -957,28 +976,44 @@ priv fn require_not_cache_only_stage(
 
 /// Run a Metal compile through `stage_cache`'s bounded `CompileLimiter` (unless
 /// `bypass_limiter` is `true` for a warm PSO memory/archive hit) and transient
+/// `XPC_ERROR_CONNECTION_INTERRUPTED` retry gate, returning both the result and
+/// nanoseconds spent waiting on `CompileLimiter.acquire`.
+priv fn with_stage_compile_gate_timed<R>(
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    bypass_limiter: bool,
+    f: () -> Result<R, PipelineError> from { f },
+) -> (Result<R, PipelineError>, u64) needs { port_metal4.Metal4Ffi } {
+    let coord_opt = get_stage_coord(stage_cache)
+    let .Some(coord) = coord_opt else {
+        return (f(), 0u64)
+    }
+    defer std.sync.Shared.release(move coord)
+    if bypass_limiter {
+        let res = std.sync.Shared.with(coord) { sc =>
+            metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
+        }
+        (res, 0u64)
+    } else {
+        std.sync.Shared.with(coord) { sc =>
+            let tw0 = std.sync.wait_clock_ns()
+            sc.limiter.acquire()
+            let wait_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), tw0)
+            defer sc.limiter.release()
+            let res = metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
+            (res, wait_ns)
+        }
+    }
+}
+
+/// Run a Metal compile through `stage_cache`'s bounded `CompileLimiter` (unless
+/// `bypass_limiter` is `true` for a warm PSO memory/archive hit) and transient
 /// `XPC_ERROR_CONNECTION_INTERRUPTED` retry gate.
 priv fn with_stage_compile_gate_ex<R>(
     stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
     bypass_limiter: bool,
     f: () -> Result<R, PipelineError> from { f },
 ) -> R needs { port_metal4.Metal4Ffi } fails { PipelineError } {
-    let coord_opt = get_stage_coord(stage_cache)
-    let .Some(coord) = coord_opt else {
-        return f()?
-    }
-    defer std.sync.Shared.release(move coord)
-    let res: Result<R, PipelineError> = if bypass_limiter {
-        std.sync.Shared.with(coord) { sc =>
-            metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
-        }
-    } else {
-        std.sync.Shared.with(coord) { sc =>
-            sc.limiter.acquire()
-            defer sc.limiter.release()
-            metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
-        }
-    }
+    let (res, _) = with_stage_compile_gate_timed(stage_cache, bypass_limiter, f)
     res?
 }
 
@@ -1138,6 +1173,8 @@ priv fn create_graphics_pso_with_reconcile(
                     )?
                     stats.lower_ns = std.u64.saturating_add(stats.lower_ns, retry_stats.lower_ns)
                     stats.lib_ns = std.u64.saturating_add(stats.lib_ns, retry_stats.lib_ns)
+                    stats.lib_wait_ns = std.u64.saturating_add(stats.lib_wait_ns, retry_stats.lib_wait_ns)
+                    stats.lib_compile_ns = std.u64.saturating_add(stats.lib_compile_ns, retry_stats.lib_compile_ns)
                     prep = move re_prep
                     t2 = re_t2
                 }
@@ -1168,8 +1205,23 @@ priv fn finish_lowered_stage_cached(
     label: str,
     bypass_limiter: bool,
 ) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let (cs, store_key, _) = finish_lowered_stage_cached_timed(
+        dev, compiler, stage_cache, move lowered, compile_opts, label, bypass_limiter,
+    )?
+    (move cs, store_key)
+}
+
+priv fn finish_lowered_stage_cached_timed(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    move lowered: LoweredStage,
+    compile_opts: ShaderCompileOptions,
+    label: str,
+    bypass_limiter: bool,
+) -> (CompiledStage, Option<shader_types.Hash128>, StageLibTiming) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match move lowered {
-        .Cached(cs) => (move cs, .None)
+        .Cached(cs) => (move cs, .None, StageLibTiming.zero())
         .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, math_mode } => {
             let (rw_dir, fb_dir, ver_tag, cache_only, sc_box, prefer_online) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
                 (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone(), c.cache_only, c.stage_compiler_box, c.prefer_online_over_rw_disk)
@@ -1227,15 +1279,22 @@ priv fn finish_lowered_stage_cached(
             } else {
                 .None
             }
+            let wait_ns = 0u64
+            let compile_ns = 0u64
             let lib = match lib_opt {
                 .Some(l) => l
                 .None => {
                     require_not_cache_only_stage(cache_only, label, entry)?
-                    let compiled = with_stage_compile_gate_ex(stage_cache, bypass_limiter) {
-                        try compile_msl_library(
+                    let (compiled_res, w_ns) = with_stage_compile_gate_timed(stage_cache, bypass_limiter) {
+                        let tc0 = std.sync.wait_clock_ns()
+                        let r = try compile_msl_library(
                             compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
                         )
-                    }?
+                        compile_ns = std.u64.saturating_add(compile_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tc0))
+                        r
+                    }
+                    wait_ns = w_ns
+                    let compiled = compiled_res?
                     if move async_job is .Some((lang, rtz, dst)) {
                         let _ = metal_core.pipeline.try_enqueue_stage_metallib_via_box(
                             sc_box, source, lang, math_mode, rtz, dst,
@@ -1253,7 +1312,7 @@ priv fn finish_lowered_stage_cached(
                 dxil_numthreads
                 from_rw_disk
             }
-            (move cs, .Some(key))
+            (move cs, .Some(key), StageLibTiming { wait_ns, compile_ns })
         }
         .ReadyMetallib { key, bytes, entry } => {
             let lib = try { port_metal4.Library.from_data(dev, bytes.view_of())? } catch {
@@ -1266,7 +1325,7 @@ priv fn finish_lowered_stage_cached(
                 dxbc_translation: .None
                 dxbc_decl_threadgroup: .None
             }
-            (move cs, .Some(key))
+            (move cs, .Some(key), StageLibTiming.zero())
         }
     }
 }

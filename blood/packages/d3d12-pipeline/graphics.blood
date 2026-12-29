@@ -804,13 +804,14 @@ priv fn prepare_graphics_with_stage_cache(
     let t1 = std.sync.wait_clock_ns()
 
     let vs_lbl = if desc.label.is_empty() { "d3d12-vs" } else { "${desc.label}-vs" }
-    let (vs_stage, vs_store) = match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move vs_lowered, desc.compile_opts, vs_lbl, bypass_limiter)) {
-        .Ok(pair) => move pair
+    let (vs_stage, vs_store, vs_timing) = match (try finish_lowered_stage_cached_timed(dev, compiler, stage_cache, move vs_lowered, desc.compile_opts, vs_lbl, bypass_limiter)) {
+        .Ok(triple) => move triple
         .Err(e) => {
             if move ps_lowered is .Some(ps_l) { release_lowered_stage(move ps_l) }
             fail e
         }
     }
+    add_pso_lib_timing(mut stats, vs_timing)
     if vs_store is .Some(k) {
         insert_stage_cache(stage_cache, k, vs_stage)
     }
@@ -819,8 +820,9 @@ priv fn prepare_graphics_with_stage_cache(
     let ps_stage: Option<CompiledStage> = match move ps_lowered {
         .Some(ps_l) => {
             let ps_lbl = if desc.label.is_empty() { "d3d12-ps" } else { "${desc.label}-ps" }
-            match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move ps_l, desc.compile_opts, ps_lbl, bypass_limiter)) {
-                .Ok((st, ps_store)) => {
+            match (try finish_lowered_stage_cached_timed(dev, compiler, stage_cache, move ps_l, desc.compile_opts, ps_lbl, bypass_limiter)) {
+                .Ok((st, ps_store, ps_timing)) => {
+                    add_pso_lib_timing(mut stats, ps_timing)
                     if ps_store is .Some(k) {
                         insert_stage_cache(stage_cache, k, st)
                     }
