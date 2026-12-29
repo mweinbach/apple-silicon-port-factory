@@ -5,7 +5,7 @@ is the analysis, auditing, precompilation, and packaging toolkit for the port fa
 canonical commands). Run it via `./tools/opsdb.sh <command>` (or directly via a built
 `port-factory` binary; `tools/opsdb.sh` uses `$PORT_FACTORY` if executable, else `port-factory` on
 `PATH`, else builds `port_factory.main --release --opt s` from `blood/` in an isolated `BLOOD_DB`,
-`~5.47 GiB` RSS).
+`3.93 GiB` peak RSS on `blood 0.0.26`).
 
 *(The legacy Rust `crates/port-factory` and `cargo opsdb` alias are archived on `legacy-rust`.)*
 

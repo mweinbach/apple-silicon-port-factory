@@ -41,7 +41,7 @@ DirectML), DXGI driver version & fullscreen state rules, and CS-thread zero-allo
 
 ## Offline D3D12 Trace Capture & Replay
 
-Build `d3d12-replay` (`~5.1 GiB` RSS):
+Build `d3d12-replay` (`3.22 GiB` peak RSS on Blood `0.0.26`):
 
 ```sh
 (cd blood && blood --db /tmp/aspf-replay-db build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)

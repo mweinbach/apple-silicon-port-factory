@@ -8,10 +8,11 @@ what still has gaps.
 > `games/alan-wake-2/crates/`, Rust-only tools, and the large Alan Wake 2 Git LFS analysis tables)
 > is archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
 >
-> **CI runner memory:** Standard GitHub-hosted `macos-26` (`7 GiB` RAM, no physical GPU) runs
-> hygiene, Swift tests (`macos/ASPF`), and `port-factory` (`5.47 GiB` RSS). Full `blood check`
-> (`18.58 GiB`), `port-runner` (`50.71 GiB`), and iOS staticlibs (`60.40 GiB`) run on high-RAM
-> self-hosted Apple Silicon runners (`>= 64 GiB`; see [docs/GPU_CI.md](GPU_CI.md)).
+> **CI runner memory (Blood `0.0.26`):** Standard GitHub-hosted `macos-26` (`7 GiB` RAM, no
+> physical GPU) runs hygiene, Swift tests (`macos/ASPF`), and `port-factory` (`3.93 GiB` peak RSS,
+> fitting comfortably under `7 GiB`). Full `blood check` (`13.47 GiB`), `port-runner` (`46.76 GiB`),
+> and iOS staticlibs (`46.80 GiB`) run on high-RAM self-hosted Apple Silicon runners (`>= 64 GiB`;
+> see [docs/GPU_CI.md](GPU_CI.md)).
 >
 > **Intentionally archived / deferred items:**
 > - Bespoke `aw2-game` decompilation & `aw2-data` archive repacker are archived on `legacy-rust`
@@ -115,7 +116,7 @@ AppID or unavailable IPC session now fails initialization.
   An incomplete walk is labeled and can fall back to a stack scan. The Zig fixtures in
   `pre_present_hang_e2e` cover a blocked guest, a pumping message loop and crash reporting.
 
-### Subsystems (historical overview; see Blood `0.0.25` verified snapshot below)
+### Subsystems (historical overview; see Blood `0.0.26` workspace snapshot below)
 
 The universal runner builds independently of the optional Alan Wake 2 target. The game and
 hardware observations below describe earlier runs. The current local verification is recorded
@@ -142,6 +143,18 @@ runtime** under [`blood/`](../blood/README.md)
 ([`blood/workspace.blood`](../blood/workspace.blood); `games/`, `tests/`, `tools/moltenvk/`,
 `macos/ASPF`, and `ios/PortHost` remain outside Blood; `crates/` is archived on `legacy-rust`).
 
+- **Blood `0.0.26` build & RSS baseline (Wave 31, `9f83b6527`, `blood 0.0.26 (#26b18274, store vintage #33f2e756)`):**
+  `blood check --all-errors` **`13.47 GiB`** peak RSS (`57.13s`, `0` err, `0` warn; `-25.9%` vs.
+  `18.19 GiB` on `0.0.25`), `port-factory` (`--release --opt s`) **`3.93 GiB`** (`16.15s`,
+  `13.02 MiB`; `-28.8%` vs. `5.52 GiB`), `d3d12-replay` (`--release --opt s`) **`3.22 GiB`**
+  (`10.48s`, `6.13 MiB`; `-36.4%` vs. `5.06 GiB`), `port-runner` (`--release --shard-jobs 6`,
+  `19/19` shards) **`46.76 GiB`** (`219.79s`, `134.09 MiB`, `scan-table.v22.release` `106.20 MiB`
+  / `21.80 MiB` headroom under `128 MiB`; `-8.4%` RSS / `-8.1%` size vs. `51.06 GiB` /
+  `145.97 MiB`), and `libport_ios_host_ios.a` (`--target ios-arm64 --opt s`) **`46.80 GiB`**
+  (`120.22s`, `116.72 MiB`; `-21.3%` RSS / `-14.0%` size vs. `59.43 GiB` / `135.76 MiB`).
+  Workspace-wide `blood test --list` is now plan-only in `0.0.26` and finishes cleanly in
+  **`1.64s`** (`4,300` tests, `537 MiB` RSS; no longer hangs). *(The detailed Wave 29 snapshot
+  below preserves the full `blood 0.0.25` verification campaign for historical reference.)*
 - **Workspace (Wave 29, `blood 0.0.25`: full quiet-machine verification at `8bffc67af` [`#2137`, `29` commits ahead
   of Wave 28 closeout `a19b82050`; `2,793` files, `+89,143 / -48,353`] + polish commits `b6d2d3825`
   and `14c35655a` [`#2143`, `11` files `+195 / -161`; `31` commits ahead of `a19b82050`; `2,793`
@@ -400,19 +413,25 @@ runtime** under [`blood/`](../blood/README.md)
     (`8,157 ms` `1stPres`); `StaticT1.app` (`125` `.metallib`s / `2,643,058` B with `pso/` stripped
     before `--precompiled-shaders`) `cold30` **`1,125`** (`11,771 ms` `1stPres`) / `warm30`
     **`1,939`** (`5,998 ms` `1stPres`, `64.10` / `79.95` post-1st FPS).
-- **Honest known limitations (`8bffc67af` / `14c35655a`):**
-  1. **Upstream `blood 0.0.25` compiler & `ios-arm64` limits:** `0.0.25` (`anomalyco/blood`, source
-     not in workspace) still lacks `Ffi.ios`, rejects `--emit staticlib` on packages with active
-     `-l`/`-framework` flags, crashes `prelink` on `ios-arm64 --lto thin` (`AArch64ISD::PMULL` on
-     `std.hash.crc32_from`), localizes `_port_static_aot_{register_desc,host_xfer}` (globalized via
-     `llvm-objcopy --globalize-symbol` + `ranlib`), hangs on workspace-wide `blood test --list`,
-     inflates `memo.a` on multi-package `blood test` cohorts, stalls if `--release` and
-     `--release --opt s --lto off` are mixed in one `BLOOD_DB`, and refuses `blood test` on an empty
-     DB or after `blood lint` / workspace-wide `blood check --all-errors` (prime a separate test DB
-     via single-package `blood check packages/<pkg>`). `4` non-`k2-objects` store blobs remain
-     `>= 128 MiB` (max **`2.56 GiB`** `k2-cache/build/memo.pack` at `8bffc67af`), while all `466`
-     clean-build `k2-objects/` stay `< 128 MiB` (max **`109.97 MiB`** / `115,316,893` B, `18.03 MiB`
-     headroom at `14c35655a`).
+- **Honest known limitations (`8bffc67af` / `14c35655a`, updated for `blood 0.0.26` at `9f83b6527`):**
+  1. **Upstream `blood 0.0.26` compiler & `ios-arm64` limits:** `0.0.26` (`anomalyco/blood`, source
+     not in workspace) still lacks `Ffi.ios` (`scripts/build_ios_staticlibs.sh` remains required),
+     rejects `--emit staticlib` on packages with active `-l`/`-framework` flags, and keeps the
+     `BLOOD_DB` isolation precautions observed on `0.0.25` (multi-package `blood test` cohorts
+     inflate `memo.a` — run one `packages/<name>` per invocation; stalls if `--release` and
+     `--release --opt s --lto off` are mixed in one `BLOOD_DB`; refuses `blood test` on an empty
+     DB or after `blood lint` / workspace-wide `blood check --all-errors`, so prime a separate test
+     DB via single-package `blood check packages/<pkg>`). Also observed on `0.0.25` (workarounds
+     retained): `prelink` crashes on `ios-arm64 --lto thin` (`AArch64ISD::PMULL` on
+     `std.hash.crc32_from`), and `--emit staticlib` localizes
+     `_port_static_aot_{register_desc,host_xfer}` (globalized via
+     `llvm-objcopy --globalize-symbol` + `ranlib`). Workspace-wide `blood test --list` **no longer
+     hangs** in `0.0.26` (plan-only; finishes in `1.64s`, `4,300` tests, `537 MiB` RSS). On
+     `0.0.26` (`9f83b6527`), all `380` clean-build `k2-objects/` stay `< 128 MiB` (max
+     **`106.20 MiB`** / `111,355,697` B, `21.80 MiB` headroom, `scan-table.v22.release`); on
+     `0.0.25` (`8bffc67af`), `4` non-`k2-objects` store blobs remained `>= 128 MiB` (max
+     **`2.56 GiB`** `k2-cache/build/memo.pack`, with `scan-table.v20.release` at `109.97 MiB` /
+     `115,316,893` B at `14c35655a`).
   2. **Physical iOS launch, Overwatch Steam client & SM2 visual/DLSS:** signed `HelloProbe.app`
      (`8bffc67af`) carries `2` pre-existing `libport_ios_host_ios.a:prelink.o` `_dlopen`/`_dlsym`
      imports (`0` added in Wave 29); physical iPhone deploy was skipped at `8bffc67af` (locked;
@@ -542,7 +561,7 @@ Clang. [Catalog and reproduction commands](DIAGNOSTICS.md#check-the-a64-words-em
 
 ### Historical pre-cutover Rust baseline (`legacy-rust`, 2026-11-24)
 
-*(Preserved for reference; current Blood `0.0.25` verification lives in §1 above.)*
+*(Preserved for reference; current Blood `0.0.26` baseline and Wave 29 verification live in §1 above.)*
 
 Local baseline on 2026-11-24, Apple Silicon, macOS 27.3. This run included the middleware changes from #14. Cargo commands below used
 `--target aarch64-apple-darwin` and `-- --test-threads=1` for tests. The factory alias

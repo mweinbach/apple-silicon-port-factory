@@ -690,22 +690,28 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `ranlib`, and all `k2-objects/` files remain `< 128 MiB` (max `77.98 MiB`
       `scan-table.v19.release`).
 - [ ] Track/resolve remaining upstream `blood 0.0.26` compiler limits (`anomalyco/blood` source not
-      in workspace; `Ffi.ios` remains absent in `0.0.26`, other caveats/metrics below measured on
-      `0.0.25` pending re-check): workspace-wide `blood test --list` hang, multi-package `blood test` cohort
-      `memo.a` bloat, mixed-profile `BLOOD_DB` stall (never mix `--release` and `--release --opt s
-      --lto off` in one DB), empty-DB or post-`blood lint` / post-workspace-check `blood test`
-      catalog refusal (prime a separate test DB via single-package `blood check packages/<pkg>`),
-      `Ffi.ios` missing / `--emit staticlib` rejects `-l`/`-framework` link flags (removing the
-      APFS-CoW manifest-strip workaround and macOS `libaot_*.dylib` workaround), `ios-arm64 --lto
-      thin` `AArch64ISD::PMULL` crash on `std.hash.crc32_from`, native `_port_static_aot_*` export
-      (removing the `llvm-objcopy` post-step), `4` non-`k2-objects` store blobs `>= 128 MiB` (max
-      `k2-cache/build/memo.pack` **`2.56 GiB`** at `8bffc67af`; all `466` clean-build `k2-objects/`
-      remain `< 128 MiB`, max **`109.97 MiB`** / `115,316,893` B, `18.03 MiB` headroom at
-      `14c35655a` [`110.06 MiB` / `115,406,006` B at `8bffc67af`]), and remaining `port-runner` RSS
-      (release **`50.71 GiB`** at `14c35655a` [`61.14 GiB` at `8bffc67af`], single-test `-k
-      --release` `20.22–48.54 GiB` at `1a57147a2`, 5-test `subpage` **`75.06 GiB`** at `8bffc67af`,
-      `libport_ios_host_ios.a` **`60.40 GiB`** at `8bffc67af`). *(The `0.0.23` `RunnerBaseLayers`
-      `685` `dispatch` cap is **FIXED** in `0.0.25`; kept narrowed at `545` non-test lines.)*
+      in workspace; `Ffi.ios` remains absent in `0.0.26`, build RSS & `test --list` measured on
+      `0.0.26` at `9f83b6527`, other caveats kept from `0.0.25` unless noted): multi-package
+      `blood test` cohort `memo.a` bloat (run one `packages/<name>` per execution), mixed-profile
+      `BLOOD_DB` stall (never mix `--release` and `--release --opt s --lto off` in one DB),
+      empty-DB or post-`blood lint` / post-workspace-check `blood test` catalog refusal (prime a
+      separate test DB via single-package `blood check packages/<pkg>`), `Ffi.ios` missing /
+      `--emit staticlib` rejects `-l`/`-framework` link flags (removing the APFS-CoW manifest-strip
+      workaround and macOS `libaot_*.dylib` workaround), `ios-arm64 --lto thin`
+      `AArch64ISD::PMULL` crash on `std.hash.crc32_from` (observed on `0.0.25`), native
+      `_port_static_aot_*` export (removing the `llvm-objcopy` post-step), `4` non-`k2-objects`
+      store blobs `>= 128 MiB` (observed on `0.0.25`: max `k2-cache/build/memo.pack`
+      **`2.56 GiB`** at `8bffc67af`; on `0.0.26` at `9f83b6527`, all `380` clean-build
+      `k2-objects/` remain `< 128 MiB`, max **`106.20 MiB`** / `111,355,697` B, `21.80 MiB`
+      headroom, `scan-table.v22.release` [was `109.97 MiB` `scan-table.v20.release` at
+      `14c35655a`]), and remaining `port-runner` RSS (on `0.0.26` at `9f83b6527`: release
+      **`46.76 GiB`** [`-8.4%` vs. `51.06 GiB` on `0.0.25`], `libport_ios_host_ios.a`
+      **`46.80 GiB`** [`-21.3%` vs. `59.43 GiB`], `blood check` **`13.47 GiB`** [`-25.9%` vs.
+      `18.19 GiB`]; on `0.0.25`, single-test `-k --release` `20.22–48.54 GiB` at `1a57147a2`,
+      5-test `subpage` **`75.06 GiB`** at `8bffc67af`). *(Workspace-wide `blood test --list` hang
+      is **FIXED** in `0.0.26`: now plan-only, finishing in `1.64s` / `4,300` tests / `537 MiB`
+      RSS. The `0.0.23` `RunnerBaseLayers` `685` `dispatch` cap is **FIXED** in `0.0.25`; kept
+      narrowed at `545` non-test lines.)*
 - [x] Re-verify `Static.app` at `f59db321f` (`35e52f55b`): `Verified: bundle=PASS codesign=PASS`,
       `18` `libaot_*.dylib` (`14` base + `4` extra, `642.50 MiB`), `15` attached at runtime
       (including `CChromaEditorLibrary64.dll` = `19,736` blocks -> `3,182,883` blocks /

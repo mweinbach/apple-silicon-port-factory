@@ -5,11 +5,12 @@
 Run all `blood` commands **from `blood/`** with **isolated `BLOOD_DB` directories** (never reuse a
 `BLOOD_DB` across worktrees or run `blood test` in the same DB after `blood lint`; never mix
 `--release` and `--release --opt s --lto off` in one DB; pass strictly **one `packages/<name>`**
-per `blood test` call).
+per `blood test` execution call; workspace-wide `blood test --list` is plan-only in `0.0.26` and
+finishes cleanly in `~1.6s` across `4,300` tests).
 
-*Memory reference (measured on `blood 0.0.25`):* `port-factory` (`5.47 GiB` RSS) and `d3d12-replay` (`5.09 GiB`)
-fit on hosted `macos-26` (`7 GiB` RAM); `blood check` (`18.58 GiB`), `port-runner` (`50.71 GiB`),
-`port-runner -k --release` tests (`20.2–75.1 GiB`), and `libport_ios_host_ios.a` (`60.40 GiB`)
+*Memory reference (measured on `blood 0.0.26`):* `port-factory` (`3.93 GiB` RSS) and `d3d12-replay` (`3.22 GiB`)
+fit comfortably on hosted `macos-26` (`7 GiB` RAM); `blood check` (`13.47 GiB`), `port-runner` (`46.76 GiB`),
+`port-runner -k --release` tests (`20.2–75.1 GiB`, measured on `blood 0.0.25`), and `libport_ios_host_ios.a` (`46.80 GiB`)
 require a high-RAM Apple Silicon runner (`>= 64 GiB`).
 
 ### Baseline Universal Gate (Run Before Every Commit / PR)

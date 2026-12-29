@@ -32,7 +32,16 @@ blood/
 
 ## 1. Snapshot & Scope
 
-Verified at completion of the Wave 29 Blood `0.0.25` quiet-machine verification campaign
+**Latest toolchain baseline (Wave 31, `blood 0.0.26` `#26b18274`, store vintage `#33f2e756`,
+`9f83b6527`):** `blood check --all-errors` `13.47 GiB` peak RSS (`57.13s`, `0` err, `0` warn),
+`port-factory` `3.93 GiB` (`16.15s`, `13.02 MiB`), `d3d12-replay` `3.22 GiB` (`10.48s`,
+`6.13 MiB`), `port-runner` (`19/19`) `46.76 GiB` (`219.79s`, `134.09 MiB`),
+`libport_ios_host_ios.a` `46.80 GiB` (`120.22s`, `116.72 MiB`), and plan-only workspace-wide
+`blood test --list` finishes in `1.64s` (`4,300` tests, `537 MiB` RSS). See the
+[Blood `0.0.26` build & RSS table](#blood-0026-measured-build--rss-baseline-9f83b6527-apple-silicon)
+below.
+
+The full matrix below is preserved from the Wave 29 Blood `0.0.25` quiet-machine verification campaign
 (**`8bffc67af`**, `29` commits ahead of Wave 28 closeout `a19b82050`; `2,793` files changed,
 `+89,143 / -48,353`) plus the two targeted polish commits (**`b6d2d3825`** and **`14c35655a`**,
 `11` files `+195 / -161`; `31` commits ahead of `a19b82050`; `2,793` files changed,
@@ -149,7 +158,22 @@ blood --db "$BLOOD_DB" build packages/d3d12-replay --release -o /tmp/d3d12-repla
 All standalone executables emit `Mach-O 64-bit executable arm64` linking only Apple system
 libraries/frameworks (`0` non-Apple `otool -L` entries):
 
+### Blood `0.0.26` measured build & RSS baseline (`9f83b6527`, Apple Silicon)
+
+Measured on `blood 0.0.26 (#26b18274, store vintage #33f2e756)` with separate isolated `BLOOD_DB`s
+(deltas vs. Blood `0.0.25`, `#2165`):
+
+| Target / Variant | Exact Bytes | MiB | Wall | Peak RSS | Notes / Delta vs. `0.0.25` |
+|---|---:|---:|---:|---:|---|
+| `blood check --all-errors` | — | — | `57.13s` | `13.47 GiB` | `0` err, `0` warn, `1.4G` DB (`-25.9%` RSS vs. `18.19 GiB`) |
+| `port-factory` (`--release --opt s`) | `13,651,673` | `13.02` | `16.15s` | `3.93 GiB` | **`14/14`** Apple-only (`-28.8%` RSS vs. `5.52 GiB`); fits comfortably on standard `7 GiB` GitHub-hosted `macos-26` |
+| `d3d12-replay` (`--release --opt s`) | `6,422,825` | `6.13` | `10.48s` | `3.22 GiB` | **`10/10`** Apple-only (`-36.4%` RSS vs. `5.06 GiB`) |
+| `port-runner` (`--release --shard-jobs 6`, `19/19` shards) | `140,605,448` | `134.09` | `219.79s` | `46.76 GiB` | `112.74s` link, `4.8G` DB, **`38/38`** Apple-only, `15/15` strong `_aspf_ck*`, `0` unresolved, `19/19` shards `113,172,952` B (all `< 16 MiB`), `scan-table.v22.release` `111,355,697` B (`106.20 MiB`, `21.80 MiB` headroom under `128 MiB`; `380` `k2-objects/`, `0 >= 128 MiB`); `-8.4%` RSS / `-8.1%` size vs. `51.06 GiB` / `145.97 MiB` |
+| `libport_ios_host_ios.a` (`port-ios-host --target ios-arm64 --opt s`) | `122,392,232` | `116.72` | `120.22s` | `46.80 GiB` | Sibling `libaspf_cryptokit.a` `209,792` B; `-21.3%` RSS / `-14.0%` size vs. `59.43 GiB` / `135.76 MiB` |
+
 ### Measured sizes & verification matrix (`14c35655a` + `8bffc67af`, `blood 0.0.25`, Apple Silicon 32-CPU)
+
+*(Historical Wave 29 snapshot — see the Blood `0.0.26` table above for current build sizes and peak RSS.)*
 
 | Artifact / Variant | Shards | Exact Bytes | MiB | Wall (total / main) | `otool -L` / Notes |
 |---|---|---:|---:|---:|---|
@@ -242,7 +266,10 @@ max **`8.90 MiB`**):
   sharded leaves (only `6` `.Unavailable` `direct_*` calls remain). *(Orthogonal layers still using
   raw `port_guest_mem`: `host_bridge*.blood` [`6,085` raw calls across `245` files] and `59`
   non-sharded `win32-*` packages.)*
-- **Store headroom (`BLOOD_DB` at `8bffc67af` / `14c35655a`, `blood 0.0.25`):** **`4.5G`** after
+- **Store headroom (`BLOOD_DB`):** on **`blood 0.0.26`** (`9f83b6527`), **`4.8G`** after the clean
+  `19/19` release build (`1.4G` `check` DB); all `380` `k2-objects/` files stay `< 128 MiB` — max
+  **`106.20 MiB`** (`111,355,697` B, **`21.80 MiB` headroom** under `128 MiB`,
+  `scan-table.v22.release`). *(Historical `blood 0.0.25` at `8bffc67af` / `14c35655a`: **`4.5G`** after
   the clean `19/19` release build (`4,783,891,711` B at `8bffc67af`; `4.5G` at `14c35655a`);
   separate full-baseline test stores at `1a57147a2` totaled `8.0G` (`2.6G` dev across `42` calls +
   `5.4G` release across `30` calls; `8bffc67af` targeted test stores: `1.7G` dev + `2.7G` release;
@@ -253,7 +280,7 @@ max **`8.90 MiB`**):
   vs. `e445c1938` `115,143,355` B). However, **`4` non-`k2-objects` store blobs** still exceed
   `128 MiB` in `0.0.25` (measured at `8bffc67af`): `k2-cache/build/memo.pack` (**`2.56 GiB`** /
   `2,748,800,808` B), `k2-cache/selected/memo.pack` (`0.31 GiB`), `k2/objects` (`0.24 GiB`), and
-  `k2-cache/build/cursor/objects` (`0.21 GiB`). **Profile isolation:** never mix `--release` and
+  `k2-cache/build/cursor/objects` (`0.21 GiB`).)* **Profile isolation:** never mix `--release` and
   `--release --opt s --lto off` in one `BLOOD_DB`, and never run `blood test` in a DB after
   `blood lint` (triggers a stall or retired-K2 catalog refusal in `0.0.25`).
 - **8 W2–W5 packages kept direct in `port-runner`:** `win32-crypt32-c` (`0x15`),
@@ -355,8 +382,9 @@ time with minimal C stub archives (`~2.2 KiB` each) with zero `port-runner` sour
   from `blood/native/cryptokit/` via `xcrun swiftc` + `xcrun ar`. With `--core --core-pkg
   port-ios-host`, it stages an APFS-CoW shadow copy of `blood/` with an isolated shadow `BLOOD_DB`
   and `libs`/`frameworks`/`lib_dirs`/`ld_flags` stripped (until upstream Blood adds `Ffi.ios`),
-  builds `libport_ios_host_ios.a` (**`135.70 MiB`** / `142,290,904` B with `--opt s`, `141`-pkg
-  closure at `8bffc67af`), runs `llvm-objcopy --globalize-symbol` + `ranlib` to expose
+  builds `libport_ios_host_ios.a` (**`116.72 MiB`** / `122,392,232` B, `46.80 GiB` peak RSS with
+  `--opt s` on `blood 0.0.26` at `9f83b6527`; `141`-pkg closure, `135.70 MiB` / `142,290,904` B at
+  `8bffc67af` on `0.0.25`), runs `llvm-objcopy --globalize-symbol` + `ranlib` to expose
   `_port_static_aot_{register_desc,host_xfer}` as global `T` (`99dbec9cf`), and emits
   `ios_link_flags.txt` (`21` frameworks incl. `CryptoKit`, `ImageIO`, and `AVFoundation` + `4`
   libs: `-lz`, `-lresolv`, `-licucore`, `-lsqlite3`).
@@ -636,10 +664,10 @@ export PATH="$HOME/.blood/toolchains/v0.0.26:$PATH"
 blood --db /tmp/aspf-check-db check --all-errors
 blood --db /tmp/aspf-lint-db lint
 # Run strictly ONE `packages/<name>` per invocation in a DB separate from `blood lint`
-# (workspace-wide `--list` still hangs, and multi-package `blood test` cohorts cause `memo.a` bloat in 0.0.25)
+# (workspace-wide `--list` is plan-only and finishes in ~1.6s in 0.0.26; multi-package `blood test` runs risk `memo.a` bloat)
 blood --db /tmp/aspf-test-db test packages/<name>
 # Use a SEPARATE BLOOD_DB for `--release` tests vs. `--release --opt s --lto off` builds!
-# For `packages/port-runner`, filter to a single test with `-k` (20.2–48.5 GiB RSS with --release)
+# For `packages/port-runner`, filter to a single test with `-k` (20.2–48.5 GiB RSS with --release on 0.0.25)
 blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 -k 'tier1'
 ```
 
@@ -661,35 +689,41 @@ blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 
   APFS-CoW clones for `--shard-jobs`) and `scripts/build_ios_staticlibs.sh` (which isolates an
   APFS-CoW shadow DB for `--core`) honor `BLOOD_DB` / `--db`. (`BLOOD_NO_VERDICT_CACHE=1` bypasses
   the verdict cache; `blood daemon` was retired in `0.0.26`.)
-- **One `packages/<name>` per `blood test` invocation:** workspace-wide `blood test --list` still
-  hangs in `0.0.25`, and passing multiple packages to one `blood test` invocation triggers `memo.a`
-  cohort bloat. Loop sequentially with one `packages/<name>` argument per call.
+- **One `packages/<name>` per `blood test` invocation:** in `blood 0.0.26`, workspace-wide
+  `blood test --list` is plan-only and finishes cleanly in **`1.64s`** (`4,300` tests, `537 MiB`
+  RSS; it no longer hangs). For test execution, still loop sequentially with one `packages/<name>`
+  argument per call because passing multiple packages to one `blood test` invocation triggers
+  `memo.a` cohort bloat.
 - **Staging `port-runner` shards & CryptoKit:** `blood check packages/port-runner` works without
   `prebuilt/`, while linking or testing `port-runner` / `port-runner-cli` requires staging the `19`
   `packages/port-runner/prebuilt/libw*.a` archives plus `libaspf_cryptokit.a` via
   `../scripts/build_port_runner.sh --shards-only` (or `--dll-profile minimal` for non-shard tests /
   `--test` / `--release`). All `19` release shards are `4.55–8.90 MiB` (`< 16 MiB`).
-- **Peak memory of `port-runner` builds & tests:** on `blood 0.0.25`, `port-runner`'s release build
-  peaks at **`50.71 GiB` RSS** at `14c35655a` (`61.14 GiB` at `8bffc67af`; `103` direct deps;
-  `libport_ios_host_ios.a` **`60.40 GiB`** at `8bffc67af`). Single-test `-k --release` invocations
-  of `blood test packages/port-runner` peaked at `20.22–48.54 GiB` RSS at `1a57147a2` (5-test
+- **Peak memory of `port-runner` builds & tests:** on **`blood 0.0.26`** (`9f83b6527`),
+  `port-runner`'s release build (`--shard-jobs 6`, `19/19` shards) peaks at **`46.76 GiB` RSS**
+  (`219.79s`, `134.09 MiB`; `-8.4%` vs. `51.06 GiB` on `0.0.25`), `libport_ios_host_ios.a`
+  (`--target ios-arm64 --opt s`) peaks at **`46.80 GiB` RSS** (`120.22s`, `116.72 MiB`; `-21.3%`
+  vs. `59.43 GiB` on `0.0.25`), `port-factory` peaks at **`3.93 GiB` RSS**, and `d3d12-replay` at
+  **`3.22 GiB` RSS**. On `0.0.25`, single-test `-k --release` invocations of
+  `blood test packages/port-runner` peaked at `20.22–48.54 GiB` RSS at `1a57147a2` (5-test
   `subpage` hit **`75.06 GiB` RSS** at `8bffc67af`). Always pass `-k` (pre-checking with `--list`
   that `listed=1 picked=1`) for `packages/port-runner`, run sequentially, and iterate on leaf
-  package tests and `blood check --all-errors` (`~53s`, `~18.6 GiB` RSS at `14c35655a`) when
-  possible. Prime each separate `blood test` `BLOOD_DB` with a single-package `blood check
-  packages/<pkg>` (never run `blood test` on an empty DB or a DB previously used by `blood lint` or
-  workspace-wide `blood check --all-errors`).
+  package tests and `blood check --all-errors` (`57.13s`, **`13.47 GiB` RSS** on `0.0.26` at
+  `9f83b6527`) when possible. Prime each separate `blood test` `BLOOD_DB` with a single-package
+  `blood check packages/<pkg>` (never run `blood test` on an empty DB or a DB previously used by
+  `blood lint` or workspace-wide `blood check --all-errors`).
 - **`RunnerBaseLayers` `needs` hygiene:** the upstream `blood 0.0.23` `dispatch` cap hit at `685`
   non-test `RunnerBaseLayers` clauses on `18ba3eba4` is **fixed in `blood 0.0.25`**, and
   `port-runner` keeps `priv fn` `needs` clauses narrowed (`545` non-test lines at `14c35655a`) for
   minimal compile-time closure.
-- **`memo.pack` vs. `k2-objects/` size caveat:** all `466` clean-build `k2-objects/` files remain
-  `< 128 MiB` (max **`109.97 MiB`** / `115,316,893` B, `18.03 MiB` headroom,
-  `scan-table.v20.release` at `14c35655a`; `110.06 MiB` / `115,406,006` B at `8bffc67af`), but `4`
-  `0.0.25` non-`k2-objects` store pack/object blobs still exceed `128 MiB` (measured at `8bffc67af`:
-  `k2-cache/build/memo.pack` **`2.56 GiB`**, `k2-cache/selected/memo.pack` `0.31 GiB`, `k2/objects`
-  `0.24 GiB`, `k2-cache/build/cursor/objects` `0.21 GiB`; **`4.5G`** total after the clean `19/19`
-  build; `8bffc67af` targeted dev/release test stores `1.7G` + `2.7G`).
+- **`memo.pack` vs. `k2-objects/` size caveat:** on `blood 0.0.26` (`9f83b6527`), all `380`
+  clean-build `k2-objects/` files remain `< 128 MiB` (max **`106.20 MiB`** / `111,355,697` B,
+  `21.80 MiB` headroom, `scan-table.v22.release`; **`4.8G`** total after the clean `19/19` build).
+  On `0.0.25` (measured at `8bffc67af`), `4` non-`k2-objects` store pack/object blobs still
+  exceeded `128 MiB` (`k2-cache/build/memo.pack` **`2.56 GiB`**, `k2-cache/selected/memo.pack`
+  `0.31 GiB`, `k2/objects` `0.24 GiB`, `k2-cache/build/cursor/objects` `0.21 GiB`; `scan-table.v20.release`
+  `109.97 MiB` at `14c35655a`, `4.5G` total after the clean `19/19` build; `8bffc67af` targeted
+  dev/release test stores `1.7G` + `2.7G`).
 - **Inner loop vs. finish gate:** iterate with `blood test`; finish with `blood check --all-errors`,
   `blood lint`, and `blood build` (for binaries/archives). Note `--frozen` fails if disk edits
   differ from the accepted store head.
@@ -1187,18 +1221,24 @@ as `THREAD_HANDLE_TAG`):
   - `is`-pattern bindings are immutable borrows (`cannot_mutate_immutable_borrow`): bind an
     explicit local copy (`let x = x`) for `Copy` payloads or take ownership via `std.mem.take` for
     affine payloads, then write back to the owner.
-  - Full-workspace `blood test --list` still hangs in `0.0.25`, multi-package `blood test` cohorts
-    cause `memo.a` bloat, and mixing `--release` and `--release --opt s --lto off` in one `BLOOD_DB`
-    stalls; run strictly one `packages/<name>` per invocation with profile-isolated stores.
+  - Workspace-wide `blood test --list` is now plan-only in `0.0.26` and finishes cleanly in
+    **`1.64s`** (`4,300` tests, `537 MiB` RSS; no longer hangs). For test execution, multi-package
+    `blood test` cohorts cause `memo.a` bloat, and mixing `--release` and
+    `--release --opt s --lto off` in one `BLOOD_DB` (or reusing a DB after `blood lint`) stalls
+    (observed on `0.0.25`); run strictly one `packages/<name>` per invocation with profile-isolated
+    stores.
   - Store caps (`128 MiB` `MAX_OBJECT` companion frame, `16 MiB` `b2.core.blob.v1` blob) motivate
-    Stage 3 `staticlib` domain sharding (`19` shards, `4.55–8.90 MiB` each). All `466` clean-build
-    `k2-objects/` stay `< 128 MiB` (max `109.97 MiB` / `115,316,893` B at `14c35655a` / `110.06 MiB`
-    at `8bffc67af`), while `4` non-`k2-objects` store blobs exceed `128 MiB` (max `2.56 GiB` at
-    `8bffc67af`). On `0.0.25`, release `port-runner` peaked at `50.71 GiB` RSS at `14c35655a` (`61.14 GiB` at
-    `8bffc67af`; `libport_ios_host_ios.a` `60.40 GiB`); single-test `-k --release` runs of
-    `packages/port-runner` peaked at `20.22–48.54 GiB` RSS at `1a57147a2` (5-test `subpage`
-    `75.06 GiB` RSS at `8bffc67af`). The `0.0.23` `RunnerBaseLayers` `685` `dispatch` cap is fixed
-    in `0.0.25` (kept narrowed at `545` non-test lines).
+    Stage 3 `staticlib` domain sharding (`19` shards, all `< 16 MiB`; `113,172,952` B total on
+    `0.0.26` at `9f83b6527`). On `0.0.26` (`9f83b6527`), all `380` clean-build `k2-objects/` stay
+    `< 128 MiB` (max `106.20 MiB` / `111,355,697` B, `21.80 MiB` headroom,
+    `scan-table.v22.release`), release `port-runner` peaked at `46.76 GiB` RSS (`134.09 MiB`,
+    `219.79s`), `libport_ios_host_ios.a` at `46.80 GiB` RSS (`116.72 MiB`, `120.22s`),
+    `blood check --all-errors` at `13.47 GiB` RSS (`57.13s`), `port-factory` at `3.93 GiB`, and
+    `d3d12-replay` at `3.22 GiB`. On `0.0.25`, `4` non-`k2-objects` store blobs exceeded `128 MiB`
+    (max `2.56 GiB` at `8bffc67af`), and single-test `-k --release` runs of `packages/port-runner`
+    peaked at `20.22–48.54 GiB` RSS at `1a57147a2` (5-test `subpage` `75.06 GiB` RSS at
+    `8bffc67af`). The `0.0.23` `RunnerBaseLayers` `685` `dispatch` cap is fixed in `0.0.25` (kept
+    narrowed at `545` non-test lines).
   - `--emit staticlib --target ios-arm64` still lacks `Ffi.ios`, rejects active
     `frameworks`/`libs` in `Link` blocks, crashes `prelink` under `--lto thin`
     (`AArch64ISD::PMULL` on `std.hash.crc32_from`), and localizes

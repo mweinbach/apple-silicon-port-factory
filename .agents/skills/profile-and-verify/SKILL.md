@@ -38,7 +38,8 @@ reference.
 
 Always run `blood` commands **from `blood/`** with **isolated `BLOOD_DB` directories** (never reuse
 a `BLOOD_DB` across worktrees or run `blood test` in the same DB after `blood lint`; pass strictly
-one `packages/<name>` per `blood test` invocation):
+one `packages/<name>` per `blood test` invocation when executing tests; workspace-wide
+`blood test --list` is plan-only in `0.0.26` and finishes in `~1.6s` across `4,300` tests):
 
 ```sh
 # 1. Repo hygiene, boundaries, generators & canonical db/*.tsv drift gate
@@ -49,7 +50,7 @@ for g in tools/gen_*.py; do python3 "$g" --check; done
 (cd blood && blood --db /tmp/aspf-test-db test packages/<name>)
 (cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/<file>.blood)
 
-# 3. Full check (~18.6 GiB RSS) and universal runner build (~50.7 GiB RSS, cross-cutting edits)
+# 3. Full check (13.47 GiB RSS) and universal runner build (46.76 GiB RSS, cross-cutting edits) on Blood 0.0.26
 (cd blood && blood --db /tmp/aspf-check-db check --all-errors)
 scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 ```

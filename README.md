@@ -117,9 +117,9 @@ and **Marvel's Spider-Man 2**, plus a starter template at
    host. `blood 0.0.26` binaries are published at
    [anomalyco/blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
    (`blood-0.0.26-macos-arm64.tar.gz`). Building the full `port-runner` or iOS staticlib requires a
-   high-RAM Apple Silicon Mac (`>= 64 GiB` recommended; measured on `blood 0.0.25`, `blood check`
-   peaks near `18.6 GiB` RSS, `port-runner` near `50.7 GiB`, iOS staticlib near `60.4 GiB`, while
-   `port-factory` peaks near `5.5 GiB`).
+   high-RAM Apple Silicon Mac (`>= 64 GiB` recommended; measured on `blood 0.0.26`, `blood check`
+   peaks at `13.47 GiB` RSS, `port-runner` at `46.76 GiB`, iOS staticlib at `46.80 GiB`, while
+   `port-factory` peaks at `3.93 GiB` and `d3d12-replay` at `3.22 GiB`).
 
    ASPF defaults to `PORT_SHADER_COMPILER=native`. Neither macOS nor iOS requires
    an Apple Metal Shader Converter (MSC) download. Use `msc` or `prefer-native`

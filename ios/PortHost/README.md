@@ -51,7 +51,7 @@ Reference UIKit / `CAMetalLayer` wrapper that embeds the universal Blood Apple r
 *(The legacy Rust `libport_loader.a` staticlib is archived on `legacy-rust`. Because `blood 0.0.26`
 lacks `Ffi.ios` and rejects `frameworks`/`libs` in `staticlib` `Link` blocks, use
 `scripts/build_ios_staticlibs.sh`, which stages an APFS-CoW shadow workspace and emits
-`ios_link_flags.txt`. Peak RSS is `~60.4 GiB` (measured on `blood 0.0.25`), so build on a high-RAM Apple Silicon Mac.)*
+`ios_link_flags.txt`. Peak RSS is `46.80 GiB` (measured on `blood 0.0.26`, `116.72 MiB` archive), so build on a high-RAM Apple Silicon Mac.)*
 
 ```sh
 # iOS device (ARM64) — outputs out/ios-staticlibs/libport_ios_host_ios.a + libaspf_cryptokit.a

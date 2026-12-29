@@ -75,9 +75,9 @@ else
   warn "zig missing (optional, needed to compile tools/blood_guest_corpus.py C guests)"
 fi
 
-# 7. Build port-factory using an isolated BLOOD_DB (~5.5 GiB RSS).
+# 7. Build port-factory using an isolated BLOOD_DB (~3.9 GiB RSS on Blood 0.0.26).
 #    Full port-runner (`scripts/build_port_runner.sh --release --db <dir> -o out/port-runner`)
-#    requires ~50 GiB RSS and is left as an explicit step. Never share a BLOOD_DB across
+#    requires ~46.8 GiB RSS and is left as an explicit step. Never share a BLOOD_DB across
 #    worktrees or reuse a store for `blood test` after `blood lint`.
 if command -v "$BLOOD" >/dev/null 2>&1; then
   SETUP_DB="$(mktemp -d "${TMPDIR:-/tmp}/aspf-setup-pf-db.XXXXXX")"
@@ -88,5 +88,5 @@ if command -v "$BLOOD" >/dev/null 2>&1; then
   else
     fail "Failed to build port_factory.main (run from blood/ with an isolated --db to inspect)"
   fi
-  warn "To build the full runtime runner (~50 GiB RSS): scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner"
+  warn "To build the full runtime runner (~46.8 GiB RSS): scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner"
 fi

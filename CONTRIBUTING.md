@@ -99,7 +99,7 @@ tools/opsdb.sh doctor --repo .
 (cd blood && blood --db /tmp/aspf-test-db test packages/<name>)
 (cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/<file>.blood)
 
-# 3. Full typecheck (~18.6 GiB RSS) and universal runner build (~50.7 GiB RSS)
+# 3. Full typecheck (~13.5 GiB RSS) and universal runner build (~46.8 GiB RSS)
 (cd blood && blood --db /tmp/aspf-check-db check --all-errors)
 scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 
@@ -116,9 +116,9 @@ fixtures with Zig 0.16.0. Install that version on your PATH or set `ZIG` to its 
 run `python3 tools/blood_guest_corpus.py --runner ./out/port-runner`.
 
 Continuous integration (`.github/workflows/ci.yml`) runs hygiene, Python/generator checks on
-`ubuntu-latest`, and `swift test` plus `port-factory` (`5.47 GiB` RSS) + `doctor` on standard
-hosted `macos-26` (`7 GiB` RAM, no physical GPU). Because full `blood check` (`18.58 GiB`),
-`port-runner` (`50.71 GiB`), and iOS staticlibs (`60.40 GiB`) exceed `7 GiB`, those builds plus
+`ubuntu-latest`, and `swift test` plus `port-factory` (`3.93 GiB` RSS) + `doctor` on standard
+hosted `macos-26` (`7 GiB` RAM, no physical GPU). Because full `blood check` (`13.47 GiB`),
+`port-runner` (`46.76 GiB`), and iOS staticlibs (`46.80 GiB`) exceed `7 GiB`, those builds plus
 hardware Metal 4, audio, and end-to-end suites run on high-RAM self-hosted Apple Silicon runners
 (`>= 64 GiB`; see `.github/workflows/gpu-e2e.yml` and [docs/GPU_CI.md](docs/GPU_CI.md)) or locally.
 

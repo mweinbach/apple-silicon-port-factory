@@ -60,7 +60,7 @@ macOS into Apple-signed ARM64 Mach-O `.aot.o` objects (`blood/packages/factory-b
 linked directly into signed `__TEXT`:
 
 ```sh
-# 1. Build universal runner (~50.7 GiB RSS) + release iOS staticlibs (~60.4 GiB RSS)
+# 1. Build universal runner (46.76 GiB RSS) + release iOS staticlibs (46.80 GiB RSS) on Blood 0.0.26
 scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 # Outputs: out/ios-staticlibs/libport_ios_host_ios.a + libaspf_cryptokit.a + ios_link_flags.txt

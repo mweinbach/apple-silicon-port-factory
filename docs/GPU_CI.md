@@ -3,10 +3,10 @@
 GitHub-hosted macOS runners (`macos-26` in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml),
 **`7 GiB` RAM**) have no physical Apple Silicon GPU, no CoreAudio output hardware, and insufficient
 RAM for full `blood 0.0.26` builds. Hosted `ci.yml` therefore runs hygiene/Python/generator checks
-on `ubuntu-latest` plus `swift test --package-path macos/ASPF` and `port-factory` (`5.47 GiB` peak
-RSS) + `doctor` on `macos-26`. Full `blood check` (`18.58 GiB` RSS), `port-runner` (`50.71 GiB`
-RSS), `port-runner -k --release` tests (`20.2–75.1 GiB` RSS), and iOS staticlibs (`60.40 GiB` RSS;
-RSS figures measured on `blood 0.0.25`)
+on `ubuntu-latest` plus `swift test --package-path macos/ASPF` and `port-factory` (`3.93 GiB` peak
+RSS) + `doctor` on `macos-26`. Full `blood check` (`13.47 GiB` RSS), `port-runner` (`46.76 GiB`
+RSS), `port-runner -k --release` tests (`20.2–75.1 GiB` RSS, measured on `blood 0.0.25`), and iOS
+staticlibs (`46.80 GiB` RSS; build RSS figures measured on `blood 0.0.26`)
 — alongside Metal 4 rendering, offline shader compilation, WASAPI→CoreAudio, live Windows x86-64
 graphics guests, `d3d12-replay`, and benchmarks — run on a dedicated high-RAM (`>= 64 GiB`)
 self-hosted Apple Silicon workflow: [`.github/workflows/gpu-e2e.yml`](../.github/workflows/gpu-e2e.yml).
@@ -89,7 +89,7 @@ Install the following on the self-hosted Apple Silicon runner:
 
 | Dependency | Purpose | Install / Location |
 |---|---|---|
-| **macOS 26+ / 27+ (Apple Silicon, `>= 64 GiB` RAM)** | Physical Metal 4 GPU + CoreAudio HAL + headroom for `port-runner` (`50.71 GiB`) & iOS staticlib (`60.40 GiB`) builds (measured on `blood 0.0.25`) | Hardware requirement |
+| **macOS 26+ / 27+ (Apple Silicon, `>= 64 GiB` RAM)** | Physical Metal 4 GPU + CoreAudio HAL + headroom for `port-runner` (`46.76 GiB`) & iOS staticlib (`46.80 GiB`) builds (measured on `blood 0.0.26`) | Hardware requirement |
 | **Xcode + Metal Toolchain + iPhoneOS SDK** | Compiles MSL → `.metallib` offline (`xcrun -sdk macosx metal`) and iOS staticlibs | `xcode-select --install` + `xcodebuild -downloadComponent MetalToolchain` |
 | **Blood `0.0.26`** | Builds and tests the 317-package `blood/` workspace | `blood-0.0.26-macos-arm64.tar.gz` (from `anomalyco/blood` `v0.0.26`) |
 | **Zig 0.16.0** | Cross-compiles Windows x86-64 test guests (`tools/blood_guest_corpus.py`, `bench`) | On `PATH` or set `ZIG=/path/to/zig` |
@@ -106,15 +106,15 @@ Every `blood 0.0.26` step uses its own **isolated `BLOOD_DB`** under `$RUNNER_TE
 a DB across worktrees, across `blood lint` and `blood test`, or across `--release` and
 `--release --opt s --lto off`), and passes strictly **one `packages/<name>`** per `blood test` call:
 
-1. **`blood check --all-errors`** (`~18.58 GiB` RSS).
+1. **`blood check --all-errors`** (`13.47 GiB` peak RSS).
 2. **Build binaries** (separate DBs): `scripts/build_port_runner.sh --release` (`port-runner`,
-   `~50.71 GiB` RSS), `port_factory.main --release --opt s` (`~5.47 GiB`), and
-   `d3d12_replay.main --release --opt s` (`~5.09 GiB`).
+   `46.76 GiB` peak RSS), `port_factory.main --release --opt s` (`3.93 GiB`), and
+   `d3d12_replay.main --release --opt s` (`3.22 GiB`).
 3. **Sequential `blood test` packages** — including `DXIL_REQUIRE_METAL=1` `packages/native-dxil`
    (`588/590` in `tests/fixtures/`), `shader-hub`, `d3d12-*`, `d3d12-replay`, `win32-d3d11`,
    `win32-audio`, `port-manifest`, `factory-catalogs`, `factory-doctor`, and `port-factory`.
 4. **iOS ARM64 staticlibs** — `scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s`
-   (`libport_ios_host_ios.a` + `libaspf_cryptokit.a`, `~60.40 GiB` RSS).
+   (`libport_ios_host_ios.a` + `libaspf_cryptokit.a`, `46.80 GiB` peak RSS).
 5. **Windows guest corpus** — `python3 tools/blood_guest_corpus.py --runner "$PORT_RUNNER"`
    (using `tests/guest-corpus/manifest.json`, `tests/fixtures/`, and `tools/moltenvk/`).
 6. **`port-factory doctor --repo .` and `bench`** — catalog/schema validation plus guest benchmark

@@ -78,7 +78,7 @@ legacy_remedy_migration = false
 
 ## Step 3 — Dry-Run Imports & Prewarm ARM64 `.aot` Cache
 
-Build the universal Blood runner (requires a high-RAM Apple Silicon Mac; `~50.7 GiB` peak RSS) and
+Build the universal Blood runner (requires a high-RAM Apple Silicon Mac; `46.76 GiB` peak RSS on Blood `0.0.26`) and
 precompile ARM64 `.aot` blocks:
 
 ```sh

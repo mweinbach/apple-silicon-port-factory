@@ -13,9 +13,10 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 
 ### Required for the universal factory
 - **Apple Silicon Mac** running macOS with **Metal 4** support and Xcode Command Line Tools.
-  *(Full `port-runner` and iOS staticlib builds measured under `blood 0.0.25` peak at `50.71 GiB` and
-  `60.40 GiB` RSS respectively, and `blood check` peaks at `18.58 GiB`, so `>= 64 GiB` RAM is
-  recommended for full local builds; `port-factory` peaks at `5.47 GiB`.)*
+  *(Full `port-runner` and iOS staticlib builds measured under `blood 0.0.26` peak at `46.76 GiB` and
+  `46.80 GiB` RSS respectively, and `blood check` peaks at `13.47 GiB`, so `>= 64 GiB` RAM is
+  recommended for full local builds; `port-factory` peaks at `3.93 GiB` and `d3d12-replay` at
+  `3.22 GiB`.)*
 - **Blood `0.0.26` toolchain** (`blood-0.0.26-macos-arm64.tar.gz` from
   [anomalyco/blood v0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)).
 - Install Xcode’s **Metal Toolchain** for [native compilation](SHADERS.md) and run

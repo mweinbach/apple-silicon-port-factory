@@ -154,32 +154,33 @@ topics.
   profile. **Never reuse a `BLOOD_DB` across worktrees** or run concurrent `blood` invocations
   against the same store (aborts with exit `2`).
 - **Never run `blood test` in the same `BLOOD_DB` after `blood lint`**, and never mix `--release`
-  with `--release --opt s --lto off` in one DB (can stall or trigger a retired-K2 refusal in
-  `0.0.25`).
-- Run strictly **one `packages/<name>` per `blood test` invocation** (workspace-wide
-  `blood test --list` hangs and multi-package cohorts cause `memo.a` bloat).
+  with `--release --opt s --lto off` in one DB (can stall or trigger a retired-K2 refusal, observed
+  in `0.0.25`).
+- Run strictly **one `packages/<name>` per `blood test` invocation** when executing tests
+  (multi-package cohorts cause `memo.a` bloat). Workspace-wide `blood test --list` is plan-only in
+  `0.0.26` and finishes cleanly in `~1.6s` (`1.64s`, `4,300` tests, `537 MiB` RSS; no longer hangs).
 - Never commit `.blood/` stores or `blood/packages/port-runner/prebuilt/` archives.
 
 ```sh
-# Approximate peak RSS figures below were measured on Blood 0.0.25.
-# Build & run the universal macOS runner (stages 19 Win32 domain shards + CryptoKit; ~50.7 GiB peak RSS)
+# Peak RSS figures below were measured on Blood 0.0.26 (9f83b6527).
+# Build & run the universal macOS runner (stages 19 Win32 domain shards + CryptoKit; 46.76 GiB peak RSS)
 scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 ./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch --prewarm-aot
 ./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch
 ./out/port-runner --pe /path/to/any.exe --ops-report --no-run  # audit instructions + unresolved imports
 
-# Build iOS ARM64 staticlibs (libport_ios_host_ios.a + libaspf_cryptokit.a; ~60.4 GiB peak RSS)
+# Build iOS ARM64 staticlibs (libport_ios_host_ios.a + libaspf_cryptokit.a; 46.80 GiB peak RSS)
 scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 
 # Check, lint, and test from blood/ (separate isolated DBs!)
-(cd blood && blood --db /tmp/aspf-check-db check --all-errors)          # ~18.6 GiB peak RSS
+(cd blood && blood --db /tmp/aspf-check-db check --all-errors)          # 13.47 GiB peak RSS
 (cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/file.blood)
 (cd blood && blood --db /tmp/aspf-test-db test packages/port-manifest)  # one package per call
 (cd blood && blood --db /tmp/aspf-test-db test packages/port-factory)
-# For packages/port-runner tests, stage shards first and filter to one test with -k (~20–49 GiB RSS):
+# For packages/port-runner tests, stage shards first and filter to one test with -k (~20–49 GiB RSS on 0.0.25):
 (cd blood && blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 -k 'tier1')
 
-# Factory CLI (blood/packages/port-factory) & Diagnostic Toolkit (~5.5 GiB RSS to build)
+# Factory CLI (blood/packages/port-factory) & Diagnostic Toolkit (3.93 GiB peak RSS to build)
 (cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
 export PORT_FACTORY="$PWD/out/port-factory"
 tools/opsdb.sh stats
@@ -190,7 +191,7 @@ tools/opsdb.sh verify-x86 /path/to/game/ --oracle  # offline 4-tier diff verify 
 tools/opsdb.sh aot-prewarm /path/to/game.exe
 tools/opsdb.sh scan /path/to/game/ --record
 
-# Build offline D3D12 replay CLI (~5.1 GiB RSS)
+# Build offline D3D12 replay CLI (3.22 GiB peak RSS)
 (cd blood && blood --db /tmp/aspf-replay-db build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)
 
 # Generators, hygiene, and macOS SwiftUI host tests
@@ -303,9 +304,9 @@ Before you finish a change or commit:
    `blood check --all-errors`, `scripts/audit_repo_hygiene.sh`, `tools/opsdb.sh doctor --repo .`,
    and `scripts/build_port_runner.sh` for cross-cutting edits.
    Hosted GitHub `macos-26` CI (`7 GiB` RAM) runs hygiene, Python/generator checks, `swift test`,
-   and `port-factory` (`5.47 GiB` RSS); full `blood check` (`18.58 GiB`), `port-runner`
-   (`50.71 GiB`), and iOS staticlibs (`60.40 GiB`; RSS measured on Blood `0.0.25`) run on high-RAM self-hosted Apple Silicon runners
-   (`>= 64 GiB`) or locally.
+   and `port-factory` (`3.93 GiB` RSS); full `blood check` (`13.47 GiB`), `port-runner`
+   (`46.76 GiB`), and iOS staticlibs (`46.80 GiB`; RSS measured on Blood `0.0.26`) run on high-RAM
+   self-hosted Apple Silicon runners (`>= 64 GiB`) or locally.
 3. **Zero warnings in code you touched** — Fix unused helpers, dead code, and compiler/lint warnings
    before committing.
 4. **Small, clear commits** — Format: `<area>: <imperative summary>` (`factory`, `x86`, `win32`,
