@@ -437,13 +437,32 @@ fn replay_log_into_cb(
                 .BarrierAfterEnc { is_compute, after, before, vis } => {
                     let _ = is_compute
                     match enc {
-                        .Compute(ce) => port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), after, before, vis)
-                        .Render(re) => port_metal4.encoder_barrier_after_encoder_stages(re.handle(), after, before, vis)
+                        .Compute(ce) => {
+                            if after == 0u64 || before == 0u64
+                                || (after & (std.u64.MAX ^ STAGE_MASK_COMPUTE)) != 0u64
+                                || (before & (std.u64.MAX ^ STAGE_MASK_COMPUTE)) != 0u64
+                            {
+                                fail .InvalidArg { message: "replay BarrierAfterEnc has invalid compute stages (after=$after before=$before)" }
+                            }
+                            port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), after, before, vis)
+                        }
+                        .Render(re) => {
+                            if after == 0u64 || before == 0u64
+                                || (after & (std.u64.MAX ^ STAGE_MASK_RENDER_INTRA_AFTER)) != 0u64
+                                || (before & (std.u64.MAX ^ STAGE_MASK_RENDER_INTRA_BEFORE)) != 0u64
+                            {
+                                fail .InvalidArg { message: "replay BarrierAfterEnc has invalid render stages (after=$after before=$before)" }
+                            }
+                            port_metal4.encoder_barrier_after_encoder_stages(re.handle(), after, before, vis)
+                        }
                         .None => {}
                     }
                 }
                 .BarrierAfterQueue { is_compute, after, before, vis } => {
                     let _ = is_compute
+                    if after == 0u64 || before == 0u64 {
+                        fail .InvalidArg { message: "replay BarrierAfterQueue requires non-zero stages (after=$after before=$before)" }
+                    }
                     match enc {
                         .Compute(ce) => port_metal4.encoder_barrier_after_queue_stages(ce.handle(), after, before, vis)
                         .Render(re) => port_metal4.encoder_barrier_after_queue_stages(re.handle(), after, before, vis)
@@ -452,6 +471,9 @@ fn replay_log_into_cb(
                 }
                 .BarrierAfterStages { is_compute, after, before, vis } => {
                     let _ = is_compute
+                    if after == 0u64 || before == 0u64 {
+                        fail .InvalidArg { message: "replay BarrierAfterStages requires non-zero stages (after=$after before=$before)" }
+                    }
                     match enc {
                         .Compute(ce) => port_metal4.encoder_barrier_after_stages(ce.handle(), after, before, vis)
                         .Render(re) => port_metal4.encoder_barrier_after_stages(re.handle(), after, before, vis)

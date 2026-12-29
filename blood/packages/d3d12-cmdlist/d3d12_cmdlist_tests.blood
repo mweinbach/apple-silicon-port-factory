@@ -343,7 +343,9 @@ test "cmdlist errors, opaque ids, generation retirement, and abi sizes" {
     assert pb_alias.needs_render_pass_break
     assert (pb_alias.visibility & port_metal4.VISIBILITY_RESOURCE_ALIAS) != 0u32
     let pb_uav = translate_barrier(ResourceBarrier.uav(.Some(rid)))?
-    assert !pb_uav.needs_render_pass_break
+    // Metal 4 rejects STAGE_FRAGMENT in render-encoder afterEncoderStages, so
+    // conservative UAV barriers request a render-pass break (compute ignores it).
+    assert pb_uav.needs_render_pass_break
     assert (try translate_barrier(.Transition {
         resource: rid, subresource: ALL_SUBRESOURCES,
         before: 0u32, after: 4u32, flags: 3u32,
@@ -2298,5 +2300,370 @@ test "cs_implicit_uav_barrier defaults off, guards unbarriered dispatch pairs, e
         let b_copy = rt.cmdlist_info(copy_cmd)?.barrier_emit_count
         assert (try rt.dispatch(dev, psos, copy_cmd, 1u32, 1u32, 1u32)) is .Err(.InvalidCall { .. })
         assert rt.cmdlist_info(copy_cmd)?.barrier_emit_count == b_copy
+    }
+}
+
+test "w35 render intra barrier stage masks and pass break decisions" {
+    let v = port_metal4.STAGE_VERTEX
+    let f = port_metal4.STAGE_FRAGMENT
+    let t = port_metal4.STAGE_TILE
+    let o = port_metal4.STAGE_OBJECT
+    let m = port_metal4.STAGE_MESH
+    let d = port_metal4.STAGE_DISPATCH
+
+    assert STAGE_MASK_RENDER_INTRA_AFTER == (v | o | m)
+    assert (STAGE_MASK_RENDER_INTRA_AFTER & (f | t)) == 0u64
+    assert STAGE_MASK_RENDER_INTRA_BEFORE == (v | f | t | o | m)
+
+    // Pre-rasterization producers and cross-encoder stages are legal without a break.
+    assert !render_intra_barrier_needs_pass_break(v, v)
+    assert !render_intra_barrier_needs_pass_break(v, f)
+    assert !render_intra_barrier_needs_pass_break(v | o | m, v | f | o | m)
+    assert !render_intra_barrier_needs_pass_break(o, o)
+    assert !render_intra_barrier_needs_pass_break(m, v)
+    assert !render_intra_barrier_needs_pass_break(d, f)
+    assert !render_intra_barrier_needs_pass_break(f, d)
+    assert !render_intra_barrier_needs_pass_break(0u64, f)
+    assert !render_intra_barrier_needs_pass_break(f, 0u64)
+
+    // Fragment and tile producers targeting any render stage require a pass break.
+    assert render_intra_barrier_needs_pass_break(f, f)
+    assert render_intra_barrier_needs_pass_break(f, v)
+    assert render_intra_barrier_needs_pass_break(v | f, f)
+    assert render_intra_barrier_needs_pass_break(t, f)
+    assert render_intra_barrier_needs_pass_break(t, t)
+    assert render_intra_barrier_needs_pass_break(STAGE_MASK_RENDER, STAGE_MASK_RENDER)
+
+    let explicit_break = PendingBarrier {
+        after_stages: v
+        before_stages: f
+        visibility: port_metal4.VISIBILITY_DEVICE
+        needs_render_pass_break: true
+    }
+    assert explicit_break.requires_render_pass_break(false)
+    assert explicit_break.requires_render_pass_break(true)
+
+    let frag_inline = PendingBarrier {
+        after_stages: f
+        before_stages: f
+        visibility: port_metal4.VISIBILITY_DEVICE
+        needs_render_pass_break: false
+    }
+    assert !frag_inline.requires_render_pass_break(false)
+    assert frag_inline.requires_render_pass_break(true)
+
+    // Merging a compute-only leftover with a valid intra-pass barrier must still
+    // trigger a pass break once `after_stages` carries `STAGE_FRAGMENT` and
+    // `before_stages` targets a render stage.
+    let merged = PendingBarrier {
+        after_stages: f
+        before_stages: d
+        visibility: port_metal4.VISIBILITY_DEVICE
+        needs_render_pass_break: false
+    }
+    assert !merged.requires_render_pass_break(true)
+    merged.merge(PendingBarrier {
+        after_stages: v | o | m
+        before_stages: f
+        visibility: port_metal4.VISIBILITY_DEVICE
+        needs_render_pass_break: false
+    })
+    assert merged.requires_render_pass_break(true)
+
+    let rid = d3d12_resources.ResourceId.from_raw((1u64 << 32) | 1u64)
+    assert translate_barrier(ResourceBarrier.uav(.None))?.needs_render_pass_break
+    assert translate_barrier(ResourceBarrier.transition_all(
+        rid, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_INDEX_BUFFER,
+    ))?.needs_render_pass_break
+    assert !translate_barrier(ResourceBarrier.transition_all(
+        rid, d3d12_resources.STATE_INDEX_BUFFER, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE,
+    ))?.needs_render_pass_break
+    assert translate_barrier(.Transition {
+        resource: rid
+        subresource: ALL_SUBRESOURCES
+        before: d3d12_resources.STATE_PIXEL_SHADER_RESOURCE
+        after: d3d12_resources.STATE_PIXEL_SHADER_RESOURCE
+        flags: BARRIER_FLAG_END_ONLY
+    })?.needs_render_pass_break
+    assert !translate_barrier(.Transition {
+        resource: rid
+        subresource: ALL_SUBRESOURCES
+        before: d3d12_resources.STATE_INDEX_BUFFER
+        after: d3d12_resources.STATE_INDEX_BUFFER
+        flags: BARRIER_FLAG_END_ONLY
+    })?.needs_render_pass_break
+}
+
+test "live gpu render encoder mid pass uav and fragment transition barriers" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail CmdError.from_pipeline(e) }
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct RootArgs {
+    uint mode;
+    uint z_bits;
+    uint color_rgba;
+    uint expected;
+    device uint *uav;
+};
+vertex float4 vs_bar(uint vid [[vertex_id]], constant RootArgs &r [[buffer(2)]]) {
+    float2 pts[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+    return float4(pts[vid], as_type<float>(r.z_bits), 1.0);
+}
+fragment float4 ps_bar(constant RootArgs &r [[buffer(2)]]) {
+    if (r.mode == 1u) {
+        r.uav[0] = r.expected;
+    } else if (r.mode == 2u) {
+        if (r.uav[0] != r.expected) {
+            return float4(1.0, 0.0, 1.0, 1.0);
+        }
+    }
+    float cr = float((r.color_rgba >> 0u) & 0xFFu) / 255.0;
+    float cg = float((r.color_rgba >> 8u) & 0xFFu) / 255.0;
+    float cb = float((r.color_rgba >> 16u) & 0xFFu) / 255.0;
+    return float4(cr, cg, cb, 1.0);
+}
+"""
+        let gpso = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Msl { source: msl.clone(), entry: "vs_bar" }
+                ps: .Some(.Msl { source: msl, entry: "ps_bar" })
+                root_signature: .Some(rs_desc)
+                rasterizer_override: .Some(d3d12_pipeline.RasterState { cull_mode: port_metal4.CULL_NONE })
+                depth_stencil: d3d12_pipeline.D3dDepthStencilDesc.default()
+                rtv_formats: [28u32]
+                dsv_format: 40u32
+                label: "d3d12-test-w35-bar-pso"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 10u32, 2u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let ds_desc = d3d12_resources.texture_2d_desc(40u32, 10u32, 2u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        let rt_id = try {
+            dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "d3d12-test-w35-rt")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let ds_id = try {
+            dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, ds_desc, d3d12_resources.STATE_DEPTH_WRITE, .None, "d3d12-test-w35-ds")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let (_, uav_va) = make_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "d3d12-test-w35-uav")?
+        let (probe_a, _) = make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-test-w35-pa")?
+        let (probe_b, _) = make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-test-w35-pb")?
+        let (probe_c, _) = make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-test-w35-pc")?
+
+        let rtv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32 }, "d3d12-test-w35-rtvh")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let dsv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV, num_descriptors: 1u32 }, "d3d12-test-w35-dsvh")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        let dsv_cpu = try { dev.get_desc_heap(dsv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_id), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_dsv(.Some(ds_id), .None, dsv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+
+        let (layouts, total_bytes) = try { d3d12_resources.get_copyable_footprints(rt_desc, 0u32, 1u32, 0u64)? } catch {
+            e => fail CmdError.from_resource(e)
+        }
+        let fp = layouts[0].footprint
+        let rb_id = make_readback_buf(mut dev, total_bytes, "d3d12-test-w35-rb")?
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "d3d12-test-w35-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        rt.set_cmdlist_replayable(cmd, true)?
+
+        // 1. Clean mid-pass un-elided INDEX_BUFFER -> PIXEL_SHADER_RESOURCE
+        //    (V|O|M -> F) when pending_barrier is empty stays intra-pass in pass 1.
+        rt.clear_render_target_view(dev, cmd, rtv_cpu, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        rt.clear_depth_stencil_view(dev, cmd, dsv_cpu, CLEAR_FLAG_DEPTH, 1.0f32, 0u8, [])?
+        rt.om_set_render_targets(dev, cmd, [rtv_cpu], .Some(dsv_cpu))?
+        rt.set_graphics_root_signature(psos, cmd, rs_id)?
+        rt.set_pipeline_state_graphics(cmd, gpso)?
+        rt.set_graphics_root_uav(cmd, 1u32, uav_va)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST)?
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 10.0f32, h: 2.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+
+        let ci = cmd.index()
+        let magic: u32 = 0x1357_2468u32
+        // Draw 1: red in [0..2), writes magic to UAV, depth = 0.25.
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 2, bottom: 2 }])?
+        rt.set_graphics_root_32bit_constants(cmd, 0u32, [1u32, std.f32.to_bits(0.25f32), 0x0000_00FFu32, magic], 0u32)?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        // probe_b starts in COMMON so state_matched == false (not elided).
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(probe_b, d3d12_resources.STATE_INDEX_BUFFER, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+        ])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .Render(_)
+        // Draw 2: green in [2..4), depth = 0.50 (stays in pass 1).
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 2, top: 0, right: 4, bottom: 2 }])?
+        rt.set_graphics_root_32bit_constants(cmd, 0u32, [0u32, std.f32.to_bits(0.50f32), 0x0000_FF00u32, 0u32], 0u32)?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 1u64
+
+        // 2. Mid-pass UAV barrier with prior draw work must break the render pass
+        //    instead of calling barrierAfterEncoderStages with STAGE_FRAGMENT.
+        rt.resource_barrier(mut dev, cmd, [.Uav { resource: .None }])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
+        assert !rt.cmdlists.slots[ci].value.enc.pending_barrier.needs_render_pass_break
+        assert (rt.cmdlists.slots[ci].value.enc.pending_barrier.after_stages & port_metal4.STAGE_FRAGMENT) != 0u64
+        assert (rt.cmdlists.slots[ci].value.enc.pending_barrier.before_stages & port_metal4.STAGE_FRAGMENT) != 0u64
+
+        // Draw 3: blue in [0..6) at depth = 0.75, verifies UAV == magic.
+        // Depth 0.25/0.50 from pass 1 must be preserved across the split so [0..4) stays red/green!
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 6, bottom: 2 }])?
+        rt.set_graphics_root_32bit_constants(cmd, 0u32, [2u32, std.f32.to_bits(0.75f32), 0x00FF_0000u32, magic], 0u32)?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 2u64
+
+        // 3. Direct flush_pending_barriers guard on an active render encoder with
+        //    prior work must refuse STAGE_FRAGMENT without clearing pending or aborting.
+        let direct_pb = PendingBarrier {
+            after_stages: port_metal4.STAGE_FRAGMENT
+            before_stages: port_metal4.STAGE_FRAGMENT
+            visibility: port_metal4.VISIBILITY_DEVICE
+            needs_render_pass_break: false
+        }
+        assert flush_pending_barriers(rt.cmdlists.slots[ci].value.state.active_encoder, mut direct_pb, true) == 0u64
+        assert direct_pb.needs_render_pass_break
+        assert direct_pb.after_stages == port_metal4.STAGE_FRAGMENT
+        assert direct_pb.before_stages == port_metal4.STAGE_FRAGMENT
+
+        // 4. Mid-pass un-elided PIXEL_SHADER_RESOURCE -> INDEX_BUFFER transition
+        //    (probe_a is COMMON so state_matched == false) must break the pass.
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(probe_a, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_INDEX_BUFFER),
+        ])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
+        // Draw 4: yellow in [6..8).
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 6, top: 0, right: 8, bottom: 2 }])?
+        rt.set_graphics_root_32bit_constants(cmd, 0u32, [0u32, std.f32.to_bits(0.50f32), 0x0000_FFFFu32, 0u32], 0u32)?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 3u64
+
+        // 5. Merged leftover test: step 2's UAV barrier kept compute-consumer
+        //    `b_c` pending with `STAGE_FRAGMENT` in `after_stages`, so merging
+        //    an un-elided INDEX_BUFFER -> PIXEL_SHADER_RESOURCE transition now
+        //    carries `STAGE_FRAGMENT -> STAGE_FRAGMENT` and must conservatively
+        //    break the render pass rather than calling barrierAfterEncoderStages.
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(probe_c, d3d12_resources.STATE_INDEX_BUFFER, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+        ])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
+        // Draw 5: white in [8..10).
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 8, top: 0, right: 10, bottom: 2 }])?
+        rt.set_graphics_root_32bit_constants(cmd, 0u32, [0u32, std.f32.to_bits(0.50f32), 0x00FF_FFFFu32, 0u32], 0u32)?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 4u64
+
+        // 6. Replay log must have zero invalid render BarrierAfterEnc ops and must
+        //    record the valid V|O|M -> F intra-pass barrier from step 1.
+        let saw_valid_render_intra = false
+        for op in rt.cmdlists.slots[ci].value.enc.replay.ops.view_of() {
+            if op is .BarrierAfterEnc { is_compute: false, after, before, .. } {
+                assert (after & (std.u64.MAX ^ STAGE_MASK_RENDER_INTRA_AFTER)) == 0u64
+                assert (before & (std.u64.MAX ^ STAGE_MASK_RENDER_INTRA_BEFORE)) == 0u64
+                if after == STAGE_MASK_RENDER_INTRA_AFTER && before == port_metal4.STAGE_FRAGMENT {
+                    saw_valid_render_intra = true
+                }
+            }
+        }
+        assert saw_valid_render_intra
+
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(rt_id, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COPY_SOURCE),
+        ])?
+        rt.copy_texture_region(
+            dev, cmd,
+            TextureCopyLocation.footprint(rb_id, fp), 0u32, 0u32, 0u32,
+            TextureCopyLocation.subresource(rt_id, 0u32), .None,
+        )?
+        rt.close_command_list(dev, cmd)?
+
+        // Execute once directly and once via replay_log_into_cb.
+        for _ in 0u32..2u32 {
+            rt.execute_command_lists(mut dev, q, [cmd])?
+            rt.queue_wait_idle(dev, q)?
+            let pixels = zero_bytes(total_bytes)
+            try { dev.read_buffer(rb_id, 0u64, mut pixels)? } catch { e => fail CmdError.from_resource(e) }
+            assert pixel_at(pixels.view_of(), fp.row_pitch, 1u32, 1u32) == (255u8, 0u8, 0u8, 255u8)
+            assert pixel_at(pixels.view_of(), fp.row_pitch, 3u32, 1u32) == (0u8, 255u8, 0u8, 255u8)
+            assert pixel_at(pixels.view_of(), fp.row_pitch, 5u32, 1u32) == (0u8, 0u8, 255u8, 255u8)
+            assert pixel_at(pixels.view_of(), fp.row_pitch, 7u32, 1u32) == (255u8, 255u8, 0u8, 255u8)
+            assert pixel_at(pixels.view_of(), fp.row_pitch, 9u32, 1u32) == (255u8, 255u8, 255u8, 255u8)
+        }
+
+        // 7. Defense-in-depth: replay_log_into_cb rejects synthetic invalid stage masks.
+        let mtl = rt.ensure_device(dev)?
+        let rt_tex = try {
+            let .Some(t) = dev.get_resource(rt_id)?.mtl_texture() else {
+                fail d3d12_resources.D3d12Error.InvalidArg { message: "missing rt texture" }
+            }
+            t
+        } catch { e => fail CmdError.from_resource(e) }
+        let bad_render = ReplayLog.new_with(true)
+        bad_render.push_render_pass([port_metal4.RenderPassColorDescV2.clear_store(rt_tex, 0.0, 0.0, 0.0, 1.0)], .None, .None, .None, [])
+        bad_render.push(.BarrierAfterEnc {
+            is_compute: false
+            after: port_metal4.STAGE_FRAGMENT
+            before: port_metal4.STAGE_FRAGMENT
+            vis: port_metal4.VISIBILITY_DEVICE
+        })
+        bad_render.push(.EndEncoder)
+        assert (try replay_log_into_cb(mtl, bad_render, .Direct)) is .Err(.InvalidArg { .. })
+
+        let bad_compute = ReplayLog.new_with(true)
+        bad_compute.push(.BeginCompute)
+        bad_compute.push(.BarrierAfterEnc {
+            is_compute: true
+            after: port_metal4.STAGE_FRAGMENT
+            before: port_metal4.STAGE_DISPATCH
+            vis: port_metal4.VISIBILITY_DEVICE
+        })
+        bad_compute.push(.EndEncoder)
+        assert (try replay_log_into_cb(mtl, bad_compute, .Direct)) is .Err(.InvalidArg { .. })
+
+        // 8. Pre-draw UAV barrier while no encoder is open clears
+        //    needs_render_pass_break on fresh render encoder open (even while
+        //    compute-consumer stages remain pending), avoiding a spurious split.
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.resource_barrier(mut dev, cmd, [.Uav { resource: .None }])?
+        rt.om_set_render_targets(dev, cmd, [rtv_cpu], .Some(dsv_cpu))?
+        rt.set_graphics_root_signature(psos, cmd, rs_id)?
+        rt.set_pipeline_state_graphics(cmd, gpso)?
+        rt.set_graphics_root_uav(cmd, 1u32, uav_va)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST)?
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 10.0f32, h: 2.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 2, bottom: 2 }])?
+        rt.set_graphics_root_32bit_constants(cmd, 0u32, [0u32, std.f32.to_bits(0.50f32), 0x0000_00FFu32, 0u32], 0u32)?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 1u64
+        rt.close_command_list(dev, cmd)?
     }
 }

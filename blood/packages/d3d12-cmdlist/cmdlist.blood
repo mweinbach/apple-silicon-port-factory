@@ -1199,14 +1199,15 @@ priv fn ensure_render_encoder(
             cl.enc.open_rtvs.view_of(), cl.enc.open_dsv,
             cl.state.rtvs.view_of(), cl.state.dsv,
         ) {
-            if cl.enc.pending_barrier.is_empty() {
+            if cl.enc.pending_barrier.is_empty() && !cl.enc.pending_barrier.needs_render_pass_break {
                 return re
             }
-            if !cl.enc.pending_barrier.needs_render_pass_break {
+            let has_prior = cl.enc.enc_written_stages != 0u64
+            if !cl.enc.pending_barrier.requires_render_pass_break(has_prior) {
                 cl.enc.barrier_emit_count += flush_pending_barriers_rec(
                     .Render(re),
                     mut cl.enc.pending_barrier,
-                    cl.enc.enc_written_stages != 0u64,
+                    has_prior,
                     mut cl.enc.replay,
                 )
                 return re
@@ -1229,14 +1230,15 @@ priv fn ensure_render_encoder(
         }
         let vis_ok = want_vis_bits == 0u64 || cl.enc.open_vis_buf_bits == want_vis_bits
         if same && vis_ok && (cl.state.dirty & DIRTY_GFX_TARGETS) == 0u32 {
-            if !cl.enc.pending_barrier.is_empty() {
-                if cl.enc.pending_barrier.needs_render_pass_break {
+            if !cl.enc.pending_barrier.is_empty() || cl.enc.pending_barrier.needs_render_pass_break {
+                let has_prior = cl.enc.enc_written_stages != 0u64
+                if cl.enc.pending_barrier.requires_render_pass_break(has_prior) {
                     end_active_encoder_raw(mut cl.state, mut cl.enc)
                 } else {
                     cl.enc.barrier_emit_count += flush_pending_barriers_rec(
                         .Render(re),
                         mut cl.enc.pending_barrier,
-                        cl.enc.enc_written_stages != 0u64,
+                        has_prior,
                         mut cl.enc.replay,
                     )
                     return re
@@ -1424,6 +1426,8 @@ priv fn ensure_render_encoder(
     cl.enc.render_pass_count += 1u64
     if !cl.enc.pending_barrier.is_empty() {
         cl.enc.barrier_emit_count += flush_pending_barriers_rec(.Render(re), mut cl.enc.pending_barrier, false, mut cl.enc.replay)
+    } else {
+        cl.enc.pending_barrier.needs_render_pass_break = false
     }
     if !vis_buf.is_null() {
         retain_aux_once(mut cl, vis_buf.handle())

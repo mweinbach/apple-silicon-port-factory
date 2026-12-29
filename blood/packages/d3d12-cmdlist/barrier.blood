@@ -25,9 +25,21 @@ pub const STAGE_AS: u64 = port_metal4.STAGE_ACCELERATION_STRUCTURE
 pub const STAGE_MASK_MESH_SHADERS: u64 = STAGE_OBJECT | STAGE_MESH
 
 /// Valid `MTLStages` on a Metal 4 `MTL4RenderCommandEncoder` in this backend
-/// (vertex, object/amplification, mesh, and fragment).
+/// for queue barriers (`barrierAfterQueueStages` / `barrierAfterStages`) and
+/// `beforeEncoderStages` of intra-pass barriers (vertex, object/amplification,
+/// mesh, and fragment).
 pub const STAGE_MASK_RENDER: u64 =
     port_metal4.STAGE_VERTEX | port_metal4.STAGE_OBJECT | port_metal4.STAGE_MESH | port_metal4.STAGE_FRAGMENT
+/// Valid `MTLStages` for `afterEncoderStages` on an `MTL4RenderCommandEncoder`
+/// intra-pass barrier (`barrierAfterEncoderStages:beforeEncoderStages:`).
+/// Metal 4's debug layer rejects `MTLStageFragment` and `MTLStageTile` as
+/// intra-pass producers on a render encoder; those dependencies require ending
+/// the render pass and synchronizing via a queue barrier on the next encoder.
+pub const STAGE_MASK_RENDER_INTRA_AFTER: u64 =
+    port_metal4.STAGE_VERTEX | port_metal4.STAGE_OBJECT | port_metal4.STAGE_MESH
+/// Valid `MTLStages` for `beforeEncoderStages` on an `MTL4RenderCommandEncoder`
+/// intra-pass barrier (vertex, fragment, tile, object, and mesh).
+pub const STAGE_MASK_RENDER_INTRA_BEFORE: u64 = STAGE_MASK_RENDER | port_metal4.STAGE_TILE
 /// Valid `MTLStages` on a Metal 4 `MTL4ComputeCommandEncoder` in this backend
 /// (dispatch, blit, and acceleration-structure build/copy/refit).
 pub const STAGE_MASK_COMPUTE: u64 =
@@ -336,6 +348,25 @@ pub fn PendingBarrier.merge(mut p: PendingBarrier, other: PendingBarrier) {
     p.needs_render_pass_break = p.needs_render_pass_break || other.needs_render_pass_break
 }
 
+/// Return `true` iff `after_stages -> before_stages` cannot be emitted as a
+/// Metal 4 intra-pass barrier (`barrierAfterEncoderStages`) on an open
+/// `MTL4RenderCommandEncoder` because `before_stages` targets a render stage
+/// while `after_stages` includes a post-geometry render producer outside
+/// `STAGE_MASK_RENDER_INTRA_AFTER` (`STAGE_FRAGMENT` or `STAGE_TILE`).
+pub fn render_intra_barrier_needs_pass_break(after_stages: u64, before_stages: u64) -> bool {
+    let a_r = after_stages & STAGE_MASK_RENDER_INTRA_BEFORE
+    let b_r = before_stages & STAGE_MASK_RENDER_INTRA_BEFORE
+    b_r != 0u64 && (a_r & (std.u64.MAX ^ STAGE_MASK_RENDER_INTRA_AFTER)) != 0u64
+}
+
+/// Return `true` iff flushing `p` onto an active `MTL4RenderCommandEncoder`
+/// must end the current render pass first (deferring a queue barrier to the
+/// next encoder) instead of emitting an intra-pass barrier.
+pub fn PendingBarrier.requires_render_pass_break(p: PendingBarrier, enc_has_prior_work: bool) -> bool {
+    p.needs_render_pass_break
+        || (enc_has_prior_work && render_intra_barrier_needs_pass_break(p.after_stages, p.before_stages))
+}
+
 pub fn PendingBarrier.clear(mut p: PendingBarrier) {
     p.after_stages = 0u64
     p.before_stages = 0u64
@@ -430,6 +461,7 @@ pub fn translate_barrier(barrier: ResourceBarrier) -> PendingBarrier fails { Cmd
             let breaks_rp = ((after_s | before_s) & STAGE_MASK_COMPUTE) != 0u64
                 || touches_attachment_state(before)
                 || touches_attachment_state(after)
+                || render_intra_barrier_needs_pass_break(after_s, before_s)
             PendingBarrier {
                 after_stages: after_s
                 before_stages: before_s
@@ -447,7 +479,10 @@ pub fn translate_barrier(barrier: ResourceBarrier) -> PendingBarrier fails { Cmd
             after_stages: port_metal4.STAGE_DISPATCH | STAGE_AS | STAGE_MASK_RENDER
             before_stages: port_metal4.STAGE_DISPATCH | STAGE_AS | STAGE_MASK_RENDER
             visibility: port_metal4.VISIBILITY_DEVICE
-            needs_render_pass_break: false
+            // Conservative UAV barriers include `STAGE_FRAGMENT` as a producer,
+            // which Metal 4 rejects in a render encoder's `afterEncoderStages`.
+            // Compute encoders ignore this flag and keep UAV barriers inline.
+            needs_render_pass_break: true
         }
     }
 }
@@ -507,6 +542,10 @@ pub fn emit_barrier(
 
 /// Emit `pending` onto `enc` using stage masks strictly legal for that Metal 4
 /// encoder kind, clearing the satisfied portions of `pending`.
+/// On `.Render` with `enc_has_prior_work == true`, if `pending` requires a
+/// render-pass break (including `STAGE_FRAGMENT`/`STAGE_TILE` in `after_stages`
+/// targeting a render stage), this sets `pending.needs_render_pass_break = true`,
+/// leaves `pending` intact, and returns `0` so the caller can close the pass first.
 /// Returns the number of Metal 4 barrier calls emitted.
 pub fn flush_pending_barriers(
     enc: ActiveEncoder,
@@ -552,15 +591,22 @@ pub fn flush_pending_barriers(
             }
         }
         .Render(re) => {
+            if enc_has_prior_work && pending.requires_render_pass_break(true) {
+                pending.needs_render_pass_break = true
+                return 0u64
+            }
             let h = re.handle()
             let a_r = pending.after_stages & STAGE_MASK_RENDER
             let b_r = pending.before_stages & STAGE_MASK_RENDER
             let a_c = pending.after_stages & STAGE_MASK_COMPUTE
             let b_c = pending.before_stages & STAGE_MASK_COMPUTE
             if b_r != 0u64 {
-                if enc_has_prior_work && a_r != 0u64 {
-                    port_metal4.encoder_barrier_after_encoder_stages(h, a_r, b_r, vis)
-                    emitted += 1u64
+                if enc_has_prior_work {
+                    let a_intra = a_r & STAGE_MASK_RENDER_INTRA_AFTER
+                    if a_intra != 0u64 {
+                        port_metal4.encoder_barrier_after_encoder_stages(h, a_intra, b_r, vis)
+                        emitted += 1u64
+                    }
                 }
                 let q_after = if enc_has_prior_work { a_c } else { pending.after_stages & STAGE_MASK_ALL }
                 if q_after != 0u64 {
@@ -571,6 +617,7 @@ pub fn flush_pending_barriers(
             if b_c != 0u64 {
                 pending.before_stages = b_c
                 pending.after_stages = pending.after_stages & STAGE_MASK_ALL
+                pending.needs_render_pass_break = false
             } else {
                 pending.clear()
             }
@@ -626,16 +673,23 @@ fn flush_pending_barriers_rec(
             }
         }
         .Render(re) => {
+            if enc_has_prior_work && pending.requires_render_pass_break(true) {
+                pending.needs_render_pass_break = true
+                return 0u64
+            }
             let h = re.handle()
             let a_r = pending.after_stages & STAGE_MASK_RENDER
             let b_r = pending.before_stages & STAGE_MASK_RENDER
             let a_c = pending.after_stages & STAGE_MASK_COMPUTE
             let b_c = pending.before_stages & STAGE_MASK_COMPUTE
             if b_r != 0u64 {
-                if enc_has_prior_work && a_r != 0u64 {
-                    port_metal4.encoder_barrier_after_encoder_stages(h, a_r, b_r, vis)
-                    replay.push(.BarrierAfterEnc { is_compute: false, after: a_r, before: b_r, vis })
-                    emitted += 1u64
+                if enc_has_prior_work {
+                    let a_intra = a_r & STAGE_MASK_RENDER_INTRA_AFTER
+                    if a_intra != 0u64 {
+                        port_metal4.encoder_barrier_after_encoder_stages(h, a_intra, b_r, vis)
+                        replay.push(.BarrierAfterEnc { is_compute: false, after: a_intra, before: b_r, vis })
+                        emitted += 1u64
+                    }
                 }
                 let q_after = if enc_has_prior_work { a_c } else { pending.after_stages & STAGE_MASK_ALL }
                 if q_after != 0u64 {
@@ -647,6 +701,7 @@ fn flush_pending_barriers_rec(
             if b_c != 0u64 {
                 pending.before_stages = b_c
                 pending.after_stages = pending.after_stages & STAGE_MASK_ALL
+                pending.needs_render_pass_break = false
             } else {
                 pending.clear()
             }

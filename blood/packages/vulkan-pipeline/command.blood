@@ -2772,6 +2772,7 @@ priv struct LowerCtx {
     active_subpass: u32
     active_render_area: vulkan_types.VkRect2D
     active_clear_values: Vec<ClearValue>
+    active_dyn_cmd_idx: Option<u64>
     // Bound graphics & compute state
     gfx_pipeline: Option<vulkan_types.VkPipeline>
     comp_pipeline: Option<vulkan_types.VkPipeline>
@@ -2856,6 +2857,7 @@ priv fn LowerCtx.acquire(
         active_subpass: 0
         active_render_area: vulkan_types.VkRect2D {}
         active_clear_values: []
+        active_dyn_cmd_idx: .None
         gfx_pipeline: .None
         comp_pipeline: .None
         gfx_sets: Map.new()
@@ -2959,10 +2961,10 @@ priv fn LowerCtx.close_render_encoder(mut ctx: LowerCtx) needs { port_metal4.Met
     if ctx.render_enc is .Some(re) {
         if ctx.render_wrote {
             port_metal4.encoder_barrier_after_stages(
-                re.handle(), port_metal4.STAGE_FRAGMENT, MTL_ALL_ACTIVE_STAGES,
+                re.handle(), MTL_RENDER_BARRIER_STAGES, MTL_ALL_ACTIVE_STAGES,
                 port_metal4.VISIBILITY_DEVICE,
             )
-            ctx.pending_queue_after |= port_metal4.STAGE_FRAGMENT
+            ctx.pending_queue_after |= MTL_RENDER_BARRIER_STAGES
         }
         re.end()
         port_metal4.release(re.handle())
@@ -3104,6 +3106,31 @@ priv fn attach_as_residency_set(
     keep_alive.push(rs.handle())
 }
 
+priv fn vk_pipeline_barrier_needs_rp_split(src_stage_mask: u64, dst_stage_mask: u64) -> bool {
+    let src_mtl = resolve_vk_stage_mask_to_mtl(src_stage_mask)
+    let dst_mtl = resolve_vk_stage_mask_to_mtl(dst_stage_mask)
+    let eff_src = if src_mtl == 0 { MTL_ALL_ACTIVE_STAGES } else { src_mtl }
+    let eff_dst = if dst_mtl == 0 { MTL_ALL_ACTIVE_STAGES } else { dst_mtl }
+    let r_src = eff_src & (MTL_RENDER_BARRIER_STAGES | port_metal4.STAGE_TILE)
+    let r_dst = eff_dst & MTL_RENDER_BARRIER_STAGES
+    r_dst != 0 && (r_src & (std.u64.MAX ^ MTL_RENDER_INTRA_AFTER_STAGES)) != 0
+}
+
+priv fn has_subpass_barrier_split(all_cmds: [Cmd], start_idx: u64) -> bool {
+    for i in start_idx..all_cmds.len() {
+        match all_cmds[i] {
+            .PipelineBarrier { src_stage_mask, dst_stage_mask } => {
+                if vk_pipeline_barrier_needs_rp_split(src_stage_mask, dst_stage_mask) {
+                    return true
+                }
+            }
+            .NextSubpass | .EndRenderPass | .EndRendering => return false
+            _ => {}
+        }
+    }
+    false
+}
+
 priv fn open_render_pass_subpass(
     state: VulkanPipelineState,
     mut ctx: LowerCtx,
@@ -3112,6 +3139,8 @@ priv fn open_render_pass_subpass(
     subpass_idx: u32,
     render_area: vulkan_types.VkRect2D,
     clear_values: [ClearValue],
+    is_resume: bool,
+    will_split: bool,
 ) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
     ctx.close_active_encoders()
     let rp = state.render_passes.get_checked_view(rp_h.raw)?
@@ -3144,15 +3173,20 @@ priv fn open_render_pass_subpass(
         }
         let ad = rp.attachments[att_idx.to_u64()]
         let fba = fb.attachments[att_idx.to_u64()]
+        if fba.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS && (is_resume || will_split) {
+            fail vulkan_resources.err_feature_not_present()
+        }
         ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
         let first_use = rp.is_first_use(att_idx, subpass_idx)
         let after_use = rp.used_after(att_idx, subpass_idx)
-        let load_act = if first_use {
+        let load_act = if is_resume {
+            port_metal4.LOAD_ACTION_LOAD
+        } else if first_use {
             vulkan_types.vk_load_op(ad.load_op)
         } else {
             port_metal4.LOAD_ACTION_LOAD
         }
-        let res_tex = if ci < sp.resolve_attachments.len() && sp.resolve_attachments[ci] != vulkan_types.VK_ATTACHMENT_UNUSED {
+        let res_tex = if !will_split && ci < sp.resolve_attachments.len() && sp.resolve_attachments[ci] != vulkan_types.VK_ATTACHMENT_UNUSED {
             let r_fba = fb.attachments[sp.resolve_attachments[ci].to_u64()]
             ctx.keep_alive.push(port_metal4.retain(r_fba.texture.handle()))
             r_fba.texture
@@ -3160,7 +3194,7 @@ priv fn open_render_pass_subpass(
             port_metal4.Texture.null()
         }
         let has_res = !res_tex.is_null()
-        let eff_store_vk = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
+        let eff_store_vk = if after_use || will_split { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
         let store_act = resolve_store_action(eff_store_vk, fba.storage_mode, has_res)
         let (cr, cg, cb_v, ca_v): (f64, f64, f64, f64) = if load_act == port_metal4.LOAD_ACTION_CLEAR && att_idx.to_u64() < clear_values.len() {
             match clear_values[att_idx.to_u64()] {
@@ -3195,12 +3229,15 @@ priv fn open_render_pass_subpass(
     if sp.depth_stencil_attachment is .Some(ds_idx) {
         let ad = rp.attachments[ds_idx.to_u64()]
         let fba = fb.attachments[ds_idx.to_u64()]
+        if fba.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS && (is_resume || will_split) {
+            fail vulkan_resources.err_feature_not_present()
+        }
         ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
         let first_use = rp.is_first_use(ds_idx, subpass_idx)
         let after_use = rp.used_after(ds_idx, subpass_idx)
         if vulkan_types.vk_is_depth_format(ad.format) {
-            let load_act = if first_use { vulkan_types.vk_load_op(ad.load_op) } else { port_metal4.LOAD_ACTION_LOAD }
-            let eff_store_vk = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
+            let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else if first_use { vulkan_types.vk_load_op(ad.load_op) } else { port_metal4.LOAD_ACTION_LOAD }
+            let eff_store_vk = if after_use || will_split { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
             let store_act = resolve_store_action(eff_store_vk, fba.storage_mode, false)
             let cd = if load_act == port_metal4.LOAD_ACTION_CLEAR && ds_idx.to_u64() < clear_values.len() {
                 match clear_values[ds_idx.to_u64()] {
@@ -3227,8 +3264,8 @@ priv fn open_render_pass_subpass(
             })
         }
         if vulkan_types.vk_is_stencil_format(ad.format) {
-            let load_act = if first_use { vulkan_types.vk_load_op(ad.stencil_load_op) } else { port_metal4.LOAD_ACTION_LOAD }
-            let eff_store_vk = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.stencil_store_op }
+            let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else if first_use { vulkan_types.vk_load_op(ad.stencil_load_op) } else { port_metal4.LOAD_ACTION_LOAD }
+            let eff_store_vk = if after_use || will_split { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.stencil_store_op }
             let store_act = resolve_store_action(eff_store_vk, fba.storage_mode, false)
             let cs = if load_act == port_metal4.LOAD_ACTION_CLEAR && ds_idx.to_u64() < clear_values.len() {
                 match clear_values[ds_idx.to_u64()] {
@@ -3293,6 +3330,8 @@ priv fn open_dynamic_rendering(
     dev: vulkan_resources.VulkanDevice,
     mut ctx: LowerCtx,
     info: RenderingInfo,
+    is_resume: bool,
+    will_split: bool,
 ) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
     ctx.close_active_encoders()
     let colors: Vec<port_metal4.RenderPassColorDescV2> = Vec.with_capacity(info.color_attachments.len())
@@ -3322,18 +3361,22 @@ priv fn open_dynamic_rendering(
             continue
         }
         let rv = resolve_view_for_attachment(dev, ca.image_view)?
+        if rv.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS && (is_resume || will_split) {
+            fail vulkan_resources.err_feature_not_present()
+        }
         rt_w = rv.width
         rt_h = rv.height
         ctx.keep_alive.push(port_metal4.retain(rv.texture.handle()))
-        let res_tex = if ca.resolve_mode != VK_RESOLVE_MODE_NONE {
+        let res_tex = if !will_split && ca.resolve_mode != VK_RESOLVE_MODE_NONE {
             let rsv = resolve_view_for_attachment(dev, ca.resolve_image_view)?
             ctx.keep_alive.push(port_metal4.retain(rsv.texture.handle()))
             rsv.texture
         } else {
             port_metal4.Texture.null()
         }
-        let load_act = vulkan_types.vk_load_op(ca.load_op)
-        let store_act = resolve_store_action(ca.store_op, rv.storage_mode, !res_tex.is_null())
+        let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(ca.load_op) }
+        let eff_store_vk = if will_split { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ca.store_op }
+        let store_act = resolve_store_action(eff_store_vk, rv.storage_mode, !res_tex.is_null())
         let (cr, cg, cb_v, ca_v): (f64, f64, f64, f64) = if load_act == port_metal4.LOAD_ACTION_CLEAR {
             match ca.clear_value {
                 .Color(cc) => clear_color_to_f64(cc, rv.format)
@@ -3364,18 +3407,22 @@ priv fn open_dynamic_rendering(
     let depth_opt: Option<port_metal4.RenderPassDepthDesc> = .None
     if info.depth_attachment is .Some(da) && da.image_view.raw != vulkan_types.VK_NULL_HANDLE {
         let rv = resolve_view_for_attachment(dev, da.image_view)?
+        if rv.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS && (is_resume || will_split) {
+            fail vulkan_resources.err_feature_not_present()
+        }
         rt_w = rv.width
         rt_h = rv.height
         ctx.keep_alive.push(port_metal4.retain(rv.texture.handle()))
-        let res_tex = if da.resolve_mode != VK_RESOLVE_MODE_NONE {
+        let res_tex = if !will_split && da.resolve_mode != VK_RESOLVE_MODE_NONE {
             let rsv = resolve_view_for_attachment(dev, da.resolve_image_view)?
             ctx.keep_alive.push(port_metal4.retain(rsv.texture.handle()))
             rsv.texture
         } else {
             port_metal4.Texture.null()
         }
-        let load_act = vulkan_types.vk_load_op(da.load_op)
-        let store_act = resolve_store_action(da.store_op, rv.storage_mode, !res_tex.is_null())
+        let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(da.load_op) }
+        let eff_store_vk = if will_split { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { da.store_op }
+        let store_act = resolve_store_action(eff_store_vk, rv.storage_mode, !res_tex.is_null())
         let cd = if load_act == port_metal4.LOAD_ACTION_CLEAR {
             match da.clear_value {
                 .DepthStencil { depth, .. } => depth.to_f64()
@@ -3403,18 +3450,22 @@ priv fn open_dynamic_rendering(
     let stencil_opt: Option<port_metal4.RenderPassStencilDesc> = .None
     if info.stencil_attachment is .Some(sa) && sa.image_view.raw != vulkan_types.VK_NULL_HANDLE {
         let rv = resolve_view_for_attachment(dev, sa.image_view)?
+        if rv.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS && (is_resume || will_split) {
+            fail vulkan_resources.err_feature_not_present()
+        }
         rt_w = rv.width
         rt_h = rv.height
         ctx.keep_alive.push(port_metal4.retain(rv.texture.handle()))
-        let res_tex = if sa.resolve_mode != VK_RESOLVE_MODE_NONE {
+        let res_tex = if !will_split && sa.resolve_mode != VK_RESOLVE_MODE_NONE {
             let rsv = resolve_view_for_attachment(dev, sa.resolve_image_view)?
             ctx.keep_alive.push(port_metal4.retain(rsv.texture.handle()))
             rsv.texture
         } else {
             port_metal4.Texture.null()
         }
-        let load_act = vulkan_types.vk_load_op(sa.load_op)
-        let store_act = resolve_store_action(sa.store_op, rv.storage_mode, !res_tex.is_null())
+        let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(sa.load_op) }
+        let eff_store_vk = if will_split { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { sa.store_op }
+        let store_act = resolve_store_action(eff_store_vk, rv.storage_mode, !res_tex.is_null())
         let cs = if load_act == port_metal4.LOAD_ACTION_CLEAR {
             match sa.clear_value {
                 .DepthStencil { stencil, .. } => stencil
@@ -3447,10 +3498,10 @@ priv fn open_dynamic_rendering(
     if info.layer_count > 1 {
         rp_desc.render_target_array_length = info.layer_count
     }
-    if (info.flags & VK_RENDERING_SUSPENDING_BIT) != 0 {
+    if !will_split && (info.flags & VK_RENDERING_SUSPENDING_BIT) != 0 {
         rp_desc.encoder_options |= port_metal4.RENDER_ENC_OPT_SUSPENDING
     }
-    if (info.flags & VK_RENDERING_RESUMING_BIT) != 0 {
+    if !is_resume && (info.flags & VK_RENDERING_RESUMING_BIT) != 0 {
         rp_desc.encoder_options |= port_metal4.RENDER_ENC_OPT_RESUMING
     }
     let re = try {
@@ -3805,7 +3856,9 @@ priv fn encode_command(
             let cvs: Vec<ClearValue> = Vec.with_capacity(clear_values.len())
             for i in 0u64..clear_values.len() { cvs.push(clear_values[i]) }
             ctx.active_clear_values = move cvs
-            open_render_pass_subpass(state, mut ctx, render_pass, framebuffer, 0, render_area, clear_values)?
+            ctx.active_dyn_cmd_idx = .None
+            let will_split = has_subpass_barrier_split(all_cmds, cmd_idx + 1u64)
+            open_render_pass_subpass(state, mut ctx, render_pass, framebuffer, 0, render_area, clear_values, false, will_split)?
         }
         .NextSubpass => {
             let next_sp = ctx.active_subpass + 1
@@ -3814,13 +3867,17 @@ priv fn encode_command(
             let fb_h = ctx.active_fb
             let area = ctx.active_render_area
             let cvs = ctx.active_clear_values.clone()
-            open_render_pass_subpass(state, mut ctx, rp_h, fb_h, next_sp, area, cvs)?
+            let will_split = has_subpass_barrier_split(all_cmds, cmd_idx + 1u64)
+            open_render_pass_subpass(state, mut ctx, rp_h, fb_h, next_sp, area, cvs, false, will_split)?
         }
         .EndRenderPass | .EndRendering => {
             ctx.close_render_encoder()
+            ctx.active_dyn_cmd_idx = .None
         }
         .BeginRendering { info } => {
-            open_dynamic_rendering(dev, mut ctx, info)?
+            ctx.active_dyn_cmd_idx = .Some(cmd_idx)
+            let will_split = has_subpass_barrier_split(all_cmds, cmd_idx + 1u64)
+            open_dynamic_rendering(dev, mut ctx, info, false, will_split)?
         }
         .BindPipeline { bind_point, pipeline } => {
             if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS {
@@ -4579,14 +4636,35 @@ priv fn encode_command(
             let eff_src = if src_mtl == 0 { MTL_ALL_ACTIVE_STAGES } else { src_mtl }
             let eff_dst = if dst_mtl == 0 { MTL_ALL_ACTIVE_STAGES } else { dst_mtl }
             if ctx.render_enc is .Some(re) {
-                let r_src = eff_src & MTL_RENDER_BARRIER_STAGES
+                let r_src = eff_src & (MTL_RENDER_BARRIER_STAGES | port_metal4.STAGE_TILE)
                 let r_dst = eff_dst & MTL_RENDER_BARRIER_STAGES
-                if r_src != 0 && r_dst != 0 {
-                    port_metal4.encoder_barrier_after_encoder_stages(
-                        re.handle(), r_src, r_dst, port_metal4.VISIBILITY_DEVICE,
-                    )
+                if r_dst != 0 && (r_src & (std.u64.MAX ^ MTL_RENDER_INTRA_AFTER_STAGES)) != 0 {
+                    // Metal 4 rejects STAGE_FRAGMENT / STAGE_TILE in render-encoder
+                    // afterEncoderStages; split the render pass and sync via queue barrier.
+                    ctx.pending_queue_after |= eff_src
+                    ctx.close_render_encoder()
+                    let will_split = has_subpass_barrier_split(all_cmds, cmd_idx + 1u64)
+                    if ctx.active_dyn_cmd_idx is .Some(di) {
+                        match all_cmds[di] {
+                            .BeginRendering { info } => open_dynamic_rendering(dev, mut ctx, info, true, will_split)?
+                            _ => {}
+                        }
+                    } else {
+                        let rp_h = ctx.active_rp
+                        let fb_h = ctx.active_fb
+                        let sp = ctx.active_subpass
+                        let area = ctx.active_render_area
+                        open_render_pass_subpass(state, mut ctx, rp_h, fb_h, sp, area, [], true, will_split)?
+                    }
+                } else {
+                    let r_intra_src = r_src & MTL_RENDER_INTRA_AFTER_STAGES
+                    if r_intra_src != 0 && r_dst != 0 {
+                        port_metal4.encoder_barrier_after_encoder_stages(
+                            re.handle(), r_intra_src, r_dst, port_metal4.VISIBILITY_DEVICE,
+                        )
+                    }
+                    ctx.pending_queue_after |= eff_src
                 }
-                ctx.pending_queue_after |= eff_src
             } else if ctx.compute_enc is .Some(ce) {
                 port_metal4.encoder_barrier_after_encoder_stages(
                     ce.handle(), MTL_COMPUTE_BARRIER_STAGES, MTL_COMPUTE_BARRIER_STAGES,

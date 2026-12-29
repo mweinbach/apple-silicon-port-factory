@@ -1526,3 +1526,227 @@ kernel void cs_spec(device uint* dst [[buffer(0)]], uint gid [[thread_position_i
         vk_destroy_pipeline(mut state, dev, psos[0])?
     }
 }
+
+test "w35 live gpu render pass pipeline barrier with fragment source splits safely" {
+    assert vk_pipeline_barrier_needs_rp_split(
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.to_u64(),
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.to_u64(),
+    )
+    assert vk_pipeline_barrier_needs_rp_split(
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT.to_u64(),
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT.to_u64(),
+    )
+    assert vk_pipeline_barrier_needs_rp_split(
+        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT.to_u64(),
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.to_u64(),
+    )
+    assert !vk_pipeline_barrier_needs_rp_split(
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT.to_u64(),
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.to_u64(),
+    )
+    assert !vk_pipeline_barrier_needs_rp_split(
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.to_u64(),
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.to_u64(),
+    )
+
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+        defer {
+            state.destroy()
+            dev.destroy()
+        }
+
+        let w: u32 = 8
+        let h: u32 = 4
+        let (img, _imem, view) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, w, h,
+            vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (rb_buf, _rb_mem) = alloc_host_buffer(
+            mut dev, (w * h * 4).to_u64(),
+            vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        )?
+        let (d_img, _dmem, d_view) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_D32_SFLOAT, w, h,
+            vulkan_types.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT, 1,
+        )?
+        let _ = d_img
+
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct Vout { float4 pos [[position]]; float4 col; };
+vertex Vout vs_split(uint vid [[vertex_id]], constant float4& pc [[buffer(30)]]) {
+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    Vout o;
+    o.pos = float4(p[vid], pc.w, 1.0);
+    o.col = float4(pc.xyz, 1.0);
+    return o;
+}
+fragment float4 fs_split(Vout in [[stage_in]]) { return in.col; }
+"""
+        let sm = vk_create_shader_module(mut state, dev, .Msl(msl))?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [
+            vulkan_types.VkPushConstantRange {
+                stage_flags: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT
+                offset: 0
+                size: 16
+            }
+        ])?
+        let rp = vk_create_render_pass(mut state, dev, RenderPassCreateInfo {
+            attachments: [
+                vulkan_types.VkAttachmentDescription {
+                    format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM
+                    samples: vulkan_types.VK_SAMPLE_COUNT_1_BIT
+                    load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                    store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+                    stencil_load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                    stencil_store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+                },
+                vulkan_types.VkAttachmentDescription {
+                    format: vulkan_types.VK_FORMAT_D32_SFLOAT
+                    samples: vulkan_types.VK_SAMPLE_COUNT_1_BIT
+                    load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                    // Even with DONT_CARE, the split pre-segment must store depth for reload.
+                    store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+                    stencil_load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                    stencil_store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+                },
+            ]
+            subpasses: [SubpassDescription {
+                color_attachments: [vulkan_types.VkAttachmentReference {
+                    attachment: 0
+                    layout: vulkan_types.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                }]
+                depth_stencil_attachment: .Some(vulkan_types.VkAttachmentReference {
+                    attachment: 1
+                    layout: vulkan_types.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                })
+            }]
+        })?
+        let fb = vk_create_framebuffer(mut state, dev, FramebufferCreateInfo {
+            render_pass: rp
+            attachments: [view, d_view]
+            width: w
+            height: h
+            layers: 1
+        })?
+        let ds_state = DepthStencilStateInfo {
+            depth_test_enable: true
+            depth_write_enable: true
+            depth_compare_op: vulkan_types.VK_COMPARE_OP_LESS
+        }
+        let rp_pipes = vk_create_graphics_pipelines(mut state, dev, vulkan_types.VkPipelineCache { raw: 0 }, [GraphicsPipelineCreateInfo {
+            stages: [
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "vs_split" },
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT, module: sm, entry: "fs_split" },
+            ]
+            color_blend: ColorBlendState { attachments: [color_blend_attachment_opaque()] }
+            depth_stencil: .Some(ds_state)
+            dynamic_states: [vulkan_types.VK_DYNAMIC_STATE_VIEWPORT, vulkan_types.VK_DYNAMIC_STATE_SCISSOR]
+            layout: pl
+            render_pass: rp
+            subpass: 0
+            label: "test-w35-rp-split"
+        }])?
+        let dyn_pipes = vk_create_graphics_pipelines(mut state, dev, vulkan_types.VkPipelineCache { raw: 0 }, [GraphicsPipelineCreateInfo {
+            stages: [
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "vs_split" },
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT, module: sm, entry: "fs_split" },
+            ]
+            color_blend: ColorBlendState { attachments: [color_blend_attachment_opaque()] }
+            dynamic_states: [vulkan_types.VK_DYNAMIC_STATE_VIEWPORT, vulkan_types.VK_DYNAMIC_STATE_SCISSOR]
+            layout: pl
+            rendering: .Some(PipelineRenderingInfo {
+                color_attachment_formats: [vulkan_types.VK_FORMAT_R8G8B8A8_UNORM]
+            })
+            label: "test-w35-dyn-split"
+        }])?
+
+        let pc_red = make_f32x4_bytes(1.0f32, 0.0f32, 0.0f32, 0.25f32)
+        let pc_green = make_f32x4_bytes(0.0f32, 1.0f32, 0.0f32, 0.75f32)
+
+        let cpool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {})?
+        let cbs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: cpool, command_buffer_count: 2
+        })?
+
+        // 1. Traditional VkRenderPass: mid-pass FRAGMENT -> FRAGMENT split preserves
+        //    both red color and depth=0.25 on the left half.
+        let cb0 = cbs[0]
+        vk_begin_command_buffer(mut state, dev, cb0, CommandBufferBeginInfo {})?
+        vk_cmd_begin_render_pass(mut state, dev, cb0, RenderPassBeginInfo {
+            render_pass: rp
+            framebuffer: fb
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: w, height: h } }
+            clear_values: [ClearValue.color_f32(0.0f32, 0.0f32, 0.0f32, 1.0f32), ClearValue.depth_stencil(1.0f32, 0u32)]
+        }, VK_SUBPASS_CONTENTS_INLINE)?
+        vk_cmd_bind_pipeline(mut state, cb0, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, rp_pipes[0])?
+        vk_cmd_set_viewport(mut state, cb0, 0, [vulkan_types.VkViewport {
+            x: 0.0f32, y: 0.0f32, width: w.to_f32(), height: h.to_f32(), min_depth: 0.0f32, max_depth: 1.0f32
+        }])?
+        vk_cmd_set_scissor(mut state, cb0, 0, [vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: 4, height: h } }])?
+        vk_cmd_push_constants(mut state, dev, cb0, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_red.clone())?
+        vk_cmd_draw(mut state, cb0, 3, 1, 0, 0)?
+        vk_cmd_pipeline_barrier(mut state, cb0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0)?
+        vk_cmd_set_scissor(mut state, cb0, 0, [vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: w, height: h } }])?
+        vk_cmd_push_constants(mut state, dev, cb0, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_green.clone())?
+        vk_cmd_draw(mut state, cb0, 3, 1, 0, 0)?
+        vk_cmd_pipeline_barrier(mut state, cb0, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0)?
+        vk_cmd_end_render_pass(mut state, cb0)?
+        vk_cmd_pipeline_barrier(mut state, cb0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0)?
+        vk_cmd_copy_image_to_buffer(mut state, dev, cb0, img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, [make_color_copy_region(w, h, 0)])?
+        vk_end_command_buffer(mut state, dev, cb0)?
+        submit_and_wait(mut state, mut dev, queue, cb0)?
+        let px0: Vec<u8> = []
+        for _ in 0u64..(w * h * 4).to_u64() { px0.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_buf, 0, mut px0)?
+        assert pixel_at(px0, w.to_u64(), 1, 1) == (255u8, 0u8, 0u8, 255u8)
+        assert pixel_at(px0, w.to_u64(), 6, 1) == (0u8, 255u8, 0u8, 255u8)
+
+        // 2. Dynamic rendering: mid-pass COLOR_ATTACHMENT_OUTPUT -> VERTEX split
+        //    preserves clear + draw 1 without re-clearing.
+        let cb1 = cbs[1]
+        vk_begin_command_buffer(mut state, dev, cb1, CommandBufferBeginInfo {})?
+        vk_cmd_begin_rendering(mut state, dev, cb1, RenderingInfo {
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: w, height: h } }
+            layer_count: 1
+            color_attachments: [RenderingAttachmentInfo {
+                image_view: view
+                image_layout: vulkan_types.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+                clear_value: ClearValue.color_f32(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+            }]
+        })?
+        vk_cmd_bind_pipeline(mut state, cb1, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_pipes[0])?
+        vk_cmd_set_viewport(mut state, cb1, 0, [vulkan_types.VkViewport {
+            x: 0.0f32, y: 0.0f32, width: w.to_f32(), height: h.to_f32(), min_depth: 0.0f32, max_depth: 1.0f32
+        }])?
+        vk_cmd_set_scissor(mut state, cb1, 0, [vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: 3, height: h } }])?
+        vk_cmd_push_constants(mut state, dev, cb1, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_red)?
+        vk_cmd_draw(mut state, cb1, 3, 1, 0, 0)?
+        vk_cmd_pipeline_barrier(mut state, cb1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0)?
+        vk_cmd_set_scissor(mut state, cb1, 0, [vulkan_types.VkRect2D {
+            offset: vulkan_types.VkOffset2D { x: 5, y: 0 }
+            extent: vulkan_types.VkExtent2D { width: 3, height: h }
+        }])?
+        vk_cmd_push_constants(mut state, dev, cb1, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_green)?
+        vk_cmd_draw(mut state, cb1, 3, 1, 0, 0)?
+        vk_cmd_end_rendering(mut state, cb1)?
+        vk_cmd_pipeline_barrier(mut state, cb1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0)?
+        vk_cmd_copy_image_to_buffer(mut state, dev, cb1, img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, [make_color_copy_region(w, h, 0)])?
+        vk_end_command_buffer(mut state, dev, cb1)?
+        submit_and_wait(mut state, mut dev, queue, cb1)?
+        let px1: Vec<u8> = []
+        for _ in 0u64..(w * h * 4).to_u64() { px1.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_buf, 0, mut px1)?
+        assert pixel_at(px1, w.to_u64(), 1, 1) == (255u8, 0u8, 0u8, 255u8)
+        assert pixel_at(px1, w.to_u64(), 4, 1) == (0u8, 0u8, 255u8, 255u8)
+        assert pixel_at(px1, w.to_u64(), 6, 1) == (0u8, 255u8, 0u8, 255u8)
+    }
+}
