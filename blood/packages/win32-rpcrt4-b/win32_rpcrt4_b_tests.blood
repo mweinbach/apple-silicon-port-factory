@@ -500,6 +500,18 @@ test "rpcrt4 b tower binding ss managers async and stub buffer with mock host" {
             defer st.destroy()
             let rsp = arena + 4096u64
 
+            // A prefilled RPC_MESSAGE may borrow its request from the caller.
+            // I_RpcFreeBuffer must reject it without clearing the request.
+            let msg_va = arena + 8192u64
+            let buffer_va = msg_va + 128u64
+            for i in 0u64..10u64 { raw_wr_u64(msg_va + i * 8u64, 0u64) }
+            raw_wr_u64(msg_va + 16u64, buffer_va)
+            raw_wr_u32(msg_va + 24u64, 4u32)
+            raw_wr_u32(buffer_va, 123u32)
+            assert call_h(mut st, "I_RpcFreeBuffer", a1(msg_va)) == RPC_INVALID_ARG.to_u64()
+            assert raw_rd_u64(msg_va + 16u64) == buffer_va
+            assert raw_rd_u32(msg_va + 24u64) == 4u32 && raw_rd_u32(buffer_va) == 123u32
+
             // TowerConstruct / TowerExplode round-trip (ncalrpc).
             let if_syn = arena + 16u64
             let proto = arena + 64u64

@@ -683,6 +683,9 @@ priv fn transport_free(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs
     if is_srv_frame {
         let _ = ndr_msg_release(mut st, 0u64, addr)?
     } else {
+        // An RPC_MESSAGE can also point at a caller-owned NDR input.
+        // No transport token means there is no allocation for us to release.
+        if msg.token == 0u64 { return .Err(RPC_INVALID_ARG) }
         let conn = conn_take(mut st, addr, msg)?
         if conn.busy {
             st.connections.insert(addr, move conn)
