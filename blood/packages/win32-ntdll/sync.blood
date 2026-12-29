@@ -103,14 +103,22 @@ priv enum NtDeadline {
 
 /// Decode a Windows NT `PLARGE_INTEGER` timeout pointer (`0` = infinite, `0` value = poll,
 /// negative = relative 100ns ticks, positive = absolute Windows `FILETIME` 100ns ticks).
-@overflow(wrap)
 priv fn parse_nt_timeout(
-    timeout_va: u64,
+    vm: VmTable, timeout_va: u64,
 ) -> Result<NtDeadline, i32> needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
     if timeout_va == 0 {
         return .Ok(.Infinite)
     }
-    let .Some(raw) = guest_read_u64(timeout_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    // Probe the whole LARGE_INTEGER before reading. A committed view
+    // may have different guest protections on adjacent 4 KiB pages.
+    let .Some(raw) = vm_read_u64_safe(vm, timeout_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    decode_nt_timeout(raw)
+}
+
+@overflow(wrap)
+priv fn decode_nt_timeout(
+    raw: u64,
+) -> Result<NtDeadline, i32> needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
     let val = raw.cast_signed()
     if val == 0 {
         return .Ok(.Immediate)
@@ -595,7 +603,7 @@ pub fn nt_set_timer(
     if apc_routine != 0 {
         return STATUS_NOT_IMPLEMENTED
     }
-    let dl = match parse_nt_timeout(due_time_va) {
+    let dl = match parse_nt_timeout(state.vm, due_time_va) {
         .Ok(d) => d
         .Err(st) => return st
     }
@@ -980,7 +988,7 @@ pub fn nt_wait_for_single_object(
     if check != STATUS_SUCCESS {
         return check
     }
-    let dl = match parse_nt_timeout(timeout_va) {
+    let dl = match parse_nt_timeout(state.vm, timeout_va) {
         .Ok(d) => d
         .Err(st) => return st
     }
@@ -1032,7 +1040,7 @@ pub fn nt_wait_for_multiple_objects(
     let seen_timers: Vec<u64> = if wait_type == WAIT_ALL { Vec.with_capacity(n) } else { Vec.new() }
     for i in 0..n {
         let .Some(slot_va) = checked_add64(handles_va, i * 8) else { return STATUS_ACCESS_VIOLATION }
-        let .Some(h) = guest_read_u64(slot_va) else { return STATUS_ACCESS_VIOLATION }
+        let .Some(h) = vm_read_u64_safe(state.vm, slot_va) else { return STATUS_ACCESS_VIOLATION }
         let check = validate_waitable_handle(state, h)
         if check != STATUS_SUCCESS {
             return check
@@ -1042,7 +1050,7 @@ pub fn nt_wait_for_multiple_objects(
         }
         list.push(h)
     }
-    let dl = match parse_nt_timeout(timeout_va) {
+    let dl = match parse_nt_timeout(state.vm, timeout_va) {
         .Ok(d) => d
         .Err(st) => return st
     }

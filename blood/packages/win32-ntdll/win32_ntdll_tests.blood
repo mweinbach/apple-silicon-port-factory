@@ -811,7 +811,7 @@ test "extended coverage open file rootdir strings teb eh unwind and ldr" {
         let _ = guest_write_u64(zero_to, 0)
         assert nt_wait_for_single_object(mut state, mh, 0, zero_to) == STATUS_ABANDONED_WAIT_0
         assert nt_release_mutant(state, mh, 0) == STATUS_SUCCESS
-        assert nt_delay_execution(0, zero_to) == STATUS_SUCCESS
+        assert nt_delay_execution(state.vm, 0, zero_to) == STATUS_SUCCESS
         assert nt_yield_execution() == STATUS_SUCCESS
 
         // Growable function table, RtlCaptureContext, and RtlVirtualUnwind (`sub rsp, 0x28`).
@@ -938,17 +938,33 @@ test "sync timeout overflow cancel preserves signal rollback cas and waitall ali
         let arr_va = scratch + 64
         let _ = guest_write_u64(zero_va, 0)
 
+        // Invalid wait inputs must fail before the wait changes any object.
+        let base_va = scratch + 128
+        let bytes_va = scratch + 136
+        let _ = guest_write_u64(base_va, 0)
+        let _ = guest_write_u64(bytes_va, GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, bytes_va,
+            MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS,
+        ) == STATUS_SUCCESS
+        let inaccessible = guest_read_u64(base_va) ?? 0
+        assert inaccessible != 0
+        assert parse_nt_timeout(state.vm, inaccessible) == .Err(STATUS_ACCESS_VIOLATION)
+        assert nt_wait_for_multiple_objects(mut state, 1, inaccessible, WAIT_ANY, 0, zero_va) == STATUS_ACCESS_VIOLATION
+        let _ = guest_write_u64(bytes_va, 0)
+        assert nt_free_virtual_memory(mut state, CURRENT_PROCESS_HANDLE, base_va, bytes_va, MEM_RELEASE) == STATUS_SUCCESS
+
         // Huge negative relative timeouts & huge positive absolute timeout decode to `.Infinite`.
         let _ = guest_write_u64(to_va, std.i64.MIN.cast_unsigned())
-        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        assert parse_nt_timeout(state.vm, to_va) == .Ok(.Infinite)
         let _ = guest_write_u64(to_va, (-(1i64 << 62)).cast_unsigned())
-        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        assert parse_nt_timeout(state.vm, to_va) == .Ok(.Infinite)
         let _ = guest_write_u64(to_va, (-(1i64 << 62) - 1i64).cast_unsigned())
-        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        assert parse_nt_timeout(state.vm, to_va) == .Ok(.Infinite)
         let _ = guest_write_u64(to_va, std.i64.MAX.cast_unsigned())
-        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        assert parse_nt_timeout(state.vm, to_va) == .Ok(.Infinite)
         let _ = guest_write_u64(to_va, (-10_000i64).cast_unsigned())
-        assert parse_nt_timeout(to_va) is .Ok(.At { .. })
+        assert parse_nt_timeout(state.vm, to_va) is .Ok(.At { .. })
 
         // NtSetTimer with i64.MIN and -(1<<62) does NOT fire immediately.
         assert nt_create_timer(mut state, h0_va, SYNCHRONIZE, 0, TIMER_TYPE_NOTIFICATION) == STATUS_SUCCESS

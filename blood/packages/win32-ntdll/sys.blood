@@ -463,16 +463,34 @@ pub fn nt_query_system_time(
 /// Negative values delay for `|interval|` 100ns units; `0` yields cleanly;
 /// positive values delay until the absolute Windows `FILETIME` (returns immediately if past).
 pub fn nt_delay_execution(
+    vm: VmTable,
     _alertable: u8,
     interval_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
     if interval_va == 0 {
         return STATUS_ACCESS_VIOLATION
     }
-    let dl = match parse_nt_timeout(interval_va) {
+    let dl = match parse_nt_timeout(vm, interval_va) {
         .Ok(d) => d
         .Err(st) => return st
     }
+    delay_until(dl)
+}
+
+/// Kernel32.SleepEx already owns the interval. Keep it as a value instead
+/// of storing it in scratch memory and reading it back as a guest pointer.
+pub fn delay_interval(
+    interval: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    match decode_nt_timeout(interval) {
+        .Ok(dl) => delay_until(dl)
+        .Err(st) => st
+    }
+}
+
+priv fn delay_until(
+    dl: NtDeadline,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
     match dl {
         .Immediate => {
             let _ = nt_yield_execution()
