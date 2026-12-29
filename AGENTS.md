@@ -303,8 +303,10 @@ Before you finish a change or commit:
    (sequential, isolated `BLOOD_DB`), plus `blood lint` (in a separate `BLOOD_DB`),
    `blood check --all-errors`, `scripts/audit_repo_hygiene.sh`, `tools/opsdb.sh doctor --repo .`,
    and `scripts/build_port_runner.sh` for cross-cutting edits.
-   Hosted GitHub `macos-26` CI (`7 GiB` RAM) runs hygiene, Python/generator checks, `swift test`,
-   and `port-factory` (`3.93 GiB` RSS); full `blood check` (`13.47 GiB`), `port-runner`
+   Hosted GitHub `xcode-27` CI (arm64, `7 GiB` RAM assumption; selects Xcode `27.3+` for the Metal
+   4.1 SDK) runs `swift test` and `port-factory` (`3.93 GiB` RSS), paired with `ubuntu-latest`
+   hygiene and Python/offline generator checks (`gen_blood_ordinals.py` runs when
+   `third_party/wine-12` is present); full `blood check` (`13.47 GiB`), `port-runner`
    (`46.76 GiB`), and iOS staticlibs (`46.80 GiB`; RSS measured on Blood `0.0.26`) run on high-RAM
    self-hosted Apple Silicon runners (`>= 64 GiB`) or locally.
 3. **Zero warnings in code you touched** — Fix unused helpers, dead code, and compiler/lint warnings

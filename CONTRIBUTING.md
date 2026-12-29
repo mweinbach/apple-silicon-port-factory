@@ -115,9 +115,11 @@ The headless Win32 guest corpus lives under `tests/guest-corpus/` and compiles i
 fixtures with Zig 0.16.0. Install that version on your PATH or set `ZIG` to its executable, then
 run `python3 tools/blood_guest_corpus.py --runner ./out/port-runner`.
 
-Continuous integration (`.github/workflows/ci.yml`) runs hygiene, Python/generator checks on
-`ubuntu-latest`, and `swift test` plus `port-factory` (`3.93 GiB` RSS) + `doctor` on standard
-hosted `macos-26` (`7 GiB` RAM, no physical GPU). Because full `blood check` (`13.47 GiB`),
+Continuous integration (`.github/workflows/ci.yml`) runs hygiene, Python, and offline generator
+checks (`gen_blood_ordinals.py` runs when `third_party/wine-12` is present) on `ubuntu-latest`, and
+`swift test` plus `port-factory` (`3.93 GiB` RSS) + `doctor` on standard hosted `xcode-27` (arm64,
+`7 GiB` RAM assumption, no physical GPU; selects Xcode `27.3+` for Metal 4.1 SDK). Because full
+`blood check` (`13.47 GiB`),
 `port-runner` (`46.76 GiB`), and iOS staticlibs (`46.80 GiB`) exceed `7 GiB`, those builds plus
 hardware Metal 4, audio, and end-to-end suites run on high-RAM self-hosted Apple Silicon runners
 (`>= 64 GiB`; see `.github/workflows/gpu-e2e.yml` and [docs/GPU_CI.md](docs/GPU_CI.md)) or locally.

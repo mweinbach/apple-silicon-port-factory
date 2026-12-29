@@ -1,45 +1,73 @@
 # What's next
 
-## Standalone ASPF release gates
+## Current milestone (completed)
 
-Steps 2–4 and 6–10 have local implementations. Complete Step 1 with owned
-canaries and Step 5 with a provisioned USB iPhone. Follow the [release checklist](RELEASE.md)
-for live storefronts, GPU coverage, Developer ID and second-Mac assessment.
-Verify the default native build on a Mac with Xcode’s Metal tools and no MSC.
-Reserve `msc` and `prefer-native` for explicit [reference tests](SHADERS.md).
+- **Blood `0.0.26` cutover complete:** The `317`-package `blood/` workspace is the sole active
+  runtime; the legacy Rust workspace, bespoke `aw2-game`/`aw2-data`, Rust-only tooling, and large
+  Alan Wake 2 Git LFS tables are archived on the immutable `legacy-rust` branch
+  (`archive/legacy-rust` tag).
+- **Second offline game past menus (Marvel's Spider-Man 2):** Playable in live Brooklyn gameplay
+  and active web-swinging on both universal `port-runner` and the packaged zero-`allow-jit`
+  static-AOT `SpiderMan2.app` via `games/spider-man-2/game.toml`. Wave 30 fixed the `128x128` dark
+  tiles and `FSR code = 3` / `0x80070057` failures (`dd6b8eb62`, `fc7cf0c2a`), verified on Blood
+  `0.0.26` (`325ca2457`, `0/15` black tiles, `0` `MTLDebug` under `MTL_DEBUG_LAYER=1`).
+- **Windows guest corpus:** `1,748/1,748` passing on Blood `0.0.26`.
 
-## Take a second offline game past menus
+## 1. Real multi-API titles (D3D11 & Vulkan)
 
-Pick a legally owned single-player x86-64 Windows title that works offline and has no
-anti-tamper or kernel anti-cheat requirement. Overwatch 2 reached its login screen. The
-next milestone requires interactive gameplay in both the universal runner and a packaged
-app, with all per-game settings in `games/<id>/game.toml`.
+Direct3D 12 is now proven across two distinct engines (Alan Wake 2 and Spider-Man 2). The next
+bring-up milestone is taking a shipping **D3D11** game and a shipping **Vulkan** game past menus
+into interactive gameplay using only declarative `games/<id>/game.toml` manifests (keeping
+`blood/packages/` game-agnostic):
 
-1. Run `tools/opsdb.sh audit-game /path/to/game --json` on the install. Check the main
-   executable and its shipped DLLs. Review unresolved imports, stubbed APIs and instruction
-   coverage before choosing the first guest test.
-2. Prewarm the manifest and boot with `--timeout-secs`, `--max-frames` and `--report-json`.
-   A pre-present stall report gives the last heartbeat and thread stacks. For a fatal
-   exception, inspect the crash JSON and the guest frames unwound from `.pdata`.
-3. Reproduce each blocker with a redistributable guest fixture under `tests/guest-corpus/`. Verify
-   the fix on the live JIT and a prewarmed AOT run. Compare boot reports with
-   `tools/opsdb.sh report-diff`.
-4. Enter gameplay, exercise input and audio, then save, quit and resume. Record the game
-   build, manifest and observed result in [Status](STATUS.md).
+1. Audit each legally owned offline install with `tools/opsdb.sh audit-game /path/to/game --json`
+   to review unresolved imports, stubbed APIs, and instruction coverage.
+2. Prewarm the manifest and boot with `--timeout-secs`, `--max-frames`, and `--report-json`,
+   reproducing each real blocker as a redistributable fixture under `tests/guest-corpus/` and
+   verifying on both live JIT and prewarmed AOT (`tools/opsdb.sh report-diff`).
+3. Verify gameplay, input, audio, and save/quit/resume, then package with `steam-port` /
+   `steam-convert`, run `bundle-verify`, relaunch cold from Finder, and record results in
+   [Status](STATUS.md).
 
-## Package and relaunch
+## 2. Alan Wake 2 playthrough & compile-time diagnosis
 
-Run `tools/opsdb.sh steam-port <AppID>` for the selected Steam title, verify the resulting
-bundle with `bundle-verify`, then launch it cold from Finder and repeat the gameplay check.
-The signed synthetic bundle and headless/windowed graphics fixtures exercise separate parts
-of this path.
+- Complete a full Return 0 and Chapter 1 playthrough on universal `port-runner`, exercising audio,
+  input, window resize, and save/load.
+- Diagnose the elevated `lib` compile time observed on universal `19/19` Alan Wake 2 runs
+  (`366.5s` / `833.9s` vs. `204 ms` / `169 ms` on AW2-pruned `2/19`; see [Status](STATUS.md)).
 
-## Remaining hardware checks
+## 3. Spider-Man 2 polish
 
-- Exercise D3D11 and Vulkan on shipping titles, and Metal barriers and residency on a second
-  D3D12 engine with the validation layer enabled.
-- Complete Return 0 and Chapter 1 in Alan Wake 2, including resize, audio, input and save/load.
-- Repeat the [offline shader readbacks](OFFLINE_SHADERS.md) on another GPU family.
-  SPIR-V and WGSL conversion and dispatch passed on M3 Ultra.
+- Run a live `PORT_DLSS=1 PORT_DLSS45=1` evaluation with real `nvngx_dlss*.dll` and in-game DLSS
+  enabled (saved settings previously stayed on `FSR`/`None` with `sl.interposer.dll` builtin in
+  `games/spider-man-2/game.toml`).
+- Audition live gameplay audio end-to-end.
+- Resolve the 3 remaining unwired `games/spider-man-2/game.toml` knobs (`PORT_VSYNC`,
+  `PORT_NATIVE_ADMISSION`, `PORT_SHADER_PSO_OPT_V2`).
+- Fix the `live-ctl` `moveto` hover quirk on startup screens.
 
-[Engineering backlog](TODOS.md) · [Prerequisites](WHATS_NEEDED.md) · [End goal](END_GOAL.md)
+## 4. Graphics & runtime gaps
+
+- Implement `create_raytracing_pipeline()` (currently `NotImplemented`; inline ray query is
+  implemented).
+- Retire or triage the remaining `926` `EXCEPTION_WINE_STUB` entries (`826` named + `100`
+  anonymous) as real workloads require them.
+- Implement `OpenDLSS-NR` if needed (currently deferred beyond `5` numeric helpers).
+- Address the `4` `d3d12-extras` tests hitting the `indirect_icb.blood:811` guard under
+  `MTL_SHADER_VALIDATION=1` (`inheritBuffers = true` requirement on `MTLIndirectCommandBuffer`).
+
+## 5. iOS, Standalone ASPF release gates & CI
+
+- Run signed `HelloProbe.app` on an unlocked physical USB iPhone (Step 5; previous deploy
+  installed cleanly, with launch blocked by the lock screen).
+- Complete Step 1 with owned canaries, test live Overwatch with a running Steam client, and follow
+  the [release checklist](RELEASE.md) for live storefronts, Developer ID signing, notarization,
+  and Gatekeeper validation. Verify the default native build on a Mac with Xcode's Metal tools and
+  no MSC; reserve `msc` and `prefer-native` for explicit [reference tests](SHADERS.md).
+- Register a self-hosted high-RAM (`>= 64 GiB`) Apple Silicon runner for
+  [`.github/workflows/gpu-e2e.yml`](../.github/workflows/gpu-e2e.yml) and
+  [`.github/workflows/release.yml`](../.github/workflows/release.yml) (see [GPU CI](GPU_CI.md)).
+- Repeat the [offline shader readbacks](OFFLINE_SHADERS.md) on another GPU family (SPIR-V and WGSL
+  conversion and dispatch passed on Apple Silicon).
+
+[Status](STATUS.md) · [Engineering backlog](TODOS.md) · [Prerequisites](WHATS_NEEDED.md) · [End goal](END_GOAL.md)

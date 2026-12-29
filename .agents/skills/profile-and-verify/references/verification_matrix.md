@@ -9,7 +9,7 @@ per `blood test` execution call; workspace-wide `blood test --list` is plan-only
 finishes cleanly in `~1.6s` across `4,300` tests).
 
 *Memory reference (measured on `blood 0.0.26`):* `port-factory` (`3.93 GiB` RSS) and `d3d12-replay` (`3.22 GiB`)
-fit comfortably on hosted `macos-26` (`7 GiB` RAM); `blood check` (`13.47 GiB`), `port-runner` (`46.76 GiB`),
+fit on hosted `xcode-27` (arm64, `7 GiB` RAM assumption; selects Xcode `27.3+` for Metal 4.1 SDK); `blood check` (`13.47 GiB`), `port-runner` (`46.76 GiB`),
 `port-runner -k --release` tests (`20.2–75.1 GiB`, measured on `blood 0.0.25`), and `libport_ios_host_ios.a` (`46.80 GiB`)
 require a high-RAM Apple Silicon runner (`>= 64 GiB`).
 

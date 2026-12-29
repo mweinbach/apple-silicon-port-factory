@@ -70,7 +70,7 @@ omits the v. Tags require all credentials. A manual run with notarize disabled
 always creates a draft. The draft input also allows holding a notarized release.
 Prerelease versions are flagged. Protect the tag namespace and limit access to
 release secrets. Because building `port-runner` (`46.76 GiB` RSS) and `libport_ios_host_ios.a`
-(`46.80 GiB` RSS, measured on `blood 0.0.26`) exceeds standard GitHub-hosted `macos-26` (`7 GiB` RAM), `.github/workflows/release.yml`
+(`46.80 GiB` RSS, measured on `blood 0.0.26`) exceeds standard GitHub-hosted `xcode-27` (`7 GiB` RAM), `.github/workflows/release.yml`
 targets a high-RAM self-hosted Apple Silicon runner (`[self-hosted, macOS, ARM64]`, `>= 64 GiB`).
 Confirm availability of `blood 0.0.26`, Xcode 27, and Metal tools before publication.
 

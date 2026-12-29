@@ -166,7 +166,7 @@ Measured on `blood 0.0.26 (#26b18274, store vintage #33f2e756)` with separate is
 | Target / Variant | Exact Bytes | MiB | Wall | Peak RSS | Notes / Delta vs. `0.0.25` |
 |---|---:|---:|---:|---:|---|
 | `blood check --all-errors` | — | — | `57.13s` | `13.47 GiB` | `0` err, `0` warn, `1.4G` DB (`-25.9%` RSS vs. `18.19 GiB`) |
-| `port-factory` (`--release --opt s`) | `13,651,673` | `13.02` | `16.15s` | `3.93 GiB` | **`14/14`** Apple-only (`-28.8%` RSS vs. `5.52 GiB`); fits comfortably on standard `7 GiB` GitHub-hosted `macos-26` |
+| `port-factory` (`--release --opt s`) | `13,651,673` | `13.02` | `16.15s` | `3.93 GiB` | **`14/14`** Apple-only (`-28.8%` RSS vs. `5.52 GiB`); fits on standard GitHub-hosted `xcode-27` (arm64, assumed `7 GiB` RAM; selected for Xcode `27.3+` / Metal 4.1 SDK) |
 | `d3d12-replay` (`--release --opt s`) | `6,422,825` | `6.13` | `10.48s` | `3.22 GiB` | **`10/10`** Apple-only (`-36.4%` RSS vs. `5.06 GiB`) |
 | `port-runner` (`--release --shard-jobs 6`, `19/19` shards) | `140,605,448` | `134.09` | `219.79s` | `46.76 GiB` | `112.74s` link, `4.8G` DB, **`38/38`** Apple-only, `15/15` strong `_aspf_ck*`, `0` unresolved, `19/19` shards `113,172,952` B (all `< 16 MiB`), `scan-table.v22.release` `111,355,697` B (`106.20 MiB`, `21.80 MiB` headroom under `128 MiB`; `380` `k2-objects/`, `0 >= 128 MiB`); `-8.4%` RSS / `-8.1%` size vs. `51.06 GiB` / `145.97 MiB` |
 | `libport_ios_host_ios.a` (`port-ios-host --target ios-arm64 --opt s`) | `122,392,232` | `116.72` | `120.22s` | `46.80 GiB` | Sibling `libaspf_cryptokit.a` `209,792` B; `-21.3%` RSS / `-14.0%` size vs. `59.43 GiB` / `135.76 MiB` |

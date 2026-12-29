@@ -51,21 +51,25 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 Proving the universal runtime on real Windows games beyond Alan Wake 2 using only `game.toml`,
 offline `.aot` prewarming, and general Win32/graphics fixes.
 
-- Bring up at least one D3D11 title, one D3D12 title (non-Northlight), and one Vulkan title
-  (with MoltenVK installed) through `port-runner --manifest games/<id>/game.toml`.
+- Bring up at least one non-Northlight D3D12 title *(satisfied: Marvel's Spider-Man 2 reaches live
+  Brooklyn gameplay and web-swinging on both `port-runner` and packaged static-AOT
+  `SpiderMan2.app` via `games/spider-man-2/game.toml`)*, plus one shipping D3D11 title and one
+  shipping Vulkan title *(both still remaining)* through `port-runner --manifest games/<id>/game.toml`.
 - Close real Win32 / UCRT / COM / DirectInput / Steam API gaps discovered during bring-up, adding
   unit tests and updating `db/win32_apis.tsv` / generated tables as we go.
 - Harden `blood/packages/x86-*`'s ARM64 block JIT and `.aot` cache for common Windows idioms
   (AVX2/FMA patterns, indirect jump tables, TLS/SEH edge cases, dynamic codegen hooks).
-- **Exit:** Three distinct engines (D3D12, D3D11, Vulkan) boot to rendered gameplay frames on
-  `port-runner` with zero game-specific code in `blood/packages/`.
+- **Exit:** Three distinct APIs/engines (D3D12 — satisfied by Alan Wake 2 and Spider-Man 2 — plus
+  D3D11 and Vulkan remaining) boot to rendered gameplay frames on `port-runner` with zero
+  game-specific code in `blood/packages/`.
 
 ### Track B — Graphics & Upscaling Hardening (`d3d12-*`, `win32-d3d11`, `vulkan-*`, `dxil-*` / `native-*`)
 - **D3D11:** Exercise deferred contexts, dynamic constant buffers, mip generation, cubemaps,
   depth/stencil edge cases, and SM 4/5 shader variants on real D3D11 games; add GPU tests for each
   bug fixed.
-- **Vulkan:** Test `vulkan_1.rs` end-to-end against a real `libMoltenVK.dylib` install with a
-  shipping Vulkan app (swapchain resize, validation-clean surface creation, dynamic proc lookup).
+- **Vulkan:** Test `win32-vulkan` and the default native `vulkan-*` Metal 4 backend (plus optional
+  MoltenVK via `PORT_VULKAN_BACKEND=moltenvk` / `libMoltenVK.dylib`) end-to-end with a shipping
+  Vulkan app (swapchain resize, validation-clean surface creation, dynamic proc lookup).
 - **D3D12 & MetalFX:** Verify `MTL4FXSpatialScaler` on live upscaling workloads (including FSR /
   DLSS / XeSS input/output resource patterns), expand temporal upscaling evaluation if MetalFX
   temporal inputs (depth + motion vectors + jitter) are available cleanly, and keep barrier

@@ -1,15 +1,19 @@
 # Self-Hosted Apple Silicon GPU, Audio & E2E CI
 
-GitHub-hosted macOS runners (`macos-26` in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml),
-**`7 GiB` RAM**) have no physical Apple Silicon GPU, no CoreAudio output hardware, and insufficient
-RAM for full `blood 0.0.26` builds. Hosted `ci.yml` therefore runs hygiene/Python/generator checks
-on `ubuntu-latest` plus `swift test --package-path macos/ASPF` and `port-factory` (`3.93 GiB` peak
-RSS) + `doctor` on `macos-26`. Full `blood check` (`13.47 GiB` RSS), `port-runner` (`46.76 GiB`
-RSS), `port-runner -k --release` tests (`20.2–75.1 GiB` RSS, measured on `blood 0.0.25`), and iOS
-staticlibs (`46.80 GiB` RSS; build RSS figures measured on `blood 0.0.26`)
-— alongside Metal 4 rendering, offline shader compilation, WASAPI→CoreAudio, live Windows x86-64
-graphics guests, `d3d12-replay`, and benchmarks — run on a dedicated high-RAM (`>= 64 GiB`)
-self-hosted Apple Silicon workflow: [`.github/workflows/gpu-e2e.yml`](../.github/workflows/gpu-e2e.yml).
+GitHub-hosted macOS runners (`xcode-27` in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml),
+standard hosted arm64, **`7 GiB` RAM** assumption; selects Xcode `27.3+` / `macosx27.3` SDK for
+`port-metal4`'s Metal 4.1 APIs) have no physical Apple Silicon GPU, no CoreAudio output hardware,
+and insufficient RAM for full `blood 0.0.26` builds. Hosted `ci.yml` therefore runs hygiene, Python,
+and offline generator checks (`gen_blood_ordinals.py` skips explicitly when optional
+`third_party/wine-12` is absent) on `ubuntu-latest`, plus `swift test --package-path macos/ASPF`
+and `port-factory` (`3.93 GiB` peak RSS) + `doctor` on `xcode-27`. Full `blood check` (`13.47 GiB`
+RSS), `port-runner` (`46.76 GiB` RSS), `port-runner -k --release` tests (`20.2–75.1 GiB` RSS,
+measured on `blood 0.0.25`), and iOS staticlibs (`46.80 GiB` RSS; build RSS figures measured on
+`blood 0.0.26`) — alongside Metal 4 rendering, offline shader compilation, WASAPI→CoreAudio, live
+Windows x86-64 graphics guests, `d3d12-replay`, and benchmarks — run on a dedicated high-RAM
+(`>= 64 GiB`) self-hosted Apple Silicon workflow:
+[`.github/workflows/gpu-e2e.yml`](../.github/workflows/gpu-e2e.yml). When no self-hosted runner is
+registered, `gpu-e2e.yml` stays queued until one comes online.
 
 ---
 
@@ -39,8 +43,9 @@ Additional hardening in `gpu-e2e.yml`:
 
 ## 2. Runner Registration & Required Labels
 
-Register an Apple Silicon Mac (macOS 26+ with Metal 4 GPU support) as a GitHub Actions runner for
-the repository using these **exact** labels:
+Register an Apple Silicon Mac (macOS 27+ with Metal 4.1 GPU support and `>= 64 GiB` RAM) as a
+GitHub Actions runner for the repository using these **exact** labels (`gpu-e2e.yml` requires a
+registered self-hosted runner and stays queued when none is registered):
 
 - `self-hosted` (applied automatically by `actions/runner`)
 - `macOS` (applied automatically on macOS)
@@ -90,7 +95,7 @@ Install the following on the self-hosted Apple Silicon runner:
 | Dependency | Purpose | Install / Location |
 |---|---|---|
 | **macOS 26+ / 27+ (Apple Silicon, `>= 64 GiB` RAM)** | Physical Metal 4 GPU + CoreAudio HAL + headroom for `port-runner` (`46.76 GiB`) & iOS staticlib (`46.80 GiB`) builds (measured on `blood 0.0.26`) | Hardware requirement |
-| **Xcode + Metal Toolchain + iPhoneOS SDK** | Compiles MSL → `.metallib` offline (`xcrun -sdk macosx metal`) and iOS staticlibs | `xcode-select --install` + `xcodebuild -downloadComponent MetalToolchain` |
+| **Xcode `27.3+` + Metal Toolchain + iPhoneOS SDK** | Provides `macosx27.3` (Metal 4.1) SDK, compiles MSL → `.metallib` offline (`xcrun -sdk macosx metal`), and builds iOS staticlibs | `xcode-select --install` + `xcodebuild -downloadComponent MetalToolchain` |
 | **Blood `0.0.26`** | Builds and tests the 317-package `blood/` workspace | `blood-0.0.26-macos-arm64.tar.gz` (from `anomalyco/blood` `v0.0.26`) |
 | **Zig 0.16.0** | Cross-compiles Windows x86-64 test guests (`tools/blood_guest_corpus.py`, `bench`) | On `PATH` or set `ZIG=/path/to/zig` |
 | **MoltenVK (`libMoltenVK.dylib`)** *(optional)* | Optional MoltenVK driver for `PORT_VULKAN_BACKEND=moltenvk` tests | `brew install molten-vk` or `tools/moltenvk/build.sh` (override `PORT_VULKAN_DYLIB`) |

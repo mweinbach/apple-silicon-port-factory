@@ -8,11 +8,11 @@ what still has gaps.
 > `games/alan-wake-2/crates/`, Rust-only tools, and the large Alan Wake 2 Git LFS analysis tables)
 > is archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
 >
-> **CI runner memory (Blood `0.0.26`):** Standard GitHub-hosted `macos-26` (`7 GiB` RAM, no
-> physical GPU) runs hygiene, Swift tests (`macos/ASPF`), and `port-factory` (`3.93 GiB` peak RSS,
-> fitting comfortably under `7 GiB`). Full `blood check` (`13.47 GiB`), `port-runner` (`46.76 GiB`),
-> and iOS staticlibs (`46.80 GiB`) run on high-RAM self-hosted Apple Silicon runners (`>= 64 GiB`;
-> see [docs/GPU_CI.md](GPU_CI.md)).
+> **CI runner memory (Blood `0.0.26`):** Standard GitHub-hosted `xcode-27` (arm64, `7 GiB` RAM
+> assumption, no physical GPU; selects Xcode `27.3+` for Metal 4.1 SDK) runs hygiene, Swift tests
+> (`macos/ASPF`), and `port-factory` (`3.93 GiB` peak RSS, fitting under `7 GiB`). Full `blood check`
+> (`13.47 GiB`), `port-runner` (`46.76 GiB`), and iOS staticlibs (`46.80 GiB`) run on high-RAM
+> self-hosted Apple Silicon runners (`>= 64 GiB`; see [docs/GPU_CI.md](GPU_CI.md)).
 >
 > **Intentionally archived / deferred items:**
 > - Bespoke `aw2-game` decompilation & `aw2-data` archive repacker are archived on `legacy-rust`

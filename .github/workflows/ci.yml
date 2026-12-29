@@ -1,14 +1,21 @@
 name: CI
 
 # Runs the fast, plain-clone gates on GitHub-hosted runners: no Git LFS, no game files,
-# no Metal Shader Converter, and no physical GPU.
+# no Metal Shader Converter, and no physical GPU. `tools/gen_blood_ordinals.py --check`
+# prints an explicit SKIP when optional `third_party/wine-12` is absent; the other 4
+# offline Blood table generators are always checked strictly.
 #
-# Memory note for Blood 0.0.26 on GitHub-hosted macos-26 (7 GiB RAM; measured at 9f83b6527):
-#   - `port-factory` (`3.93 GiB` peak RSS) fits comfortably on hosted `macos-26` and runs below.
+# Memory & SDK note for Blood 0.0.26 on GitHub-hosted xcode-27 (standard arm64, assumed
+# 7 GiB RAM; RSS measured at 9f83b6527):
+#   - `xcode-27` (`Xcode_27.3.app` / `macosx27.3` SDK) is used instead of `macos-26`
+#     (Xcode 26.x / `macosx26.5` SDK) because `blood/packages/port-metal4/native/metal4_bridge.m`
+#     requires Metal 4.1 / macOS 27 SDK declarations.
+#   - `port-factory` (`3.93 GiB` peak RSS) fits on hosted `xcode-27` (assumed `7 GiB` RAM)
+#     and runs below.
 #   - Full `blood check --all-errors` (`13.47 GiB` RSS), `port-runner` (`46.76 GiB` RSS),
-#     and iOS ARM64 staticlibs (`46.80 GiB` RSS) exceed standard hosted `macos-26` (`7 GiB`)
-#     and run on the high-RAM self-hosted Apple Silicon runner in `gpu-e2e.yml` (and
-#     `release.yml` for release builds).
+#     and iOS ARM64 staticlibs (`46.80 GiB` RSS) exceed standard hosted `xcode-27` (`7 GiB`
+#     RAM assumption) and run on the high-RAM self-hosted Apple Silicon runner in
+#     `gpu-e2e.yml` (and `release.yml` for release builds).
 #   - Always use an isolated `BLOOD_DB` per build/test profile (never `blood/.blood`).
 
 on:
@@ -58,19 +65,81 @@ jobs:
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Unit tests for tools/
         run: python3 -B -m unittest discover -s tools -p 'test_*.py' -v
-      - name: Verify Blood table generators (5/5)
+      - name: Verify Blood table generators (offline; 5/5 when third_party/wine-12 present)
         run: |
           for g in tools/gen_*.py; do
+            if [ "$g" = "tools/gen_blood_ordinals.py" ] && [ ! -d third_party/wine-12 ]; then
+              echo "SKIP: tools/gen_blood_ordinals.py requires third_party/wine-12 (populate via ./scripts/third_party.sh wine-12)"
+              continue
+            fi
             echo "Checking $g"
             python3 -B "$g" --check
           done
 
   test:
     name: Swift & port-factory (macOS arm64)
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select Xcode 27.3+ (Metal 4.1 SDK)
+        run: |
+          if [ -d /Applications/Xcode_27.3.app/Contents/Developer ]; then
+            xcode_dev="/Applications/Xcode_27.3.app/Contents/Developer"
+          else
+            xcode_dev="$(python3 - <<'PY'
+          import glob, os, plistlib, re, sys
+
+          candidates = []
+          for app in glob.glob("/Applications/Xcode_27*.app"):
+              dev = os.path.join(app, "Contents", "Developer")
+              if not os.path.isdir(dev):
+                  continue
+              ver = ()
+              for plist_name in ("version.plist", "Info.plist"):
+                  plist_path = os.path.join(app, "Contents", plist_name)
+                  if os.path.isfile(plist_path):
+                      try:
+                          with open(plist_path, "rb") as fh:
+                              data = plistlib.load(fh)
+                          nums = tuple(
+                              int(x)
+                              for x in re.findall(
+                                  r"\d+", str(data.get("CFBundleShortVersionString", ""))
+                              )
+                          )
+                          if nums:
+                              ver = nums
+                              break
+                      except Exception:
+                          pass
+              if not ver:
+                  ver = tuple(int(x) for x in re.findall(r"\d+", os.path.basename(app)))
+              if not ver:
+                  continue
+              padded = ver + (0,) * max(0, 3 - len(ver))
+              if padded < (27, 3, 0):
+                  continue
+              base = os.path.basename(app).lower()
+              is_stable = 0 if any(tok in base for tok in ("beta", "rc", "seed")) else 1
+              candidates.append((padded, is_stable, dev))
+
+          if not candidates:
+              sys.exit(1)
+          candidates.sort()
+          print(candidates[-1][2])
+          PY
+          )" || true
+          fi
+          if [ -z "$xcode_dev" ]; then
+            echo "ERROR: Xcode 27.3+ (macosx27.3 / Metal 4.1 SDK) not found under /Applications/Xcode_27*.app" >&2
+            ls -ld /Applications/Xcode*.app >&2 || true
+            exit 1
+          fi
+          echo "Selecting $xcode_dev"
+          sudo xcode-select -s "$xcode_dev"
+          xcodebuild -version
+          xcrun --show-sdk-version
       - name: Swift tests (macos/ASPF)
         run: swift test --package-path macos/ASPF
       - name: Install Blood ${{ env.BLOOD_VERSION }} (macOS arm64)
@@ -93,7 +162,7 @@ jobs:
           sysctl -n machdep.cpu.brand_string
           xcodebuild -version
           blood --version
-      # `port-factory` (3.93 GiB peak RSS on Blood 0.0.26) fits comfortably on hosted macos-26 (7 GiB RAM).
+      # `port-factory` (3.93 GiB peak RSS on Blood 0.0.26) fits on hosted xcode-27 (assumed 7 GiB RAM).
       # Full `blood check` (13.47 GiB), `port-runner` (46.76 GiB), and iOS staticlibs
       # (46.80 GiB) exceed 7 GiB and run on the self-hosted runner in gpu-e2e.yml.
       - name: Build port-factory (release, opt=s)
