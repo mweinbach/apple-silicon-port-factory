@@ -1,0 +1,1619 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/{video_renderer,nsc234}.rs, adapted
+// from Wine 11.23 / 12.0-rc2 dlls/mf/evr.c and dlls/mf/.
+// Copyright 2020 Nikolay Sivov for CodeWeavers.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Lease-unlocked EVR (`MFCreateVideoRenderer`, `IMFActivate`, `IMFVideoRenderer`,
+/// `IMFMediaSink`, `IMFGetService`, `IMFTopologyServiceLookup`, `IMFShutdown`)
+/// and LPCM plugin (`CLPCMByteStreamPlugin`, `CLPCMBytewiseMediaSource`
+/// teardown) dispatchers for `win32_mf_c` (slot `0x35`), releasing `MfCState`
+/// across guest COM callbacks and pinning owner objects against hostile
+/// re-entrant `Release`.
+namespace win32_mf_c
+
+// ---------------------------------------------------------------------------
+// 1. EVR unlocked helpers (`zero_mf182`, VA `0xffff4000350108b0`)
+// ---------------------------------------------------------------------------
+
+priv fn evr_write_checked_u64_u(addr: u64, val: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return .Err(E_UNEXPECTED) }
+    let r = write_checked_u64(st, addr, val)
+    MfCStateLease.put(move st)
+    r
+}
+
+priv fn evr_write_checked_u32_u(addr: u64, val: u32) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return .Err(E_UNEXPECTED) }
+    let r = write_checked_u32(st, addr, val)
+    MfCStateLease.put(move st)
+    r
+}
+
+priv fn evr_emit_stream_event_u(
+    eq_va: u64,
+    met: u32,
+    hr_status: i32,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
+    if eq_va == 0u64 { return MF_E_SHUTDOWN }
+    let scratch = priv_alloc_zero_u(16u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(scratch, GUID_ZERO)
+    let args: [u64; 4] = [met.to_u64(), scratch, hr_status.cast_unsigned().to_u64(), pv_va]
+    let hr = com_call_hr_unlocked(eq_va, 7u64, args)
+    priv_free_u(scratch)
+    hr
+}
+
+priv fn evr_clear_marker_u(m: EvrPendingMarker) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if m.pv_va != 0u64 {
+        let _ = MfCHost.prop_variant_clear(m.pv_va)
+        priv_free_u(m.pv_va)
+    }
+}
+
+priv fn evr_flush_markers_u(
+    markers: Vec<EvrPendingMarker>,
+    eq_va: u64,
+    status: i32,
+) needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
+    for m in markers {
+        if eq_va != 0u64 {
+            let _ = evr_emit_stream_event_u(eq_va, ME_STREAM_SINK_MARKER, status, m.pv_va)
+        }
+        evr_clear_marker_u(m)
+    }
+}
+
+priv fn evr_shared_release_u(shared_id: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return }
+    let .Some(sh) = st.evr_shared.remove(shared_id) else {
+        MfCStateLease.put(move st)
+        return
+    }
+    if release_u32(sh.owners) is .Some(next) {
+        sh.owners = next
+        st.evr_shared.insert(shared_id, move sh)
+        MfCStateLease.put(move st)
+        return
+    }
+    let markers = sh.pending_markers
+    let eq = sh.event_queue_va
+    let cur = sh.current_type_va
+    let pres = sh.presenter_va
+    let mix = sh.mixer_va
+    let clk = sh.clock_va
+    MfCStateLease.put(move st)
+    for m in markers { evr_clear_marker_u(m) }
+    com_call_release_unlocked(eq)
+    com_call_release_unlocked(cur)
+    com_call_release_unlocked(pres)
+    com_call_release_unlocked(mix)
+    com_call_release_unlocked(clk)
+}
+
+priv fn evr_release_component_services_u(mix: u64, pres: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let comps: [u64; 2] = [mix, pres]
+    for comp in comps {
+        if comp != 0u64 {
+            let (qhr, cli) = com_call_qi_unlocked(comp, IID_IMF_TOPOLOGY_SERVICE_LOOKUP_CLIENT)
+            if qhr >= 0i32 && cli != 0u64 {
+                let empty: [u64; 0] = []
+                let _ = com_call_hr_unlocked(cli, 4u64, empty)
+                com_call_release_unlocked(cli)
+            }
+        }
+    }
+}
+
+priv fn evr_do_shutdown_u(sink_base: u64, shared_id: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return E_UNEXPECTED }
+    let .Some(sh) = st.evr_shared.remove(shared_id) else {
+        MfCStateLease.put(move st)
+        return S_OK
+    }
+    if sh.shutdown {
+        st.evr_shared.insert(shared_id, move sh)
+        MfCStateLease.put(move st)
+        return S_OK
+    }
+    sh.shutdown = true
+    sh.clock_state = EVR_CLOCK_STOPPED
+    let markers = std.mem.take(mut sh.pending_markers)
+    let clk = sh.clock_va
+    let mix = sh.mixer_va
+    let pres = sh.presenter_va
+    let eq = sh.event_queue_va
+    sh.clock_va = 0u64
+    sh.mixer_va = 0u64
+    sh.presenter_va = 0u64
+    sh.event_queue_va = 0u64
+    st.evr_shared.insert(shared_id, move sh)
+    MfCStateLease.put(move st)
+
+    if clk != 0u64 {
+        let cs_ptr = sink_base + EVR_OFF_CLOCK
+        let _ = com_call_hr_unlocked(clk, 12u64, [cs_ptr])
+        com_call_release_unlocked(clk)
+    }
+    evr_release_component_services_u(mix, pres)
+    com_call_release_unlocked(mix)
+    com_call_release_unlocked(pres)
+    evr_flush_markers_u(markers, eq, E_ABORT)
+    if eq != 0u64 {
+        let empty: [u64; 0] = []
+        let _ = com_call_hr_unlocked(eq, 9u64, empty)
+        com_call_release_unlocked(eq)
+    }
+    S_OK
+}
+
+priv fn evr_sink_finalize_u(base: u64, sid: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let _ = evr_do_shutdown_u(base, sid)
+    priv_free_u(base)
+    evr_shared_release_u(sid)
+}
+
+priv fn evr_sink_pin_u(base: u64) -> Option<u64> needs { MfCStateLease } {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    if st.destroyed {
+        MfCStateLease.put(move st)
+        return .None
+    }
+    let .Some(entry) = st.evr_sinks.remove(base) else {
+        MfCStateLease.put(move st)
+        return .None
+    }
+    if entry.refs == 0u32 {
+        st.evr_sinks.insert(base, entry)
+        MfCStateLease.put(move st)
+        return .None
+    }
+    let sid = entry.shared_id
+    entry.pins = add_ref_u32(entry.pins)
+    st.evr_sinks.insert(base, entry)
+    MfCStateLease.put(move st)
+    .Some(sid)
+}
+
+priv fn evr_sink_unpin_u(base: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return }
+    let .Some(entry) = st.evr_sinks.remove(base) else {
+        MfCStateLease.put(move st)
+        return
+    }
+    if entry.pins > 0u32 { entry.pins -= 1u32 }
+    if entry.refs == 0u32 && entry.pins == 0u32 {
+        let sid = entry.shared_id
+        if st.evr_shared.remove(sid) is .Some(sh) {
+            sh.parent_sink_va = 0u64
+            st.evr_shared.insert(sid, move sh)
+        }
+        MfCStateLease.put(move st)
+        evr_sink_finalize_u(base, sid)
+        return
+    }
+    st.evr_sinks.insert(base, entry)
+    MfCStateLease.put(move st)
+}
+
+priv fn evr_sink_release_u(this_va: u64, off: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(base) = base_from_iface(this_va, off) else { return .Some(0u32) }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(entry) = st.evr_sinks.remove(base) else {
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if entry.refs == 0u32 {
+        st.evr_sinks.insert(base, entry)
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if release_u32(entry.refs) is .Some(next) {
+        entry.refs = next
+        st.evr_sinks.insert(base, entry)
+        MfCStateLease.put(move st)
+        return .Some(next)
+    }
+    if entry.pins > 0u32 {
+        entry.refs = 0u32
+        st.evr_sinks.insert(base, entry)
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    let sid = entry.shared_id
+    if st.evr_shared.remove(sid) is .Some(sh) {
+        sh.parent_sink_va = 0u64
+        st.evr_shared.insert(sid, move sh)
+    }
+    MfCStateLease.put(move st)
+    evr_sink_finalize_u(base, sid)
+    .Some(0u32)
+}
+
+priv fn evr_init_component_services_u(sink_base: u64, shared_id: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let lookup_ptr = sink_base + EVR_OFF_LOOKUP
+    let mix: u64 = 0u64
+    if MfCStateLease.take() is .Some(st) {
+        if st.evr_shared.get_view(shared_id) is .Some(sh) { mix = sh.mixer_va }
+        MfCStateLease.put(move st)
+    } else {
+        return
+    }
+    if mix != 0u64 { let _ = com_call_add_ref_unlocked(mix) }
+    let pres: u64 = 0u64
+    if MfCStateLease.take() is .Some(st2) {
+        if st2.evr_shared.get_view(shared_id) is .Some(sh) { pres = sh.presenter_va }
+        MfCStateLease.put(move st2)
+    } else {
+        com_call_release_unlocked(mix)
+        return
+    }
+    if pres != 0u64 { let _ = com_call_add_ref_unlocked(pres) }
+    let comps: [u64; 2] = [mix, pres]
+    for comp in comps {
+        if comp != 0u64 {
+            let (qhr, cli) = com_call_qi_unlocked(comp, IID_IMF_TOPOLOGY_SERVICE_LOOKUP_CLIENT)
+            if qhr >= 0i32 && cli != 0u64 {
+                let _ = com_call_hr_unlocked(cli, 3u64, [lookup_ptr])
+                com_call_release_unlocked(cli)
+            }
+            com_call_release_unlocked(comp)
+        }
+    }
+}
+
+priv fn evr_shared_get_service_u(
+    shared_id: u64,
+    guid_svc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let svc = match read_guest_guid(guid_svc_va) {
+        .Ok(g) => g
+        .Err(_) => return E_POINTER
+    }
+    let iid = match read_guest_guid(riid_va) {
+        .Ok(g) => g
+        .Err(_) => return E_POINTER
+    }
+    let .Some(st) = MfCStateLease.take() else { return E_UNEXPECTED }
+    let target_res: Result<u64, i32> = match st.evr_shared.get_view(shared_id) {
+        .None => .Err(E_INVALIDARG)
+        .Some(sh) => if sh.shutdown {
+            .Err(MF_E_SHUTDOWN)
+        } else if svc == MR_VIDEO_RENDER_SERVICE || svc == MR_VIDEO_ACCELERATION_SERVICE {
+            if sh.presenter_va != 0u64 { .Ok(sh.presenter_va) } else { .Err(MF_E_UNSUPPORTED_SERVICE) }
+        } else if svc == MR_VIDEO_MIXER_SERVICE {
+            if sh.mixer_va != 0u64 { .Ok(sh.mixer_va) } else { .Err(MF_E_UNSUPPORTED_SERVICE) }
+        } else {
+            .Err(MF_E_UNSUPPORTED_SERVICE)
+        }
+    }
+    MfCStateLease.put(move st)
+    let target = match target_res { .Ok(t) => t, .Err(hr) => return hr }
+    let _ = com_call_add_ref_unlocked(target)
+    let (qhr, gs_va) = com_call_qi_unlocked(target, IID_IMF_GET_SERVICE)
+    let hr = if qhr >= 0i32 && gs_va != 0u64 {
+        let scratch = priv_alloc_zero_u(40u64)
+        let ghr = if scratch == 0u64 {
+            E_OUTOFMEMORY
+        } else {
+            guest_write_guid_raw(scratch, svc)
+            guest_write_guid_raw(scratch + 16u64, iid)
+            let r = com_call_hr_unlocked(gs_va, 3u64, [scratch, scratch + 16u64, scratch + 32u64])
+            let out = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
+            priv_free_u(scratch)
+            if r >= 0i32 {
+                if evr_write_checked_u64_u(ppv_va, out).is_err() {
+                    com_call_release_unlocked(out)
+                    E_POINTER
+                } else {
+                    r
+                }
+            } else {
+                r
+            }
+        }
+        com_call_release_unlocked(gs_va)
+        ghr
+    } else {
+        let (dhr, out) = com_call_qi_unlocked(target, iid)
+        if dhr >= 0i32 {
+            if evr_write_checked_u64_u(ppv_va, out).is_err() {
+                com_call_release_unlocked(out)
+                E_POINTER
+            } else {
+                dhr
+            }
+        } else {
+            dhr
+        }
+    }
+    com_call_release_unlocked(target)
+    hr
+}
+
+priv fn evr_sink_set_clock_u(this_va: u64, new_clk: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(sid) = evr_sink_pin_u(this_va) else { return .Some(E_INVALIDARG) }
+    defer evr_sink_unpin_u(this_va)
+    let .Some(st0) = MfCStateLease.take() else { return .None }
+    let init_err: i32 = match st0.evr_shared.get_view(sid) {
+        .Some(sh) => if sh.shutdown { MF_E_SHUTDOWN } else { S_OK }
+        .None => MF_E_SHUTDOWN
+    }
+    MfCStateLease.put(move st0)
+    if init_err < 0i32 { return .Some(init_err) }
+    if new_clk != 0u64 { let _ = com_call_add_ref_unlocked(new_clk) }
+    let .Some(st1) = MfCStateLease.take() else {
+        com_call_release_unlocked(new_clk)
+        return .None
+    }
+    let .Some(sh) = st1.evr_shared.remove(sid) else {
+        MfCStateLease.put(move st1)
+        com_call_release_unlocked(new_clk)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    if sh.shutdown {
+        st1.evr_shared.insert(sid, move sh)
+        MfCStateLease.put(move st1)
+        com_call_release_unlocked(new_clk)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    let old_clk = sh.clock_va
+    sh.clock_va = new_clk
+    st1.evr_shared.insert(sid, move sh)
+    MfCStateLease.put(move st1)
+    let cs_ptr = this_va + EVR_OFF_CLOCK
+    if old_clk != 0u64 {
+        let _ = com_call_hr_unlocked(old_clk, 12u64, [cs_ptr])
+        com_call_release_unlocked(old_clk)
+    }
+    if new_clk != 0u64 {
+        let _ = com_call_hr_unlocked(new_clk, 11u64, [cs_ptr])
+    }
+    evr_init_component_services_u(this_va, sid)
+    .Some(S_OK)
+}
+
+priv fn evr_vr_initialize_u(this_va: u64, p_mix: u64, p_pres: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(base) = base_from_iface(this_va, EVR_OFF_VR) else { return .Some(E_INVALIDARG) }
+    let .Some(sid) = evr_sink_pin_u(base) else { return .Some(E_INVALIDARG) }
+    defer evr_sink_unpin_u(base)
+    let .Some(st0) = MfCStateLease.take() else { return .None }
+    let init_err: i32 = match st0.evr_shared.get_view(sid) {
+        .Some(sh) => if sh.shutdown { MF_E_SHUTDOWN } else { S_OK }
+        .None => MF_E_SHUTDOWN
+    }
+    MfCStateLease.put(move st0)
+    if init_err < 0i32 { return .Some(init_err) }
+    let new_mix: u64 = 0u64
+    let new_pres: u64 = 0u64
+    if p_mix == 0u64 || p_pres == 0u64 {
+        let (hr, def_m, def_p) = MfCHost.evr_create_mixer_and_presenter(IID_IMF_TRANSFORM, IID_IMF_VIDEO_PRESENTER)
+        if hr < 0i32 { return .Some(hr) }
+        if p_mix == 0u64 {
+            new_mix = def_m
+        } else {
+            com_call_release_unlocked(def_m)
+            let _ = com_call_add_ref_unlocked(p_mix)
+            new_mix = p_mix
+        }
+        if p_pres == 0u64 {
+            new_pres = def_p
+        } else {
+            com_call_release_unlocked(def_p)
+            let _ = com_call_add_ref_unlocked(p_pres)
+            new_pres = p_pres
+        }
+    } else {
+        let _ = com_call_add_ref_unlocked(p_mix)
+        let _ = com_call_add_ref_unlocked(p_pres)
+        new_mix = p_mix
+        new_pres = p_pres
+    }
+    let .Some(st1) = MfCStateLease.take() else {
+        com_call_release_unlocked(new_mix)
+        com_call_release_unlocked(new_pres)
+        return .None
+    }
+    let old_m: u64 = 0u64
+    let old_p: u64 = 0u64
+    let hwnd: u64 = 0u64
+    let installed = false
+    if st1.evr_shared.remove(sid) is .Some(sh2) {
+        if !sh2.shutdown {
+            old_m = sh2.mixer_va
+            old_p = sh2.presenter_va
+            hwnd = sh2.video_window
+            sh2.mixer_va = new_mix
+            sh2.presenter_va = new_pres
+            installed = true
+        }
+        st1.evr_shared.insert(sid, move sh2)
+    }
+    MfCStateLease.put(move st1)
+    if !installed {
+        com_call_release_unlocked(new_mix)
+        com_call_release_unlocked(new_pres)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    evr_release_component_services_u(old_m, old_p)
+    com_call_release_unlocked(old_m)
+    com_call_release_unlocked(old_p)
+    if hwnd != 0u64 && new_pres != 0u64 {
+        let (qhr, vdc) = com_call_qi_unlocked(new_pres, IID_IMF_VIDEO_DISPLAY_CONTROL)
+        if qhr >= 0i32 && vdc != 0u64 {
+            let _ = com_call_hr_unlocked(vdc, 9u64, [hwnd])
+            com_call_release_unlocked(vdc)
+        }
+    }
+    evr_init_component_services_u(base, sid)
+    .Some(S_OK)
+}
+
+priv fn evr_lookup_service_u(a: Win64Args) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let ppv_va = a.arg(5u64)
+    let pn_va = a.arg(6u64)
+    if ppv_va == 0u64 || pn_va == 0u64 { return .Some(E_POINTER) }
+    if !readable_range(pn_va, 4u64) { return .Some(E_POINTER) }
+    let count = win32_rt_base.rd_u32_io(pn_va) ?? 0u32
+    if count == 0u32 { return .Some(E_INVALIDARG) }
+    write_null_out(ppv_va)
+    let .Some(base) = base_from_iface(a.rcx, EVR_OFF_LOOKUP) else { return .Some(E_INVALIDARG) }
+    let .Some(sid) = evr_sink_pin_u(base) else { return .Some(E_INVALIDARG) }
+    defer evr_sink_unpin_u(base)
+    let svc = match read_guest_guid(a.r9) { .Ok(g) => g, .Err(_) => return .Some(E_POINTER) }
+    let iid = match read_guest_guid(a.arg(4u64)) { .Ok(g) => g, .Err(_) => return .Some(E_POINTER) }
+    if svc == MR_VIDEO_RENDER_SERVICE && iid == IID_IMF_CLOCK {
+        let .Some(st) = MfCStateLease.take() else { return .None }
+        let clk: u64 = if st.evr_shared.get_view(sid) is .Some(sh) { sh.clock_va } else { 0u64 }
+        MfCStateLease.put(move st)
+        if clk == 0u64 { return .Some(E_NOINTERFACE) }
+        let _ = com_call_add_ref_unlocked(clk)
+        let (hr, out) = com_call_qi_unlocked(clk, iid)
+        com_call_release_unlocked(clk)
+        if hr >= 0i32 {
+            if evr_write_checked_u64_u(ppv_va, out).is_err() || evr_write_checked_u32_u(pn_va, 1u32).is_err() {
+                com_call_release_unlocked(out)
+                return .Some(E_POINTER)
+            }
+        }
+        return .Some(hr)
+    }
+    let hr = evr_shared_get_service_u(sid, a.r9, a.arg(4u64), ppv_va)
+    if hr >= 0i32 { let _ = evr_write_checked_u32_u(pn_va, 1u32) }
+    .Some(hr)
+}
+
+priv fn evr_act_pin_u(this_va: u64) -> Option<(u64, u64)> needs { MfCStateLease } {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    if st.destroyed {
+        MfCStateLease.put(move st)
+        return .None
+    }
+    let .Some(entry) = st.evr_activations.remove(this_va) else {
+        MfCStateLease.put(move st)
+        return .None
+    }
+    if entry.refs == 0u32 {
+        st.evr_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st)
+        return .None
+    }
+    let pair = (entry.instance_va, entry.hwnd_video)
+    entry.pins = add_ref_u32(entry.pins)
+    st.evr_activations.insert(this_va, move entry)
+    MfCStateLease.put(move st)
+    .Some(pair)
+}
+
+priv fn evr_act_unpin_u(this_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return }
+    let .Some(entry) = st.evr_activations.remove(this_va) else {
+        MfCStateLease.put(move st)
+        return
+    }
+    if entry.pins > 0u32 { entry.pins -= 1u32 }
+    if entry.refs == 0u32 && entry.pins == 0u32 {
+        let unks = attr_store_collect_unknowns(entry.attrs)
+        let inst = entry.instance_va
+        priv_free(mut st, this_va)
+        MfCStateLease.put(move st)
+        for u in unks { com_call_release_unlocked(u) }
+        com_call_release_unlocked(inst)
+        return
+    }
+    st.evr_activations.insert(this_va, move entry)
+    MfCStateLease.put(move st)
+}
+
+priv fn evr_act_release_u(this_va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(entry) = st.evr_activations.remove(this_va) else {
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if entry.refs == 0u32 {
+        st.evr_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if release_u32(entry.refs) is .Some(next) {
+        entry.refs = next
+        st.evr_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st)
+        return .Some(next)
+    }
+    if entry.pins > 0u32 {
+        entry.refs = 0u32
+        st.evr_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    let unks = attr_store_collect_unknowns(entry.attrs)
+    let inst = entry.instance_va
+    priv_free(mut st, this_va)
+    MfCStateLease.put(move st)
+    for u in unks { com_call_release_unlocked(u) }
+    com_call_release_unlocked(inst)
+    .Some(0u32)
+}
+
+priv fn create_video_renderer_with_hwnd_u(
+    hwnd_video: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
+    if ppv_va == 0u64 { return .Some(E_POINTER) }
+    write_null_out(ppv_va)
+    let iid = match read_guest_guid(riid_va) { .Ok(g) => g, .Err(_) => return .Some(E_POINTER) }
+    let (ehr, eq_va) = MfCHost.mf_create_event_queue()
+    if ehr < 0i32 { return .Some(ehr) }
+    let (mhr, mix_va, pres_va) = MfCHost.evr_create_mixer_and_presenter(IID_IMF_TRANSFORM, IID_IMF_VIDEO_PRESENTER)
+    if mhr < 0i32 {
+        com_call_release_unlocked(eq_va)
+        return .Some(mhr)
+    }
+    if hwnd_video != 0u64 && pres_va != 0u64 {
+        let (qhr, vdc) = com_call_qi_unlocked(pres_va, IID_IMF_VIDEO_DISPLAY_CONTROL)
+        if qhr >= 0i32 && vdc != 0u64 {
+            let _ = com_call_hr_unlocked(vdc, 9u64, [hwnd_video])
+            com_call_release_unlocked(vdc)
+        }
+    }
+    let .Some(st) = MfCStateLease.take() else {
+        com_call_release_unlocked(pres_va)
+        com_call_release_unlocked(mix_va)
+        com_call_release_unlocked(eq_va)
+        return .None
+    }
+    if st.destroyed || !ensure_vtables(mut st) {
+        MfCStateLease.put(move st)
+        com_call_release_unlocked(pres_va)
+        com_call_release_unlocked(mix_va)
+        com_call_release_unlocked(eq_va)
+        return .Some(E_OUTOFMEMORY)
+    }
+    let hdr = alloc_com_header(mut st, [
+        st.vtables.evr_sink
+        st.vtables.evr_vr
+        st.vtables.evr_clock
+        st.vtables.evr_get_svc
+        st.vtables.evr_lookup
+        st.vtables.evr_shutdown
+    ])
+    if hdr == 0u64 {
+        MfCStateLease.put(move st)
+        com_call_release_unlocked(pres_va)
+        com_call_release_unlocked(mix_va)
+        com_call_release_unlocked(eq_va)
+        return .Some(E_OUTOFMEMORY)
+    }
+    let sid = next_seq_id(mut st)
+    st.evr_shared.insert(sid, EvrSharedEntry {
+        owners: 1u32
+        shutdown: false
+        clock_state: EVR_CLOCK_STOPPED
+        clock_va: 0u64
+        mixer_va: mix_va
+        presenter_va: pres_va
+        current_type_va: 0u64
+        event_queue_va: eq_va
+        parent_sink_va: hdr
+        stream_sink_va: 0u64
+        video_window: hwnd_video
+        pending_markers: []
+        in_flight_samples: 0u32
+    })
+    st.evr_sinks.insert(hdr, EvrSinkEntry { refs: 1u32, pins: 1u32, shared_id: sid })
+    MfCStateLease.put(move st)
+    defer evr_sink_unpin_u(hdr)
+
+    evr_init_component_services_u(hdr, sid)
+    let (qhr, out) = com_call_qi_unlocked(hdr, iid)
+    let final_hr = qhr
+    if qhr >= 0i32 && evr_write_checked_u64_u(ppv_va, out).is_err() {
+        com_call_release_unlocked(out)
+        final_hr = E_POINTER
+    }
+    let _ = evr_sink_release_u(hdr, 0u64)
+    .Some(final_hr)
+}
+
+priv fn evr_act_activate_u(this_va: u64, riid_va: u64, ppv_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    if ppv_va == 0u64 { return .Some(E_POINTER) }
+    write_null_out(ppv_va)
+    let iid = match read_guest_guid(riid_va) { .Ok(g) => g, .Err(_) => return .Some(E_POINTER) }
+    let .Some((cached, hwnd)) = evr_act_pin_u(this_va) else { return .Some(E_INVALIDARG) }
+    defer evr_act_unpin_u(this_va)
+    if cached != 0u64 {
+        let _ = com_call_add_ref_unlocked(cached)
+        let (qhr, out) = com_call_qi_unlocked(cached, iid)
+        com_call_release_unlocked(cached)
+        if qhr >= 0i32 && evr_write_checked_u64_u(ppv_va, out).is_err() {
+            com_call_release_unlocked(out)
+            return .Some(E_POINTER)
+        }
+        return .Some(qhr)
+    }
+    let scratch = priv_alloc_zero_u(48u64)
+    if scratch == 0u64 { return .Some(E_OUTOFMEMORY) }
+    guest_write_guid_raw(scratch, IID_IMF_VIDEO_RENDERER)
+    let hr = match create_video_renderer_with_hwnd_u(hwnd, scratch, scratch + 16u64) {
+        .Some(v) => v
+        .None => {
+            priv_free_u(scratch)
+            return .None
+        }
+    }
+    let vr_unk = win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64
+    if hr < 0i32 || vr_unk == 0u64 {
+        priv_free_u(scratch)
+        return .Some(if hr < 0i32 { hr } else { CLASS_E_CLASSNOTAVAILABLE })
+    }
+    let custom_mix: u64 = 0u64
+    let custom_pres: u64 = 0u64
+    guest_write_guid_raw(scratch, MF_ACTIVATE_CUSTOM_VIDEO_MIXER_ACTIVATE)
+    guest_write_guid_raw(scratch + 16u64, IID_IMF_ACTIVATE)
+    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
+    if com_call_hr_unlocked(this_va, 17u64, [scratch, scratch + 16u64, scratch + 32u64]) >= 0i32 {
+        let act_m = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
+        if act_m != 0u64 {
+            guest_write_guid_raw(scratch, IID_IMF_TRANSFORM)
+            let _ = win32_rt_base.wr_u64_io(scratch + 40u64, 0u64)
+            let _ = com_call_hr_unlocked(act_m, 33u64, [scratch, scratch + 40u64])
+            custom_mix = win32_rt_base.rd_u64_io(scratch + 40u64) ?? 0u64
+            com_call_release_unlocked(act_m)
+        }
+    }
+    guest_write_guid_raw(scratch, MF_ACTIVATE_CUSTOM_VIDEO_PRESENTER_ACTIVATE)
+    guest_write_guid_raw(scratch + 16u64, IID_IMF_ACTIVATE)
+    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
+    if com_call_hr_unlocked(this_va, 17u64, [scratch, scratch + 16u64, scratch + 32u64]) >= 0i32 {
+        let act_p = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
+        if act_p != 0u64 {
+            guest_write_guid_raw(scratch, IID_IMF_VIDEO_PRESENTER)
+            let _ = win32_rt_base.wr_u64_io(scratch + 40u64, 0u64)
+            let _ = com_call_hr_unlocked(act_p, 33u64, [scratch, scratch + 40u64])
+            custom_pres = win32_rt_base.rd_u64_io(scratch + 40u64) ?? 0u64
+            com_call_release_unlocked(act_p)
+        }
+    }
+    priv_free_u(scratch)
+    if custom_mix != 0u64 || custom_pres != 0u64 {
+        let _ = com_call_hr_unlocked(vr_unk, 3u64, [custom_mix, custom_pres])
+        com_call_release_unlocked(custom_mix)
+        com_call_release_unlocked(custom_pres)
+    }
+    let (qhr, created) = com_call_qi_unlocked(vr_unk, iid)
+    com_call_release_unlocked(vr_unk)
+    if qhr < 0i32 { return .Some(qhr) }
+    if created == 0u64 { return .Some(CLASS_E_CLASSNOTAVAILABLE) }
+    let _ = com_call_add_ref_unlocked(created)
+    let .Some(st2) = MfCStateLease.take() else {
+        com_call_release_unlocked(created)
+        com_call_release_unlocked(created)
+        return .None
+    }
+    if !st2.destroyed && st2.evr_activations.remove(this_va) is .Some(e2) {
+        if e2.refs > 0u32 && e2.instance_va == 0u64 {
+            e2.instance_va = created
+            st2.evr_activations.insert(this_va, move e2)
+            let wok = write_checked_u64(st2, ppv_va, created).is_ok()
+            MfCStateLease.put(move st2)
+            if !wok {
+                com_call_release_unlocked(created)
+                return .Some(E_POINTER)
+            }
+            return .Some(S_OK)
+        }
+        let active = e2.instance_va
+        let alive = e2.refs > 0u32
+        st2.evr_activations.insert(this_va, move e2)
+        MfCStateLease.put(move st2)
+        com_call_release_unlocked(created)
+        com_call_release_unlocked(created)
+        if !alive || active == 0u64 { return .Some(E_INVALIDARG) }
+        let _ = com_call_add_ref_unlocked(active)
+        let (rhr, out) = com_call_qi_unlocked(active, iid)
+        com_call_release_unlocked(active)
+        if rhr >= 0i32 && evr_write_checked_u64_u(ppv_va, out).is_err() {
+            com_call_release_unlocked(out)
+            return .Some(E_POINTER)
+        }
+        return .Some(rhr)
+    }
+    MfCStateLease.put(move st2)
+    com_call_release_unlocked(created)
+    com_call_release_unlocked(created)
+    .Some(E_INVALIDARG)
+}
+
+priv fn evr_act_shutdown_or_detach_u(this_va: u64, shutdown: bool) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(e) = st.evr_activations.remove(this_va) else {
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if e.refs == 0u32 {
+        st.evr_activations.insert(this_va, move e)
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    let inst = e.instance_va
+    e.instance_va = 0u64
+    st.evr_activations.insert(this_va, move e)
+    MfCStateLease.put(move st)
+    if inst != 0u64 {
+        if shutdown {
+            let (qhr, sd) = com_call_qi_unlocked(inst, IID_IMF_SHUTDOWN)
+            if qhr >= 0i32 && sd != 0u64 {
+                let empty: [u64; 0] = []
+                let _ = com_call_hr_unlocked(sd, 3u64, empty)
+                com_call_release_unlocked(sd)
+            }
+        }
+        com_call_release_unlocked(inst)
+    }
+    .Some(S_OK)
+}
+
+priv fn try_dispatch_evr_unlocked(
+    slot: u64,
+    a: Win64Args,
+) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
+    let is_target = slot == VT_EVR_SINK_BASE + 2u64
+        || slot == VT_EVR_SINK_BASE + 9u64
+        || slot == VT_EVR_SINK_BASE + 11u64
+        || slot == VT_EVR_VR_BASE + 2u64
+        || slot == VT_EVR_VR_BASE + 3u64
+        || slot == VT_EVR_CLOCK_BASE + 2u64
+        || slot == VT_EVR_GET_SVC_BASE + 2u64
+        || slot == VT_EVR_GET_SVC_BASE + 3u64
+        || slot == VT_EVR_LOOKUP_BASE + 2u64
+        || slot == VT_EVR_LOOKUP_BASE + 3u64
+        || slot == VT_EVR_SHUTDOWN_BASE + 2u64
+        || slot == VT_EVR_SHUTDOWN_BASE + 3u64
+        || slot == VT_EVR_ACTIVATE_BASE + 2u64
+        || slot == VT_EVR_ACTIVATE_BASE + 33u64
+        || slot == VT_EVR_ACTIVATE_BASE + 34u64
+        || slot == VT_EVR_ACTIVATE_BASE + 35u64
+    if !is_target { return .Fallback }
+    let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    MfCStateLease.put(move st)
+    if dead { return .Fallback }
+
+    if slot == VT_EVR_SINK_BASE + 2u64 {
+        return match evr_sink_release_u(a.rcx, 0u64) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    if slot == VT_EVR_VR_BASE + 2u64 {
+        return match evr_sink_release_u(a.rcx, EVR_OFF_VR) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    if slot == VT_EVR_CLOCK_BASE + 2u64 {
+        return match evr_sink_release_u(a.rcx, EVR_OFF_CLOCK) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    if slot == VT_EVR_GET_SVC_BASE + 2u64 {
+        return match evr_sink_release_u(a.rcx, EVR_OFF_GET_SVC) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    if slot == VT_EVR_LOOKUP_BASE + 2u64 {
+        return match evr_sink_release_u(a.rcx, EVR_OFF_LOOKUP) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    if slot == VT_EVR_SHUTDOWN_BASE + 2u64 {
+        return match evr_sink_release_u(a.rcx, EVR_OFF_SHUTDOWN) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    if slot == VT_EVR_ACTIVATE_BASE + 2u64 {
+        return match evr_act_release_u(a.rcx) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    let res: Option<i32> = if slot == VT_EVR_SINK_BASE + 9u64 {
+        evr_sink_set_clock_u(a.rcx, a.rdx)
+    } else if slot == VT_EVR_SINK_BASE + 11u64 {
+        if evr_sink_pin_u(a.rcx) is .Some(sid) {
+            let hr = evr_do_shutdown_u(a.rcx, sid)
+            evr_sink_unpin_u(a.rcx)
+            .Some(hr)
+        } else {
+            .Some(E_INVALIDARG)
+        }
+    } else if slot == VT_EVR_VR_BASE + 3u64 {
+        evr_vr_initialize_u(a.rcx, a.rdx, a.r8)
+    } else if slot == VT_EVR_GET_SVC_BASE + 3u64 {
+        let .Some(base) = base_from_iface(a.rcx, EVR_OFF_GET_SVC) else {
+            write_null_out(a.r9)
+            return .Handled(hresult_to_rax(E_INVALIDARG))
+        }
+        let .Some(sid) = evr_sink_pin_u(base) else {
+            write_null_out(a.r9)
+            return .Handled(hresult_to_rax(E_INVALIDARG))
+        }
+        let hr = evr_shared_get_service_u(sid, a.rdx, a.r8, a.r9)
+        evr_sink_unpin_u(base)
+        .Some(hr)
+    } else if slot == VT_EVR_LOOKUP_BASE + 3u64 {
+        evr_lookup_service_u(a)
+    } else if slot == VT_EVR_SHUTDOWN_BASE + 3u64 {
+        let .Some(base) = base_from_iface(a.rcx, EVR_OFF_SHUTDOWN) else { return .Handled(hresult_to_rax(E_INVALIDARG)) }
+        let .Some(sid) = evr_sink_pin_u(base) else { return .Handled(hresult_to_rax(E_INVALIDARG)) }
+        let hr = evr_do_shutdown_u(base, sid)
+        evr_sink_unpin_u(base)
+        .Some(hr)
+    } else if slot == VT_EVR_ACTIVATE_BASE + 33u64 {
+        evr_act_activate_u(a.rcx, a.rdx, a.r8)
+    } else {
+        evr_act_shutdown_or_detach_u(a.rcx, slot == VT_EVR_ACTIVATE_BASE + 34u64)
+    }
+    match res { .Some(hr) => .Handled(hresult_to_rax(hr)), .None => .StateUnavailable }
+}
+
+// ---------------------------------------------------------------------------
+// 2. LPCM plugin unlocked helpers (`zero_nsc234`, VA `0xffff400035010f70`)
+// ---------------------------------------------------------------------------
+
+priv fn lpcm_plugin_unpin_u(this_va: u64) needs { port_guest_mem.GuestMemSys, MfCStateLease } {
+    if MfCStateLease.take() is .Some(st) {
+        if st.lpcm_plugins.remove(this_va) is .Some(p) {
+            let cur = p
+            if cur.pin_count > 0u32 { cur.pin_count -= 1u32 }
+            if cur.refs == 0u32 && cur.pin_count == 0u32 {
+                priv_free(mut st, this_va)
+            } else {
+                st.lpcm_plugins.insert(this_va, cur)
+            }
+        }
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn lpcm_dec_pending_u() needs { MfCStateLease } {
+    if MfCStateLease.take() is .Some(st) {
+        st.lpcm_pending_ops = sat_sub64(st.lpcm_pending_ops, 1u64)
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn lpcm_is_own_u(ptr: u64) -> bool needs { MfCHost, MfCStateLease } {
+    if ptr == 0u64 { return false }
+    let .Some(st) = MfCStateLease.take() else { return false }
+    let local = overlaps_own_com_header(st, ptr, 8u64)
+    MfCStateLease.put(move st)
+    if local { return true }
+    MfCHost.is_external_mf_own_object(ptr)
+}
+
+priv fn lpcm_validate_cb_u(cb_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    if cb_va == 0u64 || lpcm_is_own_u(cb_va) { return E_INVALIDARG }
+    match validate_com_slots(cb_va, 5u64) { .Ok(()) => S_OK, .Err(hr) => hr }
+}
+
+priv fn lpcm_query_byte_stream_u(ptr: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    if ptr == 0u64 || lpcm_is_own_u(ptr) { return .Err(E_INVALIDARG) }
+    let (hr, bs_out) = com_call_qi_unlocked(ptr, IID_IMF_BYTE_STREAM)
+    if hr < 0i32 { return .Err(hr) }
+    if bs_out == 0u64 { return .Err(E_NOINTERFACE) }
+    if lpcm_is_own_u(bs_out) { return .Err(E_INVALIDARG) }
+    if validate_com_slots(bs_out, 15u64) is .Err(vhr) {
+        com_call_release_unlocked(bs_out)
+        return .Err(vhr)
+    }
+    .Ok(bs_out)
+}
+
+priv fn lpcm_bs_read_u32_u(bs: u64, slot: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let f = match com_method_hr(bs, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let sc = priv_alloc_zero_u(4u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target_unlocked(f, [bs, sc]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let val = win32_rt_base.rd_u32_io(sc) ?? 0u32
+    priv_free_u(sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(val) }
+}
+
+priv fn lpcm_bs_read_u64_u(bs: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let f = match com_method_hr(bs, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let sc = priv_alloc_zero_u(8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target_unlocked(f, [bs, sc]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let val = win32_rt_base.rd_u64_io(sc) ?? 0u64
+    priv_free_u(sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(val) }
+}
+
+priv fn lpcm_bs_read_content_type_u(bs: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let (qhr, attr_va) = com_call_qi_unlocked(bs, IID_IMF_ATTRIBUTES)
+    if qhr < 0i32 { return .Err(qhr) }
+    if attr_va == 0u64 { return .Err(E_NOINTERFACE) }
+    let len_fn = match com_method_hr(attr_va, 11u64) {
+        .Ok(f) => f
+        .Err(hr) => { com_call_release_unlocked(attr_va); return .Err(hr) }
+    }
+    let sc = priv_alloc_zero_u(24u64)
+    if sc == 0u64 {
+        com_call_release_unlocked(attr_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(sc, MF_BYTESTREAM_CONTENT_TYPE)
+    let r1 = invoke_target_unlocked(len_fn, [attr_va, sc, sc + 16u64]) ?? hresult_to_rax(E_FAIL)
+    let hr1 = (r1 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cch = (win32_rt_base.rd_u32_io(sc + 16u64) ?? 0u32).to_u64()
+    if hr1 < 0i32 {
+        priv_free_u(sc)
+        com_call_release_unlocked(attr_va)
+        return .Err(hr1)
+    }
+    if cch == 0u64 {
+        priv_free_u(sc)
+        com_call_release_unlocked(attr_va)
+        return .Err(MF_E_ASF_INVALIDDATA)
+    }
+    if cch > LPCM_MAX_MIME_CHARS {
+        priv_free_u(sc)
+        com_call_release_unlocked(attr_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let get_fn = match com_method_hr(attr_va, 12u64) {
+        .Ok(f) => f
+        .Err(hr) => {
+            priv_free_u(sc)
+            com_call_release_unlocked(attr_va)
+            return .Err(hr)
+        }
+    }
+    let buf = priv_alloc_zero_u((cch + 1u64) * 2u64)
+    if buf == 0u64 {
+        priv_free_u(sc)
+        com_call_release_unlocked(attr_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let r2 = invoke_target_unlocked(get_fn, [attr_va, sc, buf, cch + 1u64, sc + 20u64]) ?? hresult_to_rax(E_FAIL)
+    let hr2 = (r2 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let written = (win32_rt_base.rd_u32_io(sc + 20u64) ?? 0u32).to_u64()
+    priv_free_u(sc)
+    com_call_release_unlocked(attr_va)
+    if hr2 < 0i32 {
+        priv_free_u(buf)
+        return .Err(hr2)
+    }
+    let actual = min_u64(written, cch)
+    let raw_bytes: Vec<u8> = Vec.with_capacity(actual * 2u64)
+    for i in 0u64..actual {
+        let u = win32_rt_base.rd_u16_io(buf + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        raw_bytes.push((u & 0xFFu16).to_u8())
+        raw_bytes.push((u >> 8u16).to_u8())
+    }
+    priv_free_u(buf)
+    match (try win32_rt_base.utf16le_to_utf8_lossy(raw_bytes.view_of())) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(MF_E_ASF_INVALIDDATA)
+    }
+}
+
+priv fn lpcm_set_attr_u32_u(obj: u64, key: Guid, val: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let sc = priv_alloc_zero_u(16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, key)
+    let hr = com_call_hr_unlocked(obj, 21u64, [sc, val.to_u64()])
+    priv_free_u(sc)
+    hr
+}
+
+priv fn lpcm_set_attr_u64_u(obj: u64, key: Guid, val: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let sc = priv_alloc_zero_u(16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, key)
+    let hr = com_call_hr_unlocked(obj, 22u64, [sc, val])
+    priv_free_u(sc)
+    hr
+}
+
+priv fn lpcm_set_attr_str_u(obj: u64, key: Guid, val: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let sc = priv_alloc_zero_u(16u64)
+    let w: u64 = if MfCStateLease.take() is .Some(st) {
+        let p = alloc_wide_z_str(mut st, val)
+        MfCStateLease.put(move st)
+        p
+    } else {
+        0u64
+    }
+    if sc == 0u64 || w == 0u64 {
+        priv_free_u(sc)
+        priv_free_u(w)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(sc, key)
+    let hr = com_call_hr_unlocked(obj, 25u64, [sc, w])
+    priv_free_u(sc)
+    priv_free_u(w)
+    hr
+}
+
+priv fn lpcm_cleanup_open_u(
+    bs: u64, mt: u64, sd: u64, h: u64, pd: u64, ev: u64, sev: u64,
+) needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
+    com_call_release_unlocked(sev)
+    com_call_release_unlocked(ev)
+    com_call_release_unlocked(pd)
+    com_call_release_unlocked(h)
+    com_call_release_unlocked(sd)
+    com_call_release_unlocked(mt)
+    com_call_release_unlocked(bs)
+}
+
+priv fn lpcm_source_release_base_u(base: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    if base == 0u64 { return .Some(0u32) }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    if !lpcm_source_intact(st, base) {
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    let .Some(s) = st.lpcm_sources.remove(base) else {
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if s.refs == 0u32 {
+        st.lpcm_sources.insert(base, move s)
+        MfCStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if s.refs > 1u32 {
+        s.refs -= 1u32
+        let r = s.refs
+        st.lpcm_sources.insert(base, move s)
+        MfCStateLease.put(move st)
+        return .Some(r)
+    }
+    let stream_va = s.stream_va
+    let stream_events_va = s.stream_events_va
+    let events_va = s.events_va
+    let stream_descriptor_va = s.stream_descriptor_va
+    let descriptor_va = s.descriptor_va
+    priv_free(mut st, base)
+    MfCStateLease.put(move st)
+    com_call_release_unlocked(stream_va)
+    com_call_release_unlocked(stream_events_va)
+    com_call_release_unlocked(events_va)
+    com_call_release_unlocked(stream_descriptor_va)
+    com_call_release_unlocked(descriptor_va)
+    .Some(0u32)
+}
+
+priv fn lpcm_source_shutdown_u(this_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(b) = lpcm_source_pin_base(st, this_va, LPCM_IFACE_SOURCE) else {
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    let .Some(s) = st.lpcm_sources.remove(b) else {
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if s.phase == LPCM_PHASE_SHUTDOWN {
+        st.lpcm_sources.insert(b, move s)
+        MfCStateLease.put(move st)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    s.phase = LPCM_PHASE_SHUTDOWN
+    let old_bs = s.stream_va
+    s.stream_va = 0u64
+    let ev_va = s.events_va
+    let sev_va = s.stream_events_va
+    st.lpcm_sources.insert(b, move s)
+    MfCStateLease.put(move st)
+    com_call_release_unlocked(old_bs)
+    let _ = com_call_hr_unlocked(sev_va, 9u64, [])
+    let _ = com_call_hr_unlocked(ev_va, 9u64, [])
+    .Some(S_OK)
+}
+
+priv fn lpcm_shutdown_and_release_src_u(src_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    if src_va == 0u64 { return }
+    let _ = lpcm_source_shutdown_u(src_va)
+    let _ = lpcm_source_release_base_u(src_va)
+}
+
+priv fn lpcm_forget_completion_u(result_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfCStateLease.take() else { return }
+    let removed = st.lpcm_completions.remove(result_va)
+    MfCStateLease.put(move st)
+    if removed is .Some(c) && c.source_va != 0u64 {
+        lpcm_shutdown_and_release_src_u(c.source_va)
+    }
+}
+
+priv fn lpcm_open_source_u(bs_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let caps = match lpcm_bs_read_u32_u(bs_va, 3u64) {
+        .Ok(c) => c
+        .Err(hr) => { com_call_release_unlocked(bs_va); return .Err(hr) }
+    }
+    if (caps & LPCM_BS_READABLE) == 0u32 {
+        com_call_release_unlocked(bs_va)
+        return .Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+    }
+    let is_seekable = (caps & LPCM_BS_SEEKABLE) != 0u32
+    let mime_raw = match lpcm_bs_read_content_type_u(bs_va) {
+        .Ok(s) => s
+        .Err(hr) => { com_call_release_unlocked(bs_va); return .Err(hr) }
+    }
+    let fmt = match parse_lpcm_mime(mime_raw) {
+        .Ok(f) => f
+        .Err(hr) => { com_call_release_unlocked(bs_va); return .Err(hr) }
+    }
+    let data_start: u64 = if is_seekable {
+        0u64
+    } else {
+        match lpcm_bs_read_u64_u(bs_va, 6u64) {
+            .Ok(p) => p
+            .Err(hr) => { com_call_release_unlocked(bs_va); return .Err(hr) }
+        }
+    }
+    let data_end: Option<u64> = match lpcm_bs_read_u64_u(bs_va, 4u64) {
+        .Ok(l) => .Some(l)
+        .Err(hr) if hr == MF_E_BYTESTREAM_UNKNOWN_LENGTH => .None
+        .Err(hr) => { com_call_release_unlocked(bs_va); return .Err(hr) }
+    }
+    let duration_hns: Option<i64> = match data_end {
+        .Some(end) => .Some(lpcm_bytes_to_hns(sat_sub64(end, data_start), fmt.avg_bytes_per_sec))
+        .None => .None
+    }
+    let (mthr, mt_va) = MfCHost.mf_create_media_type()
+    if mthr < 0i32 || mt_va == 0u64 {
+        com_call_release_unlocked(bs_va)
+        return .Err(if mthr < 0i32 { mthr } else { E_UNEXPECTED })
+    }
+    let wfx = lpcm_wfx_bytes(fmt)
+    let wfx_va = priv_alloc_u(18u64)
+    if wfx_va == 0u64 {
+        lpcm_cleanup_open_u(bs_va, mt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_bytes(wfx_va, wfx)
+    let ihr = MfCHost.mf_init_media_type_from_wfx(mt_va, wfx_va, 18u32)
+    priv_free_u(wfx_va)
+    if ihr < 0i32 {
+        lpcm_cleanup_open_u(bs_va, mt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Err(ihr)
+    }
+    let (sdhr, sd_va) = MfCHost.mf_create_stream_descriptor(0u32, mt_va)
+    if sdhr < 0i32 || sd_va == 0u64 {
+        lpcm_cleanup_open_u(bs_va, mt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Err(if sdhr < 0i32 { sdhr } else { E_UNEXPECTED })
+    }
+    let sc = priv_alloc_zero_u(8u64)
+    if sc == 0u64 {
+        lpcm_cleanup_open_u(bs_va, mt_va, sd_va, 0u64, 0u64, 0u64, 0u64)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hhr = com_call_hr_unlocked(sd_va, 34u64, [sc])
+    let h_va = win32_rt_base.rd_u64_io(sc) ?? 0u64
+    priv_free_u(sc)
+    if hhr < 0i32 || h_va == 0u64 {
+        lpcm_cleanup_open_u(bs_va, mt_va, sd_va, h_va, 0u64, 0u64, 0u64)
+        return .Err(if hhr < 0i32 { hhr } else { E_UNEXPECTED })
+    }
+    let sthr = com_call_hr_unlocked(h_va, 6u64, [mt_va])
+    com_call_release_unlocked(h_va)
+    com_call_release_unlocked(mt_va)
+    if sthr < 0i32 {
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, 0u64, 0u64, 0u64)
+        return .Err(sthr)
+    }
+    let (pdhr, pd_va) = MfCHost.mf_create_presentation_descriptor(sd_va)
+    if pdhr < 0i32 || pd_va == 0u64 {
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, 0u64, 0u64, 0u64)
+        return .Err(if pdhr < 0i32 { pdhr } else { E_UNEXPECTED })
+    }
+    let mut_hr = com_call_hr_unlocked(pd_va, 35u64, [0u64])
+    if mut_hr >= 0i32 { mut_hr = lpcm_set_attr_str_u(pd_va, MF_PD_MIME_TYPE, fmt.mime_raw) }
+    if mut_hr >= 0i32 {
+        if data_end is .Some(end) {
+            mut_hr = lpcm_set_attr_u64_u(pd_va, MF_PD_TOTAL_FILE_SIZE, end)
+        }
+    }
+    if mut_hr >= 0i32 {
+        let br = min_u64(sat_mul64(fmt.avg_bytes_per_sec.to_u64(), 8u64), std.u32.MAX.to_u64()).to_u32()
+        mut_hr = lpcm_set_attr_u32_u(pd_va, MF_PD_AUDIO_ENCODING_BITRATE, br)
+    }
+    if mut_hr >= 0i32 {
+        if duration_hns is .Some(dur) {
+            mut_hr = lpcm_set_attr_u64_u(pd_va, MF_PD_DURATION, dur.cast_unsigned())
+        }
+    }
+    if mut_hr < 0i32 {
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, pd_va, 0u64, 0u64)
+        return .Err(mut_hr)
+    }
+    let (evhr, ev_va) = MfCHost.mf_create_event_queue()
+    if evhr < 0i32 || ev_va == 0u64 {
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, pd_va, 0u64, 0u64)
+        return .Err(if evhr < 0i32 { evhr } else { E_UNEXPECTED })
+    }
+    let (sevhr, sev_va) = MfCHost.mf_create_event_queue()
+    if sevhr < 0i32 || sev_va == 0u64 {
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, pd_va, ev_va, 0u64)
+        return .Err(if sevhr < 0i32 { sevhr } else { E_UNEXPECTED })
+    }
+    let .Some(st) = MfCStateLease.take() else {
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, pd_va, ev_va, sev_va)
+        return .Err(E_UNEXPECTED)
+    }
+    if st.destroyed || st.lpcm_sources.len() >= LPCM_MAX_LIVE_SOURCES || !ensure_vtables(mut st) {
+        MfCStateLease.put(move st)
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, pd_va, ev_va, sev_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hdr = alloc_com_header(mut st, [
+        st.vtables.lpcm_source,
+        st.vtables.lpcm_svc,
+        st.vtables.lpcm_rate_sup,
+        st.vtables.lpcm_rate_ctl,
+    ])
+    if hdr == 0u64 {
+        MfCStateLease.put(move st)
+        lpcm_cleanup_open_u(bs_va, 0u64, sd_va, 0u64, pd_va, ev_va, sev_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.lpcm_sources.insert(hdr, LpcmSourceEntry {
+        refs: 1u32
+        cursor_busy: false
+        format: move fmt
+        is_seekable
+        data_start
+        data_end
+        duration_hns
+        descriptor_va: pd_va
+        stream_descriptor_va: sd_va
+        events_va: ev_va
+        stream_events_va: sev_va
+        phase: LPCM_PHASE_STOPPED
+        stream_va: bs_va
+        stream_created: false
+        stream_selected: true
+        cursor_byte: data_start
+        discontinuity: true
+        eos_sent: false
+        rate: 1.0f32
+        thinned: false
+    })
+    MfCStateLease.put(move st)
+    .Ok(hdr)
+}
+
+priv fn lpcm_plugin_begin_u(a: Win64Args) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let this_va = a.rcx
+    let bs_va = a.rdx
+    let url_va = a.r8
+    let flags = a.u32(3u64)
+    let props_va = a.arg(4u64)
+    let cancel_va = a.arg(5u64)
+    let cb_va = a.arg(6u64)
+    let st_va = a.arg(7u64)
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    if cancel_va != 0u64 && write_checked_u64(st, cancel_va, 0u64).is_err() {
+        MfCStateLease.put(move st)
+        return .Some(E_POINTER)
+    }
+    let .Some(plugin) = lpcm_plugin_live(st, this_va) else {
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if bs_va == 0u64 || cb_va == 0u64 {
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if (flags & (LPCM_RES_MEDIASOURCE | LPCM_RES_BYTESTREAM)) == (LPCM_RES_MEDIASOURCE | LPCM_RES_BYTESTREAM)
+        || (flags & (LPCM_RES_IGNORE_EXT | LPCM_RES_KEEP_ALIVE)) == (LPCM_RES_IGNORE_EXT | LPCM_RES_KEEP_ALIVE)
+    {
+        MfCStateLease.put(move st)
+        return .Some(MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS)
+    }
+    if (flags & LPCM_RES_BYTESTREAM) != 0u32 {
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if url_va != 0u64 {
+        let (_, url_str) = match read_guest_wide_lossy(url_va, LPCM_MAX_URL_CHARS) {
+            .Ok(p) => p
+            .Err(hr) => { MfCStateLease.put(move st); return .Some(hr) }
+        }
+        let uhr = reject_network_url_hint(url_str)
+        if uhr < 0i32 { MfCStateLease.put(move st); return .Some(uhr) }
+    }
+    let cb_local = overlaps_own_com_header(st, cb_va, 8u64)
+    let owner_id = plugin.owner_id
+    MfCStateLease.put(move st)
+    if cb_local || MfCHost.is_external_mf_own_object(cb_va) { return .Some(E_INVALIDARG) }
+    if validate_com_slots(cb_va, 5u64) is .Err(vcb) { return .Some(vcb) }
+    let vst = lpcm_validate_opt_unk(st_va)
+    if vst < 0i32 { return .Some(vst) }
+    let vpr = lpcm_validate_opt_unk(props_va)
+    if vpr < 0i32 { return .Some(vpr) }
+
+    let .Some(st1) = MfCStateLease.take() else { return .None }
+    if st1.destroyed {
+        MfCStateLease.put(move st1)
+        return .Some(E_INVALIDARG)
+    }
+    let .Some(p_ent) = st1.lpcm_plugins.remove(this_va) else {
+        MfCStateLease.put(move st1)
+        return .Some(E_INVALIDARG)
+    }
+    if p_ent.refs == 0u32 || p_ent.owner_id != owner_id {
+        st1.lpcm_plugins.insert(this_va, p_ent)
+        MfCStateLease.put(move st1)
+        return .Some(E_INVALIDARG)
+    }
+    if st1.lpcm_pending_ops >= LPCM_MAX_PENDING_OPS {
+        st1.lpcm_plugins.insert(this_va, p_ent)
+        MfCStateLease.put(move st1)
+        return .Some(E_OUTOFMEMORY)
+    }
+    p_ent.pin_count = add_ref_u32(p_ent.pin_count)
+    st1.lpcm_plugins.insert(this_va, p_ent)
+    st1.lpcm_pending_ops += 1u64
+    MfCStateLease.put(move st1)
+    defer lpcm_plugin_unpin_u(this_va)
+    defer lpcm_dec_pending_u()
+
+    let bs_owned = match lpcm_query_byte_stream_u(bs_va) {
+        .Ok(b) => b
+        .Err(hr) => return .Some(hr)
+    }
+    let src_va = match lpcm_open_source_u(bs_owned) {
+        .Ok(s) => s
+        .Err(hr) => return .Some(hr)
+    }
+    let vcb2 = lpcm_validate_cb_u(cb_va)
+    if vcb2 < 0i32 {
+        lpcm_shutdown_and_release_src_u(src_va)
+        return .Some(vcb2)
+    }
+    let cb_w = match capture_watch(cb_va, [1u64, 2u64, 3u64, 4u64]) {
+        .Ok(w) => w
+        .Err(hr) => {
+            lpcm_shutdown_and_release_src_u(src_va)
+            return .Some(hr)
+        }
+    }
+    let st_w: Option<MethodWatch> = if st_va == 0u64 {
+        .None
+    } else {
+        match capture_watch(st_va, [1u64, 2u64]) {
+            .Ok(w) => .Some(move w)
+            .Err(hr) => {
+                lpcm_shutdown_and_release_src_u(src_va)
+                return .Some(hr)
+            }
+        }
+    }
+    if com_call_add_ref_unlocked(cb_va).is_none() || watch_validate_all(cb_w).is_err() {
+        watch_release_unlocked(cb_w)
+        lpcm_shutdown_and_release_src_u(src_va)
+        return .Some(E_POINTER)
+    }
+    if st_w is .Some(sw) {
+        if com_call_add_ref_unlocked(st_va).is_none() || watch_validate_all(sw).is_err() {
+            watch_release_unlocked(sw)
+            watch_release_unlocked(cb_w)
+            lpcm_shutdown_and_release_src_u(src_va)
+            return .Some(E_POINTER)
+        }
+    }
+    if cancel_va != 0u64 && evr_write_checked_u64_u(cancel_va, 0u64).is_err() {
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w)
+        lpcm_shutdown_and_release_src_u(src_va)
+        return .Some(E_POINTER)
+    }
+    let (ahr, res_va) = MfCHost.mf_create_async_result(0u64, cb_va, st_va)
+    let inserted = false
+    if ahr >= 0i32 && res_va != 0u64 {
+        if MfCStateLease.take() is .Some(st2) {
+            if !st2.destroyed && !st2.lpcm_completions.contains(res_va) {
+                st2.lpcm_completions.insert(res_va, LpcmCompletionEntry { owner_id, source_va: src_va })
+                inserted = true
+            }
+            MfCStateLease.put(move st2)
+        }
+    }
+    if !inserted {
+        if res_va != 0u64 { com_call_release_unlocked(res_va) }
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w)
+        lpcm_shutdown_and_release_src_u(src_va)
+        return .Some(if ahr < 0i32 { ahr } else { E_UNEXPECTED })
+    }
+    let ihr = MfCHost.mf_invoke_callback(res_va)
+    if ihr < 0i32 { lpcm_forget_completion_u(res_va) }
+    com_call_release_unlocked(res_va)
+    if st_w is .Some(sw) { watch_release_unlocked(sw) }
+    watch_release_unlocked(cb_w)
+    .Some(ihr)
+}
+
+priv fn lpcm_plugin_end_u(a: Win64Args) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    let this_va = a.rcx
+    let res_va = a.rdx
+    let p_type = a.r8
+    let pp_obj = a.r9
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(plugin) = st.lpcm_plugins.remove(this_va) else {
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if plugin.refs == 0u32 {
+        st.lpcm_plugins.insert(this_va, plugin)
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if p_type == 0u64 || pp_obj == 0u64 {
+        st.lpcm_plugins.insert(this_va, plugin)
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if !writable_guest_span(st, p_type, 4u64) || !writable_guest_span(st, pp_obj, 8u64) {
+        st.lpcm_plugins.insert(this_va, plugin)
+        MfCStateLease.put(move st)
+        return .Some(E_POINTER)
+    }
+    if ranges_overlap(p_type, 4u64, pp_obj, 8u64)
+        || (res_va != 0u64 && ranges_overlap(res_va, 64u64, p_type, 4u64))
+        || (res_va != 0u64 && ranges_overlap(res_va, 64u64, pp_obj, 8u64))
+    {
+        st.lpcm_plugins.insert(this_va, plugin)
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    let _ = guest_wr_u32(p_type, LPCM_OBJ_INVALID)
+    let _ = guest_wr_u64(pp_obj, 0u64)
+    let owner_id = plugin.owner_id
+    plugin.pin_count = add_ref_u32(plugin.pin_count)
+    st.lpcm_plugins.insert(this_va, plugin)
+    MfCStateLease.put(move st)
+    defer lpcm_plugin_unpin_u(this_va)
+
+    if res_va == 0u64 { return .Some(E_INVALIDARG) }
+    if !MfCHost.mf_is_live_native_result(res_va) { return .Some(E_UNEXPECTED) }
+    let status = com_call_hr_unlocked(res_va, 4u64, [])
+    if status < 0i32 { return .Some(status) }
+    let .Some(st2) = MfCStateLease.take() else { return .None }
+    let .Some(done) = st2.lpcm_completions.remove(res_va) else {
+        MfCStateLease.put(move st2)
+        return .Some(E_UNEXPECTED)
+    }
+    if done.owner_id != owner_id || done.source_va == 0u64 {
+        st2.lpcm_completions.insert(res_va, done)
+        MfCStateLease.put(move st2)
+        return .Some(E_UNEXPECTED)
+    }
+    let src_va = done.source_va
+    done.source_va = 0u64
+    st2.lpcm_completions.insert(res_va, done)
+    if !writable_guest_span(st2, p_type, 4u64) || !writable_guest_span(st2, pp_obj, 8u64) {
+        MfCStateLease.put(move st2)
+        lpcm_shutdown_and_release_src_u(src_va)
+        return .Some(E_POINTER)
+    }
+    let _ = guest_wr_u32(p_type, LPCM_OBJ_MEDIASOURCE)
+    let _ = guest_wr_u64(pp_obj, src_va)
+    MfCStateLease.put(move st2)
+    .Some(S_OK)
+}
+
+priv fn try_dispatch_lpcm_unlocked(
+    slot: u64,
+    a: Win64Args,
+) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
+    if slot != VT_LPCM_PLUGIN_BASE + 3u64
+        && slot != VT_LPCM_PLUGIN_BASE + 4u64
+        && slot != VT_LPCM_SOURCE_BASE + 2u64
+        && slot != VT_LPCM_SOURCE_BASE + 12u64
+    {
+        return .Fallback
+    }
+    let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    MfCStateLease.put(move st)
+    if dead { return .Fallback }
+    if slot == VT_LPCM_SOURCE_BASE + 2u64 {
+        return match lpcm_source_release_base_u(a.rcx) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+    }
+    let res = if slot == VT_LPCM_PLUGIN_BASE + 3u64 {
+        lpcm_plugin_begin_u(a)
+    } else if slot == VT_LPCM_PLUGIN_BASE + 4u64 {
+        lpcm_plugin_end_u(a)
+    } else {
+        lpcm_source_shutdown_u(a.rcx)
+    }
+    match res { .Some(hr) => .Handled(hresult_to_rax(hr)), .None => .StateUnavailable }
+}

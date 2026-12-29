@@ -678,7 +678,7 @@ pub fn try_dispatch_unlocked_io(
     a: Win64Args,
 ) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
-        if id != 4u32 && id != 6u32 && id != 10u32 { return .Fallback }
+        if id != 4u32 && id != 6u32 && id != 8u32 && id != 10u32 { return .Fallback }
         let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
         let dead = st.destroyed
         MfCStateLease.put(move st)
@@ -687,6 +687,8 @@ pub fn try_dispatch_unlocked_io(
             mf_create_nsc_byte_stream_plugin_unlocked(a.rcx, a.rdx)
         } else if id == 6u32 {
             mf_create_sequencer_source_remote_stream_unlocked(a.rcx, a.rdx, a.r8)
+        } else if id == 8u32 {
+            create_video_renderer_with_hwnd_u(0u64, a.rcx, a.rdx)
         } else {
             mf_get_multiple_service_providers_unlocked(a.rcx, a.rdx, a.r8, a.r9)
         }
@@ -718,6 +720,14 @@ pub fn try_dispatch_unlocked_io(
         MfCStateLease.put(move st)
         if dead { return .Fallback }
         return dispatch_collection_unlocked(cs, a)
+    }
+    if slot >= VT_EVR_SINK_BASE && slot < VT_EVR_ACTIVATE_BASE + 36u64 {
+        let evr_res = try_dispatch_evr_unlocked(slot, a)
+        if !(evr_res is .Fallback) { return evr_res }
+    }
+    if slot >= VT_LPCM_PLUGIN_BASE && slot < VT_LPCM_SVC_BASE {
+        let lpcm_res = try_dispatch_lpcm_unlocked(slot, a)
+        if !(lpcm_res is .Fallback) { return lpcm_res }
     }
     if slot >= VT_SEQ_REMOTE_BASE && slot < VT_SEQ_SHUTDOWN_BASE {
         let ss = slot - VT_SEQ_REMOTE_BASE

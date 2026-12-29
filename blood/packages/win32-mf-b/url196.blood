@@ -18,6 +18,7 @@ priv struct UrlmonSchemeEntry {
     va: u64
     refs: u32
     owner_id: u64
+    pin_count: u32
 }
 
 @derive(Copy)
@@ -126,6 +127,15 @@ priv fn urlmon_pin_scheme(state: MfBState, this: u64) -> Option<u64> needs {
     if !state.urlmon_schemes[idx].alive || state.urlmon_schemes[idx].refs == 0u32 { return .None }
     if !header_vtbl_intact(this, state.vtables.urlmon_scheme) { return .None }
     .Some(idx)
+}
+
+priv fn urlmon_drop_scheme_if_dead(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if idx >= state.urlmon_schemes.len() || !state.urlmon_schemes[idx].alive { return }
+    if state.urlmon_schemes[idx].refs != 0u32 || state.urlmon_schemes[idx].pin_count != 0u32 { return }
+    let va = state.urlmon_schemes[idx].va
+    state.urlmon_schemes[idx].alive = false
+    let _ = state.urlmon_scheme_by_va.remove(va)
+    free_com_header(mut state, va)
 }
 
 priv fn urlmon_pin_cookie(state: MfBState, this: u64) -> Option<u64> needs {
@@ -464,12 +474,7 @@ priv fn dispatch_urlmon_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> 
             let .Some(idx) = urlmon_pin_scheme(state, a.rcx) else { return 0u64 }
             let r = sat_sub32(state.urlmon_schemes[idx].refs, 1u32)
             state.urlmon_schemes[idx].refs = r
-            if r == 0u32 {
-                let va = state.urlmon_schemes[idx].va
-                state.urlmon_schemes[idx].alive = false
-                let _ = state.urlmon_scheme_by_va.remove(va)
-                free_com_header(mut state, va)
-            }
+            if r == 0u32 { urlmon_drop_scheme_if_dead(mut state, idx) }
             r.to_u64()
         }
         3u64 => hresult_to_rax(urlmon_begin_create_object(mut state, a))
@@ -713,7 +718,7 @@ pub fn mf_create_urlmon_scheme_plugin(
     if va == 0u64 { return E_OUTOFMEMORY }
     let oid = next_id(mut state)
     let idx = state.urlmon_schemes.len()
-    state.urlmon_schemes.push(UrlmonSchemeEntry { alive: true, va, refs: 1u32, owner_id: oid })
+    state.urlmon_schemes.push(UrlmonSchemeEntry { alive: true, va, refs: 1u32, owner_id: oid, pin_count: 0u32 })
     state.urlmon_scheme_by_va.insert(va, idx)
     if write_guest_u64(state, ppv_handler, va) < 0i32 {
         state.urlmon_schemes[idx].alive = false

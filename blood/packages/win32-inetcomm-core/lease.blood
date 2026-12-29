@@ -262,22 +262,287 @@ priv fn icc_ras_fill_combo_u(a: Win64Args) -> InetCommCoreUnlockedResult needs {
     .Handled(hr_to_rax(S_OK))
 }
 
-/// Dispatch `IRASTransport` methods that invoke guest callbacks or window
-/// procedures without holding `InetCommCoreState`, routing caller-buffer I/O
-/// through `win32_rt_base.GuestIo`.
+priv fn icc_imap_release_u(this_va: u64) -> InetCommCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = InetCommCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(e) = lookup_com_checked(st, this_va, KIND_IMAP) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let .Some(obj) = st.imaps.remove(e.id) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if obj.refs <= 1u32 {
+        let base = obj.base
+        let cb = obj.callback
+        free_com_header(mut st, base)
+        if st.transport_leases > 0u64 { st.transport_leases -= 1u64 }
+        InetCommCoreStateLease.put(move st)
+        icc_release_cb_u(cb)
+        .Handled(0u64)
+    } else {
+        obj.refs -= 1u32
+        let r = obj.refs.to_u64()
+        st.imaps.insert(e.id, move obj)
+        InetCommCoreStateLease.put(move st)
+        .Handled(r)
+    }
+}
+
+priv fn icc_imap_handsoff_u(this_va: u64) -> InetCommCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = InetCommCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(e) = lookup_com_checked(st, this_va, KIND_IMAP) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(obj) = st.imaps.remove(e.id) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let old = obj.callback
+    obj.callback = 0u64
+    st.imaps.insert(e.id, move obj)
+    InetCommCoreStateLease.put(move st)
+    if old != 0u64 {
+        icc_release_cb_u(old)
+        .Handled(hr_to_rax(S_OK))
+    } else {
+        .Handled(hr_to_rax(S_FALSE))
+    }
+}
+
+priv fn icc_imap_replace_cb_u(
+    this_va: u64,
+    path_va: u64,
+    wide_path: bool,
+    check_path: bool,
+    cb_va: u64,
+    mark_init: bool,
+) -> InetCommCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st0) = InetCommCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        InetCommCoreStateLease.put(move st0)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let e_opt = lookup_com_checked(st0, this_va, KIND_IMAP)
+    InetCommCoreStateLease.put(move st0)
+    let .Some(e) = e_opt else { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    if check_path {
+        let chr = if wide_path { check_optional_wide_path(path_va) } else { check_optional_ansi_path(path_va) }
+        if chr < 0i32 { return .Handled(hr_to_rax(chr)) }
+    }
+    let id = e.id
+    let new_cb = match icc_retain_cb_u(cb_va) {
+        .Ok(v) => v
+        .Err(err_hr) => return .Handled(hr_to_rax(err_hr))
+    }
+    let .Some(st1) = InetCommCoreStateLease.take() else {
+        icc_release_cb_u(new_cb)
+        return .StateUnavailable
+    }
+    if st1.destroyed {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(e2) = lookup_com_checked(st1, this_va, KIND_IMAP) else {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    if e2.id != id {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(obj) = st1.imaps.remove(id) else {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    if mark_init { obj.initialized = true }
+    let old = obj.callback
+    obj.callback = new_cb
+    st1.imaps.insert(id, move obj)
+    InetCommCoreStateLease.put(move st1)
+    icc_release_cb_u(old)
+    .Handled(hr_to_rax(S_OK))
+}
+
+priv fn icc_nntp_release_u(this_va: u64) -> InetCommCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = InetCommCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(e) = lookup_com_checked(st, this_va, KIND_NNTP) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let .Some(obj) = st.nntps.remove(e.id) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if obj.refs <= 1u32 {
+        let base = obj.base
+        let cb = obj.callback
+        free_com_header(mut st, base)
+        if st.transport_leases > 0u64 { st.transport_leases -= 1u64 }
+        InetCommCoreStateLease.put(move st)
+        icc_release_cb_u(cb)
+        .Handled(0u64)
+    } else {
+        obj.refs -= 1u32
+        let r = obj.refs.to_u64()
+        st.nntps.insert(e.id, move obj)
+        InetCommCoreStateLease.put(move st)
+        .Handled(r)
+    }
+}
+
+priv fn icc_nntp_handsoff_u(this_va: u64) -> InetCommCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st) = InetCommCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(e) = lookup_com_checked(st, this_va, KIND_NNTP) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(obj) = st.nntps.remove(e.id) else {
+        InetCommCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let old = obj.callback
+    obj.callback = 0u64
+    st.nntps.insert(e.id, move obj)
+    InetCommCoreStateLease.put(move st)
+    if old != 0u64 {
+        icc_release_cb_u(old)
+        .Handled(hr_to_rax(S_OK))
+    } else {
+        .Handled(hr_to_rax(S_FALSE))
+    }
+}
+
+priv fn icc_nntp_init_u(
+    this_va: u64,
+    path_va: u64,
+    wide_path: bool,
+    cb_va: u64,
+) -> InetCommCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease,
+    win32_rt_base.GuestIo
+} {
+    let .Some(st0) = InetCommCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        InetCommCoreStateLease.put(move st0)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let e_opt = lookup_com_checked(st0, this_va, KIND_NNTP)
+    InetCommCoreStateLease.put(move st0)
+    let .Some(e) = e_opt else { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    let chr = if wide_path { check_optional_wide_path(path_va) } else { check_optional_ansi_path(path_va) }
+    if chr < 0i32 { return .Handled(hr_to_rax(chr)) }
+    let id = e.id
+    let new_cb = match icc_retain_cb_u(cb_va) {
+        .Ok(v) => v
+        .Err(err_hr) => return .Handled(hr_to_rax(err_hr))
+    }
+    let .Some(st1) = InetCommCoreStateLease.take() else {
+        icc_release_cb_u(new_cb)
+        return .StateUnavailable
+    }
+    if st1.destroyed {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(e2) = lookup_com_checked(st1, this_va, KIND_NNTP) else {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    if e2.id != id {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(obj) = st1.nntps.remove(id) else {
+        InetCommCoreStateLease.put(move st1)
+        icc_release_cb_u(new_cb)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    obj.initialized = true
+    let old = obj.callback
+    obj.callback = new_cb
+    st1.nntps.insert(id, move obj)
+    InetCommCoreStateLease.put(move st1)
+    icc_release_cb_u(old)
+    .Handled(hr_to_rax(S_OK))
+}
+
+/// Dispatch `IRASTransport`, `IIMAPTransport*`, and `INNTPTransport*` methods
+/// that invoke guest callbacks or window procedures without holding
+/// `InetCommCoreState`, routing caller-buffer I/O through `win32_rt_base.GuestIo`.
 pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> InetCommCoreUnlockedResult needs { port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(target) = decode_vtable_va(va) else { return .Fallback }
-    if target.iface != VT_RAS { return .Fallback }
-    match target.slot {
-        2u32 => icc_ras_release_u(a.rcx)
-        8u32 => icc_ras_handsoff_u(a.rcx)
-        12u32 => icc_ras_init_new_u(a.rcx, a.rdx)
-        15u32 => icc_ras_fill_combo_u(a)
-        _ => .Fallback
+    if target.iface == VT_RAS {
+        return match target.slot {
+            2u32 => icc_ras_release_u(a.rcx)
+            8u32 => icc_ras_handsoff_u(a.rcx)
+            12u32 => icc_ras_init_new_u(a.rcx, a.rdx)
+            15u32 => icc_ras_fill_combo_u(a)
+            _ => .Fallback
+        }
     }
+    if target.iface == VT_IMAP {
+        return match target.slot {
+            2u32 => icc_imap_release_u(a.rcx)
+            8u32 => icc_imap_handsoff_u(a.rcx)
+            12u32 => icc_imap_replace_cb_u(a.rcx, a.rdx, false, true, a.r8, true)
+            39u32 => icc_imap_replace_cb_u(a.rcx, 0u64, false, false, a.rdx, false)
+            50u32 => icc_imap_replace_cb_u(a.rcx, a.rdx, true, true, a.r8, true)
+            _ => .Fallback
+        }
+    }
+    if target.iface == VT_NNTP {
+        return match target.slot {
+            2u32 => icc_nntp_release_u(a.rcx)
+            8u32 => icc_nntp_handsoff_u(a.rcx)
+            12u32 => icc_nntp_init_u(a.rcx, a.rdx, false, a.r8)
+            34u32 => icc_nntp_init_u(a.rcx, a.rdx, true, a.r8)
+            _ => .Fallback
+        }
+    }
+    .Fallback
 }
 
 /// Dispatch `IRASTransport` methods without holding `InetCommCoreState` under

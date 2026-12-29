@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/url196.rs, adapted from Wine
+// 11.23 / 12.0-rc2 dlls/mf/scheme_handler.c.
+// Copyright (C) 1993-2026 the Wine project authors; Nikolay Sivov (2022, for
+// CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused re-entrancy unit tests for `MfBStateLease` and urlmon scheme plugin
+/// unlocked dispatch (`lease.blood`).
+namespace win32_mf_b
+
+priv fn ltb_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<MfBState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestMfBLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<MfBState>>>,
+): MfBStateLease {
+    defer ltb_release_slot(move slot)
+
+    fn take() -> Option<MfBState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: MfBState) {
+        let staged = std.sync.Mutex.new<Vec<MfBState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+priv struct LtbProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    mode: u64
+    target: u64
+    rel_ret: u64
+    put_hr: i32
+    put_addref: bool
+    last_job: u64
+    cb_add_cnt: u64
+    cb_rel_cnt: u64
+}
+
+priv fn ltb_probe_new() -> LtbProbe {
+    LtbProbe {
+        hits: 0u64, reentered: 0u64, blocked: 0u64, mode: 0u64, target: 0u64,
+        rel_ret: 99u64, put_hr: S_OK, put_addref: true, last_job: 0u64,
+        cb_add_cnt: 0u64, cb_rel_cnt: 0u64,
+    }
+}
+
+priv fn ltb_release_probe(move s: std.sync.Shared<std.sync.Mutex<LtbProbe>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv const LTB_FN_BASE: u64 = 0x5100_0000u64
+
+priv fn ltb_dispatch_self(fn_va: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease, win32_rt_base.GuestIo
+} {
+    match try_dispatch_unlocked_io(fn_va, a) {
+        .Handled(v) => return .Some(v)
+        .StateUnavailable => return .None
+        .Fallback => {}
+    }
+    let .Some(st) = MfBStateLease.take() else { return .None }
+    let r = dispatch_va_with_host(mut st, fn_va, a)
+    MfBStateLease.put(move st)
+    r
+}
+
+priv layer LtbProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtbProbe>>,
+    live_ar: u64,
+): MfBHost needs { port_guest_mem.GuestMemSys, MfBStateLease, win32_rt_base.GuestIo } {
+    defer ltb_release_probe(move probe)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= LTB_FN_BASE && fn_va < LTB_FN_BASE + 16u64 * 16u64 && ((fn_va - LTB_FN_BASE) % 16u64) == 0u64
+    }
+    fn call_guest_xmm(fn_va: u64, args: [u64], _xmm1_lo: u64, _xmm2_lo: u64) -> Option<u64> {
+        let free = if MfBStateLease.take() is .Some(st) {
+            MfBStateLease.put(move st)
+            true
+        } else { false }
+        let (mode, target) = probe.with { m =>
+            m.with { mut p =>
+                p.hits += 1u64
+                if free { p.reentered += 1u64 } else { p.blocked += 1u64 }
+                (p.mode, p.target)
+            }
+        }
+        let slot = (fn_va - LTB_FN_BASE) / 16u64
+        if slot == 1u64 {
+            probe.with { m => m.with { mut p => p.cb_add_cnt += 1u64 } }
+            if mode == 1u64 && target != 0u64 {
+                probe.with { m => m.with { mut p => p.mode = 0u64 } }
+                let rel_va = COM_VTABLE_BASE + (VT_URLMON_SCHEME_BASE + 2u64) * DISPATCH_STRIDE
+                let r = provide { LtbProbeHost(probe.share(), live_ar) } {
+                    ltb_dispatch_self(rel_va, Win64Args.from_regs(target, 0u64, 0u64, 0u64, 0u64)) ?? 77u64
+                }
+                probe.with { m => m.with { mut p => p.rel_ret = r } }
+            } else if mode == 2u64 && args.len() > 0u64 {
+                probe.with { m => m.with { mut p => p.mode = 0u64 } }
+                port_guest_mem.GuestMemSys.wr_u64(args[0u64], 0u64)
+            }
+            return .Some(2u64)
+        }
+        if slot == 2u64 {
+            probe.with { m => m.with { mut p => p.cb_rel_cnt += 1u64 } }
+            return .Some(1u64)
+        }
+        .Some(0u64)
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 1u64 }
+    fn system_time_100ns() -> Option<i64> { .Some(1000i64) }
+    fn notify_work_ready(_kind: WorkKind, _owner_id: u64) {}
+    fn co_create_instance(_c: port_bytes.Guid, _cls: u32, _r: port_bytes.Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn prop_variant_copy(_d: u64, _s: u64) -> HostHrResult { .Unavailable }
+    fn prop_variant_clear(_p: u64) -> HostHrResult { .Unavailable }
+    fn mf_create_event_queue() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_attributes(_n: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_media_type() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_media_event(_m: u32, _e: port_bytes.Guid, _h: i32, _p: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_presentation_descriptor(_s: [u64]) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_async_result(_o: u64, _c: u64, _s: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_is_live_native_async_result(ptr_va: u64) -> bool { live_ar != 0u64 && ptr_va == live_ar }
+    fn mf_invoke_callback(_ar: u64) -> i32 { S_OK }
+    fn mf_put_work_item(_q: u32, cb_va: u64, _s: u64) -> i32 {
+        let free = if MfBStateLease.take() is .Some(st) {
+            MfBStateLease.put(move st)
+            true
+        } else { false }
+        let (phr, do_add) = probe.with { m =>
+            m.with { mut p =>
+                p.hits += 1u64
+                if free { p.reentered += 1u64 } else { p.blocked += 1u64 }
+                p.last_job = cb_va
+                (p.put_hr, p.put_addref)
+            }
+        }
+        if do_add && phr >= 0i32 {
+            let add_va = COM_VTABLE_BASE + (VT_URLMON_JOB_BASE + 1u64) * DISPATCH_STRIDE
+            let _ = provide { LtbProbeHost(probe.share(), live_ar) } {
+                ltb_dispatch_self(add_va, Win64Args.from_regs(cb_va, 0u64, 0u64, 0u64, 0u64))
+            }
+        }
+        phr
+    }
+    fn mf_calculate_image_size(_s: port_bytes.Guid, _w: u32, _h: u32) -> (i32, u32) { (E_NOTIMPL, 0u32) }
+    fn mf_init_media_type_from_wave_format_ex(_m: u64, _w: [u8]) -> i32 { E_NOTIMPL }
+    fn mf_create_path_from_url(url: str) -> Result<str, i32> {
+        if url.starts_with("file:///C:/") { .Ok(url[8u64..url.len()].clone().replace("/", "\\")) }
+        else { .Err(E_INVALIDARG) }
+    }
+    fn mf_begin_create_file(_a: u32, _o: u32, _f: u32, _p: str, _c: u64, _s: u64, _w: bool) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_end_create_file(_r: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_cancel_create_file(_c: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_byte_stream_on_stream(_i: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_source_resolver() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn collect_session_service_providers(_p: u64, _v: [u64], _s: port_bytes.Guid, _i: port_bytes.Guid, _o: u64) -> i32 { E_NOTIMPL }
+    fn wrap_service_provider_collection(_o: u64, _out: u64) -> i32 { E_NOTIMPL }
+    fn url_open_blocking_stream(_u: str) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn get_full_path_name(raw: str) -> Result<str, u32> { .Ok(raw.replace("/", "\\")) }
+    fn resolve_guest_local_vfs(raw: str) -> Result<str, u32> { .Ok(raw.replace("/", "\\")) }
+    fn is_dos_device_name(_p: str) -> bool { false }
+    fn block_file_open(_p: str, _a: u32, _s: u32, _d: u32, _f: u32) -> Result<BlockFileInfo, i32> { .Err(E_NOTIMPL) }
+    fn block_file_read_at(_h: u64, _o: u64, _l: u64) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn block_file_write_at(_h: u64, _o: u64, _d: [u8]) -> i32 { E_NOTIMPL }
+    fn block_file_size(_h: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn block_file_set_len(_h: u64, _n: u64) -> i32 { E_NOTIMPL }
+    fn block_file_flush(_h: u64) -> i32 { E_NOTIMPL }
+    fn block_file_close(_h: u64) {}
+    fn audio_select_endpoint(_id: Option<str>) -> Result<AudioEndpointInfo, i32> { .Err(E_NOTIMPL) }
+    fn audio_client_open(_e: str, _sf: u32, _hc: bool, _c: u32, _hs: bool, _si: port_bytes.Guid, _w: [u8]) -> Result<AudioClientInfo, i32> { .Err(E_NOTIMPL) }
+    fn audio_client_start(_h: u64) -> i32 { E_NOTIMPL }
+    fn audio_client_stop(_h: u64, _r: bool) -> i32 { E_NOTIMPL }
+    fn audio_client_position(_h: u64) -> Result<(u64, i64), i32> { .Err(E_NOTIMPL) }
+    fn audio_client_padding(_h: u64) -> Result<u32, i32> { .Err(E_NOTIMPL) }
+    fn audio_client_submit_f32(_h: u64, _d: [u8]) -> i32 { E_NOTIMPL }
+    fn audio_client_close(_h: u64) {}
+}
+
+priv fn ltb_make_cb(mut h: win32_rt_base.GuestHeap) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = test_alloc(mut h, 64u64)
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vtbl + i * 8u64, LTB_FN_BASE + i * 16u64)
+    }
+    let obj = test_alloc(mut h, 16u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vtbl)
+    obj
+}
+
+test "mf_b urlmon scheme lease hostile release owner corrupt vtbl and job release" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<MfBState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let va_add = COM_VTABLE_BASE + (VT_URLMON_SCHEME_BASE + 1u64) * DISPATCH_STRIDE
+        let va_begin = COM_VTABLE_BASE + (VT_URLMON_SCHEME_BASE + 3u64) * DISPATCH_STRIDE
+        let va_end = COM_VTABLE_BASE + (VT_URLMON_SCHEME_BASE + 4u64) * DISPATCH_STRIDE
+        let va_cancel = COM_VTABLE_BASE + (VT_URLMON_SCHEME_BASE + 5u64) * DISPATCH_STRIDE
+        let va_jrel = COM_VTABLE_BASE + (VT_URLMON_JOB_BASE + 2u64) * DISPATCH_STRIDE
+        provide { TestMfBLease(slot.share()), MfBHost.Unavailable } {
+            assert try_dispatch_unlocked(va_add, z) is .Fallback
+            assert try_dispatch_unlocked(va_begin, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_end, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_cancel, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_jrel, z) is .StateUnavailable
+        }
+
+        let .Ok(heap) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+            std.sync.Shared.release_mutex(move slot); assert false; return
+        }
+        defer { let _ = try heap.destroy() }
+        let iid_va = test_alloc(mut heap, 16u64)
+        guest_write_guid_raw(iid_va, IID_IMFSCHEME_HANDLER)
+        let out_va = test_alloc(mut heap, 16u64)
+        let url_va = test_alloc(mut heap, 256u64)
+        test_write_wide(url_va, "file:///C:/sample.bin")
+        let stk = test_alloc(mut heap, 64u64)
+        let cb_va = ltb_make_cb(mut heap)
+        let saved_vtbl = port_guest_mem.GuestMemSys.rd_u64(cb_va)
+        let ar_va = ltb_make_cb(mut heap)
+        let obj_ty_va = test_alloc(mut heap, 4u64)
+        let obj_out_va = test_alloc(mut heap, 8u64)
+        let cookie_out = test_alloc(mut heap, 8u64)
+
+        let st = MfBState.new()
+        let probe = std.sync.Shared.new(std.sync.Mutex.new(ltb_probe_new()))
+        provide { TestMfBLease(slot.share()), LtbProbeHost(probe.share(), ar_va) } {
+            assert mf_create_urlmon_scheme_plugin(mut st, iid_va, out_va) == S_OK
+            let doomed = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert doomed != 0u64
+            MfBStateLease.put(move st)
+
+            // 1. HOSTILE_RELEASE_OWNER during AddRef keeps doomed pinned until return, then frees it.
+            probe.with { m => m.with { mut p => p.mode = 1u64; p.target = doomed } }
+            port_guest_mem.GuestMemSys.wr_u64(stk + 0u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, cb_va)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, 0u64)
+            let a_begin = Win64Args.from_regs(doomed, url_va, MF_RESOLUTION_BYTESTREAM.to_u64(), 0u64, stk)
+            win32_rt_base.tls_set_last_error(0x1357u32)
+            assert try_dispatch_unlocked(va_begin, a_begin) is .Handled(v) && v == hresult_to_rax(S_OK)
+            assert win32_rt_base.tls_get_last_error() == 0x1357u32
+            let (rel_ret, job_va, blk, hits, re) = probe.with { m =>
+                m.with { p => (p.rel_ret, p.last_job, p.blocked, p.hits, p.reentered) }
+            }
+            assert rel_ret == 0u64 && job_va != 0u64 && blk == 0u64 && hits >= 2u64 && re == hits
+
+            let .Some(s1) = MfBStateLease.take() else { assert false; return }
+            assert !s1.urlmon_scheme_by_va.contains(doomed)
+            assert s1.pending_async_ops == 1u64
+            MfBStateLease.put(move s1)
+
+            // Worker releases its retained job ref -> drops job and releases cb unlocked.
+            assert try_dispatch_unlocked(va_jrel, Win64Args.from_regs(job_va, 0u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+            let (adds, rels, blk2) = probe.with { m => m.with { p => (p.cb_add_cnt, p.cb_rel_cnt, p.blocked) } }
+            assert adds == 1u64 && rels == 1u64 && blk2 == 0u64
+
+            // 2. HOSTILE_CORRUPT_VTBL -> E_POINTER, pending_async_ops stays 0.
+            let .Some(s2) = MfBStateLease.take() else { assert false; return }
+            assert s2.pending_async_ops == 0u64
+            assert mf_create_urlmon_scheme_plugin(mut s2, iid_va, out_va) == S_OK
+            let handler = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            MfBStateLease.put(move s2)
+            probe.with { m => m.with { mut p => p.mode = 2u64 } }
+            let a_bad = Win64Args.from_regs(handler, url_va, MF_RESOLUTION_BYTESTREAM.to_u64(), 0u64, stk)
+            assert try_dispatch_unlocked(va_begin, a_bad) is .Handled(v) && v == hresult_to_rax(E_POINTER)
+            port_guest_mem.GuestMemSys.wr_u64(cb_va, saved_vtbl)
+
+            // 3. mf_put_work_item failure -> revokes cookie and releases job unlocked.
+            probe.with { m => m.with { mut p => p.put_hr = E_FAIL; p.put_addref = false } }
+            port_guest_mem.GuestMemSys.wr_u64(stk + 0u64, cookie_out)
+            assert try_dispatch_unlocked(va_begin, a_bad) is .Handled(v) && v == hresult_to_rax(E_FAIL)
+            assert port_guest_mem.GuestMemSys.rd_u64(cookie_out) == 0u64
+            let .Some(s3) = MfBStateLease.take() else { assert false; return }
+            assert s3.pending_async_ops == 0u64
+            assert s3.urlmon_cookie_by_va.len() == 0u64
+            MfBStateLease.put(move s3)
+
+            // 4. EndCreateObject runs AddRef/Release on pResult with lease released.
+            let a_end = Win64Args.from_regs(handler, ar_va, obj_ty_va, obj_out_va, 0u64)
+            assert try_dispatch_unlocked(va_end, a_end) is .Handled(v) && v == hresult_to_rax(MF_E_UNEXPECTED)
+            assert probe.with({ m => m.with({ p => p.blocked }) }) == 0u64
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move probe)
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

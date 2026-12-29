@@ -63,6 +63,7 @@ priv struct LpcmFormat {
 @derive(Copy, Eq, Show)
 priv struct LpcmPluginEntry {
     refs: u32
+    pin_count: u32
     owner_id: u64
 }
 
@@ -749,6 +750,11 @@ priv fn lpcm_forget_completion(mut state: MfCState, result_va: u64) needs {
 // CLPCMByteStreamPlugin (7 slots) & MFCreateLPCMByteStreamPlugin
 // ---------------------------------------------------------------------------
 
+priv fn lpcm_plugin_live(state: MfCState, this_va: u64) -> Option<LpcmPluginEntry> {
+    let .Some(p) = state.lpcm_plugins.lookup(this_va) else { return .None }
+    if p.refs == 0u32 { .None } else { .Some(p) }
+}
+
 priv fn lpcm_plugin_begin_create_object(mut state: MfCState, a: Win64Args) -> i32 needs {
     port_guest_mem.GuestMemSys, MfCHost,
     win32_rt_base.GuestIo
@@ -762,7 +768,7 @@ priv fn lpcm_plugin_begin_create_object(mut state: MfCState, a: Win64Args) -> i3
     let cb_va = a.arg(6u64)
     let st_va = a.arg(7u64)
     if cancel_va != 0u64 && write_checked_u64(state, cancel_va, 0u64).is_err() { return E_POINTER }
-    let .Some(plugin) = state.lpcm_plugins.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(plugin) = lpcm_plugin_live(state, this_va) else { return E_INVALIDARG }
     if bs_va == 0u64 || cb_va == 0u64 { return E_INVALIDARG }
     if (flags & (LPCM_RES_MEDIASOURCE | LPCM_RES_BYTESTREAM)) == (LPCM_RES_MEDIASOURCE | LPCM_RES_BYTESTREAM)
         || (flags & (LPCM_RES_IGNORE_EXT | LPCM_RES_KEEP_ALIVE)) == (LPCM_RES_IGNORE_EXT | LPCM_RES_KEEP_ALIVE)
@@ -882,7 +888,7 @@ priv fn lpcm_plugin_end_create_object(mut state: MfCState, a: Win64Args) -> i32 
     let res_va = a.rdx
     let p_type = a.r8
     let pp_obj = a.r9
-    let .Some(plugin) = state.lpcm_plugins.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(plugin) = lpcm_plugin_live(state, this_va) else { return E_INVALIDARG }
     if p_type == 0u64 || pp_obj == 0u64 { return E_INVALIDARG }
     if !writable_guest_span(state, p_type, 4u64) || !writable_guest_span(state, pp_obj, 8u64) {
         return E_POINTER
@@ -933,18 +939,23 @@ priv fn dispatch_lpcm_plugin(mut state: MfCState, slot: u64, a: Win64Args) -> u6
             }
             let _ = guest_wr_u64(a.r8, 0u64)
             let .Some(p) = state.lpcm_plugins.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
-            if iid == IID_IUNKNOWN || iid == IID_IMF_BYTE_STREAM_HANDLER {
+            if p.refs > 0u32 && (iid == IID_IUNKNOWN || iid == IID_IMF_BYTE_STREAM_HANDLER) {
                 p.refs = add_ref_u32(p.refs)
                 state.lpcm_plugins.insert(a.rcx, p)
                 let _ = guest_wr_u64(a.r8, a.rcx)
                 hresult_to_rax(S_OK)
             } else {
+                let dead = p.refs == 0u32
                 state.lpcm_plugins.insert(a.rcx, p)
-                hresult_to_rax(E_NOINTERFACE)
+                hresult_to_rax(if dead { E_INVALIDARG } else { E_NOINTERFACE })
             }
         }
         1u64 => {
             let .Some(p) = state.lpcm_plugins.remove(a.rcx) else { return 0u64 }
+            if p.refs == 0u32 {
+                state.lpcm_plugins.insert(a.rcx, p)
+                return 0u64
+            }
             p.refs = add_ref_u32(p.refs)
             let r = p.refs
             state.lpcm_plugins.insert(a.rcx, p)
@@ -952,19 +963,28 @@ priv fn dispatch_lpcm_plugin(mut state: MfCState, slot: u64, a: Win64Args) -> u6
         }
         2u64 => {
             let .Some(p) = state.lpcm_plugins.remove(a.rcx) else { return 0u64 }
+            if p.refs == 0u32 {
+                state.lpcm_plugins.insert(a.rcx, p)
+                return 0u64
+            }
             if release_u32(p.refs) is .Some(next) {
                 p.refs = next
                 state.lpcm_plugins.insert(a.rcx, p)
                 return next.to_u64()
+            }
+            if p.pin_count > 0u32 {
+                p.refs = 0u32
+                state.lpcm_plugins.insert(a.rcx, p)
+                return 0u64
             }
             priv_free(mut state, a.rcx)
             0u64
         }
         3u64 => hresult_to_rax(lpcm_plugin_begin_create_object(mut state, a))
         4u64 => hresult_to_rax(lpcm_plugin_end_create_object(mut state, a))
-        5u64 => hresult_to_rax(if state.lpcm_plugins.contains(a.rcx) { E_NOTIMPL } else { E_INVALIDARG })
+        5u64 => hresult_to_rax(if lpcm_plugin_live(state, a.rcx).is_some() { E_NOTIMPL } else { E_INVALIDARG })
         6u64 => {
-            if !state.lpcm_plugins.contains(a.rcx) { return hresult_to_rax(E_INVALIDARG) }
+            if lpcm_plugin_live(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
             if a.rdx == 0u64 || !writable_guest_span(state, a.rdx, 8u64) { return hresult_to_rax(E_POINTER) }
             let _ = guest_wr_u64(a.rdx, 0u64)
             hresult_to_rax(S_OK)
@@ -996,7 +1016,7 @@ pub fn mf_create_lpcm_byte_stream_plugin(
     let raw = alloc_com_header(mut state, [state.vtables.lpcm_plugin])
     if raw == 0u64 { return E_OUTOFMEMORY }
     let oid = next_seq_id(mut state)
-    state.lpcm_plugins.insert(raw, LpcmPluginEntry { refs: 1u32, owner_id: oid })
+    state.lpcm_plugins.insert(raw, LpcmPluginEntry { refs: 1u32, pin_count: 0u32, owner_id: oid })
     if write_checked_u64(state, ppv_va, raw).is_err() {
         let _ = state.lpcm_plugins.remove(raw)
         priv_free(mut state, raw)

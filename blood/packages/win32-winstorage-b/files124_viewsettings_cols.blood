@@ -106,6 +106,141 @@ priv fn vs_reload_inner(mut state: WinstorageBState, base: u64) -> i32 needs {
     S_OK
 }
 
+priv fn vs_apply_col_width_loaded(
+    mut state: WinstorageBState,
+    base: u64,
+    wtype: u32,
+    key: PropertyKey,
+    u_w: u32,
+) -> (i32, u32) {
+    let hr_res = E_FAIL
+    let changed = false
+    if state.vs_objs.remove(base) is .Some(obj) {
+        for i in 0u64..obj.columns.len() {
+            if obj.columns[i].key == key {
+                if wtype == 0u32 {
+                    changed = obj.columns[i].width != u_w
+                    obj.columns[i].width = u_w
+                    hr_res = S_OK
+                } else if wtype == 1u32 {
+                    changed = obj.columns[i].default_width != u_w
+                    obj.columns[i].default_width = u_w
+                    hr_res = S_OK
+                } else if wtype == 2u32 {
+                    changed = obj.columns[i].ideal_width != u_w
+                    obj.columns[i].ideal_width = u_w
+                    hr_res = S_OK
+                } else {
+                    hr_res = E_INVALIDARG
+                }
+                break
+            }
+        }
+        state.vs_objs.insert(base, move obj)
+    }
+    if hr_res < 0i32 { (hr_res, 0u32) } else { (S_OK, if changed { VSCE_COLUMNS } else { 0u32 }) }
+}
+
+priv fn vs_apply_tail_nofire(
+    mut state: WinstorageBState,
+    base: u64,
+    slot: u64,
+    a: Win64Args,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        35u64 => {
+            if state.vs_objs.remove(base) is .Some(obj) {
+                let d = obj.defaults
+                obj.view_mode = d.view_mode
+                obj.image_size = d.image_size
+                obj.folder_flags = d.folder_flags
+                obj.group_by = d.group_by
+                obj.group_asc = d.group_asc
+                state.vs_objs.insert(base, move obj)
+            }
+            (S_OK, VSCE_RELOAD_ALL)
+        }
+        42u64 => {
+            let had = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                had = obj.group_states.len() > 0u64
+                obj.group_states.clear()
+                state.vs_objs.insert(base, move obj)
+            }
+            (S_OK, if had { VSCE_GROUPSTATE } else { 0u32 })
+        }
+        44u64 => {
+            if a.rdx == 0u64 { return (E_INVALIDARG, 0u32) }
+            let mask = a.u32(2u64)
+            let st = a.u32(3u64)
+            let changed = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                let cur = obj.group_states.get_cloned(a.rdx) ?? 0u32
+                let next = (cur & (std.u32.MAX ^ mask)) | (st & mask)
+                if next != cur {
+                    if !obj.group_states.contains(a.rdx) && obj.group_states.len() >= MAX_GROUP_STATES {
+                        state.vs_objs.insert(base, move obj)
+                        return (E_OUTOFMEMORY, 0u32)
+                    }
+                    obj.group_states.insert(a.rdx, next)
+                    changed = true
+                }
+                state.vs_objs.insert(base, move obj)
+            }
+            (S_OK, if changed { VSCE_GROUPSTATE } else { 0u32 })
+        }
+        _ => (E_NOTIMPL, 0u32)
+    }
+}
+
+priv fn vs_apply_cm_info_loaded(
+    mut state: WinstorageBState,
+    base: u64,
+    key: PropertyKey,
+    dw_mask: u32,
+    dw_state: u32,
+    u_width: u32,
+    u_def: u32,
+    u_ideal: u32,
+    next_name: str,
+) -> (i32, u32) {
+    let found = false
+    let changed = false
+    if state.vs_objs.remove(base) is .Some(obj) {
+        for i in 0u64..obj.columns.len() {
+            if obj.columns[i].key == key {
+                found = true
+                if (dw_mask & CM_MASK_WIDTH) != 0u32 && obj.columns[i].width != u_width {
+                    obj.columns[i].width = u_width
+                    changed = true
+                }
+                if (dw_mask & CM_MASK_DEFAULTWIDTH) != 0u32 && obj.columns[i].default_width != u_def {
+                    obj.columns[i].default_width = u_def
+                    changed = true
+                }
+                if (dw_mask & CM_MASK_IDEALWIDTH) != 0u32 && obj.columns[i].ideal_width != u_ideal {
+                    obj.columns[i].ideal_width = u_ideal
+                    changed = true
+                }
+                if (dw_mask & CM_MASK_NAME) != 0u32 && obj.columns[i].name != next_name {
+                    obj.columns[i].name = next_name.clone()
+                    changed = true
+                }
+                if (dw_mask & CM_MASK_STATE) != 0u32 {
+                    let vis = (dw_state & CM_STATE_VISIBLE) != 0u32
+                    if obj.columns[i].visible != vis {
+                        obj.columns[i].visible = vis
+                        changed = true
+                    }
+                }
+                break
+            }
+        }
+        state.vs_objs.insert(base, move obj)
+    }
+    if !found { (E_FAIL, 0u32) } else { (S_OK, if changed { VSCE_COLUMNS } else { 0u32 }) }
+}
+
 priv fn vs_dispatch_columns(
     mut state: WinstorageBState,
     base: u64,
@@ -227,33 +362,9 @@ priv fn vs_dispatch_columns(
             let .Some(key) = read_pkey_checked(a.r8) else { return E_POINTER }
             let u_w = a.u32(3u64)
             vs_ensure_columns(mut state, base)
-            let hr_res = E_FAIL
-            let changed = false
-            if state.vs_objs.remove(base) is .Some(obj) {
-                for i in 0u64..obj.columns.len() {
-                    if obj.columns[i].key == key {
-                        if wtype == 0u32 {
-                            changed = obj.columns[i].width != u_w
-                            obj.columns[i].width = u_w
-                            hr_res = S_OK
-                        } else if wtype == 1u32 {
-                            changed = obj.columns[i].default_width != u_w
-                            obj.columns[i].default_width = u_w
-                            hr_res = S_OK
-                        } else if wtype == 2u32 {
-                            changed = obj.columns[i].ideal_width != u_w
-                            obj.columns[i].ideal_width = u_w
-                            hr_res = S_OK
-                        } else {
-                            hr_res = E_INVALIDARG
-                        }
-                        break
-                    }
-                }
-                state.vs_objs.insert(base, move obj)
-            }
+            let (hr_res, fl) = vs_apply_col_width_loaded(mut state, base, wtype, key, u_w)
             if hr_res < 0i32 { return hr_res }
-            if changed { vs_fire_change(mut state, base, VSCE_COLUMNS) }
+            if fl != 0u32 { vs_fire_change(mut state, base, fl) }
             S_OK
         }
         22u64 => {
@@ -393,18 +504,10 @@ priv fn vs_dispatch_tail(
             }
             S_OK
         }
-        35u64 => {
-            if state.vs_objs.remove(base) is .Some(obj) {
-                let d = obj.defaults
-                obj.view_mode = d.view_mode
-                obj.image_size = d.image_size
-                obj.folder_flags = d.folder_flags
-                obj.group_by = d.group_by
-                obj.group_asc = d.group_asc
-                state.vs_objs.insert(base, move obj)
-            }
-            vs_fire_change(mut state, base, VSCE_RELOAD_ALL)
-            S_OK
+        35u64 | 42u64 | 44u64 => {
+            let (hr, fl) = vs_apply_tail_nofire(mut state, base, slot, a)
+            if hr >= 0i32 && fl != 0u32 { vs_fire_change(mut state, base, fl) }
+            hr
         }
         36u64 => {
             let .Some(obj) = state.vs_objs.remove(base) else { return E_POINTER }
@@ -524,42 +627,11 @@ priv fn vs_dispatch_tail(
             if pending != 0u32 { vs_fire_change(mut state, base, pending) }
             S_OK
         }
-        42u64 => {
-            let had = false
-            if state.vs_objs.remove(base) is .Some(obj) {
-                had = obj.group_states.len() > 0u64
-                obj.group_states.clear()
-                state.vs_objs.insert(base, move obj)
-            }
-            if had { vs_fire_change(mut state, base, VSCE_GROUPSTATE) }
-            S_OK
-        }
         43u64 => {
             if a.rdx == 0u64 { return E_INVALIDARG }
             let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
             let st = o.group_states.get_cloned(a.rdx) ?? 0u32
             match write_u32_checked(state, a.r8, st) { .Ok(()) => S_OK, .Err(e) => e }
-        }
-        44u64 => {
-            if a.rdx == 0u64 { return E_INVALIDARG }
-            let mask = a.u32(2u64)
-            let st = a.u32(3u64)
-            let changed = false
-            if state.vs_objs.remove(base) is .Some(obj) {
-                let cur = obj.group_states.get_cloned(a.rdx) ?? 0u32
-                let next = (cur & (std.u32.MAX ^ mask)) | (st & mask)
-                if next != cur {
-                    if !obj.group_states.contains(a.rdx) && obj.group_states.len() >= MAX_GROUP_STATES {
-                        state.vs_objs.insert(base, move obj)
-                        return E_OUTOFMEMORY
-                    }
-                    obj.group_states.insert(a.rdx, next)
-                    changed = true
-                }
-                state.vs_objs.insert(base, move obj)
-            }
-            if changed { vs_fire_change(mut state, base, VSCE_GROUPSTATE) }
-            S_OK
         }
         _ => E_NOTIMPL
     }
@@ -597,42 +669,9 @@ priv fn vs_dispatch_cm(
             }
             let next_name = decode_utf16_lossy(nunits.view_of())
             vs_ensure_columns(mut state, base)
-            let found = false
-            let changed = false
-            if state.vs_objs.remove(base) is .Some(obj) {
-                for i in 0u64..obj.columns.len() {
-                    if obj.columns[i].key == key {
-                        found = true
-                        if (dw_mask & CM_MASK_WIDTH) != 0u32 && obj.columns[i].width != u_width {
-                            obj.columns[i].width = u_width
-                            changed = true
-                        }
-                        if (dw_mask & CM_MASK_DEFAULTWIDTH) != 0u32 && obj.columns[i].default_width != u_def {
-                            obj.columns[i].default_width = u_def
-                            changed = true
-                        }
-                        if (dw_mask & CM_MASK_IDEALWIDTH) != 0u32 && obj.columns[i].ideal_width != u_ideal {
-                            obj.columns[i].ideal_width = u_ideal
-                            changed = true
-                        }
-                        if (dw_mask & CM_MASK_NAME) != 0u32 && obj.columns[i].name != next_name {
-                            obj.columns[i].name = next_name.clone()
-                            changed = true
-                        }
-                        if (dw_mask & CM_MASK_STATE) != 0u32 {
-                            let vis = (dw_state & CM_STATE_VISIBLE) != 0u32
-                            if obj.columns[i].visible != vis {
-                                obj.columns[i].visible = vis
-                                changed = true
-                            }
-                        }
-                        break
-                    }
-                }
-                state.vs_objs.insert(base, move obj)
-            }
-            if !found { return E_FAIL }
-            if changed { vs_fire_change(mut state, base, VSCE_COLUMNS) }
+            let (hr, fl) = vs_apply_cm_info_loaded(mut state, base, key, dw_mask, dw_state, u_width, u_def, u_ideal, next_name)
+            if hr < 0i32 { return hr }
+            if fl != 0u32 { vs_fire_change(mut state, base, fl) }
             S_OK
         }
         4u64 => {

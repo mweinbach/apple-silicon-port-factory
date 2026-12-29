@@ -634,6 +634,71 @@ priv fn vs_set_sort_columns(mut state: WinstorageBState, base: u64, psca: u64) -
     S_OK
 }
 
+priv fn vs_apply_basic_nofire(
+    mut state: WinstorageBState,
+    base: u64,
+    slot: u64,
+    a: Win64Args,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
+    match slot {
+        4u64 => {
+            let .Some(key) = read_pkey_checked(a.rdx) else { return (E_POINTER, 0u32) }
+            let asc = if a.i32(2u64) != 0i32 { TRUE_VAL } else { FALSE_VAL }
+            let changed = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                changed = obj.group_by != key || (key != PKEY_NULL && obj.group_asc != asc)
+                obj.group_by = key
+                obj.group_asc = if key == PKEY_NULL { TRUE_VAL } else { asc }
+                state.vs_objs.insert(base, move obj)
+            }
+            (S_OK, if changed { VSCE_GROUPBY } else { 0u32 })
+        }
+        7u64 => {
+            let lvm = a.i32(1u64)
+            let u_size = a.u32(2u64)
+            if lvm != -1i32 && (lvm < FLVM_DETAILS || lvm > FLVM_CONTENT) { return (E_INVALIDARG, 0u32) }
+            let flags: u32 = 0u32
+            if state.vs_objs.remove(base) is .Some(obj) {
+                let tm = if lvm == -1i32 { obj.view_mode } else { lvm }
+                let ts = if u_size == std.u32.MAX { image_size_for_view_mode(tm) } else { u_size }
+                if obj.view_mode != tm {
+                    obj.view_mode = tm
+                    flags = flags | VSCE_VIEWMODE
+                }
+                if obj.image_size != ts {
+                    obj.image_size = ts
+                    flags = flags | VSCE_ICONSIZE
+                }
+                state.vs_objs.insert(base, move obj)
+            }
+            (S_OK, flags)
+        }
+        9u64 => {
+            let mask = a.u32(1u64)
+            let fl = a.u32(2u64)
+            let changed = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                let next = (obj.folder_flags & (std.u32.MAX ^ mask)) | (fl & mask)
+                changed = next != obj.folder_flags
+                obj.folder_flags = next
+                state.vs_objs.insert(base, move obj)
+            }
+            (S_OK, if changed { VSCE_FOLDERFLAGS } else { 0u32 })
+        }
+        12u64 => {
+            let rows = a.u32(1u64)
+            let changed = false
+            if state.vs_objs.remove(base) is .Some(obj) {
+                changed = obj.group_subset_rows != rows
+                obj.group_subset_rows = rows
+                state.vs_objs.insert(base, move obj)
+            }
+            (S_OK, if changed { VSCE_GROUPSUBSET } else { 0u32 })
+        }
+        _ => (E_NOTIMPL, 0u32)
+    }
+}
+
 priv fn vs_dispatch_basic(
     mut state: WinstorageBState,
     base: u64,
@@ -653,18 +718,10 @@ priv fn vs_dispatch_basic(
             if a.r8 != 0u64 { let _ = win32_rt_base.wr_u32_io(a.r8, asc.cast_unsigned()) }
             S_OK
         }
-        4u64 => {
-            let .Some(key) = read_pkey_checked(a.rdx) else { return E_POINTER }
-            let asc = if a.i32(2u64) != 0i32 { TRUE_VAL } else { FALSE_VAL }
-            let changed = false
-            if state.vs_objs.remove(base) is .Some(obj) {
-                changed = obj.group_by != key || (key != PKEY_NULL && obj.group_asc != asc)
-                obj.group_by = key
-                obj.group_asc = if key == PKEY_NULL { TRUE_VAL } else { asc }
-                state.vs_objs.insert(base, move obj)
-            }
-            if changed { vs_fire_change(mut state, base, VSCE_GROUPBY) }
-            S_OK
+        4u64 | 7u64 | 9u64 | 12u64 => {
+            let (hr, flags) = vs_apply_basic_nofire(mut state, base, slot, a)
+            if hr >= 0i32 && flags != 0u32 { vs_fire_change(mut state, base, flags) }
+            hr
         }
         5u64 => {
             let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
@@ -676,55 +733,10 @@ priv fn vs_dispatch_basic(
             let sz = o.image_size
             match write_u32_checked(state, a.rdx, sz) { .Ok(()) => S_OK, .Err(e) => e }
         }
-        7u64 => {
-            let lvm = a.i32(1u64)
-            let u_size = a.u32(2u64)
-            if lvm != -1i32 && (lvm < FLVM_DETAILS || lvm > FLVM_CONTENT) { return E_INVALIDARG }
-            let flags: u32 = 0u32
-            if state.vs_objs.remove(base) is .Some(obj) {
-                let tm = if lvm == -1i32 { obj.view_mode } else { lvm }
-                let ts = if u_size == std.u32.MAX { image_size_for_view_mode(tm) } else { u_size }
-                if obj.view_mode != tm {
-                    obj.view_mode = tm
-                    flags = flags | VSCE_VIEWMODE
-                }
-                if obj.image_size != ts {
-                    obj.image_size = ts
-                    flags = flags | VSCE_ICONSIZE
-                }
-                state.vs_objs.insert(base, move obj)
-            }
-            if flags != 0u32 { vs_fire_change(mut state, base, flags) }
-            S_OK
-        }
         8u64 => {
             let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }
             let fl = o.folder_flags
             match write_u32_checked(state, a.rdx, fl) { .Ok(()) => S_OK, .Err(e) => e }
-        }
-        9u64 => {
-            let mask = a.u32(1u64)
-            let fl = a.u32(2u64)
-            let changed = false
-            if state.vs_objs.remove(base) is .Some(obj) {
-                let next = (obj.folder_flags & (std.u32.MAX ^ mask)) | (fl & mask)
-                changed = next != obj.folder_flags
-                obj.folder_flags = next
-                state.vs_objs.insert(base, move obj)
-            }
-            if changed { vs_fire_change(mut state, base, VSCE_FOLDERFLAGS) }
-            S_OK
-        }
-        12u64 => {
-            let rows = a.u32(1u64)
-            let changed = false
-            if state.vs_objs.remove(base) is .Some(obj) {
-                changed = obj.group_subset_rows != rows
-                obj.group_subset_rows = rows
-                state.vs_objs.insert(base, move obj)
-            }
-            if changed { vs_fire_change(mut state, base, VSCE_GROUPSUBSET) }
-            S_OK
         }
         13u64 => {
             let .Some(o) = state.vs_objs.get_view(base) else { return E_POINTER }

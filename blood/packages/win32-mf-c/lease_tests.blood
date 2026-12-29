@@ -9,12 +9,18 @@ priv struct LtSlot {
     st: Option<MfCState>
 }
 
-@derive(Copy)
 priv struct LtProbe {
     hits: u64
     reentered: u64
     blocked: u64
     extra: u64
+    mode: u64
+    target: u64
+    lookup_guid_svc: u64
+    lookup_guid_iid: u64
+    lookup_out: u64
+    lookup_cnt: u64
+    re_ret: u64
 }
 
 priv layer LtLease(
@@ -29,12 +35,30 @@ priv layer LtLease(
 }
 
 priv fn lt_probe_new() -> LtProbe {
-    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+    LtProbe {
+        hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64,
+        mode: 0u64, target: 0u64, lookup_guid_svc: 0u64, lookup_guid_iid: 0u64,
+        lookup_out: 0u64, lookup_cnt: 0u64, re_ret: 99u64,
+    }
+}
+
+priv fn lt_dispatch_self(fn_va: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo
+} {
+    match try_dispatch_unlocked_io(fn_va, a) {
+        .Handled(v) => return .Some(v)
+        .StateUnavailable => return .None
+        .Fallback => {}
+    }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let r = dispatch_va_with_host(mut st, fn_va, a)
+    MfCStateLease.put(move st)
+    r
 }
 
 priv layer LtProbeHost(
     move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
-): MfCHost needs { MfCHost, MfCStateLease } {
+): MfCHost needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { MfCHost.is_accessible(addr, len, write) }
     fn is_callable(fn_va: u64) -> bool { MfCHost.is_callable(fn_va) }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
@@ -44,6 +68,32 @@ priv layer LtProbeHost(
             std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
         } else {
             std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        let (mode, target, lg_svc, lg_iid, lg_out, lg_cnt) = std.sync.Shared.with_mutex(probe) { p =>
+            (p.mode, p.target, p.lookup_guid_svc, p.lookup_guid_iid, p.lookup_out, p.lookup_cnt)
+        }
+        if mode == 1u64 && fn_va == FN_OK && args.len() == 2u64 && args[0u64] == target && args[1u64] != 0u64 && lg_cnt != 0u64 {
+            std.sync.Shared.with_mutex(probe) { mut p => p.mode = 0u64 }
+            let stk = lg_cnt + 16u64
+            port_guest_mem.GuestMemSys.wr_u32(lg_cnt, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 0u64, lg_iid)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, lg_out)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, lg_cnt)
+            let lk_va = COM_VTABLE_BASE + (VT_EVR_LOOKUP_BASE + 3u64) * DISPATCH_STRIDE
+            let la = Win64Args { rcx: args[1u64], rdx: 5u64, r8: 0u64, r9: lg_svc, stack_args_va: stk, xmm2: 0u64 }
+            let r = provide { LtProbeHost(probe.share()) } { lt_dispatch_self(lk_va, la) ?? 0xDEADu64 }
+            std.sync.Shared.with_mutex(probe) { mut p => p.re_ret = r; p.extra += 1u64 }
+        } else if mode == 2u64 && fn_va == FN_ADDREF && args.len() == 1u64 && args[0u64] == lg_out {
+            std.sync.Shared.with_mutex(probe) { mut p => p.mode = 0u64 }
+            let rel_va = COM_VTABLE_BASE + (VT_LPCM_PLUGIN_BASE + 2u64) * DISPATCH_STRIDE
+            let ra = Win64Args { rcx: target, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: 0u64, xmm2: 0u64 }
+            let r = provide { LtProbeHost(probe.share()) } { lt_dispatch_self(rel_va, ra) ?? 77u64 }
+            let pinned_ok = if MfCStateLease.take() is .Some(st) {
+                let ok = if st.lpcm_plugins.lookup(target) is .Some(pe) { pe.refs == 0u32 && pe.pin_count == 1u32 } else { false }
+                MfCStateLease.put(move st)
+                ok
+            } else { false }
+            std.sync.Shared.with_mutex(probe) { mut p => p.re_ret = r; p.extra = if pinned_ok { 1u64 } else { 0u64 } }
         }
         MfCHost.call_guest(fn_va, args)
     }
@@ -174,6 +224,193 @@ test "mf_c asf activate unlocked reentrancy returns MF_E_INVALIDREQUEST" {
             let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
                 assert false; return
             }
+            st_end.destroy()
+        }
+    }
+}
+
+test "mf_c evr create activate init and set_clock reenter lookup_service" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x1000u64)
+        let evq = t_make_obj(mut st, [FN_QI_SELF, FN_ADDREF, FN_RELEASE, FN_EVQ_GET, FN_OK, FN_OK, FN_OK, FN_EVQ_VAR, FN_EVQ_UNK, FN_OK])
+        cfg_wr(cfg, 0x090u64, evq)
+        let mix = t_make_noop_obj(mut st, 25u64)
+        let pres = t_make_noop_obj(mut st, 12u64)
+        let clk = t_make_noop_obj(mut st, 16u64)
+        cfg_wr(cfg, 0x190u64, mix)
+        cfg_wr(cfg, 0x198u64, pres)
+        let out = t_alloc(mut st, 16u64)
+        let iid_ms = t_guid(mut st, IID_IMF_MEDIA_SINK)
+        let iid_vr = t_guid(mut st, IID_IMF_VIDEO_RENDERER)
+        let g_svc = t_guid(mut st, MR_VIDEO_RENDER_SERVICE)
+        let g_clk = t_guid(mut st, IID_IMF_CLOCK)
+        let lk_out = t_alloc(mut st, 16u64)
+        let lk_cnt = t_alloc(mut st, 64u64)
+
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let va_create = DISPATCH_BASE + 8u64 * DISPATCH_STRIDE
+        let va_setclk = COM_VTABLE_BASE + (VT_EVR_SINK_BASE + 9u64) * DISPATCH_STRIDE
+        let va_init = COM_VTABLE_BASE + (VT_EVR_VR_BASE + 3u64) * DISPATCH_STRIDE
+        let va_act = COM_VTABLE_BASE + (VT_EVR_ACTIVATE_BASE + 33u64) * DISPATCH_STRIDE
+        let va_rel = COM_VTABLE_BASE + (VT_EVR_SINK_BASE + 2u64) * DISPATCH_STRIDE
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let lref = slot.share()
+        provide { MockMfHost(cfg), LtLease(move lref) } {
+            assert try_dispatch_unlocked(va_create, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_setclk, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_init, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_act, z) is .StateUnavailable
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+            std.sync.Shared.with_mutex(probe) { mut p =>
+                p.mode = 1u64
+                p.target = mix
+                p.lookup_guid_svc = g_svc
+                p.lookup_guid_iid = g_clk
+                p.lookup_out = lk_out
+                p.lookup_cnt = lk_cnt
+            }
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                win32_rt_base.tls_set_last_error(0x2468u32)
+                let a_cr = Win64Args.from_host_call(iid_ms, out, 0u64, 0u64, 0u64)
+                assert try_dispatch_unlocked(va_create, a_cr) is .Handled(v) && v == hresult_to_rax(S_OK)
+                assert win32_rt_base.tls_get_last_error() == 0x2468u32
+                let sink = port_guest_mem.GuestMemSys.rd_u64(out)
+                assert sink != 0u64
+                let (re_ret, extra, blk) = std.sync.Shared.with_mutex(probe) { p => (p.re_ret, p.extra, p.blocked) }
+                assert extra == 1u64 && re_ret == hresult_to_rax(E_NOINTERFACE) && blk == 0u64
+
+                std.sync.Shared.with_mutex(probe) { mut p => p.mode = 1u64; p.re_ret = 99u64 }
+                let a_sc = Win64Args.from_host_call(sink, clk, 0u64, 0u64, 0u64)
+                assert try_dispatch_unlocked(va_setclk, a_sc) is .Handled(v) && v == hresult_to_rax(S_OK)
+                assert std.sync.Shared.with_mutex(probe) { p => p.extra == 2u64 && p.re_ret == hresult_to_rax(S_OK) && p.blocked == 0u64 }
+
+                std.sync.Shared.with_mutex(probe) { mut p => p.mode = 1u64; p.re_ret = 99u64 }
+                let a_in = Win64Args.from_host_call(sink + EVR_OFF_VR, mix, pres, 0u64, 0u64)
+                assert try_dispatch_unlocked(va_init, a_in) is .Handled(v) && v == hresult_to_rax(S_OK)
+                assert std.sync.Shared.with_mutex(probe) { p => p.extra == 3u64 && p.re_ret == hresult_to_rax(S_OK) && p.blocked == 0u64 }
+                assert try_dispatch_unlocked(va_rel, Win64Args.from_host_call(sink, 0u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+
+                let .Some(sa) = MfCStateLease.take() else { assert false; return }
+                assert mf_create_video_renderer_activate(mut sa, 0u64, out) == S_OK
+                let act = port_guest_mem.GuestMemSys.rd_u64(out)
+                MfCStateLease.put(move sa)
+                std.sync.Shared.with_mutex(probe) { mut p => p.mode = 1u64; p.re_ret = 99u64 }
+                assert try_dispatch_unlocked(va_act, Win64Args.from_host_call(act, iid_vr, out, 0u64, 0u64)) is .Handled(v) && v == hresult_to_rax(S_OK)
+                assert std.sync.Shared.with_mutex(probe) { p => p.extra == 4u64 && p.re_ret == hresult_to_rax(E_NOINTERFACE) && p.blocked == 0u64 }
+                let vr = port_guest_mem.GuestMemSys.rd_u64(out)
+                let va_vr_rel = COM_VTABLE_BASE + (VT_EVR_VR_BASE + 2u64) * DISPATCH_STRIDE
+                assert try_dispatch_unlocked(va_vr_rel, Win64Args.from_host_call(vr, 0u64, 0u64, 0u64, 0u64)) is .Handled(1u64)
+                let va_act_rel = COM_VTABLE_BASE + (VT_EVR_ACTIVATE_BASE + 2u64) * DISPATCH_STRIDE
+                assert try_dispatch_unlocked(va_act_rel, Win64Args.from_host_call(act, 0u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+            }
+            assert std.sync.Shared.with_mutex(probe) { p => p.hits >= 5u64 && p.blocked == 0u64 }
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}
+
+test "mf_c lpcm plugin begin hostile release owner and end unlocked" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x1000u64)
+        t_init_async_pool(mut st, cfg, 4u64)
+        let evq = t_make_obj(mut st, [FN_QI_SELF, FN_ADDREF, FN_RELEASE, FN_EVQ_GET, FN_OK, FN_OK, FN_OK, FN_EVQ_VAR, FN_EVQ_UNK, FN_OK])
+        cfg_wr(cfg, 0x090u64, evq)
+        cfg_wr(cfg, 0x098u64, t_alloc(mut st, 256u64))
+        cfg_wr(cfg, 0x0A8u64, t_make_noop_obj(mut st, 34u64))
+        let sd_slots: Vec<u64> = Vec.with_capacity(35u64)
+        for i in 0u64..35u64 {
+            if i == 0u64 { sd_slots.push(FN_QI_SELF) }
+            else if i == 1u64 { sd_slots.push(FN_ADDREF) }
+            else if i == 2u64 { sd_slots.push(FN_RELEASE) }
+            else if i == 33u64 { sd_slots.push(FN_SD_GET_ID) }
+            else if i == 34u64 { sd_slots.push(FN_SD_GET_MTH) }
+            else { sd_slots.push(FN_OK) }
+        }
+        cfg_wr(cfg, 0x0B0u64, t_make_obj(mut st, sd_slots.view_of()))
+        cfg_wr(cfg, 0x0B8u64, t_make_noop_obj(mut st, 9u64))
+        cfg_wr(cfg, 0x0C0u64, t_make_noop_obj(mut st, 38u64))
+        let attr_slots: Vec<u64> = Vec.with_capacity(13u64)
+        for i in 0u64..13u64 {
+            if i == 0u64 { attr_slots.push(FN_QI_SELF) }
+            else if i == 1u64 { attr_slots.push(FN_ADDREF) }
+            else if i == 2u64 { attr_slots.push(FN_RELEASE) }
+            else if i == 11u64 { attr_slots.push(FN_ATTR_STRLEN) }
+            else if i == 12u64 { attr_slots.push(FN_ATTR_STR) }
+            else { attr_slots.push(FN_OK) }
+        }
+        cfg_wr(cfg, 0x0E0u64, t_make_obj(mut st, attr_slots.view_of()))
+        let mime = "audio/L16; rate=16000; channels=2"
+        cfg_wr(cfg, 0x100u64, t_wide(mut st, mime))
+        cfg_wr(cfg, 0x108u64, mime.len())
+        cfg_wr(cfg, 0x0F0u64, 8u64)
+        let bs_obj = t_make_obj(mut st, [
+            FN_LPCM_QI, FN_ADDREF, FN_RELEASE, FN_LPCM_CAPS, FN_LPCM_LEN, FN_OK, FN_OK,
+            FN_LPCM_SETPOS, FN_OK, FN_LPCM_READ, FN_OK, FN_OK, FN_OK, FN_OK, FN_OK,
+        ])
+        let cb_obj = t_make_obj(mut st, [FN_QI_SELF, FN_ADDREF, FN_RELEASE, FN_OK, FN_CB_RECORD])
+        let out = t_alloc(mut st, 16u64)
+        let stk = t_alloc(mut st, 64u64)
+        let iid_h = t_guid(mut st, IID_IMF_BYTE_STREAM_HANDLER)
+        let otype = t_alloc(mut st, 4u64)
+
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let va_begin = COM_VTABLE_BASE + (VT_LPCM_PLUGIN_BASE + 3u64) * DISPATCH_STRIDE
+        let va_end = COM_VTABLE_BASE + (VT_LPCM_PLUGIN_BASE + 4u64) * DISPATCH_STRIDE
+        let lref = slot.share()
+        provide { MockMfHost(cfg), LtLease(move lref) } {
+            let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+            assert try_dispatch_unlocked(va_begin, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_end, z) is .StateUnavailable
+            assert mf_create_lpcm_byte_stream_plugin(mut st, iid_h, out) == S_OK
+            let doomed = port_guest_mem.GuestMemSys.rd_u64(out)
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+            std.sync.Shared.with_mutex(probe) { mut p => p.mode = 2u64; p.target = doomed; p.lookup_out = cb_obj }
+            port_guest_mem.GuestMemSys.wr_u64(stk + 0u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, cb_obj)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 24u64, 0u64)
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                win32_rt_base.tls_set_last_error(0x369Bu32)
+                let ab = Win64Args { rcx: doomed, rdx: bs_obj, r8: 0u64, r9: 1u64, stack_args_va: stk, xmm2: 0u64 }
+                assert try_dispatch_unlocked(va_begin, ab) is .Handled(v) && v == hresult_to_rax(S_OK)
+                assert win32_rt_base.tls_get_last_error() == 0x369Bu32
+                let (re_ret, pinned_ok, blk) = std.sync.Shared.with_mutex(probe) { p => (p.re_ret, p.extra, p.blocked) }
+                assert re_ret == 0u64 && pinned_ok == 1u64 && blk == 0u64
+
+                let .Some(s1) = MfCStateLease.take() else { assert false; return }
+                assert !s1.lpcm_plugins.contains(doomed)
+                assert s1.lpcm_pending_ops == 0u64
+                assert mf_create_lpcm_byte_stream_plugin(mut s1, iid_h, out) == S_OK
+                let pl = port_guest_mem.GuestMemSys.rd_u64(out)
+                MfCStateLease.put(move s1)
+                let ab2 = Win64Args { rcx: pl, rdx: bs_obj, r8: 0u64, r9: 1u64, stack_args_va: stk, xmm2: 0u64 }
+                assert try_dispatch_unlocked(va_begin, ab2) is .Handled(v) && v == hresult_to_rax(S_OK)
+                let res_va = cfg_rd(cfg, 0x010u64)
+                let ae = Win64Args.from_host_call(pl, res_va, otype, out, 0u64)
+                assert try_dispatch_unlocked(va_end, ae) is .Handled(v) && v == hresult_to_rax(S_OK)
+                assert port_guest_mem.GuestMemSys.rd_u32(otype) == LPCM_OBJ_MEDIASOURCE
+                let src = port_guest_mem.GuestMemSys.rd_u64(out)
+                let va_srel = COM_VTABLE_BASE + (VT_LPCM_SOURCE_BASE + 2u64) * DISPATCH_STRIDE
+                assert try_dispatch_unlocked(va_srel, Win64Args.from_host_call(src, 0u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+            }
+            assert std.sync.Shared.with_mutex(probe) { p => p.blocked == 0u64 }
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            assert st_end.lpcm_pending_ops == 0u64
             st_end.destroy()
         }
     }

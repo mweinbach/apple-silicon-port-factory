@@ -32,8 +32,16 @@ priv fn mfb_invoke_u(fn_va: u64, args: [u64]) -> Option<u64> needs {
         let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
         let a2 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
         let a3 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        let a = Win64Args.from_host_call(a0, a1, a2, a3, 0u64)
+        if args.len() <= 4u64 {
+            match try_dispatch_unlocked_io(fn_va, a) {
+                .Handled(v) => return .Some(v)
+                .StateUnavailable => return .None
+                .Fallback => {}
+            }
+        }
         let .Some(st) = MfBStateLease.take() else { return .None }
-        let r = dispatch_com_vtable(mut st, (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE, Win64Args.from_host_call(a0, a1, a2, a3, 0u64))
+        let r = dispatch_com_vtable(mut st, (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE, a)
         MfBStateLease.put(move st)
         return r
     }
@@ -342,8 +350,362 @@ priv fn file_scheme_cancel_u(a: Win64Args) -> MfBUnlockedResult needs {
     .Handled(hresult_to_rax(hr))
 }
 
-/// Dispatch `MFCreateFileSchemePlugin` `IMFSchemeHandler` async operations
-/// without holding `MfBState` across guest callbacks, using `GuestIo`.
+priv fn mfb_unpin_urlmon_scheme_u(idx: u64) needs { port_guest_mem.GuestMemSys, MfBStateLease, win32_rt_base.GuestIo } {
+    if MfBStateLease.take() is .Some(st) {
+        if idx < st.urlmon_schemes.len() {
+            st.urlmon_schemes[idx].pin_count = sat_sub32(st.urlmon_schemes[idx].pin_count, 1u32)
+            urlmon_drop_scheme_if_dead(mut st, idx)
+        }
+        MfBStateLease.put(move st)
+    }
+}
+
+priv fn mfb_release_urlmon_retained_u(props: u64, st_va: u64, cb: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease, win32_rt_base.GuestIo
+} {
+    if props != 0u64 { mfb_safe_release_u(props) }
+    if st_va != 0u64 { mfb_safe_release_u(st_va) }
+    if cb != 0u64 { mfb_safe_release_u(cb) }
+}
+
+priv fn urlmon_job_release_u(this: u64) -> MfBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(st) = MfBStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { MfBStateLease.put(move st); return .Fallback }
+    let .Some(idx) = urlmon_pin_job(st, this) else {
+        MfBStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let r = sat_sub32(st.urlmon_jobs[idx].refs, 1u32)
+    st.urlmon_jobs[idx].refs = r
+    let props: u64 = 0u64
+    let cb: u64 = 0u64
+    let st_va: u64 = 0u64
+    if r == 0u32 && st.urlmon_jobs[idx].alive && st.urlmon_jobs[idx].pin_count == 0u32 {
+        st.urlmon_jobs[idx].alive = false
+        let va = st.urlmon_jobs[idx].va
+        let _ = st.urlmon_job_by_va.remove(va)
+        free_com_header(mut st, va)
+        if st.urlmon_jobs[idx].has_permit {
+            st.urlmon_jobs[idx].has_permit = false
+            st.pending_async_ops = sat_sub64(st.pending_async_ops, 1u64)
+        }
+        urlmon_prog_release(mut st, st.urlmon_jobs[idx].prog_idx)
+        props = st.urlmon_jobs[idx].props_va
+        cb = st.urlmon_jobs[idx].callback_va
+        st_va = st.urlmon_jobs[idx].state_va
+        st.urlmon_jobs[idx].props_va = 0u64
+        st.urlmon_jobs[idx].callback_va = 0u64
+        st.urlmon_jobs[idx].state_va = 0u64
+    }
+    MfBStateLease.put(move st)
+    if st_va != 0u64 { mfb_safe_release_u(st_va) }
+    if props != 0u64 { mfb_safe_release_u(props) }
+    if cb != 0u64 { mfb_safe_release_u(cb) }
+    .Handled(r.to_u64())
+}
+
+priv fn urlmon_scheme_begin_u(a: Win64Args) -> MfBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease, win32_rt_base.GuestIo
+} {
+    let url_va = a.rdx
+    let flags = low_u32(a.r8)
+    let props_va = a.r9
+    let pp_cookie = a.arg(4u64)
+    let cb_va = a.arg(5u64)
+    let st_va = a.arg(6u64)
+    let .Some(state) = MfBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed { MfBStateLease.put(move state); return .Fallback }
+    if pp_cookie != 0u64 && !write_null_out(state, pp_cookie) {
+        MfBStateLease.put(move state)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let .Some(idx) = urlmon_pin_scheme(state, a.rcx) else {
+        MfBStateLease.put(move state)
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let owner_id = state.urlmon_schemes[idx].owner_id
+    if url_va == 0u64 || cb_va == 0u64 {
+        MfBStateLease.put(move state)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let both_ms_bs = MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM
+    let both_ie_ka = MF_RESOLUTION_IGNORE_EXTENSION | MF_RESOLUTION_KEEP_ALIVE
+    if (flags & both_ms_bs) == both_ms_bs || (flags & both_ie_ka) == both_ie_ka {
+        MfBStateLease.put(move state)
+        return .Handled(hresult_to_rax(MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS))
+    }
+    if (flags & MF_RESOLUTION_WRITE) != 0u32 {
+        MfBStateLease.put(move state)
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    if validate_async_callback(state, cb_va, E_POINTER) is .Err(hr) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+    }
+    if validate_optional_unknown(st_va) is .Err(hr) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+    }
+    if validate_optional_unknown(props_va) is .Err(hr) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+    }
+    let url_str = match read_guest_wide(url_va, MAX_URL_CHARS) {
+        .Ok(s) => move s
+        .Err(hr) => { MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr)) }
+    }
+    state.urlmon_schemes[idx].pin_count = sat_add32(state.urlmon_schemes[idx].pin_count, 1u32)
+    MfBStateLease.put(move state)
+    defer mfb_unpin_urlmon_scheme_u(idx)
+
+    let resolved = match validate_and_decode_file_url(url_str) {
+        .Ok(r) => move r
+        .Err(hr) => return .Handled(hresult_to_rax(hr))
+    }
+    let canonical = dos_path_to_canonical_file_url(resolved)
+    let .Some(s1) = MfBStateLease.take() else { return .StateUnavailable }
+    let cap_err: i32 = if s1.destroyed {
+        E_INVALIDARG
+    } else if s1.pending_async_ops >= MAX_PENDING_ASYNC_OPS
+        || (pp_cookie != 0u64 && s1.urlmon_cookie_by_va.len() >= MAX_LIVE_URLMON_COOKIES)
+        || s1.urlmon_job_by_va.len() >= MAX_LIVE_URLMON_JOBS
+    {
+        E_OUTOFMEMORY
+    } else {
+        S_OK
+    }
+    MfBStateLease.put(move s1)
+    if cap_err < 0i32 { return .Handled(hresult_to_rax(cap_err)) }
+
+    let retained_cb = match mfb_retain_callback_u(cb_va, E_POINTER) {
+        .Ok(p) => p
+        .Err(hr) => return .Handled(hresult_to_rax(hr))
+    }
+    let retained_st: u64 = 0u64
+    if st_va != 0u64 {
+        match mfb_retain_unknown_u(st_va) {
+            .Ok(p) => retained_st = p
+            .Err(hr) => {
+                mfb_release_urlmon_retained_u(0u64, 0u64, retained_cb)
+                return .Handled(hresult_to_rax(hr))
+            }
+        }
+        let .Some(sc) = MfBStateLease.take() else {
+            mfb_release_urlmon_retained_u(0u64, retained_st, retained_cb)
+            return .StateUnavailable
+        }
+        let chk = validate_async_callback(sc, retained_cb, E_POINTER)
+        MfBStateLease.put(move sc)
+        if chk is .Err(hr) {
+            mfb_release_urlmon_retained_u(0u64, retained_st, retained_cb)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    let retained_props: u64 = 0u64
+    if props_va != 0u64 {
+        match mfb_retain_unknown_u(props_va) {
+            .Ok(p) => retained_props = p
+            .Err(hr) => {
+                mfb_release_urlmon_retained_u(0u64, retained_st, retained_cb)
+                return .Handled(hresult_to_rax(hr))
+            }
+        }
+        let .Some(sc) = MfBStateLease.take() else {
+            mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+            return .StateUnavailable
+        }
+        let chk = validate_async_callback(sc, retained_cb, E_POINTER)
+        MfBStateLease.put(move sc)
+        if chk is .Err(hr) {
+            mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+
+    let .Some(s2) = MfBStateLease.take() else {
+        mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+        return .StateUnavailable
+    }
+    let still_live = !s2.destroyed
+        && idx < s2.urlmon_schemes.len()
+        && s2.urlmon_schemes[idx].alive
+        && s2.urlmon_schemes[idx].owner_id == owner_id
+        && header_vtbl_intact(a.rcx, s2.vtables.urlmon_scheme)
+    if !still_live {
+        MfBStateLease.put(move s2)
+        mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    if pp_cookie != 0u64 && !writable_guest(s2, pp_cookie, 8u64) {
+        MfBStateLease.put(move s2)
+        mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    if s2.pending_async_ops >= MAX_PENDING_ASYNC_OPS
+        || (pp_cookie != 0u64 && s2.urlmon_cookie_by_va.len() >= MAX_LIVE_URLMON_COOKIES)
+        || s2.urlmon_job_by_va.len() >= MAX_LIVE_URLMON_JOBS
+    {
+        MfBStateLease.put(move s2)
+        mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+        return .Handled(hresult_to_rax(E_OUTOFMEMORY))
+    }
+    let p_refs: u32 = if pp_cookie != 0u64 { 2u32 } else { 1u32 }
+    let prog_idx = urlmon_prog_new(mut s2, p_refs)
+    let cookie_va: u64 = 0u64
+    if pp_cookie != 0u64 {
+        let cv: [u64; 1] = [s2.vtables.urlmon_cookie]
+        cookie_va = alloc_com_header(mut s2, cv)
+        if cookie_va == 0u64 {
+            urlmon_prog_release(mut s2, prog_idx)
+            urlmon_prog_release(mut s2, prog_idx)
+            MfBStateLease.put(move s2)
+            mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+            return .Handled(hresult_to_rax(E_OUTOFMEMORY))
+        }
+        let c_idx = s2.urlmon_cookies.len()
+        s2.urlmon_cookies.push(UrlmonCookieEntry {
+            alive: true
+            va: cookie_va
+            refs: 1u32
+            owner_id
+            prog_idx
+        })
+        s2.urlmon_cookie_by_va.insert(cookie_va, c_idx)
+    }
+    let jv: [u64; 1] = [s2.vtables.urlmon_job]
+    let job_va = alloc_com_header(mut s2, jv)
+    if job_va == 0u64 {
+        urlmon_revoke_cookie(mut s2, cookie_va)
+        urlmon_prog_release(mut s2, prog_idx)
+        MfBStateLease.put(move s2)
+        mfb_release_urlmon_retained_u(retained_props, retained_st, retained_cb)
+        return .Handled(hresult_to_rax(E_OUTOFMEMORY))
+    }
+    s2.pending_async_ops += 1u64
+    let j_idx = s2.urlmon_jobs.len()
+    s2.urlmon_jobs.push(UrlmonJobEntry {
+        alive: true
+        va: job_va
+        refs: 1u32
+        pin_count: 0u32
+        owner_id
+        prog_idx
+        canonical_url: move canonical
+        effective_url: move url_str
+        flags
+        props_va: retained_props
+        callback_va: retained_cb
+        state_va: retained_st
+        has_permit: true
+    })
+    s2.urlmon_job_by_va.insert(job_va, j_idx)
+    MfBStateLease.put(move s2)
+
+    let phr = MfBHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, job_va, 0u64)
+    let _ = urlmon_job_release_u(job_va)
+    if phr < 0i32 {
+        if cookie_va != 0u64 {
+            if MfBStateLease.take() is .Some(s3) {
+                urlmon_revoke_cookie(mut s3, cookie_va)
+                MfBStateLease.put(move s3)
+            }
+        }
+        return .Handled(hresult_to_rax(phr))
+    }
+    if pp_cookie != 0u64 {
+        let .Some(s3) = MfBStateLease.take() else { return .StateUnavailable }
+        let wok = write_guest_u64(s3, pp_cookie, cookie_va) >= 0i32
+        if !wok {
+            if prog_idx < s3.urlmon_progs.len() {
+                s3.urlmon_progs[prog_idx].phase = URLMON_PHASE_CANCELLED
+            }
+            urlmon_revoke_cookie(mut s3, cookie_va)
+        }
+        MfBStateLease.put(move s3)
+        if !wok { return .Handled(hresult_to_rax(E_POINTER)) }
+    }
+    .Handled(hresult_to_rax(S_OK))
+}
+
+priv fn urlmon_scheme_end_u(a: Win64Args) -> MfBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(state) = MfBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed { MfBStateLease.put(move state); return .Fallback }
+    let .Some(idx) = urlmon_pin_scheme(state, a.rcx) else {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let owner_id = state.urlmon_schemes[idx].owner_id
+    if a.r8 == 0u64 || a.r9 == 0u64 {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_POINTER))
+    }
+    if !writable_guest(state, a.r8, 4u64) || !writable_guest(state, a.r9, 8u64) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_POINTER))
+    }
+    if spans_overlap(a.r8, 4u64, a.r9, 8u64) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let _ = win32_rt_base.wr_u32_io(a.r8, MF_OBJECT_INVALID)
+    let _ = win32_rt_base.wr_u64_io(a.r9, 0u64)
+    state.urlmon_schemes[idx].pin_count = sat_add32(state.urlmon_schemes[idx].pin_count, 1u32)
+    MfBStateLease.put(move state)
+    defer mfb_unpin_urlmon_scheme_u(idx)
+
+    let p_result = a.rdx
+    if p_result == 0u64 || !MfBHost.mf_is_live_native_async_result(p_result) {
+        return .Handled(hresult_to_rax(MF_E_UNEXPECTED))
+    }
+    if mfb_com_add_ref_u(p_result).is_none() {
+        return .Handled(hresult_to_rax(MF_E_UNEXPECTED))
+    }
+    let hr_out = MF_E_UNEXPECTED
+    let drop_obj: u64 = 0u64
+    if MfBHost.mf_is_live_native_async_result(p_result) {
+        let .Some(s2) = MfBStateLease.take() else {
+            mfb_safe_release_u(p_result)
+            return .StateUnavailable
+        }
+        hr_out = if s2.destroyed {
+            E_INVALIDARG
+        } else {
+            match s2.urlmon_completions.remove(p_result) {
+                .Some(entry) => {
+                    if entry.owner_id != owner_id || entry.taken {
+                        s2.urlmon_completions.insert(p_result, move entry)
+                        MF_E_UNEXPECTED
+                    } else if entry.hr < 0i32 {
+                        entry.hr
+                    } else if !writable_guest(s2, a.r8, 4u64) || !writable_guest(s2, a.r9, 8u64) {
+                        drop_obj = entry.object_va
+                        E_POINTER
+                    } else {
+                        let _ = win32_rt_base.wr_u32_io(a.r8, entry.kind)
+                        let _ = win32_rt_base.wr_u64_io(a.r9, entry.object_va)
+                        S_OK
+                    }
+                }
+                .None => MF_E_UNEXPECTED
+            }
+        }
+        MfBStateLease.put(move s2)
+    }
+    if drop_obj != 0u64 { mfb_safe_release_u(drop_obj) }
+    mfb_safe_release_u(p_result)
+    .Handled(hresult_to_rax(hr_out))
+}
+
+priv fn urlmon_scheme_cancel_u(a: Win64Args) -> MfBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(state) = MfBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed { MfBStateLease.put(move state); return .Fallback }
+    let r = dispatch_urlmon_scheme(mut state, 5u64, a)
+    MfBStateLease.put(move state)
+    .Handled(r)
+}
+
+/// Dispatch `MFCreateFileSchemePlugin` and `MFCreateUrlmonSchemePlugin`
+/// `IMFSchemeHandler` async operations without holding `MfBState` across guest
+/// callbacks, using `GuestIo`.
 pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
@@ -353,6 +715,10 @@ pub fn try_dispatch_unlocked_io(
     if s == VT_FILE_SCHEME_BASE + 3u64 { return file_scheme_begin_u(a) }
     if s == VT_FILE_SCHEME_BASE + 4u64 { return file_scheme_end_u(a) }
     if s == VT_FILE_SCHEME_BASE + 5u64 { return file_scheme_cancel_u(a) }
+    if s == VT_URLMON_SCHEME_BASE + 3u64 { return urlmon_scheme_begin_u(a) }
+    if s == VT_URLMON_SCHEME_BASE + 4u64 { return urlmon_scheme_end_u(a) }
+    if s == VT_URLMON_SCHEME_BASE + 5u64 { return urlmon_scheme_cancel_u(a) }
+    if s == VT_URLMON_JOB_BASE + 2u64 { return urlmon_job_release_u(a.rcx) }
     .Fallback
 }
 

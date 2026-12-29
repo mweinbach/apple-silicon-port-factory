@@ -81,3 +81,220 @@ test "inetcomm_core_lease_fallback_unavailable_and_handled" {
         std.sync.Shared.release_mutex(move slot)
     }
 }
+
+priv struct LtiProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    cb1: u64
+    cb2: u64
+    cb1_add: u64
+    cb1_rel: u64
+    cb2_add: u64
+    cb2_rel: u64
+    reenter_va: u64
+    reenter_target: u64
+    reenter_ret: u64
+    reenter_done: bool
+}
+
+priv fn lti_probe_new() -> LtiProbe {
+    LtiProbe {
+        hits: 0u64, reentered: 0u64, blocked: 0u64,
+        cb1: 0u64, cb2: 0u64, cb1_add: 0u64, cb1_rel: 0u64, cb2_add: 0u64, cb2_rel: 0u64,
+        reenter_va: 0u64, reenter_target: 0u64, reenter_ret: 99u64, reenter_done: false,
+    }
+}
+
+priv fn lti_release_probe(move s: std.sync.Shared<std.sync.Mutex<LtiProbe>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv const LTI_FN_BASE: u64 = 0x5200_0000u64
+
+priv fn lti_dispatch_self(fn_va: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, InetCommCoreHost, InetCommCoreStateLease, win32_rt_base.GuestIo
+} {
+    match try_dispatch_unlocked_io(fn_va, a) {
+        .Handled(v) => return .Some(v)
+        .StateUnavailable => return .None
+        .Fallback => {}
+    }
+    let .Some(st) = InetCommCoreStateLease.take() else { return .None }
+    let r = dispatch_va_with_host_io(mut st, fn_va, a)
+    InetCommCoreStateLease.put(move st)
+    r
+}
+
+priv layer LtiProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtiProbe>>,
+): InetCommCoreHost needs { port_guest_mem.GuestMemSys, InetCommCoreStateLease, win32_rt_base.GuestIo } {
+    defer lti_release_probe(move probe)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { probe_guest_span(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= LTI_FN_BASE && fn_va < LTI_FN_BASE + 8u64 * 16u64 && ((fn_va - LTI_FN_BASE) % 16u64) == 0u64
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        let free = if InetCommCoreStateLease.take() is .Some(st) {
+            InetCommCoreStateLease.put(move st)
+            true
+        } else { false }
+        let slot = (fn_va - LTI_FN_BASE) / 16u64
+        let obj = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let fire: (u64, u64) = probe.with { m =>
+            m.with { mut p =>
+                p.hits += 1u64
+                if free { p.reentered += 1u64 } else { p.blocked += 1u64 }
+                let out: (u64, u64) = (0u64, 0u64)
+                if slot == 1u64 {
+                    if obj == p.cb1 { p.cb1_add += 1u64 }
+                    if obj == p.cb2 {
+                        p.cb2_add += 1u64
+                        if !p.reenter_done && p.reenter_va != 0u64 {
+                            p.reenter_done = true
+                            out = (p.reenter_va, p.reenter_target)
+                        }
+                    }
+                } else if slot == 2u64 {
+                    if obj == p.cb1 { p.cb1_rel += 1u64 }
+                    if obj == p.cb2 { p.cb2_rel += 1u64 }
+                }
+                out
+            }
+        }
+        if fire.0 != 0u64 {
+            let r = provide { LtiProbeHost(probe.share()) } {
+                lti_dispatch_self(fire.0, Win64Args.from_regs(fire.1, 0u64, 0u64, 0u64, 0u64)) ?? 77u64
+            }
+            probe.with { m => m.with { mut p => p.reenter_ret = r } }
+        }
+        if slot == 1u64 { .Some(2u64) } else if slot == 2u64 { .Some(1u64) } else { .Some(hr_to_rax(E_NOINTERFACE)) }
+    }
+    fn current_pid() -> u32 { 1u32 }
+    fn is_external_own_com_object(_o: u64) -> bool { false }
+    fn co_task_mem_alloc(_b: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_realloc(_p: u64, _b: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn prop_variant_clear(_p: u64) -> HostI32Result { .Unavailable }
+    fn create_memory_stream(_i: [u8]) -> HostI32PtrResult { .Unavailable }
+    fn local_alloc(_b: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_p: u64) -> bool { false }
+    fn reg_query_hkcr_string(_s: str, _v: str) -> Option<str> { .None }
+    fn sh_create_stream_on_file_ex(_p: str, _g: u32, _a: u32, _c: bool) -> HostI32PtrResult { .Unavailable }
+    fn vfs_file_exists_err(_p: str) -> u32 { 2u32 }
+    fn cert_find_sha1_in_store(_s: u64, _e: u32, _h: [u8]) -> HostPtrResult { .Unavailable }
+    fn mlang_can_convert(_s: u32, _d: u32) -> HostI32Result { .Unavailable }
+    fn mlang_convert(_s: u32, _d: u32, _b: [u8], _m: u32, _o: bool) -> HostConvertResult { .Unavailable }
+    fn mb_to_wide(_c: u32, _e: bool, _b: [u8]) -> HostMbToWideResult { .Unavailable }
+    fn wide_to_mb(_c: u32, _u: [u16]) -> HostWideToMbResult { .Unavailable }
+    fn ras_get_error_string_a(_e: u32, _c: u32) -> HostRasErrorResult { .Unavailable }
+    fn ras_enum_entries_w() -> HostRasEntriesResult { .Unavailable }
+    fn ras_combo_window_state(_h: u64) -> u32 { 0u32 }
+    fn send_message_a(_h: u64, _m: u32, _w: u64, _l: i64) -> Option<i64> { .None }
+    fn send_message_w(_h: u64, _m: u32, _w: u64, _l: i64) -> Option<i64> { .None }
+    fn create_hash_table_uninit() -> HostI32PtrResult { .Unavailable }
+    fn create_message_parts() -> HostI32PtrResult { .Unavailable }
+    fn sibling_in_use() -> bool { false }
+}
+
+priv fn lti_make_cb(mut h: win32_rt_base.GuestHeap) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(vtbl) = try h.alloc(0u32, 32u64) else { assert false; return 0u64 }
+    for i in 0u64..4u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vtbl + i * 8u64, LTI_FN_BASE + i * 16u64)
+    }
+    let .Ok(obj) = try h.alloc(0u32, 16u64) else { assert false; return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(obj, vtbl)
+    obj
+}
+
+test "inetcomm_core_imap_nntp_lease_and_reentrant_handsoff" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<InetCommCoreState>>([]))
+        let z = Win64Args.default()
+        let imap_add = lt_icc_vt(VT_IMAP, 1u32)
+        let imap_rel = lt_icc_vt(VT_IMAP, 2u32)
+        let imap_ho = lt_icc_vt(VT_IMAP, 8u32)
+        let imap_init = lt_icc_vt(VT_IMAP, 12u32)
+        let imap_set = lt_icc_vt(VT_IMAP, 39u32)
+        let imap_initw = lt_icc_vt(VT_IMAP, 50u32)
+        let nntp_add = lt_icc_vt(VT_NNTP, 1u32)
+        let nntp_rel = lt_icc_vt(VT_NNTP, 2u32)
+        let nntp_ho = lt_icc_vt(VT_NNTP, 8u32)
+        let nntp_init = lt_icc_vt(VT_NNTP, 12u32)
+        let nntp_initw = lt_icc_vt(VT_NNTP, 34u32)
+        provide { TestIccLease(slot.share()), InetCommCoreHost.Unavailable } {
+            assert try_dispatch_unlocked(imap_add, z) is .Fallback
+            assert try_dispatch_unlocked(nntp_add, z) is .Fallback
+            assert try_dispatch_unlocked(imap_rel, z) is .StateUnavailable
+            assert try_dispatch_unlocked(imap_ho, z) is .StateUnavailable
+            assert try_dispatch_unlocked(imap_init, z) is .StateUnavailable
+            assert try_dispatch_unlocked(imap_set, z) is .StateUnavailable
+            assert try_dispatch_unlocked(imap_initw, z) is .StateUnavailable
+            assert try_dispatch_unlocked(nntp_rel, z) is .StateUnavailable
+            assert try_dispatch_unlocked(nntp_ho, z) is .StateUnavailable
+            assert try_dispatch_unlocked(nntp_init, z) is .StateUnavailable
+            assert try_dispatch_unlocked(nntp_initw, z) is .StateUnavailable
+        }
+        let .Ok(heap) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+            std.sync.Shared.release_mutex(move slot); assert false; return
+        }
+        defer { let _ = try heap.destroy() }
+        let cb1 = lti_make_cb(mut heap)
+        let cb2 = lti_make_cb(mut heap)
+        let .Ok(out) = try heap.alloc(0u32, 8u64) else {
+            std.sync.Shared.release_mutex(move slot); assert false; return
+        }
+        let .Ok(st) = try InetCommCoreState.new() else {
+            std.sync.Shared.release_mutex(move slot); assert false; return
+        }
+        let probe = std.sync.Shared.new(std.sync.Mutex.new(lti_probe_new()))
+        probe.with { m => m.with { mut p => p.cb1 = cb1; p.cb2 = cb2 } }
+        provide { TestIccLease(slot.share()), LtiProbeHost(probe.share()) } {
+            assert api_create_imap_transport2(mut st, out) == S_OK
+            let imap = port_guest_mem.GuestMemSys.rd_u64(out)
+            InetCommCoreStateLease.put(move st)
+
+            assert try_dispatch_unlocked(imap_init, Win64Args.from_regs(imap, 0u64, cb1, 0u64, 0u64)) == .Handled(hr_to_rax(S_OK))
+            probe.with { m => m.with { mut p => p.reenter_va = imap_ho; p.reenter_target = imap; p.reenter_done = false } }
+            win32_rt_base.tls_set_last_error(0x48C2u32)
+            assert try_dispatch_unlocked(imap_set, Win64Args.from_regs(imap, cb2, 0u64, 0u64, 0u64)) == .Handled(hr_to_rax(S_OK))
+            assert win32_rt_base.tls_get_last_error() == 0x48C2u32
+            let (re_ret, c1a, c1r, c2a, c2r, blk) = probe.with { m =>
+                m.with { p => (p.reenter_ret, p.cb1_add, p.cb1_rel, p.cb2_add, p.cb2_rel, p.blocked) }
+            }
+            assert re_ret == hr_to_rax(S_OK)
+            assert c1a == 1u64 && c1r == 1u64
+            assert c2a == 1u64 && c2r == 0u64
+            assert blk == 0u64
+
+            assert try_dispatch_unlocked(imap_initw, Win64Args.from_regs(imap, 0u64, cb1, 0u64, 0u64)) == .Handled(hr_to_rax(S_OK))
+            assert try_dispatch_unlocked(imap_ho, Win64Args.from_regs(imap, 0u64, 0u64, 0u64, 0u64)) == .Handled(hr_to_rax(S_OK))
+            assert try_dispatch_unlocked(imap_ho, Win64Args.from_regs(imap, 0u64, 0u64, 0u64, 0u64)) == .Handled(hr_to_rax(S_FALSE))
+
+            probe.with { m => m.with { mut p => p.reenter_va = imap_rel; p.reenter_target = imap; p.reenter_done = false } }
+            assert try_dispatch_unlocked(imap_set, Win64Args.from_regs(imap, cb2, 0u64, 0u64, 0u64)) == .Handled(hr_to_rax(E_INVALIDARG))
+            let (re_ret2, c2a2, c2r2, blk2) = probe.with { m =>
+                m.with { p => (p.reenter_ret, p.cb2_add, p.cb2_rel, p.blocked) }
+            }
+            assert re_ret2 == 0u64 && c2a2 == 2u64 && c2r2 == 2u64 && blk2 == 0u64
+
+            let .Some(sn) = InetCommCoreStateLease.take() else { assert false; return }
+            assert api_create_nntp_transport(mut sn, out) == S_OK
+            let nntp = port_guest_mem.GuestMemSys.rd_u64(out)
+            InetCommCoreStateLease.put(move sn)
+            assert try_dispatch_unlocked(nntp_init, Win64Args.from_regs(nntp, 0u64, cb1, 0u64, 0u64)) == .Handled(hr_to_rax(S_OK))
+            assert try_dispatch_unlocked(nntp_initw, Win64Args.from_regs(nntp, 0u64, cb2, 0u64, 0u64)) == .Handled(hr_to_rax(S_OK))
+            assert try_dispatch_unlocked(nntp_rel, Win64Args.from_regs(nntp, 0u64, 0u64, 0u64, 0u64)) == .Handled(0u64)
+            let (c1a3, c1r3, c2a3, c2r3, blk3) = probe.with { m =>
+                m.with { p => (p.cb1_add, p.cb1_rel, p.cb2_add, p.cb2_rel, p.blocked) }
+            }
+            assert c1a3 == c1r3 && c2a3 == c2r3 && blk3 == 0u64
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move probe)
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

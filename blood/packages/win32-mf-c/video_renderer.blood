@@ -46,6 +46,7 @@ priv struct EvrSharedEntry {
 @derive(Copy, Eq, Show)
 priv struct EvrSinkEntry {
     refs: u32
+    pins: u32
     shared_id: u64
 }
 
@@ -57,6 +58,7 @@ priv struct EvrStreamEntry {
 
 priv struct EvrActivationEntry {
     refs: u32
+    pins: u32
     attrs: AttrStore
     hwnd_video: u64
     instance_va: u64
@@ -682,6 +684,10 @@ priv fn evr_sink_qi(
     }
     let .Some(base) = base_from_iface(this_va, off) else { return E_INVALIDARG }
     let .Some(entry) = state.evr_sinks.remove(base) else { return E_INVALIDARG }
+    if entry.refs == 0u32 {
+        state.evr_sinks.insert(base, entry)
+        return E_INVALIDARG
+    }
     let out = if iid == IID_IUNKNOWN || iid == IID_IMF_MEDIA_SINK {
         base
     } else if iid == IID_IMF_VIDEO_RENDERER {
@@ -707,6 +713,10 @@ priv fn evr_sink_qi(
 priv fn evr_sink_add_ref(mut state: MfCState, this_va: u64, off: u64) -> u32 {
     let .Some(base) = base_from_iface(this_va, off) else { return 0u32 }
     let .Some(entry) = state.evr_sinks.remove(base) else { return 0u32 }
+    if entry.refs == 0u32 {
+        state.evr_sinks.insert(base, entry)
+        return 0u32
+    }
     entry.refs = add_ref_u32(entry.refs)
     let r = entry.refs
     state.evr_sinks.insert(base, entry)
@@ -719,10 +729,19 @@ priv fn evr_sink_release(mut state: MfCState, this_va: u64, off: u64) -> u32 nee
 } {
     let .Some(base) = base_from_iface(this_va, off) else { return 0u32 }
     let .Some(entry) = state.evr_sinks.remove(base) else { return 0u32 }
+    if entry.refs == 0u32 {
+        state.evr_sinks.insert(base, entry)
+        return 0u32
+    }
     if release_u32(entry.refs) is .Some(next) {
         entry.refs = next
         state.evr_sinks.insert(base, entry)
         return next
+    }
+    if entry.pins > 0u32 {
+        entry.refs = 0u32
+        state.evr_sinks.insert(base, entry)
+        return 0u32
     }
     let sid = entry.shared_id
     if state.evr_shared.remove(sid) is .Some(sh) {
@@ -1073,6 +1092,10 @@ priv fn evr_act_qi(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64)
     write_null_out(ppv_va)
     let iid = match read_guest_guid(riid_va) { .Ok(g) => g, .Err(_) => return E_POINTER }
     let .Some(entry) = state.evr_activations.remove(this_va) else { return E_INVALIDARG }
+    if entry.refs == 0u32 {
+        state.evr_activations.insert(this_va, move entry)
+        return E_INVALIDARG
+    }
     if iid == IID_IUNKNOWN || iid == IID_IMF_ATTRIBUTES || iid == IID_IMF_ACTIVATE {
         entry.refs = add_ref_u32(entry.refs)
         state.evr_activations.insert(this_va, move entry)
@@ -1088,10 +1111,19 @@ priv fn evr_act_release(mut state: MfCState, this_va: u64) -> u32 needs {
     win32_rt_base.GuestIo
 } {
     let .Some(entry) = state.evr_activations.remove(this_va) else { return 0u32 }
+    if entry.refs == 0u32 {
+        state.evr_activations.insert(this_va, move entry)
+        return 0u32
+    }
     if release_u32(entry.refs) is .Some(next) {
         entry.refs = next
         state.evr_activations.insert(this_va, move entry)
         return next
+    }
+    if entry.pins > 0u32 {
+        entry.refs = 0u32
+        state.evr_activations.insert(this_va, move entry)
+        return 0u32
     }
     let unks = attr_store_collect_unknowns(entry.attrs)
     let inst = entry.instance_va
@@ -1190,6 +1222,10 @@ priv fn dispatch_evr_activate(mut state: MfCState, slot: u64, a: Win64Args) -> u
     if slot == 0u64 { return hresult_to_rax(evr_act_qi(mut state, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 {
         let .Some(e) = state.evr_activations.remove(a.rcx) else { return 0u64 }
+        if e.refs == 0u32 {
+            state.evr_activations.insert(a.rcx, move e)
+            return 0u64
+        }
         e.refs = add_ref_u32(e.refs)
         let r = e.refs
         state.evr_activations.insert(a.rcx, move e)
@@ -1296,7 +1332,7 @@ pub fn create_video_renderer_with_hwnd(
         pending_markers: []
         in_flight_samples: 0u32
     })
-    state.evr_sinks.insert(hdr, EvrSinkEntry { refs: 1u32, shared_id: sid })
+    state.evr_sinks.insert(hdr, EvrSinkEntry { refs: 1u32, pins: 0u32, shared_id: sid })
     evr_init_component_services(mut state, hdr, sid)
     let (qhr, out) = com_call_qi(mut state, hdr, iid)
     if qhr >= 0i32 { let _ = write_checked_u64(state, ppv_va, out) }
@@ -1325,6 +1361,7 @@ pub fn mf_create_video_renderer_activate(
     if hdr == 0u64 { return E_OUTOFMEMORY }
     state.evr_activations.insert(hdr, EvrActivationEntry {
         refs: 1u32
+        pins: 0u32
         attrs: attr_store_new()
         hwnd_video
         instance_va: 0u64

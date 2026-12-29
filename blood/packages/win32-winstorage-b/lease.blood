@@ -11,9 +11,14 @@
 /// - `#43` `zero_filter226`: `IFilterCondition::Save` (`slot 61`) & `Release` (`slot 57`)
 namespace win32_winstorage_b
 
+priv const EXPORT_ID_SH_CREATE_FILTER: u32 = 10u32
+priv const EXPORT_ID_SH_LOAD_FILTER_FROM_STREAM: u32 = 11u32
+priv const SLOT_DATE_PERSIST_LOAD: u64 = 10u64
 priv const SLOT_DATE_PERSIST_SAVE: u64 = 11u64
 priv const SLOT_FLT_RELEASE: u64 = 55u64 + 2u64
+priv const SLOT_FLT_LOAD: u64 = 55u64 + 5u64
 priv const SLOT_FLT_SAVE: u64 = 55u64 + 6u64
+priv const SLOT_FLT_COLL_RELEASE: u64 = 67u64 + 2u64
 priv const SLOT_VS_END_BATCH_CHANGE: u64 = 136u64 + 14u64 + 41u64
 
 /// Ownership-transfer lease over `WinstorageBState` (matches
@@ -54,10 +59,40 @@ priv fn wb_invoke_target_unlocked(
     fn_va: u64,
     args: [u64],
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease, win32_rt_base.GuestIo } {
-    if is_com_vtable_va(fn_va) || fn_va == SCN_WNDPROC_VA {
-        let .Some(st) = WinstorageBStateLease.take() else { return .None }
-        let out = invoke_target(mut st, fn_va, args)
-        WinstorageBStateLease.put(move st)
+    if is_com_vtable_va(fn_va) || fn_va == SCN_WNDPROC_VA || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, fn_va).is_some() {
+        let rcx = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let rdx = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+        let r8 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+        let r9 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if args.len() > 4u64 {
+            let n = args.len() - 4u64
+            let p = wb_priv_alloc_zero_unlocked(n * 8u64)
+            if p == 0u64 { return .None }
+            for i in 0u64..n {
+                let _ = win32_rt_base.wr_u64_io(p + i * 8u64, args[4u64 + i])
+            }
+            stack_va = p
+        }
+        let a = Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+        let out: Option<u64> = match try_dispatch_unlocked_io(fn_va, a) {
+            .Handled(v) => .Some(v)
+            .StateUnavailable => .None
+            .Fallback => {
+                let .Some(st) = WinstorageBStateLease.take() else {
+                    wb_priv_free_unlocked(stack_va)
+                    return .None
+                }
+                let r = if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, fn_va) is .Some(eid) {
+                    dispatch_primary(mut st, eid, a)
+                } else {
+                    invoke_target(mut st, fn_va, args)
+                }
+                WinstorageBStateLease.put(move st)
+                r
+            }
+        }
+        wb_priv_free_unlocked(stack_va)
         return out
     }
     WinstorageBHost.call_guest(fn_va, args)
@@ -218,6 +253,58 @@ priv fn vs_unpin_unlocked(base: u64) needs {
     vs_release_list_unlocked(drained)
 }
 
+priv fn vs_fire_change_sinks_unlocked(sinks: Vec<u64>, flags: u32) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease,
+    win32_rt_base.GuestIo
+} {
+    for i in 0u64..sinks.len() {
+        let s_va = sinks[i]
+        let sc = wb_priv_alloc_zero_unlocked(24u64)
+        let target_raw = 0u64
+        let hr = E_OUTOFMEMORY
+        if sc != 0u64 {
+            guest_write_guid_raw(sc, IID_IVIEW_SETTINGS_EVENT_SINK)
+            hr = wb_com_call_hr_unlocked(s_va, 0u64, [sc, sc + 16u64])
+            target_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
+            wb_priv_free_unlocked(sc)
+        }
+        if hr >= 0i32 && target_raw != 0u64 {
+            if com_method_hr(target_raw, 2u64).is_ok() {
+                if com_method_hr(target_raw, 3u64).is_ok() {
+                    let _ = wb_com_call_hr_unlocked(target_raw, 3u64, [flags.to_u64()])
+                }
+                wb_com_release_unlocked(target_raw)
+            }
+        } else {
+            let _ = wb_com_call_hr_unlocked(s_va, 3u64, [flags.to_u64()])
+        }
+    }
+}
+
+priv fn vs_fire_change_unlocked(base: u64, flags: u32) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease,
+    win32_rt_base.GuestIo
+} {
+    if flags == 0u32 { return }
+    let sinks: Vec<u64> = []
+    let .Some(st) = WinstorageBStateLease.take() else { return }
+    if st.vs_objs.remove(base) is .Some(obj) {
+        if obj.batch_depth > 0u32 {
+            obj.pending_change_flags = obj.pending_change_flags | flags
+            st.vs_objs.insert(base, move obj)
+            WinstorageBStateLease.put(move st)
+            return
+        }
+        for i in 0u64..obj.sinks.len() { sinks.push(obj.sinks[i].sink_va) }
+        st.vs_objs.insert(base, move obj)
+    } else {
+        WinstorageBStateLease.put(move st)
+        return
+    }
+    WinstorageBStateLease.put(move st)
+    vs_fire_change_sinks_unlocked(sinks, flags)
+}
+
 priv fn vs_end_batch_change_unlocked(
     this: u64,
 ) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease, win32_rt_base.GuestIo } {
@@ -247,30 +334,7 @@ priv fn vs_end_batch_change_unlocked(
         st.vs_objs.insert(base, move obj)
     }
     WinstorageBStateLease.put(move st)
-    if pending != 0u32 {
-        for i in 0u64..sinks.len() {
-            let s_va = sinks[i]
-            let sc = wb_priv_alloc_zero_unlocked(24u64)
-            let target_raw = 0u64
-            let hr = E_OUTOFMEMORY
-            if sc != 0u64 {
-                guest_write_guid_raw(sc, IID_IVIEW_SETTINGS_EVENT_SINK)
-                hr = wb_com_call_hr_unlocked(s_va, 0u64, [sc, sc + 16u64])
-                target_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
-                wb_priv_free_unlocked(sc)
-            }
-            if hr >= 0i32 && target_raw != 0u64 {
-                if com_method_hr(target_raw, 2u64).is_ok() {
-                    if com_method_hr(target_raw, 3u64).is_ok() {
-                        let _ = wb_com_call_hr_unlocked(target_raw, 3u64, [pending.to_u64()])
-                    }
-                    wb_com_release_unlocked(target_raw)
-                }
-            } else {
-                let _ = wb_com_call_hr_unlocked(s_va, 3u64, [pending.to_u64()])
-            }
-        }
-    }
+    if pending != 0u32 { vs_fire_change_sinks_unlocked(sinks, pending) }
     vs_unpin_unlocked(base)
     .Handled(hr_rax(S_OK))
 }
@@ -776,13 +840,28 @@ pub fn try_dispatch_unlocked_io(
         }
         return .Fallback
     }
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(eid) {
+        if eid == EXPORT_ID_SH_CREATE_FILTER {
+            return sh_create_filter_unlocked(a)
+        }
+        if eid == EXPORT_ID_SH_LOAD_FILTER_FROM_STREAM {
+            return sh_load_filter_from_stream_unlocked(a)
+        }
+        return .Fallback
+    }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
     match slot {
+        x if x == SLOT_DATE_PERSIST_LOAD => date_persist_load_unlocked(a.rcx, a.rdx)
         x if x == SLOT_DATE_PERSIST_SAVE => date_persist_save_unlocked(a.rcx, a.rdx)
         x if x == SLOT_FLT_RELEASE => flt_release_unlocked(a.rcx)
+        x if x == SLOT_FLT_LOAD => flt_load_slot_unlocked(a.rcx, a.rdx)
         x if x == SLOT_FLT_SAVE => flt_save_unlocked(a.rcx, a.rdx, a.i32(2u64))
+        x if x == SLOT_FLT_COLL_RELEASE => {
+            let .Some(base) = flt_base_from_coll(a.rcx) else { return .Handled(0u64) }
+            flt_release_unlocked(base)
+        }
         x if x == SLOT_VS_END_BATCH_CHANGE => vs_end_batch_change_unlocked(a.rcx)
-        _ => .Fallback
+        _ => try_dispatch_vs_unlocked(slot, a)
     }
 }

@@ -127,3 +127,324 @@ test "winstorage_b_lease_scn_autoplay_unlocked" {
         std.sync.Shared.release_mutex(move slot)
     }
 }
+
+priv struct LtwProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    rec_calls: u64
+    rec_name: u64
+    rec_pkey: u64
+    rec_stk: u64
+    read_calls: u64
+    date_ps: u64
+    date_rel_ret: u64
+    vs_ptr: u64
+    vs_mode_out: u64
+    vs_sink_calls: u64
+    vs_last_flags: u32
+    vs_reentered_mode: i32
+    bag_mode: u32
+    bag_ff: u32
+    bag_icon: u32
+}
+
+priv fn ltw_probe_new() -> LtwProbe {
+    LtwProbe {
+        hits: 0u64, reentered: 0u64, blocked: 0u64,
+        rec_calls: 0u64, rec_name: 0u64, rec_pkey: 0u64, rec_stk: 0u64,
+        read_calls: 0u64, date_ps: 0u64, date_rel_ret: 99u64,
+        vs_ptr: 0u64, vs_mode_out: 0u64, vs_sink_calls: 0u64,
+        vs_last_flags: 0u32, vs_reentered_mode: -1i32,
+        bag_mode: 0u32, bag_ff: 0u32, bag_icon: 0u32,
+    }
+}
+
+priv fn ltw_release_probe(move s: std.sync.Shared<std.sync.Mutex<LtwProbe>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv const LTW_FN_BASE: u64 = 0x5300_0000u64
+
+priv fn ltw_dispatch_self(fn_va: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease, win32_rt_base.GuestIo
+} {
+    match try_dispatch_unlocked_io(fn_va, a) {
+        .Handled(v) => return .Some(v)
+        .StateUnavailable => return .None
+        .Fallback => {}
+    }
+    let .Some(st) = WinstorageBStateLease.take() else { return .None }
+    let r = dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, fn_va, a)
+    WinstorageBStateLease.put(move st)
+    r
+}
+
+priv layer LtwProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtwProbe>>,
+    kind_rec: u64,
+    kind_stm: u64,
+    kind_sink: u64,
+    kind_bag: u64,
+): WinstorageBHost needs { port_guest_mem.GuestMemSys, WinstorageBStateLease, win32_rt_base.GuestIo } {
+    defer ltw_release_probe(move probe)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { probe_guest_span(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= LTW_FN_BASE && fn_va < LTW_FN_BASE + 8u64 * 16u64 && ((fn_va - LTW_FN_BASE) % 16u64) == 0u64
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        let free = if WinstorageBStateLease.take() is .Some(st) {
+            WinstorageBStateLease.put(move st)
+            true
+        } else { false }
+        let slot = (fn_va - LTW_FN_BASE) / 16u64
+        let obj = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let (rec_name, rec_pkey, rec_stk, date_ps, vs_ptr, vs_mode_out, bag_mode, bag_ff, bag_icon) = probe.with { m =>
+            m.with { mut p =>
+                p.hits += 1u64
+                if free { p.reentered += 1u64 } else { p.blocked += 1u64 }
+                (p.rec_name, p.rec_pkey, p.rec_stk, p.date_ps, p.vs_ptr, p.vs_mode_out, p.bag_mode, p.bag_ff, p.bag_icon)
+            }
+        }
+        if slot == 1u64 { return .Some(2u64) }
+        if slot == 2u64 { return .Some(1u64) }
+        if obj == kind_rec && slot == 0u64 {
+            probe.with { m => m.with { mut p => p.rec_calls += 1u64 } }
+            let va_cf = DISPATCH_BASE + EXPORT_ID_SH_CREATE_FILTER.to_u64() * DISPATCH_STRIDE
+            let r = provide { LtwProbeHost(probe.share(), kind_rec, kind_stm, kind_sink, kind_bag) } {
+                ltw_dispatch_self(va_cf, Win64Args.from_regs(rec_name, 0u64, rec_pkey, 0u64, rec_stk))
+                    ?? hr_rax(E_UNEXPECTED)
+            }
+            return .Some(r)
+        }
+        if obj == kind_stm && slot == 3u64 {
+            let idx = probe.with { m => m.with { mut p => p.read_calls += 1u64; p.read_calls } }
+            if idx == 2u64 && date_ps != 0u64 {
+                let rel_va = COM_VTABLE_BASE + 7u64 * DISPATCH_STRIDE
+                let r = provide { LtwProbeHost(probe.share(), kind_rec, kind_stm, kind_sink, kind_bag) } {
+                    ltw_dispatch_self(rel_va, Win64Args.from_regs(date_ps, 0u64, 0u64, 0u64, 0u64)) ?? 77u64
+                }
+                probe.with { m => m.with { mut p => p.date_rel_ret = r } }
+            }
+            let cb = args[2u64]
+            for i in 0u64..cb { port_guest_mem.GuestMemSys.wr_u8(args[1u64] + i, 0x05u8) }
+            port_guest_mem.GuestMemSys.wr_u32(args[3u64], cb.to_u32())
+            return .Some(hr_rax(S_OK))
+        }
+        if obj == kind_sink {
+            if slot == 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(args[2u64], obj)
+                return .Some(hr_rax(S_OK))
+            }
+            if slot == 3u64 {
+                let fl = (args[1u64] & 0xFFFF_FFFFu64).to_u32()
+                let gm_va = COM_VTABLE_BASE + (VT_VS_VS_BASE + 5u64) * DISPATCH_STRIDE
+                let r = provide { LtwProbeHost(probe.share(), kind_rec, kind_stm, kind_sink, kind_bag) } {
+                    ltw_dispatch_self(gm_va, Win64Args.from_regs(vs_ptr, vs_mode_out, 0u64, 0u64, 0u64)) ?? 77u64
+                }
+                let got_mode = if r == 0u64 { port_guest_mem.GuestMemSys.rd_u32(vs_mode_out).cast_signed() } else { -2i32 }
+                probe.with { m =>
+                    m.with { mut p =>
+                        p.vs_sink_calls += 1u64
+                        p.vs_last_flags = fl
+                        p.vs_reentered_mode = got_mode
+                    }
+                }
+                return .Some(hr_rax(S_OK))
+            }
+        }
+        if obj == kind_bag {
+            if slot == 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(args[2u64], obj)
+                return .Some(hr_rax(S_OK))
+            }
+            let first = port_guest_mem.GuestMemSys.rd_u16(args[1u64])
+            if slot == 4u64 {
+                let v = port_guest_mem.GuestMemSys.rd_u32(args[2u64] + 8u64)
+                probe.with { m =>
+                    m.with { mut p =>
+                        if first == 76u16 { p.bag_mode = v }
+                        else if first == 70u16 { p.bag_ff = v }
+                        else if first == 73u16 { p.bag_icon = v }
+                    }
+                }
+                return .Some(hr_rax(S_OK))
+            }
+            if slot == 3u64 {
+                port_guest_mem.GuestMemSys.wr_u16(args[2u64], VT_UI4_U16)
+                let v = if first == 76u16 { bag_mode } else if first == 70u16 { bag_ff } else { bag_icon }
+                port_guest_mem.GuestMemSys.wr_u32(args[2u64] + 8u64, v)
+                return .Some(hr_rax(S_OK))
+            }
+        }
+        .Some(hr_rax(E_NOINTERFACE))
+    }
+    fn process_heap_size(_p: u64) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_b: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn co_task_mem_owns(_p: u64) -> bool { false }
+    fn local_alloc_lptr(_b: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_p: u64) -> bool { false }
+    fn co_create_instance(_c: Guid, _o: u64, _cls: u32, _i: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_co_create_instance(_c: Guid, _o: u64, _i: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_create_mem_stream(_i: u64, _l: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn clsid_from_string(_w: u64) -> Option<Result<Guid, i32>> { .None }
+    fn prog_id_from_clsid(_c: Guid) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn assoc_create(_c: Guid, _i: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn get_running_object_table(_r: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_file_moniker(_p: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn il_clone(_p: u64) -> HostPtrResult { .Unavailable }
+    fn il_combine(_a: u64, _b: u64) -> HostPtrResult { .Unavailable }
+    fn il_free(_p: u64) -> bool { false }
+    fn sh_simple_idlist_from_path(_p: u64) -> u64 { 0u64 }
+    fn sh_get_path_from_idlist_w(_p: u64, _o: u64) -> bool { false }
+    fn sh_bind_to_object(_p: u64, _i: u64, _b: u64, _g: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn get_module_file_name_w(_h: u64) -> Option<str> { .None }
+    fn rm_start_session(_k: u64) -> Result<u32, u32> { .Err(1u32) }
+    fn rm_register_resource(_s: u32, _p: u64) -> u32 { 1u32 }
+    fn rm_get_list(_s: u32, _i: u64, _c: u32) -> RmGetListResult { RmGetListResult { rc: 1u32, needed: 0u32, count: 0u32, reasons: 0u32 } }
+    fn rm_end_session(_s: u32) -> u32 { 1u32 }
+    fn reg_open_key_ex_w(_r: u64, _s: str, _sam: u32) -> Result<u64, u32> { .Err(1u32) }
+    fn reg_close_key(_h: u64) -> u32 { 1u32 }
+    fn reg_query_value_ex_w(_h: u64, _v: Option<str>, _m: u32) -> RegValueResult { .Err(1u32) }
+    fn reg_enum_key_ex_w(_h: u64, _i: u32) -> Result<str, u32> { .Err(1u32) }
+    fn reg_get_value_sz_w(_r: u64, _s: str, _v: Option<str>, _m: u32) -> Result<Vec<u16>, u32> { .Err(1u32) }
+    fn vfs_check_symlink_meta(_w: str, _wr: bool) -> VfsMetaResult { .Err(1u32) }
+    fn get_file_attributes_w(_w: str) -> Result<u32, u32> { .Err(1u32) }
+    fn set_file_attributes_w(_w: str, _a: u32) -> Result<(), u32> { .Err(1u32) }
+    fn create_file_write_new(_w: str, _a: u32, _d: [u8]) -> Result<(), u32> { .Err(1u32) }
+    fn write_private_profile_string_w(_s: str, _k: str, _v: Option<str>, _f: str) -> Result<(), u32> { .Err(1u32) }
+    fn get_current_process_id() -> u32 { 1u32 }
+    fn get_current_thread_id() -> u32 { 1u32 }
+    fn scn_enter_cs() -> bool { false }
+    fn scn_leave_cs() {}
+    fn scn_cas_hwnd(_e: u64, _n: u64) -> bool { false }
+    fn get_shell_change_notify_window() -> u64 { 0u64 }
+    fn refresh_notify_worker(_h: u64, _t: u32, _w: u64) -> bool { false }
+    fn scn_spawn_worker(_g: u64, _w: u64) -> Result<ScnWorkerStarted, u32> { .Err(1u32) }
+    fn destroy_window(_h: u64) -> bool { false }
+    fn is_window(_h: u64) -> bool { false }
+    fn get_window_thread_process_id(_h: u64) -> (u32, u32) { (0u32, 0u32) }
+    fn post_message_w(_h: u64, _m: u32, _w: u64, _l: u64) -> bool { false }
+    fn post_quit_message(_e: i32) {}
+    fn def_window_proc_w(_h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn register_window_message_w(_n: str) -> u32 { 0u32 }
+    fn send_message_timeout_w(_h: u64, _m: u32, _w: u64, _l: u64, _f: u32, _t: u32) -> Option<u64> { .None }
+    fn scn_snapshot_shared_packet(_h: u64, _p: u32, _c: bool, _m: u64) -> Option<Vec<u8>> { .None }
+    fn scn_register_subscription(_c: u64, _s: i32, _e: i32, _m: u32, _p: Option<Vec<u8>>, _r: bool) -> Option<u64> { .None }
+    fn scn_subscription_live(_s: u64) -> bool { false }
+    fn scn_subscription_remove(_s: u64) -> bool { false }
+    fn scn_notify_receive(_e: i32, _f: u32, _a: Option<Vec<u8>>, _b: Option<Vec<u8>>) {}
+    fn scn_notify_suspend_resume(_s: bool, _p: [u8], _r: bool) -> bool { false }
+}
+
+priv fn ltw_make_obj(mut h: win32_rt_base.GuestHeap) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(vtbl) = try h.alloc(0u32, 64u64) else { assert false; return 0u64 }
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vtbl + i * 8u64, LTW_FN_BASE + i * 16u64)
+    }
+    let .Ok(obj) = try h.alloc(0u32, 16u64) else { assert false; return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(obj, vtbl)
+    obj
+}
+
+test "winstorage_b_lease_filter_date_and_viewsettings_reentrancy" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageBState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let nz = Win64Args.from_regs(0x2000u64, 0u64, 0u64, 0u64, 0u64)
+        let va_cf = DISPATCH_BASE + EXPORT_ID_SH_CREATE_FILTER.to_u64() * DISPATCH_STRIDE
+        let va_lf = DISPATCH_BASE + EXPORT_ID_SH_LOAD_FILTER_FROM_STREAM.to_u64() * DISPATCH_STRIDE
+        let va_dload = COM_VTABLE_BASE + SLOT_DATE_PERSIST_LOAD * DISPATCH_STRIDE
+        let va_fload = COM_VTABLE_BASE + SLOT_FLT_LOAD * DISPATCH_STRIDE
+        let va_setvm = COM_VTABLE_BASE + (VT_VS_VS_BASE + 7u64) * DISPATCH_STRIDE
+        let va_reload = COM_VTABLE_BASE + (VT_VS_VS_BASE + 37u64) * DISPATCH_STRIDE
+        provide { TestWsbLease(slot.share()), WinstorageBHost.Unavailable } {
+            assert try_dispatch_unlocked(va_cf, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_lf, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_dload, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_fload, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_setvm, nz) is .StateUnavailable
+            assert try_dispatch_unlocked(va_reload, nz) is .StateUnavailable
+        }
+        let .Ok(heap) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+            std.sync.Shared.release_mutex(move slot); assert false; return
+        }
+        defer { let _ = try heap.destroy() }
+        let rec_obj = ltw_make_obj(mut heap)
+        let stm_obj = ltw_make_obj(mut heap)
+        let sink_obj = ltw_make_obj(mut heap)
+        let bag_obj = ltw_make_obj(mut heap)
+        let .Ok(name_va) = try heap.alloc(0u32, 16u64) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+        port_guest_mem.GuestMemSys.wr_u16(name_va, 82u16)
+        port_guest_mem.GuestMemSys.wr_u16(name_va + 2u64, 0u16)
+        let .Ok(pkey_va) = try heap.alloc(0u32, PROPERTYKEY_SIZE) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+        let .Ok(iid_va) = try heap.alloc(0u32, 16u64) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+        guest_write_guid_raw(iid_va, IID_IFILTER_CONDITION)
+        let .Ok(out_va) = try heap.alloc(0u32, 16u64) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+        let .Ok(stk_va) = try heap.alloc(0u32, 32u64) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+        port_guest_mem.GuestMemSys.wr_u64(stk_va + 0u64, rec_obj)
+        port_guest_mem.GuestMemSys.wr_u64(stk_va + 8u64, iid_va)
+        port_guest_mem.GuestMemSys.wr_u64(stk_va + 16u64, out_va)
+        let .Ok(ft_va) = try heap.alloc(0u32, 16u64) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+        let .Ok(mode_out) = try heap.alloc(0u32, 4u64) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+        let .Ok(cookie_out) = try heap.alloc(0u32, 4u64) else { std.sync.Shared.release_mutex(move slot); assert false; return }
+
+        let probe = std.sync.Shared.new(std.sync.Mutex.new(ltw_probe_new()))
+        probe.with { m =>
+            m.with { mut p =>
+                p.rec_name = name_va
+                p.rec_pkey = pkey_va
+                p.rec_stk = stk_va
+                p.vs_mode_out = mode_out
+            }
+        }
+        let st = WinstorageBState.new()
+        provide { TestWsbLease(slot.share()), LtwProbeHost(probe.share(), rec_obj, stm_obj, sink_obj, bag_obj) } {
+            WinstorageBStateLease.put(move st)
+            win32_rt_base.tls_set_last_error(0x5A5Au32)
+            let a_cf = Win64Args.from_regs(name_va, 0u64, pkey_va, 0u64, stk_va)
+            assert try_dispatch_unlocked(va_cf, a_cf) is .Handled(v) && v == hr_rax(E_FAIL)
+            assert win32_rt_base.tls_get_last_error() == 0x5A5Au32
+            assert probe.with({ m => m.with({ p => p.rec_calls == 32u64 && p.blocked == 0u64 }) })
+            let .Some(s1) = WinstorageBStateLease.take() else { assert false; return }
+            assert s1.filter_work.depth == 0u64
+
+            guest_write_guid_raw(iid_va, IID_IPERSIST_STREAM)
+            assert create_date_group_description_io(mut s1, 1u32, ft_va, ft_va + 8u64, iid_va, out_va) == S_OK
+            let ps_obj = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            probe.with { m => m.with { mut p => p.date_ps = ps_obj } }
+            WinstorageBStateLease.put(move s1)
+            assert try_dispatch_unlocked(va_dload, Win64Args.from_regs(ps_obj, stm_obj, 0u64, 0u64, 0u64)) is .Handled(v) && v == hr_rax(S_OK)
+            assert probe.with({ m => m.with({ p => p.read_calls == 3u64 && p.date_rel_ret == 0u64 && p.blocked == 0u64 }) })
+            let .Some(s2) = WinstorageBStateLease.take() else { assert false; return }
+            assert s2.date_objs.len() == 0u64
+
+            guest_write_guid_raw(iid_va, IID_IVIEW_SETTINGS)
+            assert cview_settings_create_instance(mut s2, 0u64, 0u64, 0u64, iid_va, out_va) == S_OK
+            let vs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            probe.with { m => m.with { mut p => p.vs_ptr = vs } }
+            WinstorageBStateLease.put(move s2)
+            let va_advise = COM_VTABLE_BASE + (VT_VS_VS_BASE + 38u64) * DISPATCH_STRIDE
+            let va_save = COM_VTABLE_BASE + (VT_VS_VS_BASE + 36u64) * DISPATCH_STRIDE
+            let va_site = COM_VTABLE_BASE + (VT_VS_SITE_BASE + 3u64) * DISPATCH_STRIDE
+            assert try_dispatch_unlocked(va_advise, Win64Args.from_regs(vs, sink_obj, cookie_out, 0u64, 0u64)) is .Handled(v) && v == hr_rax(S_OK)
+            assert try_dispatch_unlocked(va_site, Win64Args.from_regs(vs - 8u64, bag_obj, 0u64, 0u64, 0u64)) is .Handled(v) && v == hr_rax(S_OK)
+            assert try_dispatch_unlocked(va_setvm, Win64Args.from_regs(vs, FLVM_ICONS.cast_unsigned().to_u64(), 64u64, 0u64, 0u64)) is .Handled(v) && v == hr_rax(S_OK)
+            assert probe.with({ m => m.with({ p => p.vs_sink_calls == 1u64 && p.vs_reentered_mode == FLVM_ICONS }) })
+            assert try_dispatch_unlocked(va_save, Win64Args.from_regs(vs, 0u64, 0u64, 0u64, 0u64)) is .Handled(v) && v == hr_rax(S_OK)
+            assert try_dispatch_unlocked(va_setvm, Win64Args.from_regs(vs, FLVM_LIST.cast_unsigned().to_u64(), 24u64, 0u64, 0u64)) is .Handled(v) && v == hr_rax(S_OK)
+            assert probe.with({ m => m.with({ p => p.vs_sink_calls == 2u64 && p.vs_reentered_mode == FLVM_LIST }) })
+            assert try_dispatch_unlocked(va_reload, Win64Args.from_regs(vs, 0u64, 0u64, 0u64, 0u64)) is .Handled(v) && v == hr_rax(S_OK)
+            assert probe.with({ m => m.with({ p => p.vs_sink_calls == 3u64 && p.vs_reentered_mode == FLVM_ICONS && p.blocked == 0u64 }) })
+            assert win32_rt_base.tls_get_last_error() == 0x5A5Au32
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move probe)
+        std.sync.Shared.release_mutex(move slot)
+    }
+}
