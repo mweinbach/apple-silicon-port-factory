@@ -244,20 +244,15 @@ priv fn is_dxbc_magic(bytes: [u8]) -> bool {
         && bytes[3] == 'C'
 }
 
-priv fn resolve_local_rs_map(
-    src: RtStateSource,
-) -> Result<(Option<u64>, Map<str, u64>, Vec<u32>), str> {
-    let sizes: Vec<u32> = Vec.with_capacity(src.local_root_sigs.len())
+fn resolve_local_rs_bindings(
+    local_root_sigs: [LocalRootSignatureSubobject],
+    associations: [SubobjectAssociation],
+) -> Result<(Option<u64>, Map<str, u64>, Map<str, u64>), str> {
     let by_index: Map<u32, u64> = Map.new()
     let by_name: Map<str, u64> = Map.new()
-    let referenced: Vec<bool> = Vec.with_capacity(src.local_root_sigs.len())
-    for i in 0u64..src.local_root_sigs.len() {
-        let l = src.local_root_sigs[i]
-        let layout = match (try dxil_bind.validate_local_root_signature(l.root_signature)) {
-            .Ok(lay) => lay
-            .Err(e) => return .Err("local root signature $i: ${e.message()}")
-        }
-        sizes.push(layout.size)
+    let referenced: Vec<bool> = Vec.with_capacity(local_root_sigs.len())
+    for i in 0u64..local_root_sigs.len() {
+        let l = local_root_sigs[i]
         referenced.push(false)
         if l.subobject_index != std.u32.MAX {
             by_index.insert(l.subobject_index, i)
@@ -268,8 +263,8 @@ priv fn resolve_local_rs_map(
     }
     let default_idx: Option<u64> = .None
     let per_export: Map<str, u64> = Map.new()
-    for i in 0u64..src.associations.len() {
-        let a = src.associations[i]
+    for i in 0u64..associations.len() {
+        let a = associations[i]
         let target_idx: Option<u64> = match a.target {
             .SubobjectIndex(idx) => by_index.lookup(idx)
             .DxilSubobjectName(name) => by_name.lookup(name)
@@ -278,7 +273,7 @@ priv fn resolve_local_rs_map(
         referenced[li] = true
         if a.exports.is_empty() {
             if default_idx is .Some(prev) && prev != li {
-                if src.local_root_sigs[prev].root_signature != src.local_root_sigs[li].root_signature {
+                if local_root_sigs[prev].root_signature != local_root_sigs[li].root_signature {
                     return .Err("conflicting default local root signature associations")
                 }
             }
@@ -287,7 +282,7 @@ priv fn resolve_local_rs_map(
             for j in 0u64..a.exports.len() {
                 let ename = a.exports[j]
                 if per_export.lookup(ename) is .Some(prev) && prev != li {
-                    if src.local_root_sigs[prev].root_signature != src.local_root_sigs[li].root_signature {
+                    if local_root_sigs[prev].root_signature != local_root_sigs[li].root_signature {
                         return .Err("conflicting local root signature associations for export '$ename'")
                     }
                 }
@@ -309,6 +304,27 @@ priv fn resolve_local_rs_map(
         } else if unassoc_count > 1u64 {
             return .Err("multiple unassociated local root signatures in state object")
         }
+    }
+    .Ok((default_idx, per_export, by_name))
+}
+
+priv fn resolve_local_rs_map(
+    src: RtStateSource,
+) -> Result<(Option<u64>, Map<str, u64>, Vec<u32>), str> {
+    let sizes: Vec<u32> = Vec.with_capacity(src.local_root_sigs.len())
+    for i in 0u64..src.local_root_sigs.len() {
+        let l = src.local_root_sigs[i]
+        let layout = match (try dxil_bind.validate_local_root_signature(l.root_signature)) {
+            .Ok(lay) => lay
+            .Err(e) => return .Err("local root signature $i: ${e.message()}")
+        }
+        sizes.push(layout.size)
+    }
+    let (default_idx, per_export, _) = match resolve_local_rs_bindings(
+        src.local_root_sigs.view_of(), src.associations.view_of(),
+    ) {
+        .Ok(triple) => triple
+        .Err(msg) => return .Err(msg)
     }
     .Ok((default_idx, per_export, sizes))
 }
@@ -473,10 +489,7 @@ fn rt_try_lower_state_object(
         le.func.unmangled_name = es.export_name.clone()
         let lidx: Option<u64> = match eff_export_lrs.lookup(es.export_name) {
             .Some(v) => .Some(v)
-            .None => match eff_export_lrs.lookup(es.target_name) {
-                .Some(v) => .Some(v)
-                .None => default_lrs
-            }
+            .None => default_lrs
         }
         sel_exports.push(rt_filter_referenced_resources(move le))
         sel_names.push(es.export_name.clone())

@@ -2098,3 +2098,166 @@ test "live metal4 execute indirect dispatch rays default heap gpu driven and fau
         }
     }
 }
+
+priv fn dxr_lowered_lrs_bytes(so: StateObject, export_name: str) -> Option<u32> {
+    let .Some(prog) = so.lowered else { return .None }
+    for i in 0u64..prog.exports.len() {
+        if prog.exports[i].export_name == export_name {
+            return .Some(prog.exports[i].local_root_bytes)
+        }
+    }
+    .None
+}
+
+test "dxr unit collection export filter rename subobject index remap and exact lrs match" {
+    provide { std.sys.SystemFs } {
+        let disp = dxr_read_fixture("../tests/fixtures/d3d12-metal/dispatch_rays.lib.dxil")?
+        let grs = dxr_dispatch_rays_global_rs()
+        let lrs_ch = dxr_local_constants_rs(0u32, 1u32, 2u32)
+        let lrs_drop = dxr_local_constants_rs(5u32, 2u32, 3u32)
+        let lrs_parent = dxr_local_constants_rs(6u32, 2u32, 1u32)
+        let lrs_def = dxr_local_constants_rs(7u32, 2u32, 4u32)
+
+        // Collection A: full library + HG_Local (uses ClosestHitLocal with LRS @ index 0)
+        // + ClosestHitMain (with LRS @ index 1, to be filtered out) + shared configs.
+        let coll_a = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_COLLECTION
+            global_root_sig: .Some(grs.clone())
+            libraries: [DxilLibrarySubobject { bytecode: disp.clone() }]
+            hit_groups: [
+                HitGroupSubobject { export_name: "HG_Local", closest_hit: "ClosestHitLocal" }
+                HitGroupSubobject { export_name: "HG_Main", closest_hit: "ClosestHitMain" }
+            ]
+            shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+            local_root_sigs: [
+                LocalRootSignatureSubobject { subobject_index: 0u32, root_signature: lrs_ch.clone() }
+                LocalRootSignatureSubobject { subobject_index: 1u32, root_signature: lrs_drop }
+            ]
+            associations: [
+                SubobjectAssociation { target: .SubobjectIndex(0u32), exports: ["ClosestHitLocal"] }
+                SubobjectAssociation { target: .SubobjectIndex(1u32), exports: ["ClosestHitMain"] }
+            ]
+        })?
+
+        // Hop 1: Collection B filters/renames and omits ClosestHitLocal (kept private behind HG_Mid).
+        let b_desc = StateObjectDesc { object_type: STATE_OBJECT_TYPE_COLLECTION }
+        merge_collection_into_desc_with_exports(mut b_desc, coll_a, [
+            ExportDesc { name: "RG_Mid", export_to_rename: "RayGenMain" }
+            ExportDesc { name: "MS_Mid", export_to_rename: "MissAlt" }
+            ExportDesc { name: "HG_Mid", export_to_rename: "HG_Local" }
+        ])?
+        assert b_desc.local_root_sigs.len() == 1u64
+        assert b_desc.local_root_sigs[0].subobject_index >= RT_SYNTH_SUBOBJ_BASE
+        let coll_b = create_state_object(b_desc)?
+        assert coll_b.export_count() == 3u64
+        assert coll_b.shader_identifier("ClosestHitLocal").is_none()
+
+        // Hop 2: Pipeline renames again and also places parent LRS at SubobjectIndex(0) (must not collide).
+        let p_desc = StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            state_object_flags: STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS
+            local_root_sigs: [LocalRootSignatureSubobject { subobject_index: 0u32, root_signature: lrs_parent.clone() }]
+            associations: [SubobjectAssociation { target: .SubobjectIndex(0u32), exports: ["MS_Final"] }]
+        }
+        merge_collection_into_desc_with_exports(mut p_desc, coll_b, [
+            ExportDesc { name: "RG_Final", export_to_rename: "RG_Mid" }
+            ExportDesc { name: "MS_Final", export_to_rename: "MS_Mid" }
+            ExportDesc { name: "HG_Final", export_to_rename: "HG_Mid" }
+        ])?
+        let pipe = create_state_object(p_desc)?
+        assert pipe.has_lowered_program()
+        assert pipe.export_count() == 3u64
+        assert pipe.shader_identifier("RayGenMain").is_none()
+        assert pipe.shader_identifier("ClosestHitLocal").is_none()
+        assert dxr_lowered_lrs_bytes(pipe, "RG_Final") == .Some(0u32)
+        assert dxr_lowered_lrs_bytes(pipe, "MS_Final") == .Some(4u32)
+
+        // Multi-hop hit-group shader ID matches direct creation against unprefixed ClosestHitLocal.
+        let ref_so = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            global_root_sig: .Some(grs.clone())
+            libraries: [DxilLibrarySubobject {
+                bytecode: disp.clone()
+                exports: [
+                    ExportDesc { name: "RG_Final", export_to_rename: "RayGenMain" }
+                    ExportDesc { name: "MS_Final", export_to_rename: "MissAlt" }
+                    ExportDesc { name: "ClosestHitLocal" }
+                ]
+            }]
+            hit_groups: [HitGroupSubobject { export_name: "HG_Final", closest_hit: "ClosestHitLocal" }]
+            shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+            local_root_sigs: [LocalRootSignatureSubobject { subobject_index: 0u32, root_signature: lrs_ch }]
+            associations: [SubobjectAssociation { target: .SubobjectIndex(0u32), exports: ["ClosestHitLocal"] }]
+        })?
+        assert pipe.shader_identifier("RG_Final") == ref_so.shader_identifier("RG_Final")
+        assert pipe.shader_identifier("MS_Final") == ref_so.shader_identifier("MS_Final")
+        assert pipe.shader_identifier("HG_Final") == ref_so.shader_identifier("HG_Final")
+
+        // Collection-default (unassociated) LRS is scoped strictly to surviving collection exports,
+        // and AddToStateObject remaps colliding SubobjectIndex(0) and private helper export names.
+        let coll_def = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_COLLECTION
+            libraries: [DxilLibrarySubobject { bytecode: disp.clone(), exports: [ExportDesc { name: "MissMain" }] }]
+            local_root_sigs: [LocalRootSignatureSubobject { subobject_index: 0u32, root_signature: lrs_def }]
+        })?
+        let add_desc = StateObjectDesc { object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE }
+        merge_collection_into_desc_with_exports(mut add_desc, coll_def, [ExportDesc { name: "MS_Def", export_to_rename: "MissMain" }])?
+        merge_collection_into_desc_with_exports(mut add_desc, coll_a, [ExportDesc { name: "HG_Add", export_to_rename: "HG_Local" }])?
+        let pipe2 = add_to_state_object(pipe, add_desc)?
+        assert pipe2.has_lowered_program()
+        assert dxr_lowered_lrs_bytes(pipe2, "RG_Final") == .Some(0u32)
+        assert dxr_lowered_lrs_bytes(pipe2, "MS_Final") == .Some(4u32)
+        assert dxr_lowered_lrs_bytes(pipe2, "MS_Def") == .Some(16u32)
+
+        // Exact export-name LRS lookup: an unassociated renamed alias does NOT inherit the
+        // original DXIL name's LRS (no `target_name` fallback).
+        let alias_so = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            global_root_sig: .Some(grs)
+            libraries: [DxilLibrarySubobject {
+                bytecode: disp
+                exports: [
+                    ExportDesc { name: "RayGenMain" }
+                    ExportDesc { name: "MissMain" }
+                    ExportDesc { name: "MissAlias", export_to_rename: "MissMain" }
+                ]
+            }]
+            shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+            local_root_sigs: [LocalRootSignatureSubobject { subobject_index: 0u32, root_signature: lrs_parent }]
+            associations: [SubobjectAssociation { target: .SubobjectIndex(0u32), exports: ["MissMain"] }]
+        })?
+        assert alias_so.has_lowered_program()
+        assert dxr_lowered_lrs_bytes(alias_so, "MissMain") == .Some(4u32)
+        assert dxr_lowered_lrs_bytes(alias_so, "MissAlias") == .Some(0u32)
+
+        // Negative validation controls: empty target, missing source, duplicate target,
+        // cross-collection duplicate, ambiguous hit-group constituent rename, and non-collection.
+        let tmp_err = StateObjectDesc { object_type: STATE_OBJECT_TYPE_COLLECTION }
+        assert (try merge_collection_into_desc_with_exports(mut tmp_err, coll_a, [
+            ExportDesc { name: "", export_to_rename: "RayGenMain" }
+        ])) is .Err(.InvalidArg { .. })
+        assert (try merge_collection_into_desc_with_exports(mut tmp_err, coll_a, [
+            ExportDesc { name: "NoSuch" }
+        ])) is .Err(.InvalidArg { .. })
+        assert (try merge_collection_into_desc_with_exports(mut tmp_err, coll_a, [
+            ExportDesc { name: "Dup", export_to_rename: "RayGenMain" }
+            ExportDesc { name: "Dup", export_to_rename: "MissMain" }
+        ])) is .Err(.InvalidArg { .. })
+        assert (try merge_collection_into_desc_with_exports(mut tmp_err, coll_a, [
+            ExportDesc { name: "HG_Local" }
+            ExportDesc { name: "CH_A", export_to_rename: "ClosestHitLocal" }
+            ExportDesc { name: "CH_B", export_to_rename: "ClosestHitLocal" }
+        ])) is .Err(.InvalidArg { .. })
+        assert tmp_err.inherited_exports.is_empty()
+        assert (try merge_collection_into_desc_with_exports(mut tmp_err, pipe, [
+            ExportDesc { name: "RG_Final" }
+        ])) is .Err(.InvalidArg { .. })
+        merge_collection_into_desc_with_exports(mut tmp_err, coll_a, [ExportDesc { name: "RayGenMain" }])?
+        assert (try merge_collection_into_desc_with_exports(mut tmp_err, coll_a, [
+            ExportDesc { name: "RayGenMain" }
+        ])) is .Err(.InvalidArg { .. })
+    }
+}

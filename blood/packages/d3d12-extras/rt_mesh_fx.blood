@@ -3219,45 +3219,116 @@ priv fn insert_state_object_export(
     index.insert(key, slot)
 }
 
-/// Merge all resolved exports and configuration from a collection `StateObject` into `desc`.
-pub fn merge_collection_into_desc(mut desc: StateObjectDesc, coll: StateObject) fails { ExtrasError } {
-    if coll.object_type != STATE_OBJECT_TYPE_COLLECTION {
-        fail .InvalidArg { message: "EXISTING_COLLECTION subobject must reference a COLLECTION state object" }
+/// Base index for synthetic collision-free `SubobjectAssociationTarget.SubobjectIndex`
+/// values allocated when merging collections or `AddToStateObject` additions.
+pub const RT_SYNTH_SUBOBJ_BASE: u32 = 0x4000_0000u32
+priv const RT_PRIV_EXPORT_PREFIX: str = "__pf_coll_"
+
+priv fn rt_next_synth_subobj_idx(desc: StateObjectDesc) -> u32 {
+    let next = RT_SYNTH_SUBOBJ_BASE
+    for i in 0u64..desc.local_root_sigs.len() {
+        let idx = desc.local_root_sigs[i].subobject_index
+        if idx != std.u32.MAX && idx >= next {
+            next = if idx >= std.u32.MAX - 1u32 { std.u32.MAX - 1u32 } else { idx + 1u32 }
+        }
     }
-    let lib_base = desc.inherited_libraries.len()
-    for i in 0u64..coll.source.lib_bytecodes.len() {
-        desc.inherited_libraries.push(coll.source.lib_bytecodes[i].clone())
+    for i in 0u64..desc.associations.len() {
+        if desc.associations[i].target is .SubobjectIndex(idx) && idx != std.u32.MAX && idx >= next {
+            next = if idx >= std.u32.MAX - 1u32 { std.u32.MAX - 1u32 } else { idx + 1u32 }
+        }
     }
-    for i in 0u64..coll.source.export_sources.len() {
-        let es = coll.source.export_sources[i]
-        desc.inherited_export_sources.push(InheritedExportSource {
-            export_name: es.export_name.clone()
-            target_name: es.target_name.clone()
-            library_index: lib_base + es.lib_index
-        })
+    next
+}
+
+priv fn rt_alloc_synth_subobj_idx(mut next: u32) -> u32 fails { ExtrasError } {
+    if next >= std.u32.MAX - 1u32 {
+        fail .InvalidArg { message: "DXR state-object synthetic subobject index space exhausted" }
     }
+    let idx = next
+    next += 1u32
+    idx
+}
+
+priv fn rt_strip_priv_export_prefix(name: str) -> str {
+    let cur = name.clone()
+    while cur.starts_with(RT_PRIV_EXPORT_PREFIX) {
+        let rest = cur[10u64..cur.len()]
+        let .Ok(sep) = (try rest.find("__")) else { break }
+        cur = rest[sep + 2u64..rest.len()].clone()
+    }
+    cur
+}
+
+priv fn rt_scan_priv_export_id(name: str, mut next: u64) {
+    if !name.starts_with(RT_PRIV_EXPORT_PREFIX) {
+        return
+    }
+    let rest = name[10u64..name.len()]
+    let .Ok(sep) = (try rest.find("__")) else { return }
+    let parsed: Option<u64> = try std.num.parse_u64(rest[0u64..sep])
+    if parsed is .Some(v) && v >= next && v < std.u64.MAX {
+        next = v + 1u64
+    }
+}
+
+priv fn rt_scan_desc_priv_ids(desc: StateObjectDesc, mut next: u64) {
+    for i in 0u64..desc.inherited_export_sources.len() {
+        rt_scan_priv_export_id(desc.inherited_export_sources[i].export_name, mut next)
+    }
+    for i in 0u64..desc.inherited_exports.len() {
+        rt_scan_priv_export_id(desc.inherited_exports[i].name, mut next)
+    }
+}
+
+priv fn rt_remap_name(remap: Map<str, str>, name: str) -> str {
+    if remap.get_view(name) is .Some(mapped) {
+        return mapped.to_owned()
+    }
+    name.clone()
+}
+
+priv fn rt_append_remapped_lrs_and_assocs(
+    mut desc: StateObjectDesc,
+    local_root_sigs: [LocalRootSignatureSubobject],
+    associations: [SubobjectAssociation],
+    priv_remap: Map<str, str>,
+) fails { ExtrasError } {
+    if local_root_sigs.is_empty() && associations.is_empty() {
+        return
+    }
+    let next_idx = rt_next_synth_subobj_idx(desc)
+    let idx_map: Map<u32, u32> = Map.new()
+    for i in 0u64..local_root_sigs.len() {
+        let l = clone_local_rs_subobject(local_root_sigs[i])
+        if l.subobject_index != std.u32.MAX {
+            let fresh = rt_alloc_synth_subobj_idx(mut next_idx)?
+            idx_map.insert(l.subobject_index, fresh)
+            l.subobject_index = fresh
+        }
+        desc.local_root_sigs.push(move l)
+    }
+    for i in 0u64..associations.len() {
+        let a = associations[i]
+        let mapped_target: Option<SubobjectAssociationTarget> = match a.target {
+            .SubobjectIndex(old_idx) => match idx_map.lookup(old_idx) {
+                .Some(new_idx) => .Some(.SubobjectIndex(new_idx))
+                .None => .None
+            }
+            .DxilSubobjectName(nm) => .Some(.DxilSubobjectName(nm.clone()))
+        }
+        let .Some(target) = mapped_target else { continue }
+        let exs: Vec<str> = Vec.with_capacity(a.exports.len())
+        for j in 0u64..a.exports.len() {
+            exs.push(rt_remap_name(priv_remap, a.exports[j]))
+        }
+        desc.associations.push(SubobjectAssociation { target, exports: exs })
+    }
+}
+
+priv fn rt_copy_shared_collection_configs(mut desc: StateObjectDesc, coll: StateObject) {
     if desc.global_root_sig.is_none() && coll.source.global_root_sig is .Some(grs) {
         desc.global_root_sig = .Some(grs.clone())
         desc.has_global_root_sig = true
-    }
-    for i in 0u64..coll.source.local_root_sigs.len() {
-        desc.local_root_sigs.push(clone_local_rs_subobject(coll.source.local_root_sigs[i]))
-    }
-    for i in 0u64..coll.source.associations.len() {
-        desc.associations.push(clone_subobject_assoc(coll.source.associations[i]))
-    }
-    for i in 0u64..coll.exports.len() {
-        let e = coll.exports[i]
-        desc.inherited_exports.push(ShaderExportEntry {
-            name: e.name.clone()
-            kind: e.kind
-            identifier: e.identifier
-            stack_size: e.stack_size
-            any_hit: e.any_hit.clone()
-            closest_hit: e.closest_hit.clone()
-            intersection: e.intersection.clone()
-            hit_group_type: e.hit_group_type
-        })
     }
     if desc.shader_config.is_none() && (coll.max_payload_size > 0u32 || coll.max_attribute_size > 0u32) {
         desc.shader_config = .Some(ShaderConfigSubobject {
@@ -3271,6 +3342,437 @@ pub fn merge_collection_into_desc(mut desc: StateObjectDesc, coll: StateObject) 
             flags: coll.pipeline_flags
         })
     }
+}
+
+priv fn rt_ensure_coll_lib(
+    mut desc: StateObjectDesc,
+    coll_libs: [Vec<u8>],
+    mut lib_remap: Map<u64, u64>,
+    orig_idx: u64,
+) -> u64 {
+    if lib_remap.lookup(orig_idx) is .Some(mapped) {
+        return mapped
+    }
+    let mapped = desc.inherited_libraries.len()
+    desc.inherited_libraries.push(coll_libs[orig_idx].clone())
+    lib_remap.insert(orig_idx, mapped)
+    mapped
+}
+
+priv fn rt_push_src_dst(mut m: Map<str, Vec<str>>, src: str, dst: str) {
+    let slot = m.ensure(src.clone(), [])
+    let vals = m.values_view_mut()
+    for i in 0u64..vals[slot].len() {
+        if vals[slot][i] == dst {
+            return
+        }
+    }
+    vals[slot].push(dst.clone())
+}
+
+priv fn rt_hash_dxil_lib(bytecode: [u8]) -> shader_types.Hash128 {
+    let kh = shader_types.KeyHasher.new("d3d12-dxr/dxil-lib/v1")
+    kh.bytes(bytecode)
+    kh.finish()
+}
+
+priv fn rt_hash_hit_group(
+    hg_type: u32,
+    any_hit: str,
+    closest_hit: str,
+    intersection: str,
+) -> shader_types.Hash128 {
+    let hkh = shader_types.KeyHasher.new("d3d12-dxr/hit-group/v1")
+    hkh.u32(hg_type)
+    hkh.str(any_hit)
+    hkh.str(closest_hit)
+    hkh.str(intersection)
+    hkh.finish()
+}
+
+priv fn rt_resolve_hg_constituent(
+    mut desc: StateObjectDesc,
+    mut next_priv_id: u64,
+    coll_libs: [Vec<u8>],
+    coll_sources: [RtExportSource],
+    src_by_name: Map<str, u64>,
+    src_to_public: Map<str, Vec<str>>,
+    mut lib_remap: Map<u64, u64>,
+    mut src_to_private: Map<str, str>,
+    mut src_to_all: Map<str, Vec<str>>,
+    mut surviving_pairs: Vec<(str, str)>,
+    hg_name: str,
+    orig: str,
+) -> (str, str, bool) fails { ExtrasError } {
+    if orig.is_empty() {
+        return ("", "", false)
+    }
+    if src_to_public.get_view(orig) is .Some(targets) {
+        if targets.len() > 1u64 {
+            fail .InvalidArg {
+                message: "EXISTING_COLLECTION: hit group '$hg_name' references shader '$orig' with multiple ambiguous renames"
+            }
+        }
+        let chosen = targets[0]
+        return (chosen.clone(), chosen.clone(), chosen != orig)
+    }
+    if src_by_name.lookup(orig) is .Some(sidx) {
+        let base_nm = rt_strip_priv_export_prefix(orig)
+        if src_to_private.get_view(orig) is .Some(existing) {
+            return (existing.to_owned(), base_nm, false)
+        }
+        if next_priv_id == std.u64.MAX {
+            fail .InvalidArg { message: "EXISTING_COLLECTION: private export id space exhausted" }
+        }
+        let seq = next_priv_id
+        next_priv_id += 1u64
+        let priv_name = "${RT_PRIV_EXPORT_PREFIX}${seq}__$base_nm"
+        let es = coll_sources[sidx]
+        let mapped_lib = rt_ensure_coll_lib(mut desc, coll_libs, mut lib_remap, es.lib_index)
+        desc.inherited_export_sources.push(InheritedExportSource {
+            export_name: priv_name.clone()
+            target_name: es.target_name.clone()
+            library_index: mapped_lib
+        })
+        src_to_private.insert(orig.clone(), priv_name.clone())
+        rt_push_src_dst(mut src_to_all, orig, priv_name)
+        surviving_pairs.push((orig.clone(), priv_name.clone()))
+        return (priv_name, base_nm, false)
+    }
+    (orig.clone(), orig.clone(), false)
+}
+
+/// Merge resolved exports and configuration from a collection `StateObject` into
+/// `desc`, applying optional `D3D12_EXISTING_COLLECTION_DESC::pExports` filtering
+/// and renaming (`export_to_rename -> name`) and remapping `SubobjectIndex`
+/// targets into collision-free synthetic indices (`>= RT_SYNTH_SUBOBJ_BASE`).
+///
+/// When `exports` is empty, all collection exports and associations are merged.
+/// When `exports` is non-empty, only listed exports are exposed (unlisted
+/// hit-group constituents are retained privately without leaking into
+/// `export_names()`), collection-default and unassociated local root signatures
+/// are scoped strictly to surviving collection exports, filtered-out local root
+/// signatures are dropped, and empty targets, missing sources, duplicate target
+/// names, incompatible hit-group local root signatures, and ambiguous hit-group
+/// constituent renames fail honestly with `ExtrasError.InvalidArg` (`E_INVALIDARG`).
+pub fn merge_collection_into_desc_with_exports(
+    mut desc: StateObjectDesc,
+    coll: StateObject,
+    exports: [ExportDesc],
+) fails { ExtrasError } {
+    if coll.object_type != STATE_OBJECT_TYPE_COLLECTION {
+        fail .InvalidArg { message: "EXISTING_COLLECTION subobject must reference a COLLECTION state object" }
+    }
+    let next_priv_id: u64 = 0u64
+    rt_scan_desc_priv_ids(desc, mut next_priv_id)
+    for i in 0u64..coll.source.export_sources.len() {
+        rt_scan_priv_export_id(coll.source.export_sources[i].export_name, mut next_priv_id)
+    }
+    for i in 0u64..coll.exports.len() {
+        rt_scan_priv_export_id(coll.exports[i].name, mut next_priv_id)
+    }
+
+    if exports.is_empty() {
+        let existing_srcs: Set<str> = Set.new()
+        for i in 0u64..desc.inherited_export_sources.len() {
+            let _ = existing_srcs.insert(desc.inherited_export_sources[i].export_name.clone())
+        }
+        let priv_remap: Map<str, str> = Map.new()
+        for i in 0u64..coll.source.export_sources.len() {
+            let nm = coll.source.export_sources[i].export_name
+            if nm.starts_with(RT_PRIV_EXPORT_PREFIX)
+                && !coll.export_index.contains(nm)
+                && existing_srcs.contains(nm)
+                && !priv_remap.contains(nm)
+            {
+                let base_nm = rt_strip_priv_export_prefix(nm)
+                let seq = next_priv_id
+                next_priv_id += 1u64
+                priv_remap.insert(nm.clone(), "${RT_PRIV_EXPORT_PREFIX}${seq}__$base_nm")
+            }
+        }
+        let lib_base = desc.inherited_libraries.len()
+        for i in 0u64..coll.source.lib_bytecodes.len() {
+            desc.inherited_libraries.push(coll.source.lib_bytecodes[i].clone())
+        }
+        for i in 0u64..coll.source.export_sources.len() {
+            let es = coll.source.export_sources[i]
+            desc.inherited_export_sources.push(InheritedExportSource {
+                export_name: rt_remap_name(priv_remap, es.export_name)
+                target_name: es.target_name.clone()
+                library_index: lib_base + es.lib_index
+            })
+        }
+        for i in 0u64..coll.exports.len() {
+            let e = coll.exports[i]
+            desc.inherited_exports.push(ShaderExportEntry {
+                name: e.name.clone()
+                kind: e.kind
+                identifier: e.identifier
+                stack_size: e.stack_size
+                any_hit: rt_remap_name(priv_remap, e.any_hit)
+                closest_hit: rt_remap_name(priv_remap, e.closest_hit)
+                intersection: rt_remap_name(priv_remap, e.intersection)
+                hit_group_type: e.hit_group_type
+            })
+        }
+        rt_append_remapped_lrs_and_assocs(
+            mut desc, coll.source.local_root_sigs.view_of(), coll.source.associations.view_of(), priv_remap,
+        )?
+        rt_copy_shared_collection_configs(mut desc, coll)
+        return
+    }
+
+    let src_by_name: Map<str, u64> = Map.new()
+    for i in 0u64..coll.source.export_sources.len() {
+        src_by_name.insert(coll.source.export_sources[i].export_name.clone(), i)
+    }
+    let existing_out: Set<str> = Set.new()
+    for i in 0u64..desc.inherited_exports.len() {
+        let _ = existing_out.insert(desc.inherited_exports[i].name.clone())
+    }
+
+    let seen_targets: Set<str> = Set.new()
+    let src_to_public: Map<str, Vec<str>> = Map.new()
+    let src_to_all: Map<str, Vec<str>> = Map.new()
+    let resolved_reqs: Vec<(str, str, u64)> = Vec.with_capacity(exports.len())
+    for i in 0u64..exports.len() {
+        let ed = exports[i]
+        if ed.name.is_empty() {
+            fail .InvalidArg { message: "EXISTING_COLLECTION: export entry $i has empty target name" }
+        }
+        if !seen_targets.insert(ed.name.clone()) {
+            fail .InvalidArg { message: "EXISTING_COLLECTION: duplicate target export name '${ed.name}'" }
+        }
+        if existing_out.contains(ed.name) {
+            fail .InvalidArg { message: "EXISTING_COLLECTION: duplicate export '${ed.name}'" }
+        }
+        let src_name = if ed.export_to_rename.is_empty() { ed.name.clone() } else { ed.export_to_rename.clone() }
+        let .Some(eidx) = coll.export_index.lookup(src_name) else {
+            fail .InvalidArg { message: "EXISTING_COLLECTION: missing source export '$src_name'" }
+        }
+        rt_push_src_dst(mut src_to_public, src_name, ed.name)
+        rt_push_src_dst(mut src_to_all, src_name, ed.name)
+        resolved_reqs.push((src_name, ed.name.clone(), eidx))
+    }
+
+    let (coll_default, coll_per_export, lrs_by_name) = match resolve_local_rs_bindings(
+        coll.source.local_root_sigs.view_of(), coll.source.associations.view_of(),
+    ) {
+        .Ok(triple) => triple
+        .Err(msg) => fail .InvalidArg { message: "EXISTING_COLLECTION: $msg" }
+    }
+
+    // Validate hit-group constituent renames and LRS consistency before mutating `desc`.
+    let eff_per_export: Map<str, u64> = Map.new()
+    let pe_keys = coll_per_export.keys_view()
+    for i in 0u64..pe_keys.len() {
+        if coll_per_export.lookup(pe_keys[i]) is .Some(v) {
+            eff_per_export.insert(pe_keys[i].clone(), v)
+        }
+    }
+    for i in 0u64..resolved_reqs.len() {
+        let eidx = resolved_reqs[i].2
+        let ie = coll.exports[eidx]
+        if ie.kind != RT_SHADER_KIND_HIT_GROUP { continue }
+        let stages: [str; 3] = [ie.any_hit.clone(), ie.closest_hit.clone(), ie.intersection.clone()]
+        for j in 0u64..3u64 {
+            let stg = stages[j]
+            if !stg.is_empty() {
+                if src_to_public.get_view(stg) is .Some(targets) && targets.len() > 1u64 {
+                    fail .InvalidArg {
+                        message: "EXISTING_COLLECTION: hit group '${ie.name}' references shader '$stg' with multiple ambiguous renames"
+                    }
+                }
+            }
+        }
+        let names: [str; 4] = [ie.name.clone(), ie.closest_hit.clone(), ie.any_hit.clone(), ie.intersection.clone()]
+        let chosen: Option<u64> = .None
+        for j in 0u64..4u64 {
+            if names[j].is_empty() { continue }
+            if coll_per_export.lookup(names[j]) is .Some(li) {
+                if chosen is .Some(prev) && prev != li {
+                    if coll.source.local_root_sigs[prev].root_signature != coll.source.local_root_sigs[li].root_signature {
+                        fail .InvalidArg {
+                            message: "EXISTING_COLLECTION: incompatible local root signature associations for hit group '${ie.name}'"
+                        }
+                    }
+                }
+                chosen = .Some(li)
+            }
+        }
+        if chosen is .Some(li) {
+            if !eff_per_export.contains(ie.name) {
+                eff_per_export.insert(ie.name.clone(), li)
+            }
+            for j in 1u64..4u64 {
+                if !names[j].is_empty() && !eff_per_export.contains(names[j]) {
+                    eff_per_export.insert(names[j].clone(), li)
+                }
+            }
+        }
+    }
+
+    let lib_remap: Map<u64, u64> = Map.new()
+    let lib_hashes: Map<u64, shader_types.Hash128> = Map.new()
+    let src_to_private: Map<str, str> = Map.new()
+    let surviving_pairs: Vec<(str, str)> = Vec.with_capacity(resolved_reqs.len())
+    for i in 0u64..resolved_reqs.len() {
+        let src_name = resolved_reqs[i].0
+        let new_name = resolved_reqs[i].1
+        let eidx = resolved_reqs[i].2
+        let ie = coll.exports[eidx]
+        let renamed = new_name != src_name
+        surviving_pairs.push((src_name.clone(), new_name.clone()))
+        if ie.kind == RT_SHADER_KIND_HIT_GROUP {
+            let (out_ah, id_ah, chg_ah) = rt_resolve_hg_constituent(
+                mut desc, mut next_priv_id, coll.source.lib_bytecodes.view_of(),
+                coll.source.export_sources.view_of(), src_by_name, src_to_public,
+                mut lib_remap, mut src_to_private, mut src_to_all, mut surviving_pairs,
+                ie.name, ie.any_hit,
+            )?
+            let (out_ch, id_ch, chg_ch) = rt_resolve_hg_constituent(
+                mut desc, mut next_priv_id, coll.source.lib_bytecodes.view_of(),
+                coll.source.export_sources.view_of(), src_by_name, src_to_public,
+                mut lib_remap, mut src_to_private, mut src_to_all, mut surviving_pairs,
+                ie.name, ie.closest_hit,
+            )?
+            let (out_is, id_is, chg_is) = rt_resolve_hg_constituent(
+                mut desc, mut next_priv_id, coll.source.lib_bytecodes.view_of(),
+                coll.source.export_sources.view_of(), src_by_name, src_to_public,
+                mut lib_remap, mut src_to_private, mut src_to_all, mut surviving_pairs,
+                ie.name, ie.intersection,
+            )?
+            let id = if renamed || chg_ah || chg_ch || chg_is {
+                let hgh = rt_hash_hit_group(ie.hit_group_type, id_ah, id_ch, id_is)
+                compute_shader_identifier(
+                    "d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1",
+                    new_name, RT_SHADER_KIND_HIT_GROUP, hgh,
+                )
+            } else {
+                ie.identifier
+            }
+            desc.inherited_exports.push(ShaderExportEntry {
+                name: new_name.clone()
+                kind: ie.kind
+                identifier: id
+                stack_size: ie.stack_size
+                any_hit: out_ah
+                closest_hit: out_ch
+                intersection: out_is
+                hit_group_type: ie.hit_group_type
+            })
+        } else {
+            let id = if src_by_name.lookup(src_name) is .Some(sidx) {
+                let es = coll.source.export_sources[sidx]
+                let mapped_lib = rt_ensure_coll_lib(
+                    mut desc, coll.source.lib_bytecodes.view_of(), mut lib_remap, es.lib_index,
+                )
+                desc.inherited_export_sources.push(InheritedExportSource {
+                    export_name: new_name.clone()
+                    target_name: es.target_name.clone()
+                    library_index: mapped_lib
+                })
+                if renamed {
+                    let lh = match lib_hashes.lookup(es.lib_index) {
+                        .Some(h) => h
+                        .None => {
+                            let h = rt_hash_dxil_lib(coll.source.lib_bytecodes[es.lib_index].view_of())
+                            lib_hashes.insert(es.lib_index, h)
+                            h
+                        }
+                    }
+                    compute_shader_identifier(
+                        "d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1", new_name, ie.kind, lh,
+                    )
+                } else {
+                    ie.identifier
+                }
+            } else if renamed {
+                let kh = shader_types.KeyHasher.new("d3d12-dxr/inherited-rename/v1")
+                kh.bytes(ie.identifier)
+                compute_shader_identifier(
+                    "d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1", new_name, ie.kind, kh.finish(),
+                )
+            } else {
+                ie.identifier
+            }
+            desc.inherited_exports.push(ShaderExportEntry {
+                name: new_name.clone()
+                kind: ie.kind
+                identifier: id
+                stack_size: ie.stack_size
+                any_hit: ie.any_hit.clone()
+                closest_hit: ie.closest_hit.clone()
+                intersection: ie.intersection.clone()
+                hit_group_type: ie.hit_group_type
+            })
+        }
+    }
+
+    let bound_targets: Vec<Vec<str>> = Vec.with_capacity(coll.source.local_root_sigs.len())
+    for _ in 0u64..coll.source.local_root_sigs.len() {
+        bound_targets.push([])
+    }
+    for i in 0u64..surviving_pairs.len() {
+        let orig = surviving_pairs[i].0
+        let dst = surviving_pairs[i].1
+        let lidx: Option<u64> = match eff_per_export.lookup(orig) {
+            .Some(li) => .Some(li)
+            .None => coll_default
+        }
+        if lidx is .Some(li) {
+            let exists = for k in 0u64..bound_targets[li].len() {
+                if bound_targets[li][k] == dst { break true }
+            } else {
+                false
+            }
+            if !exists {
+                bound_targets[li].push(dst.clone())
+            }
+        }
+    }
+    let next_idx = rt_next_synth_subobj_idx(desc)
+    for li in 0u64..coll.source.local_root_sigs.len() {
+        if bound_targets[li].is_empty() { continue }
+        let l = clone_local_rs_subobject(coll.source.local_root_sigs[li])
+        let fresh = rt_alloc_synth_subobj_idx(mut next_idx)?
+        l.subobject_index = fresh
+        desc.local_root_sigs.push(move l)
+        desc.associations.push(SubobjectAssociation {
+            target: .SubobjectIndex(fresh)
+            exports: bound_targets[li].clone()
+        })
+    }
+    for i in 0u64..coll.source.associations.len() {
+        let a = coll.source.associations[i]
+        if a.target is .DxilSubobjectName(nm) && !lrs_by_name.contains(nm) {
+            if a.exports.is_empty() {
+                desc.associations.push(clone_subobject_assoc(a))
+            } else {
+                let mapped: Vec<str> = []
+                for j in 0u64..a.exports.len() {
+                    if src_to_all.get_view(a.exports[j]) is .Some(dsts) {
+                        for k in 0u64..dsts.len() {
+                            mapped.push(dsts[k].clone())
+                        }
+                    }
+                }
+                if !mapped.is_empty() {
+                    desc.associations.push(SubobjectAssociation {
+                        target: .DxilSubobjectName(nm.clone())
+                        exports: mapped
+                    })
+                }
+            }
+        }
+    }
+    rt_copy_shared_collection_configs(mut desc, coll)
+}
+
+/// Merge all resolved exports and configuration from a collection `StateObject` into `desc`.
+pub fn merge_collection_into_desc(mut desc: StateObjectDesc, coll: StateObject) fails { ExtrasError } {
+    merge_collection_into_desc_with_exports(mut desc, coll, [])?
 }
 
 /// Validate `desc` and construct a DXR 1.0/1.1 `StateObject` with stable 32-byte
@@ -3524,13 +4026,36 @@ pub fn add_to_state_object(base: StateObject, additions: StateObjectDesc) -> Sta
     for i in 0u64..base.source.lib_bytecodes.len() {
         combined.inherited_libraries.push(base.source.lib_bytecodes[i].clone())
     }
+    let base_srcs: Set<str> = Set.new()
+    let next_priv_id: u64 = 0u64
     for i in 0u64..base.source.export_sources.len() {
         let es = base.source.export_sources[i]
+        let _ = base_srcs.insert(es.export_name.clone())
+        rt_scan_priv_export_id(es.export_name, mut next_priv_id)
         combined.inherited_export_sources.push(InheritedExportSource {
             export_name: es.export_name.clone()
             target_name: es.target_name.clone()
             library_index: es.lib_index
         })
+    }
+    rt_scan_desc_priv_ids(additions, mut next_priv_id)
+    let add_pub: Set<str> = Set.new()
+    for i in 0u64..additions.inherited_exports.len() {
+        let _ = add_pub.insert(additions.inherited_exports[i].name.clone())
+    }
+    let add_priv_remap: Map<str, str> = Map.new()
+    for i in 0u64..additions.inherited_export_sources.len() {
+        let nm = additions.inherited_export_sources[i].export_name
+        if nm.starts_with(RT_PRIV_EXPORT_PREFIX)
+            && !add_pub.contains(nm)
+            && base_srcs.contains(nm)
+            && !add_priv_remap.contains(nm)
+        {
+            let base_nm = rt_strip_priv_export_prefix(nm)
+            let seq = next_priv_id
+            next_priv_id += 1u64
+            add_priv_remap.insert(nm.clone(), "${RT_PRIV_EXPORT_PREFIX}${seq}__$base_nm")
+        }
     }
     let add_lib_base = combined.inherited_libraries.len()
     for i in 0u64..additions.inherited_libraries.len() {
@@ -3539,7 +4064,7 @@ pub fn add_to_state_object(base: StateObject, additions: StateObjectDesc) -> Sta
     for i in 0u64..additions.inherited_export_sources.len() {
         let es = additions.inherited_export_sources[i]
         combined.inherited_export_sources.push(InheritedExportSource {
-            export_name: es.export_name.clone()
+            export_name: rt_remap_name(add_priv_remap, es.export_name)
             target_name: es.target_name.clone()
             library_index: add_lib_base + es.library_index
         })
@@ -3554,15 +4079,12 @@ pub fn add_to_state_object(base: StateObject, additions: StateObjectDesc) -> Sta
     for i in 0u64..base.source.local_root_sigs.len() {
         combined.local_root_sigs.push(clone_local_rs_subobject(base.source.local_root_sigs[i]))
     }
-    for i in 0u64..additions.local_root_sigs.len() {
-        combined.local_root_sigs.push(clone_local_rs_subobject(additions.local_root_sigs[i]))
-    }
     for i in 0u64..base.source.associations.len() {
         combined.associations.push(clone_subobject_assoc(base.source.associations[i]))
     }
-    for i in 0u64..additions.associations.len() {
-        combined.associations.push(clone_subobject_assoc(additions.associations[i]))
-    }
+    rt_append_remapped_lrs_and_assocs(
+        mut combined, additions.local_root_sigs.view_of(), additions.associations.view_of(), add_priv_remap,
+    )?
     for i in 0u64..base.exports.len() {
         let e = base.exports[i]
         combined.inherited_exports.push(ShaderExportEntry {
@@ -3583,9 +4105,9 @@ pub fn add_to_state_object(base: StateObject, additions: StateObjectDesc) -> Sta
             kind: e.kind
             identifier: e.identifier
             stack_size: e.stack_size
-            any_hit: e.any_hit.clone()
-            closest_hit: e.closest_hit.clone()
-            intersection: e.intersection.clone()
+            any_hit: rt_remap_name(add_priv_remap, e.any_hit)
+            closest_hit: rt_remap_name(add_priv_remap, e.closest_hit)
+            intersection: rt_remap_name(add_priv_remap, e.intersection)
             hit_group_type: e.hit_group_type
         })
     }
@@ -3609,9 +4131,9 @@ pub fn add_to_state_object(base: StateObject, additions: StateObjectDesc) -> Sta
         combined.hit_groups.push(HitGroupSubobject {
             export_name: h.export_name.clone()
             hit_group_type: h.hit_group_type
-            any_hit: h.any_hit.clone()
-            closest_hit: h.closest_hit.clone()
-            intersection: h.intersection.clone()
+            any_hit: rt_remap_name(add_priv_remap, h.any_hit)
+            closest_hit: rt_remap_name(add_priv_remap, h.closest_hit)
+            intersection: rt_remap_name(add_priv_remap, h.intersection)
         })
     }
     let out = create_state_object(combined)?

@@ -448,15 +448,20 @@ priv fn parse_state_object_desc(
                 let .Some(exports) = read_guest_exports(num_exp, exp_va) else { return .Err(E_INVALIDARG) }
                 let .Some(ch) = st.resolve_handle(coll_va) else { return .Err(E_INVALIDARG) }
                 let .Some(centry) = com_take_entry(mut st, ch) else { return .Err(E_INVALIDARG) }
-                let mres: Result<(), u32> = match centry.payload {
-                    .StateObject(sd) => match (try d3d12_extras.merge_collection_into_desc(mut out, sd.so)) {
+                let mres: Result<(), (u32, str)> = match centry.payload {
+                    .StateObject(sd) => match (try d3d12_extras.merge_collection_into_desc_with_exports(
+                        mut out, sd.so, exports.view_of(),
+                    )) {
                         .Ok(_) => .Ok(())
-                        .Err(e) => .Err(e.to_hresult())
+                        .Err(e) => .Err((e.to_hresult(), e.message()))
                     }
-                    _ => .Err(E_INVALIDARG)
+                    _ => .Err((E_INVALIDARG, ""))
                 }
                 com_put_entry(mut st, ch, move centry)
-                if mres is .Err(hr) { return .Err(hr) }
+                if mres is .Err((hr, msg)) {
+                    if !msg.is_empty() { st.last_error_msg = move msg }
+                    return .Err(hr)
+                }
                 if capture_trace {
                     trace_desc.existing_collections.push(trace_format.StateObjectCollection {
                         collection: coll_va
