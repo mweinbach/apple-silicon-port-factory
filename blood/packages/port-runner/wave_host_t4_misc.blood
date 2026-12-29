@@ -174,9 +174,9 @@ priv fn t4m_load_verified_library(
         let .Some(hp) = with_meta(h) { m => m.loaded_dll_host_paths.get_cloned(hmod) } else {
             return port_wave_abi.WAVE_HOST_NOT_FOUND
         }
-        let wp: Option<str> = with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) { nt.vfs.host_to_win(hp) } else { .None }
-        }
+        let wp: Option<str> = with_nt_slot_mt(h) { nt =>
+            nt.vfs.host_to_win(hp)
+        } ?? .None
         let .Some(win_p) = wp else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
         return wave_write_host_str(req, mut rep, win_p)
     }
@@ -204,9 +204,9 @@ priv fn t4m_load_verified_library(
     // `pin_and_read_file`; normalize both so `LoadedModule.full_path` is a
     // Windows path and `loaded_dll_host_paths` retains the host path.
     let (win_path, host_path_opt): (str, Option<str>) = if in_path.starts_with("/") {
-        let wp: Option<str> = with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) { nt.vfs.host_to_win(in_path) } else { .None }
-        }
+        let wp: Option<str> = with_nt_slot_mt(h) { nt =>
+            nt.vfs.host_to_win(in_path)
+        } ?? .None
         match move wp {
             .Some(w) => (move w, .Some(in_path.clone()))
             .None => return t4m_load_fail(mut rep, T4M_ERR_PATH_NOT_FOUND)

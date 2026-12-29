@@ -1625,6 +1625,68 @@ priv fn with_nt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_ntdll.Nt
     std.sync.Shared.with(h.inner) { ri => ri.nt.with(f) }
 }
 
+/// Borrow `NtdllState` in place inside `ri.nt`, waiting on `SLOT_NT` when
+/// another thread transiently holds `SLOT_NT` via `take_slot_mt`.
+///
+/// Keeps the zero-move fast path (no `NtdllState` pop, no `thr_self_id`) when
+/// uncontended, and returns `.None` immediately on runner teardown or
+/// same-thread `SLOT_NT` re-entrancy (avoiding self-deadlock). Callers must
+/// never invoke guest callbacks, blocking waits, or nested `ri.nt`/`SLOT_NT`
+/// operations inside `f`, and must not hold `h.mapper` or `h.meta` across the
+/// call (canonical order: `SLOT_WS2`/`SLOT_UGA`/`SLOT_CRT`/`SLOT_COM` ->
+/// `SLOT_K32` -> `SLOT_NT` -> `h.mapper` -> `h.meta`).
+priv fn with_nt_slot_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |win32_ntdll.NtdllState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_NT)
+        let got: Option<R> = with_nt_slot(h) { mut slot =>
+            if slot is .Some(nt) { .Some(f(nt)) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_NT) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_NT, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+/// Mutably access `NtdllState` inside `ri.nt` without releasing the mutex or
+/// leaving `ri.nt` empty to other threads, waiting on `SLOT_NT` when another
+/// thread transiently holds it via `take_slot_mt`. Same safety and lock-order
+/// rules as `with_nt_slot_mt`.
+priv fn with_nt_slot_mut_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |mut win32_ntdll.NtdllState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_NT)
+        let got: Option<R> = with_nt_slot(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(nt) {
+                let res = f(mut nt)
+                slot = .Some(move nt)
+                .Some(move res)
+            } else {
+                .None
+            }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_NT) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_NT, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
 priv fn with_k32_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_kernel32.Kernel32State>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.k32.with(f) }
 }
@@ -2754,31 +2816,26 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
     if !new_pdata.is_empty() || !new_vm_imgs.is_empty() {
         let pdata_box = std.sync.Mutex.new(move new_pdata)
         let vm_imgs_box = std.sync.Mutex.new(move new_vm_imgs)
-        nt_synced = with_nt_slot(h) { mut slot =>
-            if std.mem.take(mut slot) is .Some(nt) {
-                let pdata_vec = pdata_box.with { mut pv => std.mem.take(mut pv) }
-                let vm_imgs_vec = vm_imgs_box.with { mut vv => std.mem.take(mut vv) }
-                for pd in move pdata_vec {
-                    let _ = nt.fn_tables.add_static_table(pd.0, pd.1, move pd.2)
-                }
-                for img in move vm_imgs_vec {
-                    let _ = nt.vm.register_mapped_image(img.base, img.size, img.nt_path)
-                    for sec in img.sections {
-                        let _ = nt.vm.register_image_section(sec.0, sec.1, sec.2)
-                    }
-                }
-                let dhp = nt.vm.host_page_size()
-                let eff_dhp = if dhp == 0u64 { 4096u64 } else { dhp }
-                for dva in new_dataptr_vas.view_of() {
-                    let pg = dva & (std.u64.MAX ^ (eff_dhp - 1u64))
-                    let _ = nt.vm.register_private_rw(pg, eff_dhp, eff_dhp)
-                }
-                slot = .Some(move nt)
-                true
-            } else {
-                false
+        nt_synced = with_nt_slot_mut_mt(h) { mut nt =>
+            let pdata_vec = pdata_box.with { mut pv => std.mem.take(mut pv) }
+            let vm_imgs_vec = vm_imgs_box.with { mut vv => std.mem.take(mut vv) }
+            for pd in move pdata_vec {
+                let _ = nt.fn_tables.add_static_table(pd.0, pd.1, move pd.2)
             }
-        }
+            for img in move vm_imgs_vec {
+                let _ = nt.vm.register_mapped_image(img.base, img.size, img.nt_path)
+                for sec in img.sections {
+                    let _ = nt.vm.register_image_section(sec.0, sec.1, sec.2)
+                }
+            }
+            let dhp = nt.vm.host_page_size()
+            let eff_dhp = if dhp == 0u64 { 4096u64 } else { dhp }
+            for dva in new_dataptr_vas.view_of() {
+                let pg = dva & (std.u64.MAX ^ (eff_dhp - 1u64))
+                let _ = nt.vm.register_private_rw(pg, eff_dhp, eff_dhp)
+            }
+            true
+        } ?? false
         let _ = std.sync.Mutex.into_inner(move pdata_box)
         let _ = std.sync.Mutex.into_inner(move vm_imgs_box)
     }
@@ -5591,11 +5648,10 @@ priv fn install_pspc_hooks_for_module(
 priv fn resolve_vfs_guest_path(
     h: RunnerHandle,
     guest_path: str,
-) -> Result<str, win32_rt_base.VfsError> needs { std.sys.Fs } {
-    with_nt_slot(h) { mut slot =>
-        let .Some(nt) = slot else { return .Err(.Io) }
+) -> Result<str, win32_rt_base.VfsError> needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
+    with_nt_slot_mt(h) { nt =>
         try nt.vfs.resolve_case_insensitive(guest_path)
-    }
+    } ?? .Err(.Io)
 }
 
 // ---------------------------------------------------------------------------
@@ -5658,36 +5714,30 @@ priv layer RunnerEventSignaler(
     defer close_runner_handle(move h)
 
     fn signal_event(h_event: u64) {
-        let wake = with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) {
-                let manual = match nt.handles.get(h_event) {
-                    .Some(.Event(ev)) => ev.is_manual_reset()
-                    _ => true
-                }
-                let st = win32_ntdll.nt_set_event(nt, h_event, 0u64)
-                if st >= 0i32 {
-                    if manual { SYNC_WAKE_ALL } else { 1u32 }
-                } else {
-                    SYNC_WAKE_NONE
-                }
+        let wake = with_nt_slot_mt(h) { nt =>
+            let manual = match nt.handles.get(h_event) {
+                .Some(.Event(ev)) => ev.is_manual_reset()
+                _ => true
+            }
+            let st = win32_ntdll.nt_set_event(nt, h_event, 0u64)
+            if st >= 0i32 {
+                if manual { SYNC_WAKE_ALL } else { 1u32 }
             } else {
                 SYNC_WAKE_NONE
             }
-        }
+        } ?? SYNC_WAKE_NONE
         dispatch_sync_wake(h, h_event, wake)
     }
 
     fn event_state_slot(h_event: u64) -> u64 {
-        with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) {
-                if nt.handles.get(h_event) is .Some(obj) {
-                    if obj is .Event(ev) {
-                        return ev.addr
-                    }
+        with_nt_slot_mt(h) { nt =>
+            if nt.handles.get(h_event) is .Some(obj) {
+                if obj is .Event(ev) {
+                    return ev.addr
                 }
             }
             0u64
-        }
+        } ?? 0u64
     }
 }
 
@@ -5907,17 +5957,14 @@ priv fn fire_dll_notifications(
     dll_base: u64,
     size_of_image: u32,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
-    let subs: Vec<(u64, u64, u64)> = with_nt_slot(h) { mut slot =>
-        if slot is .Some(nt) {
-            let snap = nt.dll_notifications.snapshot()
-            let out: Vec<(u64, u64, u64)> = Vec.with_capacity(snap.len())
-            for e in snap {
-                out.push((e.cookie, e.callback, e.context))
-            }
-            return out
+    let subs: Vec<(u64, u64, u64)> = with_nt_slot_mt(h) { nt =>
+        let snap = nt.dll_notifications.snapshot()
+        let out: Vec<(u64, u64, u64)> = Vec.with_capacity(snap.len())
+        for e in snap {
+            out.push((e.cookie, e.callback, e.context))
         }
-        []
-    }
+        out
+    } ?? []
     if subs.is_empty() {
         return
     }
@@ -5984,9 +6031,9 @@ priv fn fire_dll_notifications(
 
     for sub in subs {
         if sub.1 != 0u64 {
-            let live = with_nt_slot(h) { mut slot =>
-                if slot is .Some(nt) { nt.dll_notifications.contains_cookie(sub.0) } else { false }
-            }
+            let live = with_nt_slot_mt(h) { nt =>
+                nt.dll_notifications.contains_cookie(sub.0)
+            } ?? false
             if live {
                 let _ = invoke_guest_callback(h, sub.1, reason.to_u64(), buf_va, sub.2, 0u64).is_ok()
             }
@@ -6377,13 +6424,9 @@ priv fn load_host_library_bypass_builtin(
         m.next_ngx_host_mod_seq += 1u64
         (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu, s)
     }
-    let win_full_opt: Option<str> = with_nt_slot(h) { mut slot =>
-        if slot is .Some(nt) {
-            nt.vfs.host_to_win(canon)
-        } else {
-            .None
-        }
-    }
+    let win_full_opt: Option<str> = with_nt_slot_mt(h) { nt =>
+        nt.vfs.host_to_win(canon)
+    } ?? .None
     let win_full = win_full_opt ?? join_win_dir_file(win_dir, leaf)
     let dirs: Vec<str> = []
     let parent_dir = path_dirname(canon)
@@ -7377,12 +7420,10 @@ priv fn dispatch_ntdll_call(
         return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
     }
     if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && w26_is_mountmgr_handle(args.arg(1u64)) {
-        let same_proc = with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) {
-                win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
-                    && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
-            } else { false }
-        }
+        let same_proc = with_nt_slot_mt(h) { nt =>
+            win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
+                && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
+        } ?? false
         if !same_proc { return .Continue { rax: 0xC000_0008u64 } }
         let err = w26_mm_duplicate(h, args.arg(1u64), args.u32(4u64), args.u32(6u64), args.arg(3u64))
         return .Continue { rax: if err == 0u32 { 0u64 } else { w25_win32_err_to_nt(err).to_u64() } }
@@ -9039,12 +9080,10 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_DUPLICATE_HANDLE && w26_is_mountmgr_handle(args.arg(1u64)) {
-        let same_proc = with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) {
-                win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
-                    && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
-            } else { false }
-        }
+        let same_proc = with_nt_slot_mt(h) { nt =>
+            win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
+                && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
+        } ?? false
         if !same_proc {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
             return .Continue { rax: 0u64 }

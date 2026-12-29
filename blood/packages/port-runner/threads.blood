@@ -2375,8 +2375,7 @@ priv fn wait_child_multiple_opt(
     }
     let nt_tid = current_nt_tid_u64()
     if !nt_handles.is_empty() {
-        let valid_st: i32 = with_nt_slot(h) { mut slot =>
-            let .Some(nt) = slot else { return 0i32 }
+        let valid_st: i32 = with_nt_slot_mt(h) { nt =>
             for nh in nt_handles {
                 match nt.handles.get(nh) {
                     .Some(.Event(_)) | .Some(.Mutant(_)) | .Some(.Semaphore(_)) | .Some(.Timer(_)) => {}
@@ -2386,7 +2385,7 @@ priv fn wait_child_multiple_opt(
                 }
             }
             0i32
-        }
+        } ?? 0i32
         if valid_st < 0i32 {
             set_last_error_from_ntstatus(valid_st)
             return .Some(.Done(WAIT_FAILED_U32))
@@ -5468,9 +5467,9 @@ priv fn t4_ke_acquire_impl(
             false
         } ?? false
         if !has_ke {
-            let nt_items: Vec<(str, str)> = with_nt_slot(ctx.h) { mut slot =>
-                if slot is .Some(nt) { win32_ntdll.nt_list_named_sync(nt) } else { [] }
-            }
+            let nt_items: Vec<(str, str)> = with_nt_slot_mt(ctx.h) { nt =>
+                win32_ntdll.nt_list_named_sync(nt)
+            } ?? []
             for it in nt_items {
                 let it_s = w25_strip_bno_prefix(it.0)
                 if it_s == norm || (icase && wave_ascii_lower_str(it_s) == norm) {
@@ -5556,9 +5555,9 @@ priv fn t4_ke_pair_impl(
     }
     if slot_rc != T4_ST_SUCCESS {
         if slot_rc == T4_ST_INVALID_HANDLE && ke_h != 0u64 {
-            let is_other_nt = with_nt_slot(h) { mut slot =>
-                if slot is .Some(nt) { nt.handles.kind_of(ke_h).is_some() } else { false }
-            }
+            let is_other_nt = with_nt_slot_mt(h) { nt =>
+                nt.handles.kind_of(ke_h).is_some()
+            } ?? false
             if is_other_nt { return t4_ok(mut rep, T4_ST_OBJ_TYPE_MISMATCH) }
         }
         return t4_ok(mut rep, slot_rc)
@@ -5694,11 +5693,9 @@ priv fn t4_ke_duplicate(
     options: u32,
 ) -> u32 needs { RunnerHostServices, RunnerThreadLocal } {
     if (options & (0xFFFF_FFFFu32 ^ 7u32)) != 0u32 { return 0xC000_000Du32 }
-    let (src_ok, dst_ok) = with_nt_slot(h) { mut slot =>
-        if slot is .Some(nt) {
-            (win32_ntdll.is_current_process_handle(nt, src_proc), dst_proc == 0u64 || win32_ntdll.is_current_process_handle(nt, dst_proc))
-        } else { (false, false) }
-    }
+    let (src_ok, dst_ok) = with_nt_slot_mt(h) { nt =>
+        (win32_ntdll.is_current_process_handle(nt, src_proc), dst_proc == 0u64 || win32_ntdll.is_current_process_handle(nt, dst_proc))
+    } ?? (false, false)
     if !src_ok { return 0xC000_0008u32 }
     if !dst_ok { return 0xC000_00BBu32 }
     let want_out = dst_proc != 0u64 && dst_va != 0u64
@@ -6076,9 +6073,9 @@ priv fn t4_wait_special_multiple(
         } else if t4_ktm_is_live(hv) {
         } else if hv == win32_abi_core.CURRENT_PROCESS_HANDLE || hv == win32_abi_core.CURRENT_THREAD_HANDLE {
         } else {
-            let valid_nt = with_nt_slot(h) { mut slot =>
-                if slot is .Some(nt) { nt.handles.kind_of(hv).is_some() } else { false }
-            }
+            let valid_nt = with_nt_slot_mt(h) { nt =>
+                nt.handles.kind_of(hv).is_some()
+            } ?? false
             if !valid_nt && resolve_wait_handle(h, hv).is_none() {
                 win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
                 return .Some(.Done(WAIT_FAILED_U32))
@@ -6097,8 +6094,16 @@ priv fn t4_wait_special_multiple(
                 if t4_ke_is_live(hv) { return .Some(.Done(i.to_u32())) }
                 if t4_ktm_is_signaled(h, hv) == .Some(true) { return .Some(.Done(i.to_u32())) }
                 if resolve_wait_handle(h, hv) is .Some(th) {
-                    if try_wait_single_borrowed(h, th, mut nt_tid, 0u64) is .Ready(_) {
-                        return .Some(.Done(i.to_u32()))
+                    loop {
+                        let nt_gen = load_slot_gen(h, SLOT_NT)
+                        match try_wait_single_borrowed(h, th, mut nt_tid, 0u64) {
+                            .Ready(_) => return .Some(.Done(i.to_u32()))
+                            .SlotBusy => {
+                                if is_destroying(h) || load_slot_owner(h, SLOT_NT) == nt_tid { break }
+                                wait_slot_wake(h, SLOT_NT, nt_gen, SLOT_WAIT_MAX_NS)
+                            }
+                            _ => break
+                        }
                     }
                 }
             }
@@ -6781,11 +6786,10 @@ priv fn w25_delete_file_blocked(
         (try win32_rt_base.read_cstr_u8_lossy(name_va, 1024u64)).ok()
     }
     let .Some(wp) = raw_opt else { return false }
-    let hp_opt: Option<str> = with_nt_slot(h) { mut slot =>
-        let .Some(nt) = slot else { return .None }
+    let hp_opt: Option<str> = with_nt_slot_mt(h) { nt =>
         let rw = nt.rewrite_win_path(wp)
         (try nt.vfs.resolve_case_insensitive(rw)).ok()
-    }
+    } ?? .None
     match hp_opt {
         .Some(hp) => w25_passive_is_locked(hp)
         .None => false
@@ -7314,14 +7318,13 @@ priv fn w26_break_oplocks_for_create(
     let .Some((cnt, _)) = com_shared_lookup(W26_SHK_SHELL_OPLOCK_COUNT, 0u64) else { return }
     if cnt == 0u64 { return }
     let .Some(wp) = w26_read_guest_str(name_va, wide, 2048u64) else { return }
-    let hp_opt: Option<str> = with_nt_slot(h) { mut slot =>
-        let .Some(nt) = slot else { return .None }
+    let hp_opt: Option<str> = with_nt_slot_mt(h) { nt =>
         let rw = nt.rewrite_win_path(wp)
         match (try nt.vfs.resolve_case_insensitive(rw)) {
-            .Ok(p) => .Some(p)
+            .Ok(p) => Option<str>.Some(p)
             .Err(_) => (try nt.vfs.resolve(rw)).ok()
         }
-    }
+    } ?? .None
     if hp_opt is .Some(hp) { w26_break_oplocks_for_host_path(hp, access, share) }
 }
 
@@ -7345,8 +7348,7 @@ priv fn w26_break_oplocks_for_nt_oa(
     } else if w26_strip_prefix_ci(win_p, "\\\\?\\") is .Some(r) {
         win_p = r
     }
-    let hp_opt: Option<str> = with_nt_slot(h) { mut slot =>
-        let .Some(nt) = slot else { return .None }
+    let hp_opt: Option<str> = with_nt_slot_mt(h) { nt =>
         let full = if root_h != 0u64 {
             if nt.handles.get(root_h) is .Some(.File(f)) && !f.win_path.is_empty() {
                 "${f.win_path}\\$win_p"
@@ -7358,10 +7360,10 @@ priv fn w26_break_oplocks_for_nt_oa(
         }
         let rw = nt.rewrite_win_path(full)
         match (try nt.vfs.resolve_case_insensitive(rw)) {
-            .Ok(p) => .Some(p)
+            .Ok(p) => Option<str>.Some(p)
             .Err(_) => (try nt.vfs.resolve(rw)).ok()
         }
-    }
+    } ?? .None
     if hp_opt is .Some(hp) { w26_break_oplocks_for_host_path(hp, access, share) }
 }
 
@@ -8022,14 +8024,13 @@ priv fn w26_t4_notify_change_dir(
     let bsz = u32_lo(req.a6)
     let filter = u32_lo(req.a7)
     let watch_tree = (req.a7 >> 32u32) != 0u64
-    let dir_info: Option<(bool, str)> = with_nt_slot(h) { mut slot =>
-        let .Some(nt) = slot else { return .None }
+    let dir_info: Option<(bool, str)> = with_nt_slot_mt(h) { nt =>
         if nt.handles.get(fh) is .Some(.File(f)) {
-            .Some((f.is_dir, f.host_path.clone()))
+            Option<(bool, str)>.Some((f.is_dir, f.host_path.clone()))
         } else {
-            .None
+            Option<(bool, str)>.None
         }
-    }
+    } ?? .None
     let .Some((is_dir, host_path)) = dir_info else { return t4_ok(mut rep, T4_ST_INVALID_HANDLE) }
     if !is_dir || host_path.is_empty() { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
     let tid = win32_kernel32.get_current_thread_id()
@@ -8057,7 +8058,11 @@ priv fn w26_t4_notify_change_dir(
     }
     let _ = std.sync.Mutex.into_inner(move before_cell)
     if !runner_try_send_spawn(h, .TpWork { cb: 0u64, ctx: 0u64, pwk: tag, group: 0u64 }) {
-        with_meta(h) { mut m => let _ = m.dir_watches.remove(tag) }
+        let removed = with_meta(h) { mut m => m.dir_watches.remove(tag).is_some() }
+        if !removed {
+            // A concurrent cancel/close already claimed `tag`, closed its fds, and completed it.
+            return t4_ok(mut rep, 0x103u64)
+        }
         if vfd >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(vfd) }
         if kq >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(kq) }
         return t4_ok(mut rep, T4_ST_NOT_SUPPORTED)
@@ -8384,19 +8389,17 @@ priv fn w26_mm_close(h: RunnerHandle, mh: u64) -> bool {
 }
 
 priv fn w26_mm_live_drives_mask(h: RunnerHandle) -> u32 needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
-    let mask: u32 = with_nt_slot(h) { mut slot =>
+    let mask: u32 = with_nt_slot_mt(h) { nt =>
         let m: u32 = 1u32 << 2u32 // C:
-        if slot is .Some(nt) {
-            for mt in nt.vfs.mounts() {
-                if mt.win_prefix.len() >= 2u64 && mt.win_prefix.byte(1u64) == 58u8 {
-                    let c = mt.win_prefix.byte(0u64)
-                    let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
-                    if up >= 65u8 && up <= 90u8 { m = m | (1u32 << (up - 65u8).to_u32()) }
-                }
+        for mt in nt.vfs.mounts() {
+            if mt.win_prefix.len() >= 2u64 && mt.win_prefix.byte(1u64) == 58u8 {
+                let c = mt.win_prefix.byte(0u64)
+                let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+                if up >= 65u8 && up <= 90u8 { m = m | (1u32 << (up - 65u8).to_u32()) }
             }
         }
         m
-    }
+    } ?? (1u32 << 2u32)
     if com_shared_lookup(W26_SHK_VOLUME_DRIVES, 0u64) is .Some((vm, _)) {
         mask = mask | (vm & 0x03FF_FFFFu64).to_u32()
     }
@@ -8667,11 +8670,10 @@ priv fn w26_mm_ioctl(
                 win32_rt_base.tls_set_last_error(3u32)
                 return 0u32
             }
-            let hp_opt: Option<str> = with_nt_slot(h) { mut slot =>
-                let .Some(nt) = slot else { return .None }
+            let hp_opt: Option<str> = with_nt_slot_mt(h) { nt =>
                 let rw = nt.rewrite_win_path(display)
                 (try nt.vfs.resolve_case_insensitive(rw)).ok()
-            }
+            } ?? .None
             let .Some(hp) = hp_opt else { win32_rt_base.tls_set_last_error(3u32); return 0u32 }
             let .Ok(st) = (try std.sys.Fs.lstat(hp)) else { win32_rt_base.tls_set_last_error(3u32); return 0u32 }
             if st.kind == .Symlink { win32_rt_base.tls_set_last_error(5u32); return 0u32 }
@@ -8790,16 +8792,13 @@ priv fn w26_cancel_sync_io(h: RunnerHandle, tid: u32, has_tag: bool, tag: u64) -
     hit
 }
 
-priv fn w26_is_sync_file_handle(h: RunnerHandle, h_file: u64) -> bool {
-    with_nt_slot(h) { mut slot =>
-        match slot {
-            .Some(nt) => match nt.handles.get(h_file) {
-                .Some(.File(f)) => (f.options & 0x0000_0030u32) != 0u32
-                _ => false
-            }
-            .None => false
+priv fn w26_is_sync_file_handle(h: RunnerHandle, h_file: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    with_nt_slot_mt(h) { nt =>
+        match nt.handles.get(h_file) {
+            .Some(.File(f)) => (f.options & 0x0000_0030u32) != 0u32
+            _ => false
         }
-    }
+    } ?? false
 }
 
 priv fn w26_wait_sync_lock_file(
@@ -9022,8 +9021,12 @@ priv fn w26_k32_post_hooks(
     } else if id == win32_kernel32.EXP_READ_FILE && is_ret && rv == 0u64
         && args.arg(4u64) == 0u64 && win32_rt_base.tls_get_last_error() == 121u32
     {
-        let ms_tmo: Option<u32> = with_k32_slot(h) { mut slot =>
-            if slot is .Some(k32) { win32_kernel32.mailslot_read_timeout_ms(k32, args.arg(0u64)) } else { .None }
+        let ms_tmo: Option<u32> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let t = win32_kernel32.mailslot_read_timeout_ms(k32, args.arg(0u64))
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            t
+        } else {
+            .None
         }
         if ms_tmo is .Some(tmo) && tmo != 0u32 {
             return .Some(w26_wait_sync_mailslot_read(

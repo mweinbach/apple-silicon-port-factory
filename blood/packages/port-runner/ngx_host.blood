@@ -714,7 +714,7 @@ priv fn ngx_discover_dll_in_roots(roots: [str], file_name: str) -> Option<str> n
     .None
 }
 
-priv fn ngx_discovery_roots(h: RunnerHandle, ext: ExtHandle) -> (Vec<str>, bool) needs { std.sys.Fs } {
+priv fn ngx_discovery_roots(h: RunnerHandle, ext: ExtHandle) -> (Vec<str>, bool) needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
     let (exe_dir, game_dir, legacy_game_dir) = with_ngx_host_ext(ext) { mut nh =>
         (nh.exe_dir.clone(), nh.game_dir.clone(), nh.legacy_game_dir.clone())
     }
@@ -767,7 +767,7 @@ priv fn ngx_discover_dll(
     h: RunnerHandle,
     ext: ExtHandle,
     kind: win32_gpu_vendor.NgxKind,
-) -> Option<str> needs { std.sys.Fs } {
+) -> Option<str> needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
     let cfg = get_ext_dlss_cfg(ext)
     if ngx_kind_explicit_dll(cfg, kind) is .Some(explicit) {
         if !ngx_is_regular_file_nofollow(explicit) {
@@ -814,7 +814,7 @@ priv fn ngx_kind_enabled(
     h: RunnerHandle,
     ext: ExtHandle,
     kind: win32_gpu_vendor.NgxKind,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
     let cfg = get_ext_dlss_cfg(ext)
     let mode: DlssBackendMode = match kind {
         .SuperResolution => dlss_env_effective_dlss_mode(cfg)
@@ -839,7 +839,7 @@ priv fn ngx_try_use_native_dlss45(
     h: RunnerHandle,
     ext: ExtHandle,
     render_preset: u32,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
     if render_preset != 0u32 && render_preset != 12u32 && render_preset != 13u32 {
         return false
     }
@@ -891,7 +891,7 @@ priv fn ngx_pacing_enabled(ext: ExtHandle) -> bool {
     dlss_env_effective_dlssg_pacing(get_ext_dlss_cfg(ext))
 }
 
-priv fn ngx_max_frames_to_generate(h: RunnerHandle, ext: ExtHandle) -> u32 needs { std.sys.Fs } {
+priv fn ngx_max_frames_to_generate(h: RunnerHandle, ext: ExtHandle) -> u32 needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
     if !ngx_kind_enabled(h, ext, .FrameGeneration) {
         return 1u32
     }
@@ -903,7 +903,7 @@ priv fn ngx_max_frames_to_generate(h: RunnerHandle, ext: ExtHandle) -> u32 needs
     }
 }
 
-priv fn ngx_set_device(h: RunnerHandle, ext: ExtHandle, device_va: u64) needs { std.sys.Fs } {
+priv fn ngx_set_device(h: RunnerHandle, ext: ExtHandle, device_va: u64) needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
     if device_va != 0u64 {
         with_ngx_host_ext(ext) { mut nh =>
             if !nh.destroyed {

@@ -123,19 +123,16 @@ priv fn t4k_set_file_nocache(
     }
     // Validate `handle` is a live non-directory file under `SLOT_NT`.
     // 0 = invalid, 1 = regular file, 2 = directory.
-    let status: u32 = with_nt_slot(h) { mut slot =>
-        match slot {
-            .Some(nt) => match nt.handles.get(handle) {
-                .Some(obj) => if obj is .File(f) {
-                    if f.is_dir { 2u32 } else { 1u32 }
-                } else {
-                    0u32
-                }
-                .None => 0u32
+    let status: u32 = with_nt_slot_mt(h) { nt =>
+        match nt.handles.get(handle) {
+            .Some(obj) => if obj is .File(f) {
+                if f.is_dir { 2u32 } else { 1u32 }
+            } else {
+                0u32
             }
             .None => 0u32
         }
-    }
+    } ?? 0u32
     if status == 0u32 { return t4_ok2(mut rep, T4K_ERR_INVALID_HANDLE, 0u64) }
     if status == 2u32 { return t4_ok2(mut rep, T4K_ERR_INVALID_PARAM, 0u64) }
     // `port-runner` and `port-guest-mem` do not expose an `fcntl(F_NOCACHE)` FFI
@@ -240,9 +237,9 @@ priv fn t4k_handle_query_op(
     match req.subop {
         10u64 => {
             // `live_handle_count`: count live NT handles plus `k32` TP objects.
-            let nt_cnt: u64 = with_nt_slot(h) { mut slot =>
-                if slot is .Some(nt) { nt.handles.handle_count() } else { 0u64 }
-            }
+            let nt_cnt: u64 = with_nt_slot_mt(h) { nt =>
+                nt.handles.handle_count()
+            } ?? 0u64
             let tp_cnt: u64 = match (std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) }) {
                 .Some(k32) => {
                     let c = k32.tp_object_count()
@@ -270,13 +267,13 @@ priv fn t4k_handle_query_op(
             if proc_h == T4K_CURRENT_PROCESS {
                 return t4_ok2(mut rep, 1u64, T4K_PROCESS_ALL_ACCESS)
             }
-            let self_acc: Option<u32> = with_nt_slot(h) { mut slot =>
-                if slot is .Some(nt) && win32_ntdll.is_current_process_handle(nt, proc_h) {
-                    .Some(nt.handle_access_of(proc_h) ?? T4K_PROCESS_ALL_ACCESS.to_u32())
+            let self_acc: Option<u32> = with_nt_slot_mt(h) { nt =>
+                if win32_ntdll.is_current_process_handle(nt, proc_h) {
+                    Option<u32>.Some(nt.handle_access_of(proc_h) ?? T4K_PROCESS_ALL_ACCESS.to_u32())
                 } else {
-                    .None
+                    Option<u32>.None
                 }
-            }
+            } ?? .None
             if self_acc is .Some(acc) {
                 return t4_ok2(mut rep, 1u64, acc.to_u64())
             }

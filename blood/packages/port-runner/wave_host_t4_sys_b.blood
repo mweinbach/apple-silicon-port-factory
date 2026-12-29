@@ -985,9 +985,9 @@ priv fn t4_sys_info_op(h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep:
         12u64 => {
             let out_va = req.a1
             let len = u32_lo(req.a2)
-            let ncpu: u32 = with_nt_slot(h) { mut slot =>
-                if slot is .Some(nt) { nt.config.processor_count } else { 1u32 }
-            }
+            let ncpu: u32 = with_nt_slot_mt(h) { nt =>
+                nt.config.processor_count
+            } ?? 1u32
             let needed = ncpu * 32u32
             if len < needed || out_va == 0u64 { return t4_ok2(mut rep, 0u64, needed.to_u64()) }
             if !runner_subpage_probe(h, out_va, needed.to_u64(), true) { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
@@ -1092,9 +1092,9 @@ priv fn t4_sys_eh_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.WaveH
         16u64 => {
             let th = req.a0
             if th != 0xFFFF_FFFF_FFFF_FFFEu64 {
-                let k = with_nt_slot(h) { mut slot =>
-                    if slot is .Some(nt) { nt.handles.kind_of(th) } else { Option<win32_rt_base.HandleKind>.None }
-                }
+                let k = with_nt_slot_mt(h) { nt =>
+                    nt.handles.kind_of(th)
+                } ?? Option<win32_rt_base.HandleKind>.None
                 if k != .Some(.Thread) {
                     return t4_ok(mut rep, if k.is_some() { T4_ST_OBJ_TYPE_MISMATCH } else { T4_ST_INVALID_HANDLE })
                 }
@@ -1402,10 +1402,9 @@ priv fn t4_sys_proc_thr_ldr(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
                 let dir = wp[0u64..sep].clone()
                 let leaf = wp[sep + 1u64..wp.len()].clone()
                 let cand_win = "$dir\\en-US\\$leaf.mui"
-                let host_opt: Option<str> = with_nt_slot(h) { mut slot =>
-                    let .Some(nt) = slot else { return .None }
+                let host_opt: Option<str> = with_nt_slot_mt(h) { nt =>
                     (try nt.vfs.resolve(cand_win)).ok()
-                }
+                } ?? .None
                 let exists = if host_opt is .Some(hp) { (try std.sys.Fs.exists(hp)).ok() ?? false } else { false }
                 if !exists { return t4_ok(mut rep, 0u64) }
                 let b = std.bytes.Bytes.new()
