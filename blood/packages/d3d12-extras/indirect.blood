@@ -21,8 +21,17 @@
 ///   `IndirectIcbPool` and `IcbBindingSnapshot` (the implicit `execute_indirect`
 ///   entrypoint reports `UnsupportedBridge` until `d3d12_cmdlist` exposes its
 ///   bound root/PSO/VB snapshot and `d3d12_pipeline` exposes `support_icb`).
-/// - `DispatchRays` indirect honestly returns `UnsupportedBridge` because
-///   `StateObject` ownership and `tlas_va` live outside `d3d12_extras`.
+/// - `DispatchRays` indirect executes via `execute_indirect_dispatch_rays`,
+///   `execute_indirect_dispatch_rays_tracked`, and
+///   `execute_indirect_dispatch_rays_from_slice` when the caller supplies the
+///   bound `StateObject` and `RtAccelRegistry` and the argument buffer (plus any
+///   `count_buffer`) is CPU-accessible. Because `MacOSX27.3.sdk` Metal 4 has no
+///   native indirect `dispatchRays` or SBT `MTLIndirectCommandType` command,
+///   non-CPU-accessible (`DEFAULT`-heap) `DispatchRays` argument or count
+///   buffers fail honestly with `UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)`.
+///   State-object-less entrypoints (`execute_indirect`, `execute_indirect_with_icb`,
+///   `execute_indirect_cmd_with_icb`) fail honestly with
+///   `UnsupportedBridge(BRIDGE_CMDLIST_DISPATCH_RAYS)` for `DispatchRays`.
 namespace d3d12_extras
 
 // ---------------------------------------------------------------------------
@@ -72,6 +81,7 @@ pub const BRIDGE_CMDLIST_DRAW_INDEXED_INDIRECT: str = "d3d12_cmdlist::CmdRuntime
 pub const BRIDGE_CMDLIST_DISPATCH_INDIRECT: str = "d3d12_cmdlist::CmdRuntime.dispatch_threadgroups_indirect"
 pub const BRIDGE_CMDLIST_DRAW_MESH: str = "d3d12_cmdlist::CmdRuntime.dispatch_mesh"
 pub const BRIDGE_CMDLIST_DISPATCH_RAYS: str = "d3d12_cmdlist::CmdRuntime.dispatch_rays"
+pub const BRIDGE_DISPATCH_RAYS_INDIRECT: str = "port_metal4::ComputeEncoder.dispatch_rays_indirect"
 
 // ---------------------------------------------------------------------------
 // Wire argument structs (`D3D12_*_ARGUMENTS`)
@@ -167,6 +177,79 @@ pub fn DispatchArguments.decode(data: [u8], offset: u64) -> DispatchArguments fa
     } catch { e => fail err_from_bytes(e, "DispatchArguments") }
 }
 
+/// Encode `D3D12_DISPATCH_RAYS_DESC` into its 104-byte little-endian Windows
+/// x64 wire layout (100 payload bytes followed by 4 zeroed tail-padding bytes).
+pub fn DispatchRaysDesc.encode(d: DispatchRaysDesc) -> [u8; 104] {
+    let out: [u8; 104] = [0u8; 104]
+    std.bytes.store_u64_le_slice(mut out, 0u64, d.ray_generation.start_address)
+    std.bytes.store_u64_le_slice(mut out, 8u64, d.ray_generation.size_in_bytes)
+    std.bytes.store_u64_le_slice(mut out, 16u64, d.miss_shader_table.start_address)
+    std.bytes.store_u64_le_slice(mut out, 24u64, d.miss_shader_table.size_in_bytes)
+    std.bytes.store_u64_le_slice(mut out, 32u64, d.miss_shader_table.stride_in_bytes)
+    std.bytes.store_u64_le_slice(mut out, 40u64, d.hit_group_table.start_address)
+    std.bytes.store_u64_le_slice(mut out, 48u64, d.hit_group_table.size_in_bytes)
+    std.bytes.store_u64_le_slice(mut out, 56u64, d.hit_group_table.stride_in_bytes)
+    std.bytes.store_u64_le_slice(mut out, 64u64, d.callable_shader_table.start_address)
+    std.bytes.store_u64_le_slice(mut out, 72u64, d.callable_shader_table.size_in_bytes)
+    std.bytes.store_u64_le_slice(mut out, 80u64, d.callable_shader_table.stride_in_bytes)
+    std.bytes.store_u32_le_slice(mut out, 88u64, d.width)
+    std.bytes.store_u32_le_slice(mut out, 92u64, d.height)
+    std.bytes.store_u32_le_slice(mut out, 96u64, d.depth)
+    out
+}
+
+/// Decode a 104-byte little-endian `D3D12_DISPATCH_RAYS_DESC` record from
+/// `data[offset..offset + 104]` using unaligned-safe `port_bytes` reads.
+/// Bytes `100..104` are x64 struct tail padding (bounds-checked, ignored).
+/// Call `DispatchRaysDesc.validate` (or `DispatchRaysDesc.decode_validated`) to
+/// verify 64/32-byte SBT alignment and `RT_MAX_RAY_GENERATION_THREADS`.
+pub fn DispatchRaysDesc.decode(data: [u8], offset: u64) -> DispatchRaysDesc fails { ExtrasError } {
+    let _ = checked_range_u64(
+        offset,
+        DISPATCH_RAYS_ARGUMENTS_SIZE.to_u64(),
+        data.len(),
+        "DispatchRaysDesc",
+    )?
+    try {
+        DispatchRaysDesc {
+            ray_generation: ShaderRecordRange {
+                start_address: port_bytes.read_u64_le(data, offset)?
+                size_in_bytes: port_bytes.read_u64_le(data, offset + 8u64)?
+            }
+            miss_shader_table: ShaderTableRange {
+                start_address: port_bytes.read_u64_le(data, offset + 16u64)?
+                size_in_bytes: port_bytes.read_u64_le(data, offset + 24u64)?
+                stride_in_bytes: port_bytes.read_u64_le(data, offset + 32u64)?
+            }
+            hit_group_table: ShaderTableRange {
+                start_address: port_bytes.read_u64_le(data, offset + 40u64)?
+                size_in_bytes: port_bytes.read_u64_le(data, offset + 48u64)?
+                stride_in_bytes: port_bytes.read_u64_le(data, offset + 56u64)?
+            }
+            callable_shader_table: ShaderTableRange {
+                start_address: port_bytes.read_u64_le(data, offset + 64u64)?
+                size_in_bytes: port_bytes.read_u64_le(data, offset + 72u64)?
+                stride_in_bytes: port_bytes.read_u64_le(data, offset + 80u64)?
+            }
+            width: port_bytes.read_u32_le(data, offset + 88u64)?
+            height: port_bytes.read_u32_le(data, offset + 92u64)?
+            depth: port_bytes.read_u32_le(data, offset + 96u64)?
+        }
+    } catch { e => fail err_from_bytes(e, "DispatchRaysDesc") }
+}
+
+/// Decode and validate a 104-byte `D3D12_DISPATCH_RAYS_DESC` record.
+pub fn DispatchRaysDesc.decode_validated(data: [u8], offset: u64) -> DispatchRaysDesc fails { ExtrasError } {
+    let d = DispatchRaysDesc.decode(data, offset)?
+    d.validate()?
+    d
+}
+
+/// Return `true` when any dispatch dimension is zero (valid D3D12 no-op).
+pub fn DispatchRaysDesc.is_empty(d: DispatchRaysDesc) -> bool {
+    d.width == 0u32 || d.height == 0u32 || d.depth == 0u32
+}
+
 // ---------------------------------------------------------------------------
 // Command-signature descriptor & validation
 // ---------------------------------------------------------------------------
@@ -200,7 +283,7 @@ pub fn IndirectTerminal.missing_indirect_selector(t: IndirectTerminal) -> str {
         .Draw => BRIDGE_DRAW_INDIRECT
         .DrawIndexed => BRIDGE_DRAW_INDEXED_INDIRECT
         .Dispatch => BRIDGE_DISPATCH_INDIRECT
-        .DispatchRays => BRIDGE_DISPATCH_RAYS
+        .DispatchRays => BRIDGE_DISPATCH_RAYS_INDIRECT
         .DispatchMesh => BRIDGE_DRAW_MESH_INDIRECT
     }
 }
@@ -729,14 +812,11 @@ fn cmdlist_missing_indirect_selector(t: IndirectTerminal) -> str {
     }
 }
 
-fn check_terminal_and_cmdlist(
+fn check_cmdlist_for_terminal(
     rt: d3d12_cmdlist.CmdRuntime,
     cmd_id: d3d12_cmdlist.CmdListId,
     terminal: IndirectTerminal,
 ) fails { ExtrasError } {
-    if terminal == .DispatchRays {
-        fail .UnsupportedBridge(BRIDGE_CMDLIST_DISPATCH_RAYS)
-    }
     let info = try { rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
     if info.status != .Open {
         fail .InvalidCall { message: "ExecuteIndirect requires an open command list" }
@@ -752,8 +832,23 @@ fn check_terminal_and_cmdlist(
                 fail .InvalidCall { message: "ExecuteIndirect dispatch is not valid on Copy command lists" }
             }
         }
-        _ => {}
+        .DispatchRays => {
+            if info.list_type == .Copy {
+                fail .InvalidCall { message: "ExecuteIndirect DispatchRays is not valid on Copy command lists" }
+            }
+        }
     }
+}
+
+fn check_terminal_and_cmdlist(
+    rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    terminal: IndirectTerminal,
+) fails { ExtrasError } {
+    if terminal == .DispatchRays {
+        fail .UnsupportedBridge(BRIDGE_CMDLIST_DISPATCH_RAYS)
+    }
+    check_cmdlist_for_terminal(rt, cmd_id, terminal)?
 }
 
 /// `ID3D12GraphicsCommandList::ExecuteIndirect`.
@@ -1140,6 +1235,119 @@ pub fn execute_indirect_from_slice(
     expand_indirect_commands(mut rt, dev, psos, cmd_id, sig, arg_bytes[0u64..total_bytes], effective_count)?
 }
 
+priv fn apply_indirect_state_arg(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    is_gfx: bool,
+    cmd_index: u32,
+    kind: IndirectArgumentKind,
+    arg_bytes: [u8],
+    off: u64,
+    mut scratch_consts: Vec<u32>,
+) -> bool fails { ExtrasError } {
+    match kind {
+        .Constant { root_parameter_index, dest_offset_in_32bit_values, num_32bit_values } => {
+            scratch_consts.clear()
+            for w in 0u32..num_32bit_values {
+                let v = try { port_bytes.read_u32_le(arg_bytes, off + w.to_u64() * 4u64)? } catch {
+                    e => fail err_from_bytes(e, "ExecuteIndirect Constant")
+                }
+                scratch_consts.push(v)
+            }
+            try {
+                if is_gfx {
+                    rt.set_graphics_root_32bit_constants(cmd_id, root_parameter_index, scratch_consts.view_of(), dest_offset_in_32bit_values)?
+                } else {
+                    rt.set_compute_root_32bit_constants(cmd_id, root_parameter_index, scratch_consts.view_of(), dest_offset_in_32bit_values)?
+                }
+            } catch { e => fail err_from_cmd(e) }
+            true
+        }
+        .IncrementingConstant { root_parameter_index, dest_offset_in_32bit_values } => {
+            try {
+                if is_gfx {
+                    rt.set_graphics_root_32bit_constant(cmd_id, root_parameter_index, cmd_index, dest_offset_in_32bit_values)?
+                } else {
+                    rt.set_compute_root_32bit_constant(cmd_id, root_parameter_index, cmd_index, dest_offset_in_32bit_values)?
+                }
+            } catch { e => fail err_from_cmd(e) }
+            true
+        }
+        .ConstantBufferView { root_parameter_index } => {
+            let va = try { port_bytes.read_u64_le(arg_bytes, off)? } catch {
+                e => fail err_from_bytes(e, "ExecuteIndirect CBV")
+            }
+            try {
+                if is_gfx {
+                    rt.set_graphics_root_cbv(cmd_id, root_parameter_index, va)?
+                } else {
+                    rt.set_compute_root_cbv(cmd_id, root_parameter_index, va)?
+                }
+            } catch { e => fail err_from_cmd(e) }
+            true
+        }
+        .ShaderResourceView { root_parameter_index } => {
+            let va = try { port_bytes.read_u64_le(arg_bytes, off)? } catch {
+                e => fail err_from_bytes(e, "ExecuteIndirect SRV")
+            }
+            try {
+                if is_gfx {
+                    rt.set_graphics_root_srv(cmd_id, root_parameter_index, va)?
+                } else {
+                    rt.set_compute_root_srv(cmd_id, root_parameter_index, va)?
+                }
+            } catch { e => fail err_from_cmd(e) }
+            true
+        }
+        .UnorderedAccessView { root_parameter_index } => {
+            let va = try { port_bytes.read_u64_le(arg_bytes, off)? } catch {
+                e => fail err_from_bytes(e, "ExecuteIndirect UAV")
+            }
+            try {
+                if is_gfx {
+                    rt.set_graphics_root_uav(cmd_id, root_parameter_index, va)?
+                } else {
+                    rt.set_compute_root_uav(cmd_id, root_parameter_index, va)?
+                }
+            } catch { e => fail err_from_cmd(e) }
+            true
+        }
+        .VertexBufferView { slot } => {
+            let (loc, sz, vstride) = try {
+                (
+                    port_bytes.read_u64_le(arg_bytes, off)?,
+                    port_bytes.read_u32_le(arg_bytes, off + 8u64)?,
+                    port_bytes.read_u32_le(arg_bytes, off + 12u64)?,
+                )
+            } catch { e => fail err_from_bytes(e, "ExecuteIndirect VBV") }
+            let vbv = d3d12_cmdlist.VertexBufferView {
+                buffer_location: loc
+                size_in_bytes: sz
+                stride_in_bytes: vstride
+            }
+            try { rt.ia_set_vertex_buffers(cmd_id, slot, [vbv])? } catch { e => fail err_from_cmd(e) }
+            true
+        }
+        .IndexBufferView => {
+            let (loc, sz, fmt) = try {
+                (
+                    port_bytes.read_u64_le(arg_bytes, off)?,
+                    port_bytes.read_u32_le(arg_bytes, off + 8u64)?,
+                    port_bytes.read_u32_le(arg_bytes, off + 12u64)?,
+                )
+            } catch { e => fail err_from_bytes(e, "ExecuteIndirect IBV") }
+            let ibv = d3d12_cmdlist.IndexBufferView {
+                buffer_location: loc
+                size_in_bytes: sz
+                format: fmt
+            }
+            try { rt.ia_set_index_buffer(cmd_id, .Some(ibv))? } catch { e => fail err_from_cmd(e) }
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn expand_indirect_commands(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -1160,98 +1368,10 @@ priv fn expand_indirect_commands(
         for a_idx in 0u64..sig.arguments.len() {
             let a = sig.arguments[a_idx]
             let off = base + a.byte_offset.to_u64()
+            if apply_indirect_state_arg(mut rt, cmd_id, is_gfx, i, a.kind, arg_bytes, off, mut scratch_consts)? {
+                continue
+            }
             match a.kind {
-                .Constant { root_parameter_index, dest_offset_in_32bit_values, num_32bit_values } => {
-                    scratch_consts.clear()
-                    for w in 0u32..num_32bit_values {
-                        let v = try { port_bytes.read_u32_le(arg_bytes, off + w.to_u64() * 4u64)? } catch {
-                            e => fail err_from_bytes(e, "ExecuteIndirect Constant")
-                        }
-                        scratch_consts.push(v)
-                    }
-                    try {
-                        if is_gfx {
-                            rt.set_graphics_root_32bit_constants(cmd_id, root_parameter_index, scratch_consts.view_of(), dest_offset_in_32bit_values)?
-                        } else {
-                            rt.set_compute_root_32bit_constants(cmd_id, root_parameter_index, scratch_consts.view_of(), dest_offset_in_32bit_values)?
-                        }
-                    } catch { e => fail err_from_cmd(e) }
-                }
-                .IncrementingConstant { root_parameter_index, dest_offset_in_32bit_values } => {
-                    try {
-                        if is_gfx {
-                            rt.set_graphics_root_32bit_constant(cmd_id, root_parameter_index, i, dest_offset_in_32bit_values)?
-                        } else {
-                            rt.set_compute_root_32bit_constant(cmd_id, root_parameter_index, i, dest_offset_in_32bit_values)?
-                        }
-                    } catch { e => fail err_from_cmd(e) }
-                }
-                .ConstantBufferView { root_parameter_index } => {
-                    let va = try { port_bytes.read_u64_le(arg_bytes, off)? } catch {
-                        e => fail err_from_bytes(e, "ExecuteIndirect CBV")
-                    }
-                    try {
-                        if is_gfx {
-                            rt.set_graphics_root_cbv(cmd_id, root_parameter_index, va)?
-                        } else {
-                            rt.set_compute_root_cbv(cmd_id, root_parameter_index, va)?
-                        }
-                    } catch { e => fail err_from_cmd(e) }
-                }
-                .ShaderResourceView { root_parameter_index } => {
-                    let va = try { port_bytes.read_u64_le(arg_bytes, off)? } catch {
-                        e => fail err_from_bytes(e, "ExecuteIndirect SRV")
-                    }
-                    try {
-                        if is_gfx {
-                            rt.set_graphics_root_srv(cmd_id, root_parameter_index, va)?
-                        } else {
-                            rt.set_compute_root_srv(cmd_id, root_parameter_index, va)?
-                        }
-                    } catch { e => fail err_from_cmd(e) }
-                }
-                .UnorderedAccessView { root_parameter_index } => {
-                    let va = try { port_bytes.read_u64_le(arg_bytes, off)? } catch {
-                        e => fail err_from_bytes(e, "ExecuteIndirect UAV")
-                    }
-                    try {
-                        if is_gfx {
-                            rt.set_graphics_root_uav(cmd_id, root_parameter_index, va)?
-                        } else {
-                            rt.set_compute_root_uav(cmd_id, root_parameter_index, va)?
-                        }
-                    } catch { e => fail err_from_cmd(e) }
-                }
-                .VertexBufferView { slot } => {
-                    let (loc, sz, vstride) = try {
-                        (
-                            port_bytes.read_u64_le(arg_bytes, off)?,
-                            port_bytes.read_u32_le(arg_bytes, off + 8u64)?,
-                            port_bytes.read_u32_le(arg_bytes, off + 12u64)?,
-                        )
-                    } catch { e => fail err_from_bytes(e, "ExecuteIndirect VBV") }
-                    let vbv = d3d12_cmdlist.VertexBufferView {
-                        buffer_location: loc
-                        size_in_bytes: sz
-                        stride_in_bytes: vstride
-                    }
-                    try { rt.ia_set_vertex_buffers(cmd_id, slot, [vbv])? } catch { e => fail err_from_cmd(e) }
-                }
-                .IndexBufferView => {
-                    let (loc, sz, fmt) = try {
-                        (
-                            port_bytes.read_u64_le(arg_bytes, off)?,
-                            port_bytes.read_u32_le(arg_bytes, off + 8u64)?,
-                            port_bytes.read_u32_le(arg_bytes, off + 12u64)?,
-                        )
-                    } catch { e => fail err_from_bytes(e, "ExecuteIndirect IBV") }
-                    let ibv = d3d12_cmdlist.IndexBufferView {
-                        buffer_location: loc
-                        size_in_bytes: sz
-                        format: fmt
-                    }
-                    try { rt.ia_set_index_buffer(cmd_id, .Some(ibv))? } catch { e => fail err_from_cmd(e) }
-                }
                 .Draw => {
                     let da = DrawArguments.decode(arg_bytes, off)?
                     if da.vertex_count_per_instance == 0u32 || da.instance_count == 0u32 {
@@ -1331,6 +1451,7 @@ priv fn expand_indirect_commands(
                     }
                 }
                 .DispatchRays => fail .UnsupportedBridge(BRIDGE_CMDLIST_DISPATCH_RAYS)
+                _ => {}
             }
         }
     }
@@ -1346,4 +1467,384 @@ priv fn expand_indirect_commands(
         terminal: sig.terminal
         used_native_indirect: false
     }
+}
+
+priv fn resolve_tlas_va_from_compute_root(
+    rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    reg: RtAccelRegistry,
+) -> Option<u64> {
+    if reg.len() == 0u64 { return .None }
+    let .Ok(snap) = (try rt.snapshot_indirect_bindings(dev, psos, cmd_id)) else { return .None }
+    let .Some(plan) = snap.compute_slot_plan else { return .None }
+    let args = snap.compute_root_args.view_of()
+    for i in 0u64..plan.params.len() {
+        let p = plan.params[i]
+        if p.kind is .RootDescriptor { kind: .Srv, .. } {
+            let off = p.top_level_offset.to_u64()
+            if off + 8u64 <= args.len() {
+                let va = std.bytes.load_u64_le(args, off)
+                if va != 0u64 && reg.contains(va) {
+                    return .Some(va)
+                }
+            }
+        }
+    }
+    .Some(0u64)
+}
+
+priv fn stage_indirect_dispatch_rays_args(
+    rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+) -> (Vec<u8>, u32) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if sig.terminal != .DispatchRays {
+        fail .InvalidArg { message: "execute_indirect_dispatch_rays requires a DispatchRays CommandSignature" }
+    }
+    check_cmdlist_for_terminal(rt, cmd_id, .DispatchRays)?
+    if (argument_buffer_offset % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "ExecuteIndirect argument_buffer_offset ($argument_buffer_offset) must be 4-byte aligned" }
+    }
+    let (arg_width, arg_cpu) = try {
+        let r = dev.get_resource(argument_buffer)?
+        if r.mtl_buffer().is_none() {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect argument_buffer must be a buffer" }
+        }
+        (r.desc().width, r.is_cpu_accessible())
+    } catch { e => fail err_from_resource(e) }
+    if argument_buffer_offset > arg_width {
+        fail .OutOfBounds { message: "ExecuteIndirect argument_buffer_offset ($argument_buffer_offset) exceeds buffer size ($arg_width)" }
+    }
+
+    let effective_count = max_command_count
+    if count_buffer is .Some(cb) {
+        if (cb.byte_offset % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+            fail .InvalidArg { message: "ExecuteIndirect count_buffer offset (${cb.byte_offset}) must be 4-byte aligned" }
+        }
+        let (cnt_width, cnt_cpu) = try {
+            let r = dev.get_resource(cb.resource)?
+            if r.mtl_buffer().is_none() {
+                fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect count_buffer must be a buffer" }
+            }
+            (r.desc().width, r.is_cpu_accessible())
+        } catch { e => fail err_from_resource(e) }
+        let _ = checked_range_u64(cb.byte_offset, 4u64, cnt_width, "ExecuteIndirect count_buffer")?
+        if max_command_count > 0u32 {
+            if !cnt_cpu {
+                fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+            }
+            let cnt_bytes: [u8; 4] = [0u8; 4]
+            try { dev.read_buffer(cb.resource, cb.byte_offset, mut cnt_bytes)? } catch {
+                e => fail err_from_resource(e)
+            }
+            let raw_cnt = std.bytes.load_u32_le(cnt_bytes, 0u64)
+            effective_count = std.num.min(raw_cnt, max_command_count)
+        }
+    }
+
+    let total_bytes = checked_mul_u64(
+        effective_count.to_u64(),
+        sig.byte_stride.to_u64(),
+        "ExecuteIndirect argument span",
+    )?
+    let _ = checked_range_u64(argument_buffer_offset, total_bytes, arg_width, "ExecuteIndirect argument_buffer")?
+    if effective_count == 0u32 {
+        return ([], 0u32)
+    }
+    if !arg_cpu {
+        fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+    }
+    let staged = make_zero_vec(total_bytes)
+    try { dev.read_buffer(argument_buffer, argument_buffer_offset, mut staged)? } catch {
+        e => fail err_from_resource(e)
+    }
+    (staged, effective_count)
+}
+
+priv fn prepare_indirect_dispatch_rays(
+    rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    arg_bytes: [u8],
+    count: u32,
+    so: StateObject,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+) -> (bool, u64) fails { ExtrasError } {
+    let stride = sig.byte_stride.to_u64()
+    let any_non_empty = false
+    for i in 0u32..count {
+        let term_off = i.to_u64() * stride + sig.terminal_offset.to_u64()
+        let dr = DispatchRaysDesc.decode_validated(arg_bytes, term_off)?
+        if !dr.is_empty() {
+            any_non_empty = true
+        }
+    }
+    if any_non_empty {
+        let _ = require_compiled_rt_state(so)?
+    }
+    let has_srv_arg = for a_idx in 0u64..sig.arguments.len() {
+        if sig.arguments[a_idx].kind is .ShaderResourceView { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    let track_root_tlas = has_srv_arg && reg.len() > 0u64
+    let fallback_tlas: u64 = if track_root_tlas {
+        let initial = resolve_tlas_va_from_compute_root(rt, dev, psos, cmd_id, reg)
+        if tlas_va != 0u64 && initial != .Some(tlas_va) { tlas_va } else { 0u64 }
+    } else {
+        tlas_va
+    }
+    (track_root_tlas, fallback_tlas)
+}
+
+priv fn effective_indirect_tlas_va(
+    rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    reg: RtAccelRegistry,
+    track_root_tlas: bool,
+    fallback_tlas: u64,
+    tlas_va: u64,
+) -> u64 {
+    if !track_root_tlas { return tlas_va }
+    match resolve_tlas_va_from_compute_root(rt, dev, psos, cmd_id, reg) {
+        .Some(va) if va != 0u64 => va
+        _ => fallback_tlas
+    }
+}
+
+priv fn empty_dispatch_rays_report() -> IndirectExecutionReport {
+    IndirectExecutionReport {
+        commands_requested: 0u32
+        commands_executed: 0u32
+        commands_skipped_empty: 0u32
+        terminal: .DispatchRays
+        used_native_indirect: false
+    }
+}
+
+priv fn expand_indirect_dispatch_rays(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    arg_bytes: [u8],
+    count: u32,
+    so: StateObject,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let (track_root_tlas, fallback_tlas) = prepare_indirect_dispatch_rays(
+        rt, dev, psos, cmd_id, sig, arg_bytes, count, so, reg, tlas_va,
+    )?
+    let stride = sig.byte_stride.to_u64()
+    let executed: u32 = 0u32
+    let skipped: u32 = 0u32
+    let scratch_consts: Vec<u32> = []
+    for i in 0u32..count {
+        let base = i.to_u64() * stride
+        for a_idx in 0u64..sig.arguments.len() {
+            let a = sig.arguments[a_idx]
+            let off = base + a.byte_offset.to_u64()
+            if apply_indirect_state_arg(mut rt, cmd_id, false, i, a.kind, arg_bytes, off, mut scratch_consts)? {
+                continue
+            }
+            if a.kind == .DispatchRays {
+                let dr = DispatchRaysDesc.decode(arg_bytes, off)?
+                if dr.is_empty() {
+                    skipped += 1u32
+                } else {
+                    let cmd_tlas = effective_indirect_tlas_va(
+                        rt, dev, psos, cmd_id, reg, track_root_tlas, fallback_tlas, tlas_va,
+                    )
+                    dispatch_rays_state_object_with_registry(mut rt, dev, cmd_id, so, dr, reg, cmd_tlas)?
+                    executed += 1u32
+                }
+            }
+        }
+    }
+    if sig.modifies_root_args {
+        reset_indirect_root_args(mut rt, cmd_id, sig)?
+    }
+    IndirectExecutionReport {
+        commands_requested: count
+        commands_executed: executed
+        commands_skipped_empty: skipped
+        terminal: .DispatchRays
+        used_native_indirect: false
+    }
+}
+
+/// CPU-expanded `ID3D12GraphicsCommandList::ExecuteIndirect` for command
+/// signatures whose terminal is `IndirectTerminal.DispatchRays`.
+///
+/// Decodes each 104-byte `D3D12_DISPATCH_RAYS_DESC` (unaligned-safe via
+/// `port_bytes`), validates 64/32-byte SBT alignment and
+/// `RT_MAX_RAY_GENERATION_THREADS`, treats zero-dimension dispatches as valid
+/// no-ops, applies preceding compute root constants / incrementing constants /
+/// CBV / SRV / UAV entries per command (and resets them to zero afterward), and
+/// invokes `dispatch_rays_state_object_with_registry` (which supports both
+/// `UPLOAD` and `DEFAULT`-heap SBTs).
+///
+/// Both `argument_buffer` and any supplied `count_buffer` must be CPU-accessible
+/// when a command is executed (clamped to `min(max_command_count, *count_buffer)`).
+/// Non-CPU-accessible (`DEFAULT`-heap) buffers fail honestly with
+/// `ExtrasError.UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)` because Metal 4
+/// (`MacOSX27.3.sdk`) defines no native indirect `dispatchRays` selector or SBT
+/// `MTLIndirectCommandType`.
+pub fn execute_indirect_dispatch_rays(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+    so: StateObject,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let (staged, effective_count) = stage_indirect_dispatch_rays_args(
+        rt, dev, cmd_id, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
+    )?
+    if effective_count == 0u32 {
+        return empty_dispatch_rays_report()
+    }
+    expand_indirect_dispatch_rays(
+        mut rt, dev, psos, cmd_id, sig, staged.view_of(), effective_count, so, reg, tlas_va,
+    )?
+}
+
+/// Same as `execute_indirect_dispatch_rays`, attaching or reusing a GPU
+/// fault-status `RtFaultSlot` in `faults` via `dispatch_rays_state_object_tracked`
+/// so execution-time SBT identifier, table-kind, null-raygen, and short-local-root
+/// faults latch onto the returned slot for post-submission collection.
+pub fn execute_indirect_dispatch_rays_tracked(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+    so: StateObject,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+    mut faults: RtFaultTracker,
+    slot: RtFaultSlot,
+) -> (IndirectExecutionReport, RtFaultSlot) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let (staged, effective_count) = stage_indirect_dispatch_rays_args(
+        rt, dev, cmd_id, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
+    )?
+    if effective_count == 0u32 {
+        return (empty_dispatch_rays_report(), slot)
+    }
+    let arg_bytes = staged.view_of()
+    let (track_root_tlas, fallback_tlas) = prepare_indirect_dispatch_rays(
+        rt, dev, psos, cmd_id, sig, arg_bytes, effective_count, so, reg, tlas_va,
+    )?
+    let stride = sig.byte_stride.to_u64()
+    let executed: u32 = 0u32
+    let skipped: u32 = 0u32
+    let cur_slot = slot
+    let scratch_consts: Vec<u32> = []
+    let loop_res = try {
+        for i in 0u32..effective_count {
+            let base = i.to_u64() * stride
+            for a_idx in 0u64..sig.arguments.len() {
+                let a = sig.arguments[a_idx]
+                let off = base + a.byte_offset.to_u64()
+                if apply_indirect_state_arg(mut rt, cmd_id, false, i, a.kind, arg_bytes, off, mut scratch_consts)? {
+                    continue
+                }
+                if a.kind == .DispatchRays {
+                    let dr = DispatchRaysDesc.decode(arg_bytes, off)?
+                    if dr.is_empty() {
+                        skipped += 1u32
+                    } else {
+                        let cmd_tlas = effective_indirect_tlas_va(
+                            rt, dev, psos, cmd_id, reg, track_root_tlas, fallback_tlas, tlas_va,
+                        )
+                        cur_slot = dispatch_rays_state_object_tracked(
+                            mut rt, dev, cmd_id, so, dr, reg, cmd_tlas, mut faults, cur_slot,
+                        )?
+                        executed += 1u32
+                    }
+                }
+            }
+        }
+        if sig.modifies_root_args {
+            reset_indirect_root_args(mut rt, cmd_id, sig)?
+        }
+    }
+    match loop_res {
+        .Ok(_) => (IndirectExecutionReport {
+            commands_requested: effective_count
+            commands_executed: executed
+            commands_skipped_empty: skipped
+            terminal: .DispatchRays
+            used_native_indirect: false
+        }, cur_slot)
+        .Err(e) => {
+            if slot.is_null() && !cur_slot.is_null() {
+                faults.free_slot(cur_slot)
+            }
+            fail e
+        }
+    }
+}
+
+/// CPU-expanded `ExecuteIndirect(DispatchRays)` reading directly from a
+/// caller-provided byte slice (already staged or read back from the GPU).
+pub fn execute_indirect_dispatch_rays_from_slice(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    arg_bytes: [u8],
+    count_override: Option<u32>,
+    so: StateObject,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if sig.terminal != .DispatchRays {
+        fail .InvalidArg { message: "execute_indirect_dispatch_rays_from_slice requires a DispatchRays CommandSignature" }
+    }
+    check_cmdlist_for_terminal(rt, cmd_id, .DispatchRays)?
+    let effective_count = match count_override {
+        .Some(c) => std.num.min(c, max_command_count)
+        .None => max_command_count
+    }
+    let total_bytes = checked_mul_u64(
+        effective_count.to_u64(),
+        sig.byte_stride.to_u64(),
+        "ExecuteIndirect argument slice span",
+    )?
+    let _ = checked_range_u64(0u64, total_bytes, arg_bytes.len(), "ExecuteIndirect argument slice")?
+    if effective_count == 0u32 {
+        return empty_dispatch_rays_report()
+    }
+    expand_indirect_dispatch_rays(
+        mut rt, dev, psos, cmd_id, sig, arg_bytes[0u64..total_bytes], effective_count, so, reg, tlas_va,
+    )?
 }

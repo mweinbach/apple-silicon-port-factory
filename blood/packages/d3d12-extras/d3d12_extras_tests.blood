@@ -253,6 +253,7 @@ test "abi sizes error hresults and bridge selector inventory" {
         if inv[i].selector == BRIDGE_DISPATCH_RAYS {
             assert inv[i].status == .Live
             assert find_substr(inv[i].detail, "dispatchThreads").is_some()
+            assert find_substr(inv[i].detail, "ExecuteIndirect DispatchRays").is_some()
             saw_dispatch_rays_note = true
         }
         match inv[i].status {
@@ -486,6 +487,108 @@ test "command signature validation valid and invalid layouts" {
     assert DrawArguments.decode(dr.encode(), 0u64)? == dr
     let dp = DispatchArguments { thread_group_count_x: 2u32, thread_group_count_y: 3u32, thread_group_count_z: 1u32 }
     assert DispatchArguments.decode(dp.encode(), 0u64)? == dp
+
+    // `D3D12_DISPATCH_RAYS_DESC` (104-byte) wire codec, unaligned offsets, tail padding, and validation.
+    let rays = DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        miss_shader_table: ShaderTableRange { start_address: 0x2000u64, size_in_bytes: 64u64, stride_in_bytes: 32u64 }
+        hit_group_table: ShaderTableRange { start_address: 0x3000u64, size_in_bytes: 192u64, stride_in_bytes: 64u64 }
+        callable_shader_table: ShaderTableRange { start_address: 0x4000u64, size_in_bytes: 32u64, stride_in_bytes: 0u64 }
+        width: 128u32
+        height: 64u32
+        depth: 2u32
+    }
+    let rays_enc = rays.encode()
+    assert rays_enc[100] == 0u8 && rays_enc[101] == 0u8 && rays_enc[102] == 0u8 && rays_enc[103] == 0u8
+    assert DispatchRaysDesc.decode_validated(rays_enc, 0u64)? == rays
+    assert !rays.is_empty()
+
+    // Unaligned offset (1 and 4) and ignored non-zero tail padding bytes 100..104.
+    let padded = make_zero_vec(112u64)
+    for k in 0u64..100u64 {
+        padded[1u64 + k] = rays_enc[k]
+    }
+    padded[101u64] = 0xEFu8
+    padded[102u64] = 0xBEu8
+    padded[103u64] = 0xADu8
+    padded[104u64] = 0xDEu8
+    assert DispatchRaysDesc.decode_validated(padded.view_of(), 1u64)? == rays
+    for k in 0u64..100u64 {
+        padded[4u64 + k] = rays_enc[k]
+    }
+    padded[104u64] = 0x55u8
+    padded[107u64] = 0xAAu8
+    assert DispatchRaysDesc.decode_validated(padded.view_of(), 4u64)? == rays
+
+    // Truncated buffers and offset overflow.
+    assert (try DispatchRaysDesc.decode(rays_enc[0u64..103u64], 0u64)) is .Err(.OutOfBounds { .. })
+    assert (try DispatchRaysDesc.decode(rays_enc[0u64..100u64], 0u64)) is .Err(.OutOfBounds { .. })
+    assert (try DispatchRaysDesc.decode(rays_enc, 1u64)) is .Err(.OutOfBounds { .. })
+    assert (try DispatchRaysDesc.decode(rays_enc, std.u64.MAX)) is .Err(.Overflow { .. })
+
+    // Alignment, size, stride, zero-dim, and `RT_MAX_RAY_GENERATION_THREADS` validation.
+    let z_w = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }, width: 0u32, height: 4u32, depth: 1u32 }
+    assert DispatchRaysDesc.decode_validated(z_w.encode(), 0u64)?.is_empty()
+    let z_h = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }, width: 4u32, height: 0u32, depth: 1u32 }
+    assert DispatchRaysDesc.decode_validated(z_h.encode(), 0u64)?.is_empty()
+    let z_d = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }, width: 4u32, height: 4u32, depth: 0u32 }
+    assert DispatchRaysDesc.decode_validated(z_d.encode(), 0u64)?.is_empty()
+    let max_ok = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }, width: 1024u32, height: 1024u32, depth: 1024u32 }
+    let _ = DispatchRaysDesc.decode_validated(max_ok.encode(), 0u64)?
+    let max_bad = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }, width: 0x4000_0001u32, height: 1u32, depth: 1u32 }
+    assert (try DispatchRaysDesc.decode_validated(max_bad.encode(), 0u64)) is .Err(.InvalidArg { .. })
+    let dim_ovf = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }, width: std.u32.MAX, height: std.u32.MAX, depth: std.u32.MAX }
+    assert (try DispatchRaysDesc.decode_validated(dim_ovf.encode(), 0u64)) is .Err(.Overflow { .. })
+    let zero_rg = DispatchRaysDesc { width: 1u32, height: 1u32, depth: 1u32 }
+    assert (try DispatchRaysDesc.decode_validated(zero_rg.encode(), 0u64)) is .Err(.InvalidArg { .. })
+    let bad_rg_align = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1020u64, size_in_bytes: 32u64 }, width: 1u32, height: 1u32, depth: 1u32 }
+    assert (try DispatchRaysDesc.decode_validated(bad_rg_align.encode(), 0u64)) is .Err(.InvalidArg { .. })
+    let bad_rg_sz = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 31u64 }, width: 1u32, height: 1u32, depth: 1u32 }
+    assert (try DispatchRaysDesc.decode_validated(bad_rg_sz.encode(), 0u64)) is .Err(.InvalidArg { .. })
+    let bad_rg_ovf = DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0xFFFF_FFFF_FFFF_FFC0u64, size_in_bytes: 128u64 }, width: 1u32, height: 1u32, depth: 1u32 }
+    assert (try DispatchRaysDesc.decode_validated(bad_rg_ovf.encode(), 0u64)) is .Err(.Overflow { .. })
+    let bad_tbl_align = DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        miss_shader_table: ShaderTableRange { start_address: 0x2020u64, size_in_bytes: 32u64, stride_in_bytes: 32u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }
+    assert (try DispatchRaysDesc.decode_validated(bad_tbl_align.encode(), 0u64)) is .Err(.InvalidArg { .. })
+    let bad_tbl_stride = DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        hit_group_table: ShaderTableRange { start_address: 0x2000u64, size_in_bytes: 64u64, stride_in_bytes: 48u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }
+    assert (try DispatchRaysDesc.decode_validated(bad_tbl_stride.encode(), 0u64)) is .Err(.InvalidArg { .. })
+    let bad_tbl_lt = DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        callable_shader_table: ShaderTableRange { start_address: 0x2000u64, size_in_bytes: 32u64, stride_in_bytes: 64u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }
+    assert (try DispatchRaysDesc.decode_validated(bad_tbl_lt.encode(), 0u64)) is .Err(.InvalidArg { .. })
+    let bad_tbl_zero = DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        miss_shader_table: ShaderTableRange { start_address: 0x2000u64, size_in_bytes: 0u64, stride_in_bytes: 0u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }
+    assert (try DispatchRaysDesc.decode_validated(bad_tbl_zero.encode(), 0u64)) is .Err(.InvalidArg { .. })
+
+    // CommandSignature validation for `DispatchRays` (including 4-byte-aligned terminal offset).
+    let raw_rays = CommandSignature.validate(CommandSignatureDesc.from_raw(
+        108u32,
+        [
+            RawIndirectArgument { raw_type: INDIRECT_ARG_CONSTANT, words: [0u32, 0u32, 1u32] },
+            RawIndirectArgument { raw_type: INDIRECT_ARG_DISPATCH_RAYS, words: [0u32, 0u32, 0u32] },
+        ],
+        0u32,
+    )?)?
+    assert raw_rays.terminal == .DispatchRays
+    assert raw_rays.terminal_offset == 4u32 && raw_rays.min_byte_stride == 108u32
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 100u32, arguments: [IndirectArgumentDesc.of(.DispatchRays)] })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 128u32
+        arguments: [IndirectArgumentDesc.of(.VertexBufferView { slot: 0u32 }), IndirectArgumentDesc.of(.DispatchRays)]
+    })) is .Err(.InvalidArg { .. })
+    assert IndirectTerminal.DispatchRays.missing_indirect_selector() == BRIDGE_DISPATCH_RAYS_INDIRECT
 }
 
 // ---------------------------------------------------------------------------
@@ -2219,5 +2322,211 @@ test "staged timestamp query heap ring exceeds 4096 and AGX 32-heap ceiling" {
         let st_end = rt.timestamp_scratch_stats()
         assert st_end.scratch_heaps >= 1u32 && st_end.scratch_heaps <= d3d12_resources.TS_SCRATCH_MAX_HEAPS
         assert st_end.free_slices == st_end.scratch_heaps * d3d12_resources.TS_SCRATCH_SLICES_PER_HEAP
+    }
+}
+
+test "execute indirect dispatch rays validation zero dim uncompiled and private buffer" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        let reg = RtAccelRegistry.new()
+        let faults = RtFaultTracker.new()
+        defer {
+            faults.destroy(dev)
+            reg.destroy(dev)
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let uncompiled_so = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 16u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+        })?
+        defer uncompiled_so.destroy_with_device(dev)
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Cbv, dxbc_core.RootDescriptor { shader_register: 1u32, register_space: 0u32, flags: 0u32 })
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc.clone())? } catch { e => fail err_from_pipeline(e) }
+        let plan = try { d3d12_pipeline.SlotPlan.from_desc(rs_desc)? } catch { e => fail err_from_pipeline(e) }
+
+        let sig_plain = CommandSignature.validate(CommandSignatureDesc {
+            byte_stride: 104u32
+            arguments: [IndirectArgumentDesc.of(.DispatchRays)]
+        })?
+        let sig_disp = CommandSignature.validate(CommandSignatureDesc {
+            byte_stride: 12u32
+            arguments: [IndirectArgumentDesc.of(.Dispatch)]
+        })?
+        // Constant(1)@0 (4B) + IncrementingConstant@1 (0B) + CBV (8B) + SRV (8B) + UAV (8B) + DispatchRays (104B) = 132B.
+        let sig_root = CommandSignature.create_with_store(
+            psos,
+            CommandSignatureDesc {
+                byte_stride: 132u32
+                arguments: [
+                    IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 1u32 }),
+                    IndirectArgumentDesc.of(.IncrementingConstant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 1u32 }),
+                    IndirectArgumentDesc.of(.ConstantBufferView { root_parameter_index: 1u32 }),
+                    IndirectArgumentDesc.of(.ShaderResourceView { root_parameter_index: 2u32 }),
+                    IndirectArgumentDesc.of(.UnorderedAccessView { root_parameter_index: 3u32 }),
+                    IndirectArgumentDesc.of(.DispatchRays),
+                ]
+            },
+            .Some(rs_id),
+        )?
+
+        let valid_zero = DispatchRaysDesc {
+            ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+            width: 0u32, height: 1u32, depth: 1u32
+        }
+        let valid_zero_h = DispatchRaysDesc {
+            ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+            width: 2u32, height: 0u32, depth: 1u32
+        }
+        let valid_zero_d = DispatchRaysDesc {
+            ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+            width: 2u32, height: 2u32, depth: 0u32
+        }
+        let valid_live = DispatchRaysDesc {
+            ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+            width: 1u32, height: 1u32, depth: 1u32
+        }
+        let bad_align = DispatchRaysDesc {
+            ray_generation: ShaderRecordRange { start_address: 0x1020u64, size_in_bytes: 32u64 }
+            width: 0u32, height: 1u32, depth: 1u32
+        }
+
+        let rbuf = std.bytes.Bytes.with_capacity(396u64)
+        for ci in 0u32..3u32 {
+            rbuf.push_u32_le(0x100u32 + ci)
+            rbuf.push_u64_le(0x2000u64)
+            rbuf.push_u64_le(0x3000u64)
+            rbuf.push_u64_le(0x4000u64)
+            let d = if ci == 0u32 { valid_zero.encode() } else if ci == 1u32 { valid_zero_h.encode() } else { valid_zero_d.encode() }
+            rbuf.push_bytes(d)
+        }
+        let (root_args_id, _) = mk_upload_buf(mut dev, rbuf.view_of(), "ei-dr-root-z")?
+
+        // cmd 0 = valid zero-dim, cmd 1 = unaligned raygen start.
+        let mbuf = std.bytes.Bytes.with_capacity(264u64)
+        mbuf.push_u32_le(0x777u32)
+        mbuf.push_u64_le(0x2000u64)
+        mbuf.push_u64_le(0x3000u64)
+        mbuf.push_u64_le(0x4000u64)
+        mbuf.push_bytes(valid_zero.encode())
+        mbuf.push_u32_le(0x888u32)
+        mbuf.push_u64_le(0x2000u64)
+        mbuf.push_u64_le(0x3000u64)
+        mbuf.push_u64_le(0x4000u64)
+        mbuf.push_bytes(bad_align.encode())
+        let (bad_args_id, _) = mk_upload_buf(mut dev, mbuf.view_of(), "ei-dr-root-bad")?
+
+        // cmd 0 = valid zero-dim, cmd 1 = non-zero-dim (triggers uncompiled StateObject error).
+        let lbuf = std.bytes.Bytes.with_capacity(208u64)
+        lbuf.push_bytes(valid_zero.encode())
+        lbuf.push_bytes(valid_live.encode())
+        let (live_args_id, _) = mk_upload_buf(mut dev, lbuf.view_of(), "ei-dr-live")?
+
+        let (cnt_id, _) = mk_upload_buf(mut dev, pack_u32s([0u32, 1u32, 2u32]).view_of(), "ei-dr-cnt")?
+        let (priv_args, _) = mk_default_buf(mut dev, 208u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_INDIRECT_ARGUMENT, "ei-dr-priv-args")?
+        let (priv_cnt, _) = mk_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_INDIRECT_ARGUMENT, "ei-dr-priv-cnt")?
+
+        let d_alloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let d_cmd = try { rt.create_command_list(dev, .Direct, d_alloc, .None)? } catch { e => fail err_from_cmd(e) }
+        let x_alloc = try { rt.create_command_allocator(dev, .Copy)? } catch { e => fail err_from_cmd(e) }
+        let x_cmd = try { rt.create_command_list(dev, .Copy, x_alloc, .None)? } catch { e => fail err_from_cmd(e) }
+        let c_alloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let c_cmd = try { rt.create_command_list(dev, .Direct, c_alloc, .None)? } catch { e => fail err_from_cmd(e) }
+        try { rt.close_command_list(dev, c_cmd)? } catch { e => fail err_from_cmd(e) }
+
+        // State-object-less `execute_indirect` still reports `BRIDGE_CMDLIST_DISPATCH_RAYS`.
+        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 0u64, .None), BRIDGE_CMDLIST_DISPATCH_RAYS)
+        // Wrong terminal, Copy list, closed list, unaligned offsets, and OOB ranges.
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_disp, 1u32, live_args_id, 0u64, .None, uncompiled_so, reg, 0u64)) is .Err(.InvalidArg { .. })
+        assert (try execute_indirect_dispatch_rays_from_slice(mut rt, dev, psos, d_cmd, sig_disp, 1u32, lbuf.view_of(), .None, uncompiled_so, reg, 0u64)) is .Err(.InvalidArg { .. })
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, x_cmd, sig_plain, 1u32, live_args_id, 0u64, .None, uncompiled_so, reg, 0u64)) is .Err(.InvalidCall { .. })
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, c_cmd, sig_plain, 1u32, live_args_id, 0u64, .None, uncompiled_so, reg, 0u64)) is .Err(.InvalidCall { .. })
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 2u64, .None, uncompiled_so, reg, 0u64)) is .Err(.InvalidArg { .. })
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 0u64, .Some(IndirectCountBuffer { resource: cnt_id, byte_offset: 2u64 }), uncompiled_so, reg, 0u64)) is .Err(.InvalidArg { .. })
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 3u32, live_args_id, 0u64, .None, uncompiled_so, reg, 0u64)) is .Err(.OutOfBounds { .. })
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 0u64, .Some(IndirectCountBuffer { resource: cnt_id, byte_offset: 12u64 }), uncompiled_so, reg, 0u64)) is .Err(.OutOfBounds { .. })
+
+        // DEFAULT-heap arg/count buffers: 0-count succeeds as no-op; live read reports `BRIDGE_DISPATCH_RAYS_INDIRECT`.
+        let r_z0 = execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 0u32, priv_args, 0u64, .Some(IndirectCountBuffer { resource: priv_cnt, byte_offset: 0u64 }), uncompiled_so, reg, 0u64)?
+        assert r_z0.commands_requested == 0u32 && r_z0.commands_executed == 0u32 && r_z0.commands_skipped_empty == 0u32 && r_z0.terminal == .DispatchRays && !r_z0.used_native_indirect
+        let r_z1 = execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 2u32, priv_args, 0u64, .Some(IndirectCountBuffer { resource: cnt_id, byte_offset: 0u64 }), uncompiled_so, reg, 0u64)?
+        assert r_z1.commands_requested == 0u32
+        assert is_bridge_err(try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, priv_args, 0u64, .None, uncompiled_so, reg, 0u64), BRIDGE_DISPATCH_RAYS_INDIRECT)
+        assert is_bridge_err(try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 0u64, .Some(IndirectCountBuffer { resource: priv_cnt, byte_offset: 0u64 }), uncompiled_so, reg, 0u64), BRIDGE_DISPATCH_RAYS_INDIRECT)
+
+        // Pre-validation failure in cmd 1 leaves prior compute root constants untouched and leaks no fault slot.
+        try {
+            rt.set_compute_root_signature(psos, d_cmd, rs_id)?
+            rt.set_compute_root_32bit_constants(d_cmd, 0u32, [0xAAAAu32, 0xBBBBu32, 0xCCCCu32, 0xDDDDu32], 0u32)?
+        } catch { e => fail err_from_cmd(e) }
+        assert (try execute_indirect_dispatch_rays_tracked(mut rt, dev, psos, d_cmd, sig_root, 2u32, bad_args_id, 0u64, .None, uncompiled_so, reg, 0u64, mut faults, RtFaultSlot.null())) is .Err(.InvalidArg { .. })
+        assert faults.active_count() == 0u64
+        let snap_pre = try { rt.snapshot_indirect_bindings(dev, psos, d_cmd)? } catch { e => fail err_from_cmd(e) }
+        let c_off = plan.params[0].top_level_offset.to_u64()
+        assert std.bytes.load_u32_le(snap_pre.compute_root_args.view_of(), c_off) == 0xAAAAu32
+        assert std.bytes.load_u32_le(snap_pre.compute_root_args.view_of(), c_off + 4u64) == 0xBBBBu32
+
+        // Three zero-dim commands with Constant/IncrementingConstant/CBV/SRV/UAV succeed on uncompiled StateObject
+        // and reset only modified compute root arguments back to zero.
+        let (r_root, z_slot) = execute_indirect_dispatch_rays_tracked(
+            mut rt, dev, psos, d_cmd, sig_root, 3u32, root_args_id, 0u64, .None, uncompiled_so, reg, 0u64, mut faults, RtFaultSlot.null(),
+        )?
+        assert r_root.commands_requested == 3u32 && r_root.commands_executed == 0u32 && r_root.commands_skipped_empty == 3u32 && !r_root.used_native_indirect
+        assert z_slot.is_null() && faults.active_count() == 0u64
+        let snap_post = try { rt.snapshot_indirect_bindings(dev, psos, d_cmd)? } catch { e => fail err_from_cmd(e) }
+        let ra = snap_post.compute_root_args.view_of()
+        assert std.bytes.load_u32_le(ra, c_off) == 0u32
+        assert std.bytes.load_u32_le(ra, c_off + 4u64) == 0u32
+        assert std.bytes.load_u32_le(ra, c_off + 8u64) == 0xCCCCu32
+        assert std.bytes.load_u32_le(ra, c_off + 12u64) == 0xDDDDu32
+        assert std.bytes.load_u64_le(ra, plan.params[1].top_level_offset.to_u64()) == 0u64
+        assert std.bytes.load_u64_le(ra, plan.params[2].top_level_offset.to_u64()) == 0u64
+        assert std.bytes.load_u64_le(ra, plan.params[3].top_level_offset.to_u64()) == 0u64
+
+        // Count clamp to 1 runs only cmd 0 (zero-dim); count 2 reaches cmd 1 (non-zero) and fails `.Unsupported`.
+        let r_clamp = execute_indirect_dispatch_rays(
+            mut rt, dev, psos, d_cmd, sig_plain, 2u32, live_args_id, 0u64,
+            .Some(IndirectCountBuffer { resource: cnt_id, byte_offset: 4u64 }), uncompiled_so, reg, 0u64,
+        )?
+        assert r_clamp.commands_requested == 1u32 && r_clamp.commands_skipped_empty == 1u32
+        assert (try execute_indirect_dispatch_rays_tracked(
+            mut rt, dev, psos, d_cmd, sig_plain, 2u32, live_args_id, 0u64,
+            .Some(IndirectCountBuffer { resource: cnt_id, byte_offset: 8u64 }), uncompiled_so, reg, 0u64, mut faults, RtFaultSlot.null(),
+        )) is .Err(.Unsupported { .. })
+        assert faults.active_count() == 0u64
+
+        // Slice entrypoint with `count_override = 1` ignores trailing malformed record at cmd 1.
+        let r_sl = execute_indirect_dispatch_rays_from_slice(
+            mut rt, dev, psos, d_cmd, sig_root, 2u32, mbuf.view_of(), .Some(1u32), uncompiled_so, reg, 0u64,
+        )?
+        assert r_sl.commands_requested == 1u32 && r_sl.commands_skipped_empty == 1u32
     }
 }

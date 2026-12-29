@@ -3928,6 +3928,25 @@ pub fn emit_as_postbuild_info(
     rt_emit_postbuild_info_impl(mut rt, dev, cmd_id, reg, desc, source_vas)?
 }
 
+fn require_compiled_rt_state(so: StateObject) -> CompiledRtPipeline fails { ExtrasError } {
+    let .Some(cp) = so.compiled else {
+        if so.compile_error is .Some(msg) {
+            fail .Unsupported {
+                message: "DispatchRays requires a compiled raytracing pipeline ($msg)"
+            }
+        }
+        if so.lowered.is_some() {
+            fail .Unsupported {
+                message: "DispatchRays requires compiling the StateObject via create_state_object_live or StateObject.compile_pipeline"
+            }
+        }
+        fail .Unsupported {
+            message: "DispatchRays requires a compiled raytracing pipeline attached to the active StateObject"
+        }
+    }
+    cp
+}
+
 /// Dispatch rays for a validated `StateObject` onto `cmd_id`.
 /// When `so` has a compiled DXIL pipeline (`create_state_object_live` / `compile_pipeline`),
 /// parses & resolves the SBT tables (CPU-accessible `UPLOAD` or GPU `DEFAULT` heap),
@@ -3946,21 +3965,7 @@ pub fn dispatch_rays_state_object(
     if desc.width == 0u32 || desc.height == 0u32 || desc.depth == 0u32 {
         return
     }
-    let .Some(cp) = so.compiled else {
-        if so.compile_error is .Some(msg) {
-            fail .Unsupported {
-                message: "DispatchRays requires a compiled raytracing pipeline ($msg)"
-            }
-        }
-        if so.lowered.is_some() {
-            fail .Unsupported {
-                message: "DispatchRays requires compiling the StateObject via create_state_object_live or StateObject.compile_pipeline"
-            }
-        }
-        fail .Unsupported {
-            message: "DispatchRays requires a compiled raytracing pipeline attached to the active StateObject"
-        }
-    }
+    let cp = require_compiled_rt_state(so)?
     if so.rt_link is .Some(link) {
         rt_dispatch_rays_linked(
             mut rt, dev, cmd_id, so, cp, link, desc, accel, 0u64, port_metal4.MtlHandle.null(),

@@ -945,7 +945,21 @@ kernel void cs_inc(constant Root &r [[buffer(2)]]) {
             assert icb_is_bridge(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 1u32, args_def, 0u64, .None, bind_no_icb), BRIDGE_PSO_SUPPORT_ICB)
         }
         let sig_rays = CommandSignature.validate(CommandSignatureDesc { byte_stride: 104u32, arguments: [IndirectArgumentDesc.of(.DispatchRays)] })?
+        // State-object-less ICB entrypoint reports `BRIDGE_CMDLIST_DISPATCH_RAYS`; the explicit
+        // `execute_indirect_dispatch_rays` path reports `BRIDGE_DISPATCH_RAYS_INDIRECT` for
+        // non-CPU-accessible `DEFAULT`-heap argument or count buffers (Metal 4 has no native
+        // indirect `dispatchRays` or SBT `MTLIndirectCommandType`).
         assert icb_is_bridge(try execute_indirect_with_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_rays, 1u32, args_def, 0u64, .None, bind_icb), BRIDGE_CMDLIST_DISPATCH_RAYS)
+        let dummy_so = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 16u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+        })?
+        let dummy_reg = RtAccelRegistry.new()
+        assert icb_is_bridge(try execute_indirect_dispatch_rays(mut rt, dev, psos, cmd, sig_rays, 1u32, args_def, 0u64, .None, dummy_so, dummy_reg, 0u64), BRIDGE_DISPATCH_RAYS_INDIRECT)
+        assert icb_is_bridge(try execute_indirect_dispatch_rays(mut rt, dev, psos, cmd, sig_rays, 1u32, args_up, 0u64, .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }), dummy_so, dummy_reg, 0u64), BRIDGE_DISPATCH_RAYS_INDIRECT)
+        dummy_reg.destroy(dev)
+        dummy_so.destroy_with_device(dev)
 
         icb_copy_to_default(mut rt, mut dev, cmd, args_def, args_up, 120u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
         icb_copy_to_default(mut rt, mut dev, cmd, sargs_def, sargs_up, 24u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
