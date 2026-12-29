@@ -21,8 +21,12 @@ what still has gaps.
 >   (`--dispatch`, `--measure-dispatch`, `--nr-bench`, `--nr-parity`, `--nr-compare`) exit `2`.
 > - Live DXR 1.0/1.1 `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is
 >   wired via `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com` (gated behind `PORT_DXR=1` in
->   `CheckFeatureSupport`); `ExecuteIndirect(DispatchRays)` and offline `d3d12-replay` DXR remain
->   unimplemented.
+>   `CheckFeatureSupport`); `ExecuteIndirect(DispatchRays)` CPU-expands CPU-accessible arg/count
+>   buffers and returns `E_NOTIMPL` on `DEFAULT` buffers (`MacOSX27.3.sdk` Metal 4 lacks a native
+>   indirect `dispatchRays`/ICB selector). Offline `d3d12-replay` DXR replays `trace-format` ops
+>   `115`/`116`, AS builds, and direct/indirect `DispatchRays`, keeping legacy header-only ops
+>   `18`/`19`, SBT local-root `.Descriptor`/`.DescriptorTable`, and `EXISTING_COLLECTION` non-empty
+>   `pExports` filter/rename honestly `.Unsupported`.
 > - `dxil-metald` daemon, `port-game-launcher`, and `9` Rust-only offline shader-kit tools
 >   (`vulkan-program`, `vulkan-store`, `native-coverage`, `standalone-coverage`, `vulkan-coverage`,
 >   `portable_selection`, `shader_inputs`, plus `dxil-metald` and `port-game-launcher` in the SDK)
@@ -189,6 +193,46 @@ runtime** under [`blood/`](../blood/README.md)
   (`46.96 GiB` RSS), `HelloProbe.app` `101M`, `0` `allow-jit`, `ios-verify` `9/9`,
   `codesign --verify` PASS, and `port-factory ios-install` PASS (`9.04s`) on a paired physical
   iPhone (`iOS 27.4`), with launch blocked by `FBSOpenApplicationErrorDomain error 7 (Locked)`.
+- **Wave 35 updates (`4070beb64..c88eed003`, `12` commits, Blood `0.0.26`; see [ToDos](TODOS.md) for
+  the per-commit breakdown):** Hosted `xcode-27` CI run `52473430775` on `4070beb64` passed.
+  `d1a91adad` deferred NGX SR/RR (`nvidia.blood`) and XeSS (`xess.blood`) scaler creation to first
+  eval/exec with 4-format `resource_dxgi_format`, DRS/format-keyed lifecycle, spatial fallback, and
+  honest `E_INVALIDARG` (`win32-gpu-vendor` `33/33`). `2abe27b80` + `092efebe2` implemented
+  CPU-expanded `ExecuteIndirect(DispatchRays)` (104-byte descriptors; `DEFAULT` arg/count buffers
+  return `E_NOTIMPL` / `BRIDGE_DISPATCH_RAYS_INDIRECT`; `d3d12-extras` `39/39` with
+  `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1`, `win32-d3d12-com` `36/36`). `b3b477165` +
+  `092efebe2` enforced valid Metal 4 render-encoder intra-pass barrier stages (`0x19`
+  `Vertex|Object|Mesh`, splitting passes with `STORE`/`LOAD` + `barrierAfterQueueStages` on
+  `STAGE_FRAGMENT`/`STAGE_TILE` writes; `d3d12-cmdlist` `40/40`, `vulkan-pipeline` `10/10`,
+  `vulkan-ext` `13/13`). `06b20da16` wired `PORT_SHADER_PSO_OPT_V2`
+  (`PORT_SHADER_PSO_OPT_V2 > AW2_SHADER_PSO_OPT_V2 > game.toml > false` -> `opt_noop_disable`),
+  fixed `live-ctl moveto`, and added `ensure_darwin_clang_lto` in `scripts/build_port_runner.sh`.
+  `53101f2d7` + `54b60f8ff` wired offline `d3d12-replay` DXR (ops `115`/`116` emitted by
+  `win32-d3d12-com/state_object.blood`, BLAS/TLAS incl. `pf_replay_reloc_instances`, `CopyAS`,
+  `EmitPostbuildInfo`, `CreateSRV(RT_AS)`, direct/indirect `DispatchRays`; `trace-format` `18/18`,
+  `win32-d3d12-com` `37/37`, `d3d12-replay` `28/28`). `9eef7f80e`..`389ea1bd2` leased all `25`
+  distinct Wine `BUSY` VAs (`27` lines across `24` tests, `18` leaves, `9` shards;
+  `lease_service: true` now `95/146`, adding `win32-imm32-ext`, `win32-mfplat-core`,
+  `win32-t3-os-admin-1`; `215/215` leaf/shard tests). `c88eed003` propagated caller
+  `(teb_va, stack_limit, stack_base, active_rsp)` per `ExtCallReq` in `port-runner/ext_cold.blood`
+  with unconditional `defer` restore (fixing `wine:zero_nsc234`), leased the
+  `win32-t3-mf-codecs-3` EVR presenter/mixer (eliminating the final `3` secondary `BUSY` lines in
+  `zero_mf182`), and switched `now_ms()` to `CLOCK_MONOTONIC` ns + a `clang`-only `mktemp -d` shim
+  in `scripts/build_port_runner.sh`. At `389ea1bd2`: live SM2 (`PORT_DLSS=1 PORT_DLSS45=1`,
+  `PORT_SHADER_PSO_OPT_V2=true`, `MTL_DEBUG_LAYER=1`) passed `live-ctl moveto` hover on both
+  startup screens (`SELECT PROFILE`, `CONTINUE GAME`) & pause menu, persisted `DLSS`
+  `APPLY->ACCEPT` in-session (`0x` `Failed to evaluate DLSS`, `0/9` black tiles across both runs,
+  `18/18` gameplay frames, `[dlss45] summary evals=9369` cold / `3197` warm), and passed `QUIT TO
+  MAIN MENU` on **both** `FSR` and `DLSS` (`0` `SIGABRT`, `0` `MTL4DebugCommandEncoder` assertion,
+  `rc=0`); `port-runner` release tests `35/35` distinct PASS; `d3d12-replay` `6,789,449` B
+  (`3.28 GiB` RSS, `10/10` Apple-only, `5` deferred flags exit `2`). At `c88eed003` (verified on
+  source commit `90149205b`): `blood check --all-errors` `0/0`, `gen_*.py --check` `5/5`,
+  `audit_repo_hygiene.sh --doctor` `10/10` (`11 ok`), `port-runner` `141,283,224` B (`0` warnings,
+  `scan-table.v22.release` `111,802,676` B / `21.38 MiB` headroom under `128 MiB`, real elapsed
+  timers printed), `w35c_ext_cold` `1/1`, `shared_handle_contention` `9/9`, `zero_nsc234` `5/5`
+  (`busy=0`), `zero_mf182` `1/1` (`busy=0`), and **full guest corpus `1,748/1,748` PASS** (`57/57`
+  core, `40/40` GPU `MTL_DEBUG_LAYER=1` `0` `MTLDebug`, **`1,651/1,651` Wine with `0` `BUSY` lines
+  / `0` tests** via per-PID stderr tee, down from `27`; `rt_jit=0`; `52/57` `aot-strict` core).
   *(The detailed Wave 29 snapshot below preserves the full `blood 0.0.25` verification campaign for
   historical reference.)*
 - **Workspace (Wave 29, `blood 0.0.25`: full quiet-machine verification at `8bffc67af` [`#2137`, `29` commits ahead
@@ -451,7 +495,7 @@ runtime** under [`blood/`](../blood/README.md)
     (`8,157 ms` `1stPres`); `StaticT1.app` (`125` `.metallib`s / `2,643,058` B with `pso/` stripped
     before `--precompiled-shaders`) `cold30` **`1,125`** (`11,771 ms` `1stPres`) / `warm30`
     **`1,939`** (`5,998 ms` `1stPres`, `64.10` / `79.95` post-1st FPS).
-- **Honest known limitations (`8bffc67af` / `14c35655a`, updated for `blood 0.0.26` through `c62946d9c`):**
+- **Honest known limitations (`8bffc67af` / `14c35655a`, updated for `blood 0.0.26` through `c88eed003`):**
   1. **Upstream `blood 0.0.26` compiler & `ios-arm64` limits:** `0.0.26` (`anomalyco/blood`, source
      not in workspace) still lacks `Ffi.ios` (`scripts/build_ios_staticlibs.sh` remains required),
      rejects `--emit staticlib` on packages with active `-l`/`-framework` flags, and keeps the
@@ -475,21 +519,23 @@ runtime** under [`blood/`](../blood/README.md)
      imports (`0` added in Wave 29); re-checked at `1bbf145e2` on Blood `0.0.26` (`HelloProbe.app`
      `101M`, `ios-verify` `9/9`, `codesign --verify` PASS, `port-factory ios-install` PASS `9.04s`
      on a paired physical iPhone [`iOS 27.4`]), with launch still blocked solely by the lock screen
-     (`FBSOpenApplicationErrorDomain error 7 (Locked)`). Overwatch requires a live running Steam
+     (`FBSOpenApplicationErrorDomain error 7 (Locked)`; at `389ea1bd2`, read-only `devicectl`
+     showed `0` connected/unlocked physical iOS devices, so the iOS build and launch were skipped). Overwatch requires a live running Steam
      client for `SteamAPI_Init(2357570)` (honest `MessageBoxW` + `ExitProcess(1)` matches Rust
      parity). Spider-Man 2 reaches live Brooklyn gameplay + active web-swinging on both
      `port-runner` and packaged `SpiderMan2.app`; Wave 30 (`dd6b8eb62`, `fc7cf0c2a`) cleared the
      dark foreground blocks and `FSR code = 3` / `0x80070057`, and Wave 34c (`c62946d9c`) verified
      live Streamline UI `DLSS` -> `dlss45_metal` (`[dlss45] summary evals=3361`, `0/9` black tiles,
-     `0x` `Failed to evaluate DLSS`). Remaining caveats: human audio auditioning, a `live-ctl`
-     `moveto` hover quirk on `2` startup screens, `PORT_SHADER_PSO_OPT_V2` graphics-PSO
-     `opt_noop_disable` deferred (`PORT_NATIVE_ADMISSION` unwired legacy no-op; `PORT_VSYNC` wired
-     in `49922d9d3`), an unrelated pre-existing `SIGABRT` under `MTL_DEBUG_LAYER=1` on `QUIT TO
-     MAIN MENU` (Wave 34c Run 2, while still on `FSR 3.1.4`, `0` DLSS evals: `-[MTL4DebugCommandEncoder
-     barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:]:213`), and `0u32` formats
-     still passed at create/init time in `win32-gpu-vendor/nvidia.blood:454-487`
-     (`SUPER_SAMPLING`/`RAY_RECONSTRUCTION`) and `xess.blood:502-570` (`xess_init_with_hook`,
-     needing deferred creation on first evaluate/execute).
+     `0x` `Failed to evaluate DLSS`). Wave 35 (`06b20da16`, `b3b477165`, `d1a91adad`) closed the
+     `live-ctl moveto` hover quirk on both startup screens + pause menu, `PORT_SHADER_PSO_OPT_V2`
+     `opt_noop_disable` wiring, the `QUIT TO MAIN MENU` `MTL4DebugCommandEncoder` `SIGABRT` (passes
+     on both `FSR` and `DLSS` under `MTL_DEBUG_LAYER=1`, `rc=0`), and NGX/XeSS deferred scaler
+     creation with DXGI formats. Remaining caveats: human audio auditioning, confirmation modals
+     (`APPLY CHANGES` / `QUIT TO MAIN MENU?`) still needing keyboard `left`+`space` (one mouse
+     click on `APPLY CHANGES` did not dismiss it), `PORT_NATIVE_ADMISSION` remaining an unwired
+     legacy no-op (kept in `game.toml` for `manifest_tests` `len == 6`), and Run 2's fresh restart
+     logging `FSR` at startup before switching back to `DLSS` (even though `prefs-autosave.save`
+     changed hash in-session).
   3. **Win32 bridge caveats, stubs & minor follow-ups:** `926` `EXCEPTION_WINE_STUB` entries remain.
      All **`15/15`** deferred shard bridges are wired (`0` deferred; `34` verified non-gap
      artifacts), with honest behavioral boundaries: `token_default_privileges()` only seeds LUID
@@ -504,8 +550,9 @@ runtime** under [`blood/`](../blood/README.md)
      `AW2_GAME_DIR` wiring (`18a153dad`), and AW2 `lib=` compile-time diagnosis (`49922d9d3`,
      confirmed cold `MTLCompilerService` XPC compile + `CompileLimiter` wait) are now closed;
      remaining follow-ups are the `2` pre-existing inter-procedural wrapper-hidden `0x1704` SCCs
-     (`0x1E -> 0x22 -> 0x1C -> 0x23 -> 0x1E` and `0x50 <-> 0x51`) and `27` `BUSY` lines across `24`
-     other passing Wine tests at `49922d9d3` (`0` for `zero_profile498` / slot `0x75`).
+     (`0x1E -> 0x22 -> 0x1C -> 0x23 -> 0x1E` and `0x50 <-> 0x51`); all `27` Wine `BUSY` lines
+     across `24` passing tests were closed in Wave 35 (`9eef7f80e`..`c88eed003`, `0` lines / `0`
+     tests at `c88eed003`).
   4. **Shader, compute & signing limits:** `0` `Developer ID Application` signing identities (`1`
      `Apple Development`), `0` self-hosted GitHub Actions runners (`gpu-e2e.yml` / `release.yml`),
      no local shipping D3D11/Vulkan Windows `.exe`, and AW2 `Static.app` `required_shards.json`
@@ -517,8 +564,13 @@ runtime** under [`blood/`](../blood/README.md)
      no RDAT function table)"`). Live DXR 1.0/1.1
      `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is wired via
      `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com` (gated behind `PORT_DXR=1` in
-     `CheckFeatureSupport`; `shader-hub` precompile stays offline translation/compile only, and
-     `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented). In `cubin-metal`
+     `CheckFeatureSupport`; `shader-hub` precompile stays offline translation/compile only;
+     `ExecuteIndirect(DispatchRays)` CPU-expands CPU-accessible buffers and returns `E_NOTIMPL` /
+     `BRIDGE_DISPATCH_RAYS_INDIRECT` on `DEFAULT` arg/count buffers; offline `d3d12-replay` DXR is
+     wired via `trace-format` ops `115`/`116`, keeping legacy header-only ops `18`/`19`, SBT
+     local-root `.Descriptor`/`.DescriptorTable`, and `EXISTING_COLLECTION` non-empty `pExports`
+     filter/rename honestly `.Unsupported`, plus optional shader-ID remap for non-ASPF traces and
+     cross-adapter undersized scratch substitution). In `cubin-metal`
      (`v22`), all `3` legacy OW `sured` kernels are
      now closed (`1,120/1,120` & `1,566/1,566`), while raw SASS-only ELF remains declined (`0` on
      disk across all `13` distinct DLLs). OpenDLSS-NR is excluded except `5` numeric helpers

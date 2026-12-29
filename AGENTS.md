@@ -53,7 +53,12 @@ When you run `port-runner` on a Windows `.exe`, five layers do the work:
    geometry shader emulation, inline ray query and DXR 1.0/1.1 `CreateStateObject` /
    `AddToStateObject` / `SetPipelineState1` / `DispatchRays` (wired via `d3d12-extras` →
    `d3d12-cmdlist` → `win32-d3d12-com`, gated behind `PORT_DXR=1` in `CheckFeatureSupport`;
-   `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented), GPU indirect
+   `ExecuteIndirect(DispatchRays)` CPU-expands CPU-accessible arg/count buffers and returns
+   `E_NOTIMPL` on `DEFAULT` buffers because Metal 4 lacks a native indirect `dispatchRays`/ICB
+   selector; offline `d3d12-replay` DXR replays `trace-format` ops `115`/`116`, AS builds, and
+   direct/indirect `DispatchRays`, keeping legacy header-only ops `18`/`19`, SBT local-root
+   `.Descriptor`/`.DescriptorTable`, and `EXISTING_COLLECTION` non-empty `pExports` filter/rename
+   honestly `.Unsupported`), GPU indirect
    command buffers, `MTL4FXSpatialScaler` / `MTL4FXTemporalScaler` MetalFX upscaling, and
    PTX-to-MSL `cubin-metal` / `dlss45-metal`.
 

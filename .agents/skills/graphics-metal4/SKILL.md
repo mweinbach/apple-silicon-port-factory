@@ -18,7 +18,9 @@ DirectML), DXGI driver version & fullscreen state rules, and CS-thread zero-allo
 2. **Keep barriers conservative by default.** Engine-specific barrier shortcuts (such as
    `AW2_IB_BINDLESS_WAR`) must stay **OFF by default** so hazard ordering stays sound across engines.
 3. **Never substitute game shaders or fake GPU passes.** Unsupported stages/features (e.g.,
-   `ExecuteIndirect(DispatchRays)`, offline `d3d12-replay` DXR, D3D11 hull/domain/stream-out GS,
+   `ExecuteIndirect(DispatchRays)` on non-CPU-accessible `DEFAULT` arg/count buffers, legacy
+   header-only `d3d12-replay` DXR ops `18`/`19` / SBT local-root `.Descriptor`/`.DescriptorTable` /
+   `EXISTING_COLLECTION` non-empty `pExports` filter/rename, D3D11 hull/domain/stream-out GS,
    or unimplemented vendor features) must fail honestly with documented error codes (`E_NOTIMPL`,
    `DXGI_ERROR_UNSUPPORTED`, `FFX_API_RETURN_NO_PROVIDER`,
    `NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED`, `VK_ERROR_INCOMPATIBLE_DRIVER`).
@@ -33,7 +35,7 @@ DirectML), DXGI driver version & fullscreen state rules, and CS-thread zero-allo
 | Layer | Key Blood Packages | Key Notes |
 |---|---|---|
 | **Shared Metal 4** | `port-metal4`, `metal-core` | `MTL4CommandQueue`, `MTLResidencySet`, shared events, lifecycle. |
-| **D3D12 → Metal 4** | `d3d12-{types,resources,pipeline,cmdlist,extras}`, `win32-d3d12-com`, `win32-dxgi` | 24-byte `IRDescriptorTableEntry`, planar `D32_FLOAT_S8X24_UINT` companion `R8Uint` stencil, inline ray query & DXR 1.0/1.1 `CreateStateObject`/`DispatchRays` (via `d3d12-extras`, `PORT_DXR=1`; `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented), Mesh & Geometry Shader emulation, GPU ICB `ExecuteIndirect`. |
+| **D3D12 → Metal 4** | `d3d12-{types,resources,pipeline,cmdlist,extras}`, `win32-d3d12-com`, `win32-dxgi` | 24-byte `IRDescriptorTableEntry`, planar `D32_FLOAT_S8X24_UINT` companion `R8Uint` stencil, inline ray query & DXR 1.0/1.1 `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` (via `d3d12-extras`, `PORT_DXR=1`; `ExecuteIndirect(DispatchRays)` CPU-expands CPU-accessible 104-byte descriptors and returns `E_NOTIMPL` / `BRIDGE_DISPATCH_RAYS_INDIRECT` on `DEFAULT` arg/count buffers because Metal 4 lacks a native indirect `dispatchRays`/ICB selector; offline `d3d12-replay` DXR wired via `trace-format` ops `115`/`116`), Mesh & Geometry Shader emulation, GPU ICB `ExecuteIndirect`. |
 | **MetalFX & Upscalers** | `d3d12-extras`, `cubin-metal`, `dlss45-metal`, `win32-gpu-vendor` | Fallback chain: `MTL4FXTemporalScaler` → `MTL4FXSpatialScaler` → bilinear compute; PTX-to-MSL `cubin-metal` / `dlss45-metal` for user-supplied DLSS DLLs. Knobs: `PORT_METALFX=0`, `PORT_METALFX_TEMPORAL=0`, `PORT_DLSS=0`, `PORT_DLSS45=1`. |
 | **D3D10 / D3D11 → Metal 4** | `win32-d3d10`, `win32-d3d11` | D3D10/10.1 and D3D11.0/11.1 COM runtimes (immediate + deferred contexts, `GenerateMips`, geometry shader on Metal 4, pooled timestamps, indirect draw/dispatch + UAV counters, `SetFullscreenState`). Opt out via `PORT_D3D11=0`. |
 | **Vulkan** | `vulkan-{types,resources,pipeline,ext,shader-hub}`, `win32-vulkan*`, `win32-winevulkan` | Native Metal 4 `vulkan-*` runtime by default; optional MoltenVK via `PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB` (build scripts & patches in `tools/moltenvk/`). |
@@ -52,8 +54,15 @@ AW2_D3D12_TRACE=out/d3d12.trace ./out/port-runner --manifest games/<id>/game.tom
 ./out/d3d12-replay out/d3d12.trace --replay
 ```
 
-*(Note: 5 deferred specialist flags — `--dispatch`, `--measure-dispatch`, `--nr-bench`,
-`--nr-parity`, `--nr-compare` — intentionally exit `2` in Blood `d3d12-replay`.)*
+*(Note: Offline DXR replay handles `trace-format` ops `115`/`116`
+`CreateStateObjectDesc`/`AddToStateObjectDesc` [emitted by `win32-d3d12-com/state_object.blood`],
+live Metal 4 BLAS/TLAS builds [including the GPU `pf_replay_reloc_instances` kernel], `CopyAS`,
+`EmitPostbuildInfo`, `CreateSRV(RT_AS)`, and direct/indirect `DispatchRays`; legacy header-only
+ops `18`/`19`, SBT local-root `.Descriptor`/`.DescriptorTable`, and `EXISTING_COLLECTION` non-empty
+`pExports` filter/rename stay honestly `.Unsupported` [optional shader-ID remap for non-ASPF
+traces and cross-adapter undersized scratch substitution also remain unimplemented]. The `5`
+deferred specialist flags — `--dispatch`, `--measure-dispatch`, `--nr-bench`, `--nr-parity`,
+`--nr-compare` — intentionally exit `2` in Blood `d3d12-replay`.)*
 
 ## Verification Checklist
 
