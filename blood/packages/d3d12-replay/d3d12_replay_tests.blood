@@ -699,7 +699,7 @@ test "torn tail, deduplicated blobs, decode error, and consistent until limits" 
     assert !dm2.contains("FrameEnd")
 }
 
-test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors over MemFs" {
+test "cli run_args supports all Tier-1 modes, wired specialist flags, and usage errors over MemFs" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
@@ -738,16 +738,18 @@ test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors o
         let r0 = run_args(["/sample.trc", "--replay", "--backend", "null", "--max-messages=5"])
         assert r0.exit_code == EXIT_OK && r0.stdout.contains("replay (null backend): 26 records")
 
-        // Still-deferred specialist OpenDLSS-NR flags -> exit 2 + exact message
-        let deferred_cases: [Vec<str>; 3] = [
+        // Specialist OpenDLSS-NR flags are wired (no longer exit-2 deferred);
+        // missing --model or stray positional trace fails with a usage error (exit 2).
+        let nr_usage_cases: [Vec<str>; 4] = [
             ["/sample.trc", "--nr-bench"],
             ["/sample.trc", "--nr-parity"],
             ["/sample.trc", "--nr-compare"],
+            ["--nr-bench"],
         ]
-        for argv in deferred_cases {
+        for argv in nr_usage_cases {
             let out = run_args(argv.view_of())
-            assert out.exit_code == EXIT_DEFERRED
-            assert out.stderr.contains(DEFERRED_TIER2_MSG)
+            assert out.exit_code == EXIT_USAGE_ERROR
+            assert !out.stderr.contains(DEFERRED_TIER2_MSG)
         }
 
         // --dispatch and --measure-dispatch are implemented (no longer exit-2 deferred);

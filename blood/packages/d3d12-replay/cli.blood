@@ -9,7 +9,6 @@ pub const CLI_VERSION: str = "0.2.0"
 pub const EXIT_OK: u8 = 0
 pub const EXIT_RUNTIME_ERROR: u8 = 1
 pub const EXIT_USAGE_ERROR: u8 = 2
-pub const EXIT_DEFERRED: u8 = 2
 
 /// Usage text printed for `--help` / `-h` and missing-argument errors.
 pub const USAGE: str = """
@@ -23,6 +22,9 @@ usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay <trace> --dispatch <index> [--inspect | --dump | --native | --native-unoptimized | --metallib <file> --entry <name>] [--backend null|metal] [--json] [--repeat N]
        d3d12-replay --measure-dispatch <snapshot> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
        d3d12-replay <trace> --measure-dispatch <index> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
+       d3d12-replay --nr-bench --model <dir> [--width W] [--height H] [--precision fast|int8|mxint8|exact] [--warmup N] [--iters N] [--no-verify]
+       d3d12-replay --nr-parity --model <dir> --fixture <dir> [--precision exact|fast|int8|mxint8] [--repeat N] [--no-verify]
+       d3d12-replay --nr-compare --model <dir> [--precision fast|int8|mxint8|exact] [--fixture <dir> | --width W --height H] [--no-verify]
        d3d12-replay --dlss45-inspect [--dll <nvngx_dlss.dll>] [--json]
        d3d12-replay --dlss45-bench [--dll <nvngx_dlss.dll>] [--preset M|L|auto] [--precision auto|fast|half|exact] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--warmup N] [--iters N] [--json]
        d3d12-replay --dlss45-compare [--dll <nvngx_dlss.dll>] [--preset M|L|auto] [--precision auto|fast|half|exact] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--frames N] [--json]
@@ -44,6 +46,9 @@ modes (default: --stats):
   --pipeline-keys           extract 128-bit KeyHasher pipeline keys as JSON
   --standalone-keys         extract 128-bit KeyHasher standalone stage keys as JSON
   --compare-standalone      compare standalone keys between two traces or sealed caches as JSON
+  --nr-bench                benchmark native Metal 4 OpenDLSS-NR (31/71-block) GPU latency and memory
+  --nr-parity               verify OpenDLSS-NR outputs/boundaries against a fixture manifest directory
+  --nr-compare              compare an OpenDLSS-NR precision tier against exact reference
   --dlss45-inspect          inspect user-supplied nvngx_dlss.dll weights/constants (or PORT_DLSS45_DLL)
   --dlss45-bench            benchmark native Metal 4 DLSS 4.5 (rrlite M/L) on a synthetic scene
   --dlss45-compare          compare DLSS 4.5 precision tier against scalar exact reference
@@ -67,7 +72,12 @@ options:
   --target <platform>       target for standalone keys: macos|ios|ios-simulator (default: macos)
   --dll <path>              DLL/cubin path for --dlss45-*, --dlssg-audit, --ngx-audit (or PORT_DLSS45_DLL)
   --preset M|L|auto         DLSS 4.5 preset for --dlss45-{bench,compare} (default: M)
-  --precision <tier>        DLSS 4.5 precision: auto|fast|half|exact (bench: auto, compare: fast)
+  --precision <tier>        precision tier (DLSS 4.5: auto|fast|half|exact; NR: fast|int8|mxint8|exact, aliases i8|mxi8)
+  --model <dir>             OpenDLSS-NR model directory (contains manifest.json and model/*.bin)
+  --fixture <dir>           OpenDLSS-NR fixture directory (required for --nr-parity, optional for --nr-compare)
+  --width W                 OpenDLSS-NR valid width when no fixture is given (default: 1280)
+  --height H                OpenDLSS-NR valid height when no fixture is given (default: 720)
+  --no-verify               skip OpenDLSS-NR stage SHA-256 hash verification
   --exposure <mode>         DLSS 4.5 exposure mode: auto|internal|game (default: auto)
   --render WxH              DLSS 4.5 input render resolution (default: 1280x720)
   --ldr                     treat DLSS 4.5 input as LDR (default: HDR; --hdr restores HDR)
@@ -87,7 +97,7 @@ options:
   --linear-msc              with --dispatch/--measure-dispatch, linear-layout MSC control (honestly unavailable/declined: MSC not shipped)
   --metallib <file>         with --dispatch, compare a candidate .metallib (requires --entry)
   --entry <name>            with --dispatch --metallib, compute kernel entry point name
-  --repeat N                with --dispatch --json, repeat 2..=32 times and report readback drift (dispatch-repetitions.v1)
+  --repeat N                with --dispatch --json, repeat 2..=32 times (dispatch-repetitions.v1); with --nr-parity, run count (default: 2)
   --trials N                with --measure-dispatch, measured trial block count (default: 30)
   --seed N                  with --measure-dispatch, SplitMix64 block permutation seed (default: 1)
   --label TEXT              with --measure-dispatch, optional operator label embedded in JSON
@@ -95,9 +105,6 @@ options:
   --max-messages N          failures/warnings listed per category (default: 200)
   -h, --help                show this help text and exit
   -V, --version             show version and exit
-
-unsupported/deferred specialist flags (exits 2):
-  --nr-bench, --nr-parity, --nr-compare
 
 """
 
@@ -158,6 +165,7 @@ pub enum CliAction {
         do_json: bool = false
     }
     Dlss45(Dlss45Args)
+    Nr(NrArgs)
     Dispatch(DispatchCliArgs)
     MeasureDispatch(MeasureCliArgs)
     Run {
@@ -196,18 +204,16 @@ pub enum CliAction {
     }
 }
 
-/// Structured CLI parse error distinguishing deferred flags from usage errors.
+/// Structured CLI parse error.
 @derive(Eq, Show)
 pub enum CliParseError {
     Usage { message: str }
-    Deferred { flag: str }
 }
 
 /// Format a `CliParseError` as the exact stderr line(s).
 pub fn CliParseError.message(err: CliParseError) -> str {
     match err {
         .Usage { message } => "error: $message\n"
-        .Deferred { flag } => "error: $flag is $DEFERRED_TIER2_MSG\n"
     }
 }
 
@@ -286,15 +292,6 @@ priv fn reject_inline(flag: str, inline: Option<str>) fails { CliParseError } {
     }
 }
 
-priv fn is_deferred_flag(flag: str) -> bool {
-    match flag {
-        "--nr-bench"
-            | "--nr-parity"
-            | "--nr-compare" => true
-        _ => false
-    }
-}
-
 priv fn flag_takes_value(flag: str) -> bool {
     match flag {
         "--iters"
@@ -327,7 +324,11 @@ priv fn flag_takes_value(flag: str) -> bool {
             | "--repeat"
             | "--trials"
             | "--seed"
-            | "--label" => true
+            | "--label"
+            | "--model"
+            | "--fixture"
+            | "--width"
+            | "--height" => true
         _ => false
     }
 }
@@ -349,6 +350,34 @@ priv fn find_dlss45_mode(args: [str]) -> Option<(Dlss45Mode, u64)> fails { CliPa
             reject_inline(flag, inline)?
             if found.is_some() {
                 fail .Usage { message: "cannot specify multiple --dlss45-* modes" }
+            }
+            found = .Some((mode, i))
+            continue
+        }
+        if inline.is_none() && flag_takes_value(flag) {
+            skip_next = true
+        }
+    }
+    found
+}
+
+priv fn find_nr_mode(args: [str]) -> Option<(NrMode, u64)> fails { CliParseError } {
+    let found: Option<(NrMode, u64)> = .None
+    let skip_next = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if arg == "--" {
+            break
+        }
+        let (flag, inline) = split_flag_eq(arg)
+        if parse_nr_mode_flag(flag) is .Some(mode) {
+            reject_inline(flag, inline)?
+            if found.is_some() {
+                fail .Usage { message: "cannot specify multiple --nr-* modes" }
             }
             found = .Some((mode, i))
             continue
@@ -430,6 +459,15 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
         }
         return parse_dlss45_args(dlss_mode, rest.view_of())?
     }
+    if find_nr_mode(args)? is .Some((nr_mode, mode_idx)) {
+        let rest: Vec<str> = Vec.with_capacity(if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 })
+        for i in 0u64..args.len() {
+            if i != mode_idx {
+                rest.push(args[i].clone())
+            }
+        }
+        return parse_nr_args(nr_mode, rest.view_of())?
+    }
     if find_dispatch_or_measure_flag(args)? is .Some((is_measure, flag_idx)) {
         for i in 0u64..args.len() {
             if args[i] == "-h" || args[i] == "--help" { return .Help }
@@ -468,9 +506,6 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
                 continue
             }
             let (fnm, finl) = split_flag_eq(a)
-            if is_deferred_flag(fnm) {
-                fail .Deferred { flag: fnm }
-            }
             rest.push(a.clone())
             if finl.is_none() && flag_takes_value(fnm) {
                 skip_next = true
@@ -546,9 +581,6 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
         }
         if arg.starts_with("-") && arg != "-" {
             let (flag, inline) = split_flag_eq(arg)
-            if is_deferred_flag(flag) {
-                fail .Deferred { flag }
-            }
             match flag {
                 "--stats" => {
                     reject_inline("--stats", inline)?
@@ -940,10 +972,7 @@ pub fn run_args(
 ) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
     let action = match (try parse_args(args)) {
         .Ok(a) => a
-        .Err(err) => {
-            let code = if err is .Deferred { .. } { EXIT_DEFERRED } else { EXIT_USAGE_ERROR }
-            return CliOutput.err(code, err.message())
-        }
+        .Err(err) => return CliOutput.err(EXIT_USAGE_ERROR, err.message())
     }
     match action {
         .Help => CliOutput.ok(USAGE)
@@ -1014,6 +1043,7 @@ pub fn run_args(
             }
         }
         .Dlss45(dlss_args) => run_dlss45_cli(dlss_args)
+        .Nr(nr_args) => run_nr_cli(nr_args)
         .Dispatch(disp_args) => run_dispatch_cli(disp_args)
         .MeasureDispatch(meas_args) => run_measure_cli(meas_args)
         .Run {

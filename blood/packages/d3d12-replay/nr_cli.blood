@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Offline OpenDLSS-NR (DLSS 5 Neural Rendering) CLI commands for
+/// `d3d12-replay` (`--nr-bench`, `--nr-parity`, `--nr-compare`).
+///
+/// Mirrors `archive/legacy-rust:crates/d3d12-replay/src/nr_cli.rs` over the
+/// `caps: []` `opendlss_nr_metal` runtime. All model and fixture files are
+/// loaded via `d3d12-replay`'s bounded no-follow regular-file reader
+/// (`std.sys.Fs.read_regular_bounded_nofollow`), rejecting symlinks (including
+/// symlinked directories and intermediate segments), `..` traversal, absolute
+/// paths, backslashes, and NUL bytes.
+namespace d3d12_replay
+
+/// Maximum byte size accepted for a model or fixture `manifest.json` (16 MiB).
+pub const MAX_NR_MANIFEST_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Maximum byte size accepted for a single packed model stage file (1 GiB).
+pub const MAX_NR_STAGE_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+/// Maximum byte size accepted for a single fixture binary file or synthetic
+/// feature allocation (1 GiB).
+pub const MAX_NR_FIXTURE_FILE_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+priv const MAX_NR_STAGES: u64 = 256u64
+priv const MAX_NR_FIXTURE_FILES: u64 = 1024u64
+priv const NR_SYNTHETIC_FEATURE_VAL: f32 = 0.0625f32
+
+/// OpenDLSS-NR CLI subcommand mode (`1 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub enum NrMode {
+    Bench
+    Parity
+    Compare
+}
+
+/// Parsed options for `--nr-{bench,parity,compare}` (non-`Copy`).
+@derive(Eq, Show)
+pub struct NrArgs {
+    pub mode: NrMode
+    pub model_dir: str
+    pub fixture_dir: Option<str> = .None
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub precision: opendlss_nr_metal.NrPrecision = .Fast
+    pub warmup: u64 = 3u64
+    pub iters: u64 = 10u64
+    pub repeat: u64 = 2u64
+    pub verify_hashes: bool = true
+}
+
+priv struct NrLoadedModel {
+    pub manifest_json: str
+    pub block_count: u32
+    pub stages: Vec<opendlss_nr_metal.NrNamedBytes>
+}
+
+/// Match an `--nr-{bench,parity,compare}` flag name.
+pub fn parse_nr_mode_flag(flag: str) -> Option<NrMode> {
+    match flag {
+        "--nr-bench" => .Some(.Bench)
+        "--nr-parity" => .Some(.Parity)
+        "--nr-compare" => .Some(.Compare)
+        _ => .None
+    }
+}
+
+priv fn nr_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn nr_parse_dim_u32(flag: str, raw: str) -> u32 fails { CliParseError } {
+    let v = parse_u64_flag(flag, raw)?
+    if v == 0u64 || v > std.u32.MAX.to_u64() {
+        fail .Usage { message: "bad $flag value '$raw' (must be 1..=${std.u32.MAX})" }
+    }
+    v.to_u32()
+}
+
+/// Parse arguments belonging to an `--nr-{bench,parity,compare}` invocation
+/// (with the mode flag itself already stripped).
+pub fn parse_nr_args(mode: NrMode, args: [str]) -> CliAction fails { CliParseError } {
+    let model_opt: Option<str> = .None
+    let fixture_opt: Option<str> = .None
+    let width: u32 = 1280u32
+    let height: u32 = 720u32
+    let precision: opendlss_nr_metal.NrPrecision = match mode {
+        .Parity => .Exact
+        .Bench | .Compare => .Fast
+    }
+    let warmup: u64 = 3u64
+    let iters: u64 = 10u64
+    let repeat: u64 = 2u64
+    let verify_hashes = true
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1u64
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        }
+        if arg == "-V" || arg == "--version" {
+            return .Version
+        }
+        let (flag, inline) = split_flag_eq(arg)
+        match flag {
+            "--model" => {
+                let val = take_value("--model", inline, args, mut i, "a value")?
+                if val.trim().is_empty() {
+                    fail .Usage { message: "--model path must not be empty" }
+                }
+                if nr_has_nul(val) {
+                    fail .Usage { message: "--model path must not contain NUL bytes" }
+                }
+                model_opt = .Some(val)
+            }
+            "--fixture" => {
+                let val = take_value("--fixture", inline, args, mut i, "a value")?
+                if val.trim().is_empty() {
+                    fail .Usage { message: "--fixture path must not be empty" }
+                }
+                if nr_has_nul(val) {
+                    fail .Usage { message: "--fixture path must not contain NUL bytes" }
+                }
+                fixture_opt = .Some(val)
+            }
+            "--width" => {
+                let val = take_value("--width", inline, args, mut i, "a value")?
+                width = nr_parse_dim_u32("--width", val)?
+            }
+            "--height" => {
+                let val = take_value("--height", inline, args, mut i, "a value")?
+                height = nr_parse_dim_u32("--height", val)?
+            }
+            "--precision" => {
+                let val = take_value("--precision", inline, args, mut i, "a value")?
+                match opendlss_nr_metal.NrPrecision.parse_strict(val) {
+                    .Some(p) => precision = p
+                    .None => fail .Usage {
+                        message: "invalid --precision '$val' (expected fast, int8, mxint8, or exact)"
+                    }
+                }
+            }
+            "--warmup" => {
+                let val = take_value("--warmup", inline, args, mut i, "a value")?
+                warmup = parse_u64_flag("--warmup", val)?
+            }
+            "--iters" => {
+                let val = take_value("--iters", inline, args, mut i, "a value")?
+                iters = parse_u64_flag("--iters", val)?
+            }
+            "--repeat" => {
+                let val = take_value("--repeat", inline, args, mut i, "a value")?
+                repeat = parse_u64_flag("--repeat", val)?
+            }
+            "--no-verify" => {
+                reject_inline("--no-verify", inline)?
+                verify_hashes = false
+            }
+            _ => fail .Usage { message: "unknown OpenDLSS-NR option: $arg" }
+        }
+    }
+
+    let .Some(model_dir) = model_opt else {
+        fail .Usage { message: "--model <dir> is required" }
+    }
+    if mode == .Parity && fixture_opt.is_none() {
+        fail .Usage { message: "--nr-parity requires --fixture <dir>" }
+    }
+    .Nr(NrArgs {
+        mode
+        model_dir
+        fixture_dir: fixture_opt
+        width
+        height
+        precision
+        warmup
+        iters
+        repeat
+        verify_hashes
+    })
+}
+
+priv fn nr_strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == path.len() {
+        path.clone()
+    } else {
+        let out: str = ""
+        out.push(path[0u64..end])
+        out
+    }
+}
+
+priv fn nr_join_child(base: str, child: str) -> str {
+    let clean = nr_strip_trailing_slashes(base)
+    if clean == "/" {
+        "/$child"
+    } else {
+        "$clean/$child"
+    }
+}
+
+/// Validate a relative manifest filename (rejecting empty paths, NUL bytes,
+/// backslashes, leading/trailing slashes, empty segments, `.`, and `..`) and
+/// return its individual slash-separated path components.
+pub fn validate_nr_rel_path(rel: str, label: str) -> Vec<str> fails { LoadError } {
+    if rel.is_empty() {
+        fail .Io { path: rel.clone(), message: "$label: empty relative filename in manifest" }
+    }
+    if nr_has_nul(rel) {
+        fail .Io { path: rel.clone(), message: "$label: filename contains NUL byte" }
+    }
+    if rel.byte(0u64) == '/' {
+        fail .Io { path: rel.clone(), message: "$label: absolute path rejected in manifest" }
+    }
+    if rel.byte(rel.len() - 1u64) == '/' {
+        fail .Io { path: rel.clone(), message: "$label: directory path rejected in manifest" }
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..rel.len() {
+        let b = rel.byte(i)
+        if b == '\\' {
+            fail .Io { path: rel.clone(), message: "$label: backslash rejected in manifest path" }
+        }
+        if b == '/' {
+            let seg = rel[start..i].clone()
+            if seg.is_empty() || seg == "." || seg == ".." {
+                fail .Io { path: rel.clone(), message: "$label: path traversal rejected in manifest path" }
+            }
+            parts.push(move seg)
+            start = i + 1u64
+        }
+    }
+    let last = rel[start..rel.len()].clone()
+    if last.is_empty() || last == "." || last == ".." {
+        fail .Io { path: rel.clone(), message: "$label: path traversal rejected in manifest path" }
+    }
+    parts.push(move last)
+    move parts
+}
+
+priv fn nr_ensure_real_dir(dir: str) -> str needs { std.sys.Fs } fails { LoadError } {
+    if dir.trim().is_empty() {
+        fail .Io { path: dir.clone(), message: "empty directory path" }
+    }
+    if nr_has_nul(dir) {
+        fail .Io { path: dir.clone(), message: "directory path contains NUL byte" }
+    }
+    let clean = nr_strip_trailing_slashes(dir)
+    let st = try { std.sys.Fs.lstat(clean)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: clean, message: io_kind_str(kind) }
+    }
+    match st.kind {
+        .Dir => clean
+        .Symlink => fail .Io { path: clean, message: "refusing to follow symlink" }
+        _ => fail .Io { path: clean, message: "not a directory" }
+    }
+}
+
+priv fn nr_resolve_rel_path(base_dir: str, rel: str, label: str) -> str needs { std.sys.Fs } fails { LoadError } {
+    let cur = nr_ensure_real_dir(base_dir)?
+    let parts = validate_nr_rel_path(rel, label)?
+    let n = parts.len()
+    for i in 0u64..(n - 1u64) {
+        cur = nr_join_child(cur, parts[i])
+        let st = try { std.sys.Fs.lstat(cur)? } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: cur, message: io_kind_str(kind) }
+        }
+        match st.kind {
+            .Dir => {}
+            .Symlink => fail .Io { path: cur, message: "refusing to follow symlink" }
+            _ => fail .Io { path: cur, message: "not a directory" }
+        }
+    }
+    nr_join_child(cur, parts[n - 1u64])
+}
+
+/// Read `rel` under `base_dir` strictly via `read_regular_bounded`
+/// (`O_NOFOLLOW`), rejecting symlinks (including `base_dir` and intermediate
+/// directories), `..` traversal, NUL bytes, non-regular files, and files
+/// exceeding `max_bytes`.
+pub fn read_nr_manifest_file_bounded(
+    base_dir: str,
+    rel: str,
+    label: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    let full = nr_resolve_rel_path(base_dir, rel, label)?
+    let bytes = try { read_regular_bounded(full, max_bytes)? } catch {
+        LoadError.Io { path, message } => {
+            if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind is .Symlink {
+                fail .Io { path: path.clone(), message: "refusing to follow symlink" }
+            }
+            fail .Io { path: path.clone(), message: message.clone() }
+        }
+        LoadError.Trace(te) => fail .Trace(te)
+    }
+    move bytes
+}
+
+priv fn nr_stat_rel_regular(
+    base_dir: str,
+    rel: str,
+    label: str,
+) -> Option<u64> needs { std.sys.Fs } fails { LoadError } {
+    let cur = nr_ensure_real_dir(base_dir)?
+    let parts = validate_nr_rel_path(rel, label)?
+    let n = parts.len()
+    for i in 0u64..(n - 1u64) {
+        cur = nr_join_child(cur, parts[i])
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => match st.kind {
+                .Dir => {}
+                .Symlink => fail .Io { path: cur, message: "refusing to follow symlink" }
+                _ => fail .Io { path: cur, message: "not a directory" }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .NotFound {
+                    return .None
+                }
+                fail .Io { path: cur, message: io_kind_str(kind) }
+            }
+        }
+    }
+    let full = nr_join_child(cur, parts[n - 1u64])
+    let fd = match (try std.sys.Fs.open(full, .ReadNonBlockNoFollow)) {
+        .Ok(f) => f
+        .Err(std.sys.IoError { kind, .. }) => {
+            if (try std.sys.Fs.lstat(full)) is .Ok(lst) && lst.kind is .Symlink {
+                fail .Io { path: full, message: "refusing to follow symlink" }
+            }
+            if kind is .NotFound {
+                return .None
+            }
+            fail .Io { path: full, message: io_kind_str(kind) }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: full, message: io_kind_str(kind) }
+    }
+    match st.kind {
+        .File => .Some(st.len)
+        .Dir => fail .Io { path: full, message: "is a directory" }
+        .Symlink => fail .Io { path: full, message: "refusing to follow symlink" }
+        _ => fail .Io { path: full, message: "not a regular file" }
+    }
+}
+
+priv fn nr_read_manifest_text(dir: str, label: str) -> str needs { std.sys.Fs } fails { LoadError } {
+    let raw = read_nr_manifest_file_bounded(dir, "manifest.json", label, MAX_NR_MANIFEST_BYTES)?
+    let text = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => fail .Io {
+            path: nr_join_child(dir, "manifest.json")
+            message: "manifest.json is not valid UTF-8"
+        }
+    }
+    if nr_has_nul(text) {
+        fail .Io {
+            path: nr_join_child(dir, "manifest.json")
+            message: "manifest.json contains NUL byte"
+        }
+    }
+    text
+}
+
+priv fn nr_load_model_dir(model_dir: str) -> NrLoadedModel needs { std.sys.Fs } fails { LoadError } {
+    let clean_dir = nr_ensure_real_dir(model_dir)?
+    let manifest_json = nr_read_manifest_text(clean_dir, "model manifest")?
+    let (block_count, specs) = match (try opendlss_nr_metal.nr_parse_manifest_stages(manifest_json)) {
+        .Ok(pair) => pair
+        .Err(e) => fail .Io {
+            path: nr_join_child(clean_dir, "manifest.json")
+            message: e.message()
+        }
+    }
+    if specs.len() > MAX_NR_STAGES {
+        fail .Io {
+            path: nr_join_child(clean_dir, "manifest.json")
+            message: "model manifest lists ${specs.len()} stages (limit $MAX_NR_STAGES)"
+        }
+    }
+    let stages: Vec<opendlss_nr_metal.NrNamedBytes> = Vec.with_capacity(specs.len())
+    if !specs.is_empty() {
+        let model_sub = nr_ensure_real_dir(nr_join_child(clean_dir, "model"))?
+        let seen: Set<str> = Set.new()
+        for i in 0u64..specs.len() {
+            let sp = specs[i]
+            let _ = validate_nr_rel_path(sp.file, "stage ${sp.id}")?
+            if sp.packed_byte_len > MAX_NR_STAGE_BYTES {
+                fail .Io {
+                    path: nr_join_child(model_sub, sp.file)
+                    message: "stage ${sp.id} packedByteLength ${sp.packed_byte_len} exceeds limit $MAX_NR_STAGE_BYTES"
+                }
+            }
+            if !seen.insert(sp.file.clone()) {
+                continue
+            }
+            let data = read_nr_manifest_file_bounded(model_sub, sp.file, "stage ${sp.id}", MAX_NR_STAGE_BYTES)?
+            stages.push(opendlss_nr_metal.NrNamedBytes {
+                name: sp.file.clone()
+                data: move data
+            })
+        }
+    }
+    NrLoadedModel {
+        manifest_json
+        block_count
+        stages: move stages
+    }
+}
+
+priv fn nr_record_fixture_file(
+    node: std.json.DocNode,
+    label: str,
+    manifest_path: str,
+    mut seen: Set<str>,
+    mut out: Vec<(str, str)>,
+) fails { LoadError } {
+    if !node.is_object() {
+        return
+    }
+    let .Some(fv) = node.get("file") else { return }
+    let .Some(rel) = fv.as_str() else { return }
+    if rel.is_empty() {
+        return
+    }
+    let _ = validate_nr_rel_path(rel, label)?
+    if seen.insert(rel.clone()) {
+        if out.len() >= MAX_NR_FIXTURE_FILES {
+            fail .Io {
+                path: manifest_path.clone()
+                message: "fixture manifest exceeds $MAX_NR_FIXTURE_FILES file references"
+            }
+        }
+        out.push((rel.clone(), label.clone()))
+    }
+}
+
+priv fn nr_collect_fixture_manifest_files(
+    manifest_text: str,
+    manifest_path: str,
+) -> Vec<(str, str)> fails { LoadError } {
+    let opts = std.json.ParseOptions {
+        max_depth: std.json.MAX_DEPTH
+        surrogates: .Reject
+    }
+    let doc = try { std.json.Doc.parse_with(manifest_text, opts)? } catch {
+        std.json.Bad { .. } => fail .Io { path: manifest_path.clone(), message: "invalid JSON in fixture manifest" }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail .Io { path: manifest_path.clone(), message: "fixture manifest root must be a JSON object" }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, str)> = []
+    if root.get("proxy") is .Some(n) {
+        nr_record_fixture_file(n, "proxy", manifest_path, mut seen, mut out)?
+    }
+    if root.get("inputFeatures") is .Some(n) {
+        nr_record_fixture_file(n, "inputFeatures", manifest_path, mut seen, mut out)?
+    }
+    if root.get("blocks") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            if arr.at(i) is .Some(el) {
+                nr_record_fixture_file(el, "blocks[$i]", manifest_path, mut seen, mut out)?
+            }
+        }
+    }
+    if root.get("transitions") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            if arr.at(i) is .Some(el) {
+                nr_record_fixture_file(el, "transitions[$i]", manifest_path, mut seen, mut out)?
+            }
+        }
+    }
+    if root.get("referenceHead") is .Some(n) {
+        nr_record_fixture_file(n, "referenceHead", manifest_path, mut seen, mut out)?
+    }
+    if root.get("nativeOutput") is .Some(n) {
+        nr_record_fixture_file(n, "nativeOutput", manifest_path, mut seen, mut out)?
+    }
+    move out
+}
+
+priv fn nr_plan_fixture_dir(
+    fixture_dir: str,
+    block_count: u32,
+) -> (str, opendlss_nr_metal.NrFixturePlan) needs { std.sys.Fs } fails { LoadError } {
+    let clean_dir = nr_ensure_real_dir(fixture_dir)?
+    let manifest_path = nr_join_child(clean_dir, "manifest.json")
+    let manifest_text = nr_read_manifest_text(clean_dir, "fixture manifest")?
+    let refs = nr_collect_fixture_manifest_files(manifest_text, manifest_path)?
+    let sizes: Vec<opendlss_nr_metal.NrFileSize> = Vec.with_capacity(refs.len())
+    for i in 0u64..refs.len() {
+        let (rel, label) = refs[i]
+        if nr_stat_rel_regular(clean_dir, rel, label)? is .Some(byte_len) {
+            if byte_len > MAX_NR_FIXTURE_FILE_BYTES {
+                fail .Io {
+                    path: nr_join_child(clean_dir, rel)
+                    message: "$label size $byte_len exceeds limit $MAX_NR_FIXTURE_FILE_BYTES"
+                }
+            }
+            sizes.push(opendlss_nr_metal.NrFileSize { name: rel.clone(), byte_len })
+        }
+    }
+    let plan = match (try opendlss_nr_metal.nr_plan_fixture(manifest_text, block_count, sizes.view_of())) {
+        .Ok(p) => p
+        .Err(e) => fail .Io { path: manifest_path, message: e.message() }
+    }
+    (clean_dir, move plan)
+}
+
+priv fn nr_push_plan_file(
+    fixture_dir: str,
+    rel: str,
+    label: str,
+    mut seen: Set<str>,
+    mut out: Vec<opendlss_nr_metal.NrNamedBytes>,
+) needs { std.sys.Fs } fails { LoadError } {
+    if !seen.insert(rel.clone()) {
+        return
+    }
+    let data = read_nr_manifest_file_bounded(fixture_dir, rel, label, MAX_NR_FIXTURE_FILE_BYTES)?
+    out.push(opendlss_nr_metal.NrNamedBytes { name: rel.clone(), data: move data })
+}
+
+priv fn nr_read_plan_files(
+    fixture_dir: str,
+    plan: opendlss_nr_metal.NrFixturePlan,
+) -> Vec<opendlss_nr_metal.NrNamedBytes> needs { std.sys.Fs } fails { LoadError } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<opendlss_nr_metal.NrNamedBytes> = Vec.with_capacity(plan.boundaries.len() + 3u64)
+    if plan.proxy is .Some(ps) {
+        nr_push_plan_file(fixture_dir, ps.file, "proxy", mut seen, mut out)?
+    }
+    if plan.features is .Some(ff) {
+        nr_push_plan_file(fixture_dir, ff, "inputFeatures", mut seen, mut out)?
+    }
+    for i in 0u64..plan.boundaries.len() {
+        let b = plan.boundaries[i]
+        nr_push_plan_file(fixture_dir, b.file, b.name, mut seen, mut out)?
+    }
+    if plan.head_file is .Some(hf) {
+        nr_push_plan_file(fixture_dir, hf, "referenceHead", mut seen, mut out)?
+    }
+    if plan.output_file is .Some(of) {
+        nr_push_plan_file(fixture_dir, of, "nativeOutput", mut seen, mut out)?
+    }
+    move out
+}
+
+priv fn nr_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Format an `opendlss_nr_metal.NrBenchResult` matching legacy `nr_cli.rs`.
+pub fn format_nr_bench(warmup: u64, iters: u64, r: opendlss_nr_metal.NrBenchResult) -> str {
+    let mib = 1024.0 * 1024.0
+    let out = "opendlss-nr bench: ${r.block_count}-block precision=${r.precision.as_str()} valid=${r.geometry.valid_width}x${r.geometry.valid_height} padded=${r.geometry.full_width}x${r.geometry.full_height} dispatches=${r.dispatches}\n"
+    out.push("  memory: weights=")
+    push_f64_fixed(mut out, r.weight_bytes.to_f64() / mib, 1u8)
+    out.push(" MiB pool=")
+    push_f64_fixed(mut out, r.pool_bytes.to_f64() / mib, 1u8)
+    out.push(" MiB peak_live=")
+    push_f64_fixed(mut out, r.peak_live_bytes.to_f64() / mib, 1u8)
+    out.push(" MiB\n")
+    out.push("  timing ($iters iters, $warmup warmup): min=")
+    push_f64_fixed(mut out, r.min_ms, 3u8)
+    out.push(" ms median=")
+    push_f64_fixed(mut out, r.median_ms, 3u8)
+    out.push(" ms mean=")
+    push_f64_fixed(mut out, r.mean_ms, 3u8)
+    out.push(" ms\n")
+    out
+}
+
+/// Format an `opendlss_nr_metal.NrParityReport` matching legacy `nr_cli.rs`.
+pub fn format_nr_parity(precision: opendlss_nr_metal.NrPrecision, r: opendlss_nr_metal.NrParityReport) -> str {
+    let out = "opendlss-nr parity: ${r.block_count}-block precision=${precision.as_str()} valid=${r.geometry.valid_width}x${r.geometry.valid_height} padded=${r.geometry.full_width}x${r.geometry.full_height} dispatches=${r.dispatches} min="
+    push_f64_fixed(mut out, r.min_ms, 3u8)
+    out.push(" ms\n")
+    out.push("  repeatable=${nr_bool_str(r.repeatable)} instrumented_matches=${nr_bool_str(r.instrumented_matches_production)} nan_weights_replaced=${r.nan_weights_replaced} bit_exact=${r.bit_exact} tolerated=${r.tolerated} failures=${r.failures}\n")
+    for i in 0u64..r.lines.len() {
+        out.push("  ${r.lines[i]}\n")
+    }
+    out
+}
+
+/// Format an `opendlss_nr_metal.NrCompareReport` matching legacy `nr_cli.rs`.
+pub fn format_nr_compare(
+    block_count: u32,
+    precision: opendlss_nr_metal.NrPrecision,
+    geom: opendlss_nr_metal.NrGeometry,
+    c: opendlss_nr_metal.NrCompareReport,
+) -> str {
+    let speedup: f64 = if c.fast_ms > 0.0 { c.exact_ms / c.fast_ms } else { 0.0 }
+    let out = "opendlss-nr compare: ${block_count}-block candidate=${precision.as_str()} vs exact valid=${geom.valid_width}x${geom.valid_height} padded=${geom.full_width}x${geom.full_height}\n"
+    out.push("  timing: fast=")
+    push_f64_fixed(mut out, c.fast_ms, 3u8)
+    out.push(" ms exact=")
+    push_f64_fixed(mut out, c.exact_ms, 3u8)
+    out.push(" ms speedup=")
+    push_f64_fixed(mut out, speedup, 2u8)
+    out.push("x\n")
+    out.push("  head (${c.count} values): exact_bits=${c.exact_bits} signed_zeros=${c.signed_zeros} non_finite=(fast:${c.non_finite_fast}, exact:${c.non_finite_exact}) max_abs=")
+    push_f64_fixed(mut out, c.max_abs, 6u8)
+    out.push(" mean_abs=")
+    push_f64_fixed(mut out, c.mean_abs, 6u8)
+    out.push(" rmse=")
+    push_f64_fixed(mut out, c.rmse, 6u8)
+    out.push(" psnr=")
+    push_f64_fixed(mut out, c.psnr_db, 2u8)
+    out.push(" dB\n")
+    out
+}
+
+/// Execute a parsed `--nr-{bench,parity,compare}` command and return captured output.
+pub fn run_nr_cli(
+    args: NrArgs,
+) -> CliOutput needs { std.sys.Fs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, dlss45_metal.Dlss45Sha256Ffi } {
+    if args.model_dir.trim().is_empty() {
+        return CliOutput.err(EXIT_USAGE_ERROR, "error: --model <dir> is required\n")
+    }
+    if args.mode == .Parity && args.fixture_dir.is_none() {
+        return CliOutput.err(EXIT_USAGE_ERROR, "error: --nr-parity requires --fixture <dir>\n")
+    }
+
+    let loaded = match (try nr_load_model_dir(args.model_dir)) {
+        .Ok(m) => m
+        .Err(le) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${le.message()}\n")
+    }
+
+    let planned_fixture: Option<(str, opendlss_nr_metal.NrFixturePlan)> = match args.mode {
+        .Bench => .None
+        .Parity | .Compare => match args.fixture_dir {
+            .Some(fd) => match (try nr_plan_fixture_dir(fd, loaded.block_count)) {
+                .Ok(p) => .Some(p)
+                .Err(le) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${le.message()}\n")
+            }
+            .None => .None
+        }
+    }
+
+    let synth_geom: Option<opendlss_nr_metal.NrGeometry> = if args.mode == .Compare && planned_fixture.is_none() {
+        let g = match (try opendlss_nr_metal.NrGeometry.from_valid(args.width, args.height)) {
+            .Ok(gv) => gv
+            .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+        }
+        let rows = g.full_width.to_u64() * g.full_height.to_u64()
+        if rows > std.u32.MAX.to_u64() || rows > MAX_NR_FIXTURE_FILE_BYTES / 64u64 {
+            return CliOutput.err(
+                EXIT_RUNTIME_ERROR,
+                "error: nr: synthetic feature tensor for ${g.full_width}x${g.full_height} exceeds limit $MAX_NR_FIXTURE_FILE_BYTES bytes\n",
+            )
+        }
+        .Some(g)
+    } else {
+        .None
+    }
+
+    let .Some(dev) = metal_core.device() else {
+        return CliOutput.err(EXIT_RUNTIME_ERROR, "error: nr: no Metal 4 device available\n")
+    }
+    let open_res = try opendlss_nr_metal.NrSession.open_bytes(
+        dev,
+        loaded.manifest_json,
+        loaded.stages.view_of(),
+        args.verify_hashes,
+    )
+    loaded.stages.clear()
+    let sess = match open_res {
+        .Ok(s) => s
+        .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+    }
+    defer sess.destroy()
+
+    match args.mode {
+        .Bench => {
+            let eff_iters = std.num.max(args.iters, 1u64)
+            match (try sess.bench(args.width, args.height, args.precision, args.warmup, eff_iters)) {
+                .Ok(r) => CliOutput.ok(format_nr_bench(args.warmup, eff_iters, r))
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .Parity => {
+            let .Some((fix_dir, plan)) = planned_fixture else {
+                return CliOutput.err(EXIT_USAGE_ERROR, "error: --nr-parity requires --fixture <dir>\n")
+            }
+            let files = match (try nr_read_plan_files(fix_dir, plan)) {
+                .Ok(fs) => fs
+                .Err(le) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${le.message()}\n")
+            }
+            let vres = try sess.verify_fixture(plan, files.view_of(), args.precision, args.repeat)
+            files.clear()
+            match vres {
+                .Ok(r) => {
+                    let out = format_nr_parity(args.precision, r)
+                    if r.failures > 0u64 {
+                        CliOutput {
+                            exit_code: EXIT_RUNTIME_ERROR
+                            stdout: out
+                            stderr: "error: OpenDLSS-NR parity failed with ${r.failures} failure(s)\n"
+                        }
+                    } else {
+                        CliOutput.ok(out)
+                    }
+                }
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .Compare => {
+            let (geom, features): (opendlss_nr_metal.NrGeometry, Vec<f32>) = match planned_fixture {
+                .Some((fix_dir, plan)) => {
+                    let g = match (try opendlss_nr_metal.NrGeometry.from_valid(plan.valid_width, plan.valid_height)) {
+                        .Ok(gv) => gv
+                        .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+                    }
+                    if g.full_width != plan.full_width || g.full_height != plan.full_height {
+                        return CliOutput.err(
+                            EXIT_RUNTIME_ERROR,
+                            "error: fixture fullDimensions ${plan.full_width}x${plan.full_height} disagree with runtime ${g.full_width}x${g.full_height}\n",
+                        )
+                    }
+                    let feat = if plan.proxy is .Some(ps) {
+                        let raw = match (try read_nr_manifest_file_bounded(fix_dir, ps.file, "proxy", MAX_NR_FIXTURE_FILE_BYTES)) {
+                            .Ok(b) => b
+                            .Err(le) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${le.message()}\n")
+                        }
+                        let proxy_f32 = opendlss_nr_metal.bytes_to_f32_vec(raw.view_of())
+                        raw.clear()
+                        match (try sess.preprocess_proxy(g, proxy_f32.view_of(), ps.width, ps.height, ps.conditioning)) {
+                            .Ok(f) => f
+                            .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+                        }
+                    } else if plan.features is .Some(ff) {
+                        let raw = match (try read_nr_manifest_file_bounded(fix_dir, ff, "inputFeatures", MAX_NR_FIXTURE_FILE_BYTES)) {
+                            .Ok(b) => b
+                            .Err(le) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${le.message()}\n")
+                        }
+                        opendlss_nr_metal.bytes_to_f32_vec(raw.view_of())
+                    } else {
+                        return CliOutput.err(EXIT_RUNTIME_ERROR, "error: nr: fixture plan missing both proxy and inputFeatures\n")
+                    }
+                    (g, move feat)
+                }
+                .None => {
+                    let g = match synth_geom {
+                        .Some(gv) => gv
+                        .None => match (try opendlss_nr_metal.NrGeometry.from_valid(args.width, args.height)) {
+                            .Ok(gv) => gv
+                            .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+                        }
+                    }
+                    let n_feat = g.full_rows().to_u64() * 16u64
+                    let feat: Vec<f32> = Vec.with_capacity(n_feat)
+                    for _ in 0u64..n_feat {
+                        feat.push(NR_SYNTHETIC_FEATURE_VAL)
+                    }
+                    (g, move feat)
+                }
+            }
+            match (try sess.compare_vs_exact(geom, features.view_of(), args.precision)) {
+                .Ok(c) => CliOutput.ok(format_nr_compare(sess.block_count(), args.precision, geom, c))
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+    }
+}
