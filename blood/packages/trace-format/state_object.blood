@@ -1,0 +1,316 @@
+/// Pure-Blood, zero-FFI binary codec for replayable DXR `ID3D12StateObject`
+/// subobject descriptors carried by `Call.CreateStateObjectDesc` (op `115`)
+/// and `Call.AddToStateObjectDesc` (op `116`).
+///
+/// Legacy `Call.CreateStateObject` (op `18`) and `Call.AddToStateObject`
+/// (op `19`) remain header-only for full backward compatibility with existing
+/// `AW2DTRC\0` v1 traces.
+namespace trace_format
+
+/// Current serialized `StateObjectDesc` payload version.
+pub const STATE_OBJECT_DESC_VERSION: u32 = 1
+
+priv const ASSOC_TARGET_SUBOBJECT_INDEX: u8 = 0
+priv const ASSOC_TARGET_DXIL_SUBOBJECT_NAME: u8 = 1
+
+/// `D3D12_EXPORT_DESC` with strings inlined.
+@derive(Eq, Show)
+pub struct StateObjectExport {
+    pub name: str
+    pub export_to_rename: str = ""
+    pub flags: u32 = 0
+}
+
+/// `D3D12_DXIL_LIBRARY_DESC` with bytecode and export list inlined.
+@derive(Eq, Show)
+pub struct StateObjectLibrary {
+    pub bytecode: Vec<u8>
+    pub exports: Vec<StateObjectExport> = []
+}
+
+/// `D3D12_EXISTING_COLLECTION_DESC` referencing a previously recorded collection id.
+@derive(Eq, Show)
+pub struct StateObjectCollection {
+    pub collection: u64
+    pub exports: Vec<StateObjectExport> = []
+}
+
+/// `D3D12_HIT_GROUP_DESC` with strings inlined.
+@derive(Eq, Show)
+pub struct StateObjectHitGroup {
+    pub export_name: str
+    pub hit_group_type: u32 = 0
+    pub any_hit: str = ""
+    pub closest_hit: str = ""
+    pub intersection: str = ""
+}
+
+/// `D3D12_RAYTRACING_SHADER_CONFIG`.
+@derive(Copy, Eq, Hash, Show)
+pub struct StateObjectShaderConfig {
+    pub max_payload_size_in_bytes: u32 = 0
+    pub max_attribute_size_in_bytes: u32 = 0
+}
+
+/// `D3D12_RAYTRACING_PIPELINE_CONFIG` / `CONFIG1`.
+@derive(Copy, Eq, Hash, Show)
+pub struct StateObjectPipelineConfig {
+    pub max_trace_recursion_depth: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// `D3D12_LOCAL_ROOT_SIGNATURE` subobject, referenced either by recorded
+/// `CreateRootSignature` id or by an inline serialized `RTS0`/DXBC blob.
+@derive(Eq, Show)
+pub struct StateObjectLocalRootSig {
+    pub subobject_index: u32 = std.u32.MAX
+    pub name: str = ""
+    pub root_signature: u64 = 0
+    pub blob: Vec<u8> = []
+}
+
+/// Target of a DXR subobject-to-exports association (`D3D12_STATE_SUBOBJECT_TYPE` 7 or 8).
+@derive(Eq, Show)
+pub enum StateObjectAssociationTarget {
+    SubobjectIndex(u32)
+    DxilSubobjectName(str)
+}
+
+/// `D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION` / `DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION`.
+@derive(Eq, Show)
+pub struct StateObjectAssociation {
+    pub target: StateObjectAssociationTarget
+    pub exports: Vec<str> = []
+}
+
+/// Flattened `D3D12_STATE_OBJECT_DESC` payload encoded by `encode_state_object_desc`.
+@derive(Eq, Show)
+pub struct StateObjectDesc {
+    pub state_object_flags: u32 = 0
+    pub node_mask: u32 = 0
+    pub global_root_signature: u64 = 0
+    pub global_root_signature_blob: Vec<u8> = []
+    pub shader_config: Option<StateObjectShaderConfig> = .None
+    pub pipeline_config: Option<StateObjectPipelineConfig> = .None
+    pub libraries: Vec<StateObjectLibrary> = []
+    pub existing_collections: Vec<StateObjectCollection> = []
+    pub hit_groups: Vec<StateObjectHitGroup> = []
+    pub local_root_sigs: Vec<StateObjectLocalRootSig> = []
+    pub associations: Vec<StateObjectAssociation> = []
+}
+
+priv fn bytes_to_owned_vec(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn checked_count_bound(n: u64, min_item_bytes: u64, d: Dec, data: [u8]) fails { TraceError } {
+    if n == 0u64 {
+        return
+    }
+    let rem = data.len() - d.pos()
+    let max_items = rem / min_item_bytes
+    if n > max_items {
+        fail .PayloadTooShort
+    }
+}
+
+priv fn encode_so_exports(mut e: Enc, exports: [StateObjectExport]) fails { TraceError } {
+    e.put_u32(checked_u32_len(exports.len())?)
+    for i in 0u64..exports.len() {
+        let ex = exports[i]
+        e.put_str(ex.name)?
+        e.put_str(ex.export_to_rename)?
+        e.put_u32(ex.flags)
+    }
+}
+
+priv fn decode_so_exports(mut d: Dec, data: [u8]) -> Vec<StateObjectExport> fails { TraceError } {
+    let n = d.u32(data)?.to_u64()
+    // Each export is at least 2 blob headers (5 B each) + u32 flags (4 B) = 14 B.
+    checked_count_bound(n, 14u64, d, data)?
+    let out: Vec<StateObjectExport> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let name = d.str(data)?
+        let export_to_rename = d.str(data)?
+        let flags = d.u32(data)?
+        out.push(StateObjectExport { name, export_to_rename, flags })
+    }
+    out
+}
+
+/// Encode `desc` into a self-contained, deduplicated payload suitable for
+/// `Call.CreateStateObjectDesc.desc` or `Call.AddToStateObjectDesc.desc`.
+pub fn encode_state_object_desc(desc: StateObjectDesc) -> Vec<u8> fails { TraceError } {
+    let e = Enc.new()
+    e.put_u32(STATE_OBJECT_DESC_VERSION)
+    e.put_u32(desc.state_object_flags)
+    e.put_u32(desc.node_mask)
+    e.put_u64(desc.global_root_signature)
+    e.put_blob(desc.global_root_signature_blob.view_of())?
+    match desc.shader_config {
+        .None => e.put_bool(false)
+        .Some(sc) => {
+            e.put_bool(true)
+            e.put_u32(sc.max_payload_size_in_bytes)
+            e.put_u32(sc.max_attribute_size_in_bytes)
+        }
+    }
+    match desc.pipeline_config {
+        .None => e.put_bool(false)
+        .Some(pc) => {
+            e.put_bool(true)
+            e.put_u32(pc.max_trace_recursion_depth)
+            e.put_u32(pc.flags)
+        }
+    }
+    e.put_u32(checked_u32_len(desc.libraries.len())?)
+    for i in 0u64..desc.libraries.len() {
+        let lib = desc.libraries[i]
+        e.put_blob(lib.bytecode.view_of())?
+        encode_so_exports(mut e, lib.exports.view_of())?
+    }
+    e.put_u32(checked_u32_len(desc.existing_collections.len())?)
+    for i in 0u64..desc.existing_collections.len() {
+        let coll = desc.existing_collections[i]
+        e.put_u64(coll.collection)
+        encode_so_exports(mut e, coll.exports.view_of())?
+    }
+    e.put_u32(checked_u32_len(desc.hit_groups.len())?)
+    for i in 0u64..desc.hit_groups.len() {
+        let hg = desc.hit_groups[i]
+        e.put_str(hg.export_name)?
+        e.put_u32(hg.hit_group_type)
+        e.put_str(hg.any_hit)?
+        e.put_str(hg.closest_hit)?
+        e.put_str(hg.intersection)?
+    }
+    e.put_u32(checked_u32_len(desc.local_root_sigs.len())?)
+    for i in 0u64..desc.local_root_sigs.len() {
+        let lrs = desc.local_root_sigs[i]
+        e.put_u32(lrs.subobject_index)
+        e.put_str(lrs.name)?
+        e.put_u64(lrs.root_signature)
+        e.put_blob(lrs.blob.view_of())?
+    }
+    e.put_u32(checked_u32_len(desc.associations.len())?)
+    for i in 0u64..desc.associations.len() {
+        let a = desc.associations[i]
+        match a.target {
+            .SubobjectIndex(idx) => {
+                e.put_u8(ASSOC_TARGET_SUBOBJECT_INDEX)
+                e.put_u32(idx)
+            }
+            .DxilSubobjectName(name) => {
+                e.put_u8(ASSOC_TARGET_DXIL_SUBOBJECT_NAME)
+                e.put_str(name)?
+            }
+        }
+        e.put_u32(checked_u32_len(a.exports.len())?)
+        for j in 0u64..a.exports.len() {
+            e.put_str(a.exports[j])?
+        }
+    }
+    e.into_vec()
+}
+
+/// Decode a `StateObjectDesc` payload produced by `encode_state_object_desc`.
+pub fn decode_state_object_desc(data: [u8]) -> StateObjectDesc fails { TraceError } {
+    let d = Dec.new()
+    let version = d.u32(data)?
+    if version != STATE_OBJECT_DESC_VERSION {
+        fail .UnsupportedVersion { found: version, expected: STATE_OBJECT_DESC_VERSION }
+    }
+    let state_object_flags = d.u32(data)?
+    let node_mask = d.u32(data)?
+    let global_root_signature = d.u64(data)?
+    let global_root_signature_blob = bytes_to_owned_vec(d.blob(data)?)
+    let shader_config: Option<StateObjectShaderConfig> = if d.bool(data)? {
+        let max_payload_size_in_bytes = d.u32(data)?
+        let max_attribute_size_in_bytes = d.u32(data)?
+        .Some(StateObjectShaderConfig { max_payload_size_in_bytes, max_attribute_size_in_bytes })
+    } else {
+        .None
+    }
+    let pipeline_config: Option<StateObjectPipelineConfig> = if d.bool(data)? {
+        let max_trace_recursion_depth = d.u32(data)?
+        let flags = d.u32(data)?
+        .Some(StateObjectPipelineConfig { max_trace_recursion_depth, flags })
+    } else {
+        .None
+    }
+    let n_libs = d.u32(data)?.to_u64()
+    checked_count_bound(n_libs, 9u64, d, data)?
+    let libraries: Vec<StateObjectLibrary> = Vec.with_capacity(n_libs)
+    for _ in 0u64..n_libs {
+        let bytecode = bytes_to_owned_vec(d.blob(data)?)
+        let exports = decode_so_exports(mut d, data)?
+        libraries.push(StateObjectLibrary { bytecode, exports })
+    }
+    let n_colls = d.u32(data)?.to_u64()
+    checked_count_bound(n_colls, 12u64, d, data)?
+    let existing_collections: Vec<StateObjectCollection> = Vec.with_capacity(n_colls)
+    for _ in 0u64..n_colls {
+        let collection = d.u64(data)?
+        let exports = decode_so_exports(mut d, data)?
+        existing_collections.push(StateObjectCollection { collection, exports })
+    }
+    let n_hgs = d.u32(data)?.to_u64()
+    checked_count_bound(n_hgs, 24u64, d, data)?
+    let hit_groups: Vec<StateObjectHitGroup> = Vec.with_capacity(n_hgs)
+    for _ in 0u64..n_hgs {
+        let export_name = d.str(data)?
+        let hit_group_type = d.u32(data)?
+        let any_hit = d.str(data)?
+        let closest_hit = d.str(data)?
+        let intersection = d.str(data)?
+        hit_groups.push(StateObjectHitGroup { export_name, hit_group_type, any_hit, closest_hit, intersection })
+    }
+    let n_lrs = d.u32(data)?.to_u64()
+    checked_count_bound(n_lrs, 22u64, d, data)?
+    let local_root_sigs: Vec<StateObjectLocalRootSig> = Vec.with_capacity(n_lrs)
+    for _ in 0u64..n_lrs {
+        let subobject_index = d.u32(data)?
+        let name = d.str(data)?
+        let root_signature = d.u64(data)?
+        let blob = bytes_to_owned_vec(d.blob(data)?)
+        local_root_sigs.push(StateObjectLocalRootSig { subobject_index, name, root_signature, blob })
+    }
+    let n_assocs = d.u32(data)?.to_u64()
+    checked_count_bound(n_assocs, 9u64, d, data)?
+    let associations: Vec<StateObjectAssociation> = Vec.with_capacity(n_assocs)
+    for _ in 0u64..n_assocs {
+        let tag = d.u8(data)?
+        let target: StateObjectAssociationTarget = if tag == ASSOC_TARGET_SUBOBJECT_INDEX {
+            .SubobjectIndex(d.u32(data)?)
+        } else if tag == ASSOC_TARGET_DXIL_SUBOBJECT_NAME {
+            .DxilSubobjectName(d.str(data)?)
+        } else {
+            fail .BadBlobTag { tag }
+        }
+        let n_exp = d.u32(data)?.to_u64()
+        checked_count_bound(n_exp, 5u64, d, data)?
+        let exports: Vec<str> = Vec.with_capacity(n_exp)
+        for _ in 0u64..n_exp {
+            exports.push(d.str(data)?)
+        }
+        associations.push(StateObjectAssociation { target, exports })
+    }
+    if d.pos() != data.len() {
+        fail .TrailingBytes { record: 0, op_name: "StateObjectDesc", extra: data.len() - d.pos() }
+    }
+    StateObjectDesc {
+        state_object_flags
+        node_mask
+        global_root_signature
+        global_root_signature_blob
+        shader_config
+        pipeline_config
+        libraries
+        existing_collections
+        hit_groups
+        local_root_sigs
+        associations
+    }
+}

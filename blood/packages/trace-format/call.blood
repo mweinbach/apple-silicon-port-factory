@@ -117,6 +117,12 @@ pub enum Call {
     Present { swapchain: u64, sync_interval: u32, flags: u32 }
     /// End of a frame boundary hint (written after Present returns).
     FrameEnd { frame: u64 }
+    /// `ID3D12Device5::CreateStateObject` with a serialized `StateObjectDesc` payload
+    /// (`encode_state_object_desc`). Additive companion to header-only `CreateStateObject` (18).
+    CreateStateObjectDesc { device: u64, state_object: u64, state_object_type: u32, num_subobjects: u32, num_exports: u32, num_hit_groups: u32, desc: [u8] }
+    /// `ID3D12Device7::AddToStateObject` with a serialized `StateObjectDesc` payload
+    /// (`encode_state_object_desc`). Additive companion to header-only `AddToStateObject` (19).
+    AddToStateObjectDesc { device: u64, state_object: u64, base: u64, state_object_type: u32, num_subobjects: u32, num_exports: u32, num_hit_groups: u32, desc: [u8] }
 }
 
 /// Return the wire opcode for `call`.
@@ -204,6 +210,8 @@ pub fn Call.op(call: Call) -> u16 {
         .ResizeBuffers { .. } => 112u16
         .Present { .. } => 113u16
         .FrameEnd { .. } => 114u16
+        .CreateStateObjectDesc { .. } => 115u16
+        .AddToStateObjectDesc { .. } => 116u16
     }
 }
 
@@ -292,6 +300,8 @@ pub fn Call.name(call: Call) -> str {
         .ResizeBuffers { .. } => "ResizeBuffers"
         .Present { .. } => "Present"
         .FrameEnd { .. } => "FrameEnd"
+        .CreateStateObjectDesc { .. } => "CreateStateObjectDesc"
+        .AddToStateObjectDesc { .. } => "AddToStateObjectDesc"
     }
 }
 
@@ -380,6 +390,8 @@ pub fn Call.op_name(op: u16) -> Option<str> {
         112u16 => .Some("ResizeBuffers")
         113u16 => .Some("Present")
         114u16 => .Some("FrameEnd")
+        115u16 => .Some("CreateStateObjectDesc")
+        116u16 => .Some("AddToStateObjectDesc")
         _ => .None
     }
 }
@@ -865,6 +877,25 @@ pub fn Call.encode(call: Call, mut e: Enc) fails { TraceError } {
         }
         .FrameEnd { frame } => {
             e.put_u64(frame)
+        }
+        .CreateStateObjectDesc { device, state_object, state_object_type, num_subobjects, num_exports, num_hit_groups, desc } => {
+            e.put_u64(device)
+            e.put_u64(state_object)
+            e.put_u32(state_object_type)
+            e.put_u32(num_subobjects)
+            e.put_u32(num_exports)
+            e.put_u32(num_hit_groups)
+            e.put_blob(desc)?
+        }
+        .AddToStateObjectDesc { device, state_object, base, state_object_type, num_subobjects, num_exports, num_hit_groups, desc } => {
+            e.put_u64(device)
+            e.put_u64(state_object)
+            e.put_u64(base)
+            e.put_u32(state_object_type)
+            e.put_u32(num_subobjects)
+            e.put_u32(num_exports)
+            e.put_u32(num_hit_groups)
+            e.put_blob(desc)?
         }
     }
 }
@@ -1433,6 +1464,27 @@ pub fn Call.decode(op: u16, mut d: Dec, data: [u8]) -> Call from { data } fails 
             let frame = d.u64(data)?
             .FrameEnd { frame }
         }
+        115u16 => {
+            let device = d.u64(data)?
+            let state_object = d.u64(data)?
+            let state_object_type = d.u32(data)?
+            let num_subobjects = d.u32(data)?
+            let num_exports = d.u32(data)?
+            let num_hit_groups = d.u32(data)?
+            let desc = d.blob(data)?
+            .CreateStateObjectDesc { device, state_object, state_object_type, num_subobjects, num_exports, num_hit_groups, desc }
+        }
+        116u16 => {
+            let device = d.u64(data)?
+            let state_object = d.u64(data)?
+            let base = d.u64(data)?
+            let state_object_type = d.u32(data)?
+            let num_subobjects = d.u32(data)?
+            let num_exports = d.u32(data)?
+            let num_hit_groups = d.u32(data)?
+            let desc = d.blob(data)?
+            .AddToStateObjectDesc { device, state_object, base, state_object_type, num_subobjects, num_exports, num_hit_groups, desc }
+        }
         _ => fail .UnknownOp { op }
     }
 }
@@ -1766,6 +1818,14 @@ impl std.Eq for Call {
             }
             .FrameEnd { frame: a_frame } => match rhs {
                 .FrameEnd { frame: b_frame } => a_frame == b_frame
+                _ => false
+            }
+            .CreateStateObjectDesc { device: a_device, state_object: a_state_object, state_object_type: a_state_object_type, num_subobjects: a_num_subobjects, num_exports: a_num_exports, num_hit_groups: a_num_hit_groups, desc: a_desc } => match rhs {
+                .CreateStateObjectDesc { device: b_device, state_object: b_state_object, state_object_type: b_state_object_type, num_subobjects: b_num_subobjects, num_exports: b_num_exports, num_hit_groups: b_num_hit_groups, desc: b_desc } => a_device == b_device && a_state_object == b_state_object && a_state_object_type == b_state_object_type && a_num_subobjects == b_num_subobjects && a_num_exports == b_num_exports && a_num_hit_groups == b_num_hit_groups && std.bytes.eq(a_desc, b_desc)
+                _ => false
+            }
+            .AddToStateObjectDesc { device: a_device, state_object: a_state_object, base: a_base, state_object_type: a_state_object_type, num_subobjects: a_num_subobjects, num_exports: a_num_exports, num_hit_groups: a_num_hit_groups, desc: a_desc } => match rhs {
+                .AddToStateObjectDesc { device: b_device, state_object: b_state_object, base: b_base, state_object_type: b_state_object_type, num_subobjects: b_num_subobjects, num_exports: b_num_exports, num_hit_groups: b_num_hit_groups, desc: b_desc } => a_device == b_device && a_state_object == b_state_object && a_base == b_base && a_state_object_type == b_state_object_type && a_num_subobjects == b_num_subobjects && a_num_exports == b_num_exports && a_num_hit_groups == b_num_hit_groups && std.bytes.eq(a_desc, b_desc)
                 _ => false
             }
         }
@@ -2568,6 +2628,40 @@ priv fn push_call_fields(call: Call, mut out: str) {
         .FrameEnd { frame } => {
             out.push("frame: ")
             std.text.push_u64(mut out, frame)
+        }
+        .CreateStateObjectDesc { device, state_object, state_object_type, num_subobjects, num_exports, num_hit_groups, desc } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", state_object: ")
+            std.text.push_u64(mut out, state_object)
+            out.push(", state_object_type: ")
+            std.text.push_u64(mut out, state_object_type.to_u64())
+            out.push(", num_subobjects: ")
+            std.text.push_u64(mut out, num_subobjects.to_u64())
+            out.push(", num_exports: ")
+            std.text.push_u64(mut out, num_exports.to_u64())
+            out.push(", num_hit_groups: ")
+            std.text.push_u64(mut out, num_hit_groups.to_u64())
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+        }
+        .AddToStateObjectDesc { device, state_object, base, state_object_type, num_subobjects, num_exports, num_hit_groups, desc } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", state_object: ")
+            std.text.push_u64(mut out, state_object)
+            out.push(", base: ")
+            std.text.push_u64(mut out, base)
+            out.push(", state_object_type: ")
+            std.text.push_u64(mut out, state_object_type.to_u64())
+            out.push(", num_subobjects: ")
+            std.text.push_u64(mut out, num_subobjects.to_u64())
+            out.push(", num_exports: ")
+            std.text.push_u64(mut out, num_exports.to_u64())
+            out.push(", num_hit_groups: ")
+            std.text.push_u64(mut out, num_hit_groups.to_u64())
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
         }
     }
     out.push(" }")

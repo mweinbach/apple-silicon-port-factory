@@ -521,18 +521,21 @@ test "blob tag back reference utf8 and array bounds rejection" {
     assert TraceError.BlobRefOutOfRange { index: 3, count: 1 }.message() == "blob back-reference 3 out of range"
 }
 
-test "op numbers are unique and cover all 82 calls" {
+test "op numbers are unique and cover all 84 calls" {
     let seen: Set<str> = Set.new()
     for op_u32 in 0u32..=65535u32 {
         if Call.op_name(op_u32.to_u16()) is .Some(name) {
             assert seen.insert(name)
         }
     }
-    assert seen.len() == 82
+    assert seen.len() == 84
     assert Call.op_name(73u16) == .Some("ExecuteIndirect")
     assert Call.op_name(74u16) == .Some("DispatchMesh")
+    assert Call.op_name(115u16) == .Some("CreateStateObjectDesc")
+    assert Call.op_name(116u16) == .Some("AddToStateObjectDesc")
     assert Call.op_name(0u16) is .None
     assert Call.op_name(28u16) is .None
+    assert Call.op_name(117u16) is .None
     assert Call.op_name(65535u16) is .None
 }
 
@@ -1182,4 +1185,87 @@ test "UploadPageTracker tracks 4 KiB XXH64 dirty pages and coalesces WriteResour
     assert tracker.untrack(0x100)
     assert !tracker.untrack(0x100)
     assert tracker.tracked_count() == 0
+}
+
+test "StateObjectDesc payload and opcodes 115/116 round trip with dedup and validation" {
+    let dxil = make_test_blob(512u64, 0x42u8)
+    let rs_blob = make_test_blob(64u64, 0x11u8)
+    let desc = StateObjectDesc {
+        state_object_flags: 0x4u32
+        node_mask: 1u32
+        global_root_signature: 0x9000u64
+        global_root_signature_blob: rs_blob.clone()
+        shader_config: .Some(StateObjectShaderConfig { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+        pipeline_config: .Some(StateObjectPipelineConfig { max_trace_recursion_depth: 2u32, flags: 0x100u32 })
+        libraries: [
+            StateObjectLibrary {
+                bytecode: dxil.clone()
+                exports: [StateObjectExport { name: "RayGen", export_to_rename: "RayGenOrig", flags: 0u32 }]
+            }
+            StateObjectLibrary { bytecode: dxil.clone(), exports: [] }
+        ]
+        existing_collections: [StateObjectCollection { collection: 0x5500u64, exports: [] }]
+        hit_groups: [StateObjectHitGroup { export_name: "HG0", hit_group_type: 0u32, any_hit: "AH", closest_hit: "CH", intersection: "" }]
+        local_root_sigs: [StateObjectLocalRootSig { subobject_index: 3u32, name: "LRS0", root_signature: 0x9010u64, blob: [] }]
+        associations: [
+            StateObjectAssociation { target: .SubobjectIndex(3u32), exports: ["CH"] }
+            StateObjectAssociation { target: .DxilSubobjectName("LRS0"), exports: [] }
+        ]
+    }
+    let enc = encode_state_object_desc(desc)?
+    // Second 512-byte DXIL blob is deduplicated inside `encode_state_object_desc`.
+    assert enc.len() < 900u64
+    let dec = decode_state_object_desc(enc.view_of())?
+    assert dec == desc
+
+    // Empty default descriptor round-trips cleanly.
+    let empty_enc = encode_state_object_desc(StateObjectDesc {})?
+    assert decode_state_object_desc(empty_enc.view_of())? == StateObjectDesc {}
+
+    // Error handling: bad version, truncated, bad association target tag, trailing bytes, huge count.
+    let bad_ver = enc.clone()
+    bad_ver[0] = 99u8
+    assert_trace_err(try decode_state_object_desc(bad_ver.view_of()), .UnsupportedVersion { found: 99u32, expected: 1u32 })
+    assert_trace_err(try decode_state_object_desc(enc.view_of()[0u64..10u64]), .PayloadTooShort)
+    let trailing = enc.clone()
+    trailing.push(0xAAu8)
+    assert_trace_err(try decode_state_object_desc(trailing.view_of()), .TrailingBytes { record: 0u64, op_name: "StateObjectDesc", extra: 1u64 })
+    let bad_cnt = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut bad_cnt, STATE_OBJECT_DESC_VERSION)
+    port_bytes.append_u32_le(mut bad_cnt, 0u32)
+    port_bytes.append_u32_le(mut bad_cnt, 0u32)
+    port_bytes.append_u64_le(mut bad_cnt, 0u64)
+    port_bytes.append_u8(mut bad_cnt, 0u8)
+    port_bytes.append_u32_le(mut bad_cnt, 0u32)
+    port_bytes.append_u8(mut bad_cnt, 0u8)
+    port_bytes.append_u8(mut bad_cnt, 0u8)
+    port_bytes.append_u32_le(mut bad_cnt, 0xFFFF_FFFFu32)
+    assert_trace_err(try decode_state_object_desc(bad_cnt.view_of()), .PayloadTooShort)
+
+    // Opcodes 115 and 116 round-trip, report as creations in stats, and format in dump_line.
+    assert_call_round_trip(
+        Call.CreateStateObjectDesc {
+            device: 1u64, state_object: 2u64, state_object_type: 3u32,
+            num_subobjects: 4u32, num_exports: 2u32, num_hit_groups: 1u32, desc: enc.view_of(),
+        },
+        115u16,
+        "CreateStateObjectDesc",
+    )?
+    assert_call_round_trip(
+        Call.AddToStateObjectDesc {
+            device: 1u64, state_object: 3u64, base: 2u64, state_object_type: 3u32,
+            num_subobjects: 1u32, num_exports: 3u32, num_hit_groups: 1u32, desc: enc.view_of(),
+        },
+        116u16,
+        "AddToStateObjectDesc",
+    )?
+
+    let w = Writer.new()
+    w.write(.CreateStateObject { device: 1, state_object: 10, state_object_type: 3, num_subobjects: 1, num_exports: 1, num_hit_groups: 0 }, 0, 100)?
+    w.write(.CreateStateObjectDesc { device: 1, state_object: 11, state_object_type: 3, num_subobjects: 1, num_exports: 1, num_hit_groups: 0, desc: enc.view_of() }, 0, 200)?
+    w.write(.AddToStateObjectDesc { device: 1, state_object: 12, base: 11, state_object_type: 3, num_subobjects: 1, num_exports: 2, num_hit_groups: 1, desc: enc.view_of() }, 0, 300)?
+    let st = stats(w.as_bytes(), .None)?
+    assert st.records == 3u64 && st.created == 3u64 && st.decode_errors.is_empty()
+    let dumped = dump(w.as_bytes(), .None)?
+    assert dumped.contains("CreateStateObject ") && dumped.contains("CreateStateObjectDesc ") && dumped.contains("AddToStateObjectDesc ")
 }

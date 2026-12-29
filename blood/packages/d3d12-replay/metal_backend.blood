@@ -86,6 +86,18 @@ pub struct MetalBackend {
     priv cs_psos: Map<u64, d3d12_pipeline.ComputePsoId>
     priv mesh_psos: Map<u64, LiveMeshPso>
     priv active_mesh_pso: Map<u64, u64>
+    priv state_objects: Map<u64, d3d12_extras.StateObject>
+    priv retired_state_objects: Vec<d3d12_extras.StateObject>
+    priv list_active_state_object: Map<u64, u64>
+    priv list_unsupported_state_object: Set<u64>
+    priv rt_accels: d3d12_extras.RtAccelRegistry
+    priv rt_faults: d3d12_extras.RtFaultTracker
+    priv rt_reloc: DxrRelocState
+    priv list_rt_fault_slots: Map<u64, d3d12_extras.RtFaultSlot>
+    priv list_reloc_fault_slots: Map<u64, u32>
+    priv list_rt_staging_resources: Map<u64, Vec<d3d12_resources.ResourceId>>
+    priv pending_rt_faults: Map<u64, Vec<d3d12_extras.RtFaultSlot>>
+    priv pending_reloc_faults: Map<u64, Vec<u32>>
     priv list_unsupported_pso: Set<u64>
     priv list_has_topology: Set<u64>
     priv list_draws: Map<u64, u32>
@@ -175,6 +187,18 @@ pub fn MetalBackend.open(
         cs_psos: Map.new()
         mesh_psos: Map.new()
         active_mesh_pso: Map.new()
+        state_objects: Map.new()
+        retired_state_objects: []
+        list_active_state_object: Map.new()
+        list_unsupported_state_object: Set.new()
+        rt_accels: d3d12_extras.RtAccelRegistry.new()
+        rt_faults: d3d12_extras.RtFaultTracker.new()
+        rt_reloc: dxr_reloc_new()
+        list_rt_fault_slots: Map.new()
+        list_reloc_fault_slots: Map.new()
+        list_rt_staging_resources: Map.new()
+        pending_rt_faults: Map.new()
+        pending_reloc_faults: Map.new()
         list_unsupported_pso: Set.new()
         list_has_topology: Set.new()
         list_draws: Map.new()
@@ -294,6 +318,7 @@ pub fn MetalBackend.prepare_bench_iteration(
                         bump_alloc_unsubmitted(mut b.alloc_unsubmitted, meta.alloc_rec, -1)
                     }
                     b.lists.insert(lrec, LiveListMeta { id: meta.id, alloc_rec: meta.alloc_rec, list_type: meta.list_type, has_unsubmitted: false })
+                    dxr_discard_list_resources(mut b, lrec)
                     b.reset_list_tracking(lrec, 0u64)
                 }
             }
@@ -313,6 +338,7 @@ pub fn MetalBackend.destroy(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, 
         b.dev.mark_device_removed(d3d12_resources.DXGI_ERROR_DEVICE_REMOVED)
     }
     b.rt.destroy()
+    dxr_destroy_state(mut b)
     while (try b.retired_query_heaps.pop()) is .Ok(qh) {
         qh.destroy(mut b.dev)
     }
@@ -505,6 +531,9 @@ priv fn MetalBackend.flush_retired(mut b: MetalBackend) needs { port_metal4.Meta
     while (try b.retired_cs_psos.pop()) is .Ok(pid) {
         let _ = b.psos.release_compute_pso(pid)
     }
+    while (try b.retired_state_objects.pop()) is .Ok(so) {
+        so.destroy_with_device(b.dev)
+    }
     while (try b.retired_query_heaps.pop()) is .Ok(qh) {
         qh.destroy(mut b.dev)
     }
@@ -539,6 +568,8 @@ priv fn MetalBackend.drain_unblocked_queues(mut b: MetalBackend) needs { port_me
         }
         let _ = b.queue_busy.remove(qrec)
         let _ = b.queue_waits.remove(qrec)
+        let (rt_bits, reloc_bits) = dxr_retire_queue_faults(mut b, qrec)
+        dxr_note_fault_bits(mut b, rt_bits, reloc_bits)
     }
     let still_retired: Vec<(u64, d3d12_cmdlist.QueueId)> = []
     while (try b.retired_queues.pop()) is .Ok(pair) {
@@ -553,6 +584,8 @@ priv fn MetalBackend.drain_unblocked_queues(mut b: MetalBackend) needs { port_me
             }
             let _ = b.queue_busy.remove(pair.0)
             let _ = b.queue_waits.remove(pair.0)
+            let (rt_bits, reloc_bits) = dxr_retire_queue_faults(mut b, pair.0)
+            dxr_note_fault_bits(mut b, rt_bits, reloc_bits)
         }
     }
     b.retired_queues = still_retired
@@ -742,11 +775,32 @@ priv fn MetalBackend.resolve_pso_id(b: MetalBackend, rec_id: u64) -> d3d12_cmdli
     fail .Failed { message: "unknown pipeline state ${fmt_hex(rec_id)}" }
 }
 
+priv fn mb_note_cleanup_err(mut b: MetalBackend, ctx: str, msg: str) {
+    b.note_cleanup_err(ctx, msg)
+}
+
+priv fn mb_blocked_queues(b: MetalBackend) -> Vec<u64> {
+    b.blocked_queues()
+}
+
+priv fn mb_flush_retired(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    b.flush_retired()
+}
+
+priv fn mb_translate_va(b: MetalBackend, rec_va: u64) -> u64 fails { BackendError } {
+    b.translate_va(rec_va)?
+}
+
+priv fn mb_get_list_id(b: MetalBackend, rec_id: u64) -> d3d12_cmdlist.CmdListId fails { BackendError } {
+    b.get_list_id(rec_id)?
+}
+
 priv fn MetalBackend.reset_list_tracking(mut b: MetalBackend, list_rec: u64, pso_rec: u64) {
     let _ = b.list_has_topology.remove(list_rec)
     let _ = b.list_draws.remove(list_rec)
     let _ = b.list_dispatches.remove(list_rec)
     let _ = b.list_barriers.remove(list_rec)
+    dxr_clear_list_state_object(mut b, list_rec)
     if pso_rec == 0u64 {
         let _ = b.active_mesh_pso.remove(list_rec)
         let _ = b.list_unsupported_pso.remove(list_rec)
@@ -2215,6 +2269,8 @@ priv fn MetalBackend.handle_release(mut b: MetalBackend, object: u64) -> Handled
             bump_alloc_unsubmitted(mut b.alloc_unsubmitted, meta.alloc_rec, -1)
         }
         let _ = b.active_mesh_pso.remove(object)
+        dxr_clear_list_state_object(mut b, object)
+        dxr_discard_list_resources(mut b, object)
         let _ = b.list_unsupported_pso.remove(object)
         let _ = b.list_has_topology.remove(object)
         let _ = b.list_draws.remove(object)
@@ -2262,6 +2318,10 @@ priv fn MetalBackend.handle_release(mut b: MetalBackend, object: u64) -> Handled
     }
     if b.mesh_psos.remove(object) is .Some(mp) {
         b.retired_gfx_psos.push(mp.gid)
+        return .Done
+    }
+    if b.state_objects.remove(object) is .Some(so) {
+        b.retired_state_objects.push(move so)
         return .Done
     }
     if b.cmd_sigs.remove(object) is .Some(_) {
@@ -2519,12 +2579,24 @@ pub fn MetalBackend.call(
             b.handle_create_mesh_pso(pso, amplification, mesh, desc)?
         }
         .CreateStateObject { state_object, .. } => {
+            if b.state_objects.contains(state_object) {
+                fail .Failed { message: "CreateStateObject: duplicate still-live state object ${fmt_hex(state_object)}" }
+            }
             let _ = b.unsupported_ids.insert(state_object)
-            fail .Unsupported { reason: "raytracing state objects (CreateStateObject) are not implemented in d3d12-pipeline" }
+            fail .Unsupported { reason: "CreateStateObject ${fmt_hex(state_object)} is legacy header-only metadata without DXIL/subobject payload (use CreateStateObjectDesc)" }
         }
         .AddToStateObject { state_object, .. } => {
+            if b.state_objects.contains(state_object) {
+                fail .Failed { message: "AddToStateObject: duplicate still-live state object ${fmt_hex(state_object)}" }
+            }
             let _ = b.unsupported_ids.insert(state_object)
-            fail .Unsupported { reason: "raytracing state objects (AddToStateObject) are not implemented in d3d12-pipeline" }
+            fail .Unsupported { reason: "AddToStateObject ${fmt_hex(state_object)} is legacy header-only metadata without DXIL/subobject payload (use AddToStateObjectDesc)" }
+        }
+        .CreateStateObjectDesc { state_object, state_object_type, desc, .. } => {
+            dxr_handle_create_state_object_desc(mut b, state_object, state_object_type, desc)?
+        }
+        .AddToStateObjectDesc { state_object, base, state_object_type, desc, .. } => {
+            dxr_handle_add_to_state_object_desc(mut b, state_object, base, state_object_type, desc)?
         }
         .CreateCommandSignature { signature, root_signature, byte_stride, arguments, .. } => {
             if b.cmd_sigs.contains(signature) {
@@ -2627,7 +2699,13 @@ pub fn MetalBackend.call(
                 .Some(bytes) => {
                     let sd = try { d3d12_resources.SrvDesc.from_raw_bytes(bytes)? } catch { e => fail map_res_err(e) }
                     if sd.view_dimension == d3d12_resources.SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE {
-                        fail .Unsupported { reason: "raytracing acceleration-structure SRV is not implemented" }
+                        let live_loc = b.translate_va(sd.first_element)?
+                        if live_loc != 0u64 && (live_loc % d3d12_extras.RT_AS_BYTE_ALIGNMENT) != 0u64 {
+                            fail .Failed {
+                                message: "raytracing acceleration-structure SRV location ${fmt_hex(sd.first_element)} must be 256-byte aligned"
+                            }
+                        }
+                        sd.first_element = live_loc
                     }
                     .Some(sd)
                 }
@@ -2753,6 +2831,7 @@ pub fn MetalBackend.call(
                 bump_alloc_unsubmitted(mut b.alloc_unsubmitted, meta.alloc_rec, -1)
             }
             b.lists.insert(list, LiveListMeta { id: meta.id, alloc_rec: allocator, list_type: meta.list_type, has_unsubmitted: false })
+            dxr_discard_list_resources(mut b, list)
             b.reset_list_tracking(list, pso)
             .Done
         }
@@ -2833,6 +2912,7 @@ pub fn MetalBackend.call(
             let cl = b.get_list_id(list)?
             if b.unsupported_ids.contains(pso) {
                 let _ = b.active_mesh_pso.remove(list)
+                dxr_clear_list_state_object(mut b, list)
                 let _ = b.list_unsupported_pso.insert(list)
                 fail .Unsupported { reason: "pipeline state ${fmt_hex(pso)} is unsupported on Metal 4" }
             }
@@ -2841,6 +2921,8 @@ pub fn MetalBackend.call(
                 .Compute(cid) => try { b.rt.set_pipeline_state_compute(cl, cid)? } catch { e => fail map_cmd_err(e) }
                 .None => fail .Failed { message: "SetPipelineState: null pipeline state" }
             }
+            dxr_clear_list_state_object(mut b, list)
+            let _ = (try b.rt.set_pipeline_state1(cl, 0u64)).is_ok()
             let _ = b.list_unsupported_pso.remove(list)
             if b.mesh_psos.contains(pso) {
                 b.active_mesh_pso.insert(list, pso)
@@ -2849,8 +2931,8 @@ pub fn MetalBackend.call(
             }
             .Done
         }
-        .SetPipelineState1 { .. } => {
-            fail .Unsupported { reason: "SetPipelineState1 (DXR state objects) is not implemented in d3d12-cmdlist" }
+        .SetPipelineState1 { list, state_object } => {
+            dxr_handle_set_pipeline_state1(mut b, list, state_object)?
         }
         .SetGraphicsRootSignature { list, root_signature } => {
             let cl = b.get_list_id(list)?
@@ -3258,17 +3340,17 @@ pub fn MetalBackend.call(
             }
             .Done
         }
-        .BuildRaytracingAccelerationStructure { .. } => {
-            fail .Unsupported { reason: "BuildRaytracingAccelerationStructure (DXR) is not implemented in d3d12-cmdlist" }
+        .BuildRaytracingAccelerationStructure { list, dest, source, scratch, inputs_type, flags, num_descs, descs_layout, instances_va, geometries, postbuild } => {
+            dxr_handle_build_rt_as(mut b, list, dest, source, scratch, inputs_type, flags, num_descs, descs_layout, instances_va, geometries, postbuild)?
         }
-        .EmitRaytracingAccelerationStructurePostbuildInfo { .. } => {
-            fail .Unsupported { reason: "EmitRaytracingAccelerationStructurePostbuildInfo (DXR) is not implemented in d3d12-cmdlist" }
+        .EmitRaytracingAccelerationStructurePostbuildInfo { list, dest_buffer, info_type, sources } => {
+            dxr_handle_emit_rt_postbuild_info(mut b, list, dest_buffer, info_type, sources)?
         }
-        .CopyRaytracingAccelerationStructure { .. } => {
-            fail .Unsupported { reason: "CopyRaytracingAccelerationStructure (DXR) is not implemented in d3d12-cmdlist" }
+        .CopyRaytracingAccelerationStructure { list, dest, source, mode } => {
+            dxr_handle_copy_rt_as(mut b, list, dest, source, mode)?
         }
-        .DispatchRays { .. } => {
-            fail .Unsupported { reason: "DispatchRays (DXR) is not implemented in d3d12-cmdlist" }
+        .DispatchRays { list, width, height, depth, desc } => {
+            dxr_handle_dispatch_rays(mut b, list, width, height, depth, desc)?
         }
         .ClearState { list, pso } => {
             let cl = b.get_list_id(list)?
@@ -3375,6 +3457,7 @@ pub fn MetalBackend.call(
             if !live.is_empty() {
                 let _ = b.queue_busy.insert(queue)
                 b.submitted_since_drain = true
+                dxr_handle_execute_faults(mut b, queue, qid, rec_ids.view_of())?
             }
             .Done
         }

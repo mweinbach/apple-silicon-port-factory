@@ -1,0 +1,990 @@
+/// Unit and live Metal 4 (`MTL_DEBUG_LAYER=1`) regression tests for offline DXR
+/// 1.0/1.1 trace replay in `d3d12-replay`.
+namespace d3d12_replay
+
+priv fn dxr_load_fixture(name: str) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    let prefixes: [str; 3] = [
+        "../tests/fixtures/d3d12-metal/",
+        "../../../tests/fixtures/d3d12-metal/",
+        "tests/fixtures/d3d12-metal/",
+    ]
+    for i in 0u64..3u64 {
+        let p = "${prefixes[i]}$name"
+        if (try std.sys.Fs.read(p)) is .Ok(bytes) {
+            return move bytes
+        }
+    }
+    std.r#test.fail_msg("missing DXR fixture $name")
+    []
+}
+
+priv fn dxr_mk_tri_geom(
+    flags: u32,
+    transform_3x4: u64,
+    index_format: u32,
+    vertex_format: u32,
+    index_count: u32,
+    vertex_count: u32,
+    index_buffer: u64,
+    vertex_buffer_start: u64,
+    vertex_buffer_stride: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(56u64)
+    b.push_u32_le(d3d12_extras.RT_GEOMETRY_TRIANGLES)
+    b.push_u32_le(flags)
+    b.push_u64_le(transform_3x4)
+    b.push_u32_le(index_format)
+    b.push_u32_le(vertex_format)
+    b.push_u32_le(index_count)
+    b.push_u32_le(vertex_count)
+    b.push_u64_le(index_buffer)
+    b.push_u64_le(vertex_buffer_start)
+    b.push_u64_le(vertex_buffer_stride)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn dxr_mk_aabb_geom(flags: u32, count: u64, start: u64, stride: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(56u64)
+    let s = b.slice_mut(0u64, 56u64)
+    std.bytes.store_u32_le_slice(mut s, 0u64, d3d12_extras.RT_GEOMETRY_PROCEDURAL_AABBS)
+    std.bytes.store_u32_le_slice(mut s, 4u64, flags)
+    std.bytes.store_u64_le_slice(mut s, 8u64, count)
+    std.bytes.store_u64_le_slice(mut s, 16u64, start)
+    std.bytes.store_u64_le_slice(mut s, 24u64, stride)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn dxr_mk_postbuild(dest_va: u64, info_type: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(16u64)
+    let s = b.slice_mut(0u64, 16u64)
+    std.bytes.store_u64_le_slice(mut s, 0u64, dest_va)
+    std.bytes.store_u32_le_slice(mut s, 8u64, info_type)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn dxr_mk_rtas_srv(location: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(40u64)
+    let s = b.slice_mut(0u64, 40u64)
+    std.bytes.store_u32_le_slice(mut s, 0u64, 0u32) // DXGI_FORMAT_UNKNOWN
+    std.bytes.store_u32_le_slice(mut s, 4u64, d3d12_resources.SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE)
+    std.bytes.store_u32_le_slice(mut s, 8u64, 5768u32)
+    std.bytes.store_u64_le_slice(mut s, 16u64, location)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn dxr_mk_dispatch_desc(
+    rg_va: u64, rg_sz: u64,
+    ms_va: u64, ms_sz: u64, ms_st: u64,
+    hg_va: u64, hg_sz: u64, hg_st: u64,
+    cs_va: u64, cs_sz: u64, cs_st: u64,
+    w: u32, h: u32, d: u32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(104u64)
+    let s = b.slice_mut(0u64, 104u64)
+    std.bytes.store_u64_le_slice(mut s, 0u64, rg_va)
+    std.bytes.store_u64_le_slice(mut s, 8u64, rg_sz)
+    std.bytes.store_u64_le_slice(mut s, 16u64, ms_va)
+    std.bytes.store_u64_le_slice(mut s, 24u64, ms_sz)
+    std.bytes.store_u64_le_slice(mut s, 32u64, ms_st)
+    std.bytes.store_u64_le_slice(mut s, 40u64, hg_va)
+    std.bytes.store_u64_le_slice(mut s, 48u64, hg_sz)
+    std.bytes.store_u64_le_slice(mut s, 56u64, hg_st)
+    std.bytes.store_u64_le_slice(mut s, 64u64, cs_va)
+    std.bytes.store_u64_le_slice(mut s, 72u64, cs_sz)
+    std.bytes.store_u64_le_slice(mut s, 80u64, cs_st)
+    std.bytes.store_u32_le_slice(mut s, 88u64, w)
+    std.bytes.store_u32_le_slice(mut s, 92u64, h)
+    std.bytes.store_u32_le_slice(mut s, 96u64, d)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn dxr_push_inst(
+    mut b: std.bytes.Bytes,
+    tx: f32, ty: f32, tz: f32,
+    id: u32, mask: u8, contrib: u32, flags: u8,
+    blas_va: u64,
+) {
+    let m: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, tx,
+        0.0f32, 1.0f32, 0.0f32, ty,
+        0.0f32, 0.0f32, 1.0f32, tz,
+    ]
+    for i in 0u64..12u64 {
+        b.push_u32_le(std.f32.to_bits(m[i]))
+    }
+    b.push_u32_le((id & 0x00FF_FFFFu32) | (mask.to_u32() << 24))
+    b.push_u32_le((contrib & 0x00FF_FFFFu32) | (flags.to_u32() << 24))
+    b.push_u64_le(blas_va)
+}
+
+priv fn dxr_copy_id(mut dst: [u8], off: u64, id: [u8; 32]) {
+    for i in 0u64..32u64 {
+        dst[off + i] = id[i]
+    }
+}
+
+priv fn dxr_emit_buf(
+    mut w: trace_format.Writer,
+    mut t: u64,
+    dev: u64,
+    res_id: u64,
+    heap_props: [u8],
+    size: u64,
+    flags: u32,
+    state: u32,
+    gpu_va: u64,
+) fails { port_bytes.BytesError, trace_format.TraceError } {
+    let bd = mk_buf_desc(size, flags)?
+    w.write(.CreateCommittedResource {
+        device: dev, resource: res_id, heap_properties: heap_props, heap_flags: 0u32,
+        desc: bd.view_of(), initial_state: state, clear_value: .None, gpu_va,
+    }, 0u16, t)?
+    t += 1u64
+}
+
+priv fn dxr_has_warning_substr(rep: ReplayReport, needle: str) -> bool {
+    for i in 0u64..rep.warnings.items.len() {
+        if rep.warnings.items[i].message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dxr_has_fail_substr(rep: ReplayReport, needle: str) -> bool {
+    for i in 0u64..rep.failed.items.len() {
+        if rep.failed.items[i].message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dxr_read_buf_bytes(
+    mut b: MetalBackend,
+    rec_id: u64,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    match readback_recorded_resource(mut b, rec_id)? {
+        .Buffer { bytes, .. } => move bytes
+        .Image(_) => fail .Failed { message: "expected buffer readback for ${fmt_hex(rec_id)}" }
+    }
+}
+
+priv fn dxr_global_rs_desc() -> dxbc_core.RootSignatureDesc {
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0u32
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+            }
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+            }
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 1u32, register_space: 0u32, flags: 0u32 })
+            }
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+            }
+        ]
+        static_samplers: []
+    }
+}
+
+priv fn dxr_local_const_rs_desc() -> dxbc_core.RootSignatureDesc {
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+        parameters: [dxbc_core.RootParameter {
+            visibility: d3d12_pipeline.VISIBILITY_ALL
+            kind: .Constants { shader_register: 0u32, register_space: 1u32, num_32bit_values: 2u32 }
+        }]
+        static_samplers: []
+    }
+}
+
+test "dxr replay reports legacy metadata-only records unsupported and validates bad inputs" {
+    provide { std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let probe = MetalBackend.open(MetalCaptureConfig {})?
+        let has_rt = d3d12_extras.device_supports_raytracing(probe.dev)?
+        probe.destroy()
+        if !has_rt { return }
+
+        let qd = mk_queue_desc(0u32)?
+        let hp_def = mk_heap_props(d3d12_types.HEAP_TYPE_DEFAULT)?
+        let hp_up = mk_heap_props(d3d12_types.HEAP_TYPE_UPLOAD)?
+        let hd = mk_desc_heap_desc(d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, 4u32, d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE)?
+        let rays104 = mk_zeros(104u64)
+
+        // 1. Legacy header-only CreateStateObject/AddToStateObject and empty Desc payloads -> honest Unsupported.
+        let wl = trace_format.Writer.new()
+        wl.write(.CreateDevice { device: 1, feature_level: 0xC100 }, 0, 1)?
+        wl.write(.CreateCommandAllocator { device: 1, allocator: 2, list_type: 0 }, 0, 2)?
+        wl.write(.CreateCommandList { device: 1, list: 3, list_type: 0, allocator: 2, initial_pso: 0 }, 0, 3)?
+        wl.write(.CreateStateObject { device: 1, state_object: 10, state_object_type: 3, num_subobjects: 2, num_exports: 1, num_hit_groups: 0 }, 0, 4)?
+        wl.write(.AddToStateObject { device: 1, state_object: 11, base: 10, state_object_type: 3, num_subobjects: 1, num_exports: 2, num_hit_groups: 1 }, 0, 5)?
+        wl.write(.CreateStateObjectDesc { device: 1, state_object: 12, state_object_type: 3, num_subobjects: 0, num_exports: 0, num_hit_groups: 0, desc: b"" }, 0, 6)?
+        wl.write(.AddToStateObjectDesc { device: 1, state_object: 13, base: 12, state_object_type: 3, num_subobjects: 0, num_exports: 0, num_hit_groups: 0, desc: b"" }, 0, 7)?
+        wl.write(.SetPipelineState1 { list: 3, state_object: 10 }, 0, 8)?
+        wl.write(.DispatchRays { list: 3, width: 1, height: 1, depth: 1, desc: rays104.view_of() }, 0, 9)?
+        // Unsupported DXIL library (nested CallShader) -> honest Unsupported (no fake compiled pipeline).
+        let nested_dxil = dxr_load_fixture("native_distance.dxil")
+        let nested_enc = trace_format.encode_state_object_desc(trace_format.StateObjectDesc {
+            libraries: [trace_format.StateObjectLibrary { bytecode: nested_dxil }]
+            shader_config: .Some(trace_format.StateObjectShaderConfig { max_payload_size_in_bytes: 16u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(trace_format.StateObjectPipelineConfig { max_trace_recursion_depth: 1u32 })
+        })?
+        wl.write(.CreateStateObjectDesc { device: 1, state_object: 14, state_object_type: 3, num_subobjects: 1, num_exports: 1, num_hit_groups: 0, desc: nested_enc.view_of() }, 0, 10)?
+        // Local root signature with root descriptor -> honest Unsupported (no unrelocated SBT VAs).
+        let lrs_va_blob = (dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+            parameters: [dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 2u32, flags: 0u32 })
+            }]
+            static_samplers: []
+        }).to_blob()?
+        let lrs_va_enc = trace_format.encode_state_object_desc(trace_format.StateObjectDesc {
+            local_root_sigs: [trace_format.StateObjectLocalRootSig { name: "LRS_VA", blob: lrs_va_blob }]
+        })?
+        wl.write(.CreateStateObjectDesc { device: 1, state_object: 15, state_object_type: 0, num_subobjects: 1, num_exports: 0, num_hit_groups: 0, desc: lrs_va_enc.view_of() }, 0, 11)?
+        let (lrep, _) = replay_metal(wl.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert lrep.failed.total == 0u64
+        assert lrep.unsupported_total() == 8u64
+        assert dxr_has_warning_substr(lrep, "legacy header-only metadata")
+        assert dxr_has_warning_substr(lrep, "nested CallShader")
+        assert dxr_has_warning_substr(lrep, "SBT record VA/handle relocation")
+
+        // 2. Validation checks for AS build/copy/postbuild, RTAS SRV, and DispatchRays.
+        let lib_bytes = dxr_load_fixture("dispatch_rays.lib.dxil")
+        let grs_blob = dxr_global_rs_desc().to_blob()?
+        let lrs_blob = dxr_local_const_rs_desc().to_blob()?
+        let pipe_enc = trace_format.encode_state_object_desc(trace_format.StateObjectDesc {
+            global_root_signature_blob: grs_blob.clone()
+            libraries: [trace_format.StateObjectLibrary { bytecode: lib_bytes }]
+            shader_config: .Some(trace_format.StateObjectShaderConfig { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(trace_format.StateObjectPipelineConfig { max_trace_recursion_depth: 1u32 })
+            local_root_sigs: [trace_format.StateObjectLocalRootSig { subobject_index: 7u32, blob: lrs_blob }]
+            associations: [trace_format.StateObjectAssociation { target: .SubobjectIndex(7u32), exports: ["ClosestHitLocal"] }]
+        })?
+        let coll_enc = trace_format.encode_state_object_desc(trace_format.StateObjectDesc {})?
+
+        let wv = trace_format.Writer.new()
+        let t: u64 = 1u64
+        wv.write(.CreateDevice { device: 1, feature_level: 0xC100 }, 0, t)?
+        t += 1u64
+        wv.write(.CreateCommandQueue { device: 1, queue: 2, desc: qd.view_of() }, 0, t)?
+        t += 1u64
+        wv.write(.CreateCommandAllocator { device: 1, allocator: 3, list_type: 0 }, 0, t)?
+        t += 1u64
+        wv.write(.CreateCommandList { device: 1, list: 4, list_type: 0, allocator: 3, initial_pso: 0 }, 0, t)?
+        t += 1u64
+        wv.write(.CreateDescriptorHeap { device: 1, heap: 5, desc: hd.view_of(), cpu_start: 0x4000_0000u64, gpu_start: 0x5000_0000u64 }, 0, t)?
+        t += 1u64
+        dxr_emit_buf(mut wv, mut t, 1, 20, hp_def.view_of(), 4096u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_RAYTRACING_ACCELERATION_STRUCTURE, 0x7000_1000u64)?
+        dxr_emit_buf(mut wv, mut t, 1, 21, hp_up.view_of(), 256u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_GENERIC_READ, 0x7000_2000u64)?
+
+        // RTAS SRV: null location succeeds; unknown VA and misaligned VA fail.
+        let srv_null = dxr_mk_rtas_srv(0u64)
+        let srv_unk = dxr_mk_rtas_srv(0xDEAD_0000u64)
+        let srv_mis = dxr_mk_rtas_srv(0x7000_1010u64)
+        wv.write(.CreateShaderResourceView { resource: 0, desc: .Some(srv_null.view_of()), dest: 0x4000_0000u64 }, 0, t)?
+        t += 1u64
+        wv.write(.CreateShaderResourceView { resource: 0, desc: .Some(srv_unk.view_of()), dest: 0x4000_0000u64 }, 0, t)? // fail 1
+        t += 1u64
+        wv.write(.CreateShaderResourceView { resource: 0, desc: .Some(srv_mis.view_of()), dest: 0x4000_0000u64 }, 0, t)? // fail 2
+        t += 1u64
+
+        // Empty postbuild emit is a valid no-op.
+        let empty_u64 = trace_format.U64s.from_bytes(b"")?
+        wv.write(.EmitRaytracingAccelerationStructurePostbuildInfo { list: 4, dest_buffer: 0, info_type: 0, sources: empty_u64 }, 0, t)?
+        t += 1u64
+        // Unknown dest / null dest / wrong BLAS geometry length / bad copy / bad postbuild.
+        wv.write(.BuildRaytracingAccelerationStructure { list: 4, dest: 0, source: 0, scratch: 0, inputs_type: 0, flags: 0, num_descs: 0, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: b"" }, 0, t)? // fail 3
+        t += 1u64
+        wv.write(.BuildRaytracingAccelerationStructure { list: 4, dest: 0x7000_1000u64, source: 0, scratch: 0x7000_1000u64, inputs_type: 1, flags: 0, num_descs: 1, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: b"" }, 0, t)? // fail 4
+        t += 1u64
+        wv.write(.BuildRaytracingAccelerationStructure { list: 4, dest: 0x7000_1000u64, source: 0, scratch: 0x7000_1000u64, inputs_type: 9, flags: 0, num_descs: 0, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: b"" }, 0, t)? // fail 5
+        t += 1u64
+        let bad_pb = mk_zeros(7u64)
+        wv.write(.BuildRaytracingAccelerationStructure { list: 4, dest: 0x7000_1000u64, source: 0, scratch: 0x7000_1000u64, inputs_type: 0, flags: 0, num_descs: 0, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: bad_pb.view_of() }, 0, t)? // fail 6
+        t += 1u64
+        wv.write(.CopyRaytracingAccelerationStructure { list: 4, dest: 0, source: 0, mode: 0 }, 0, t)? // fail 7
+        t += 1u64
+        let bad_src_b = mk_u64s([0x7000_1000u64])
+        let bad_src = trace_format.U64s.from_bytes(bad_src_b.view_of())?
+        wv.write(.EmitRaytracingAccelerationStructurePostbuildInfo { list: 4, dest_buffer: 0x7000_1000u64, info_type: 0, sources: bad_src }, 0, t)? // fail 8 (not built)
+        t += 1u64
+
+        // DispatchRays with no SO bound -> fail 9.
+        wv.write(.DispatchRays { list: 4, width: 1, height: 1, depth: 1, desc: rays104.view_of() }, 0, t)?
+        t += 1u64
+        // Collection bound -> fail 10.
+        wv.write(.CreateStateObjectDesc { device: 1, state_object: 30, state_object_type: d3d12_extras.STATE_OBJECT_TYPE_COLLECTION, num_subobjects: 0, num_exports: 0, num_hit_groups: 0, desc: coll_enc.view_of() }, 0, t)?
+        t += 1u64
+        wv.write(.SetPipelineState1 { list: 4, state_object: 30 }, 0, t)?
+        t += 1u64
+        wv.write(.DispatchRays { list: 4, width: 1, height: 1, depth: 1, desc: rays104.view_of() }, 0, t)?
+        t += 1u64
+        // Compiled pipeline: short desc (fail 11), dim mismatch (fail 12), unknown SBT VA (fail 13), zero-size valid SBT (done).
+        wv.write(.CreateStateObjectDesc { device: 1, state_object: 31, state_object_type: d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, num_subobjects: 5, num_exports: 1, num_hit_groups: 0, desc: pipe_enc.view_of() }, 0, t)?
+        t += 1u64
+        wv.write(.SetPipelineState1 { list: 4, state_object: 31 }, 0, t)?
+        t += 1u64
+        let short_desc = mk_zeros(16u64)
+        wv.write(.DispatchRays { list: 4, width: 1, height: 1, depth: 1, desc: short_desc.view_of() }, 0, t)? // fail 11
+        t += 1u64
+        let mismatch_desc = dxr_mk_dispatch_desc(0x7000_2000u64, 32u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1)
+        wv.write(.DispatchRays { list: 4, width: 1, height: 1, depth: 1, desc: mismatch_desc.view_of() }, 0, t)? // fail 12
+        t += 1u64
+        let bad_va_desc = dxr_mk_dispatch_desc(0xBAD0_0000u64, 32u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1)
+        wv.write(.DispatchRays { list: 4, width: 1, height: 1, depth: 1, desc: bad_va_desc.view_of() }, 0, t)? // fail 13
+        t += 1u64
+        let zero_desc = dxr_mk_dispatch_desc(0x7000_2000u64, 32u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1)
+        wv.write(.DispatchRays { list: 4, width: 0, height: 1, depth: 1, desc: zero_desc.view_of() }, 0, t)?
+        t += 1u64
+
+        // Use a fresh command list for a second unknown-VA TLAS check: ensure unbuilt copy source fails (fail 14).
+        wv.write(.CopyRaytracingAccelerationStructure { list: 4, dest: 0x7000_1000u64, source: 0x7000_1100u64, mode: 0 }, 0, t)?
+        t += 1u64
+
+        let (vrep, _) = replay_metal(wv.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert vrep.unsupported_total() == 0u64
+        assert vrep.failed.total == 14u64
+        assert dxr_has_fail_substr(vrep, "no DXR state object bound")
+        assert dxr_has_fail_substr(vrep, "not a raytracing pipeline")
+        assert dxr_has_fail_substr(vrep, "disagree with record")
+    }
+}
+
+test "live metal4 dxr replay as build refit copy postbuild rayquery and relocation fault" {
+    provide { std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let probe = MetalBackend.open(MetalCaptureConfig {})?
+        let has_rt = d3d12_extras.device_supports_raytracing(probe.dev)?
+        probe.destroy()
+        if !has_rt { return }
+
+        let qd = mk_queue_desc(0u32)?
+        let hp_def = mk_heap_props(d3d12_types.HEAP_TYPE_DEFAULT)?
+        let hp_up = mk_heap_props(d3d12_types.HEAP_TYPE_UPLOAD)?
+        let uav = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let as_st = d3d12_resources.STATE_RAYTRACING_ACCELERATION_STRUCTURE
+        let uav_st = d3d12_resources.STATE_UNORDERED_ACCESS
+        let gr_st = d3d12_resources.STATE_GENERIC_READ
+        let cd_st = d3d12_resources.STATE_COPY_DEST
+
+        let rq_rs = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .DescriptorTable([dxbc_core.DescriptorRange {
+                        range_type: .Srv, num_descriptors: 1u32, base_shader_register: 0u32,
+                        register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32,
+                    }])
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 1u32, register_space: 0u32, flags: 0u32 })
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 2u32, register_space: 0u32, flags: 0u32 })
+                }
+            ]
+            static_samplers: []
+        }
+        let rq_rs_blob = rq_rs.to_blob()?
+        let rq_cs = dxr_load_fixture("rayquery.cs.dxil")
+
+        // Distinct recorded GPU VAs (never equal to live Metal buffer addresses).
+        let va_vb = 0x6000_0001_0000u64
+        let va_xf = 0x6000_0002_0000u64
+        let va_aabb = 0x6000_0003_0000u64
+        let va_inst_up = 0x6000_0004_0000u64
+        let va_inst_late = 0x6000_0005_0000u64
+        let va_inst_def = 0x6000_0006_0000u64
+        let va_ptr_up = 0x6000_0007_0000u64
+        let va_ptr_def = 0x6000_0008_0000u64
+        let va_blas = 0x6000_0010_0000u64
+        let va_aabb_as = 0x6000_0011_0000u64
+        let va_eblas = 0x6000_0012_0000u64
+        let va_tlas_up = 0x6000_0020_0000u64
+        let va_tlas_late = 0x6000_0021_0000u64
+        let va_tlas_def = 0x6000_0022_0000u64
+        let va_tlas_ptr = 0x6000_0023_0000u64
+        let va_tlas0 = 0x6000_0024_0000u64
+        let va_scr = 0x6000_0100_0000u64
+        let scr_stride = 0x10000u64
+        let va_pb = 0x6000_0030_0000u64
+        let va_rays = 0x6000_0031_0000u64
+        let va_out0 = 0x6000_0032_0000u64
+        let va_out1 = 0x6000_0033_0000u64
+        let va_clone = 0x6000_0040_0000u64
+        let va_compact = 0x6000_0041_0000u64
+        let va_ser = 0x6000_0042_0000u64
+        let va_deser = 0x6000_0043_0000u64
+        let va_bogus = 0x6000_0044_0000u64
+
+        let w = trace_format.Writer.new()
+        let t: u64 = 1u64
+        w.write(.CreateDevice { device: 1, feature_level: 0xC100 }, 0, t)?
+        t += 1u64
+        w.write(.CreateCommandQueue { device: 1, queue: 2, desc: qd.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.CreateCommandAllocator { device: 1, allocator: 3, list_type: 0 }, 0, t)?
+        t += 1u64
+        w.write(.CreateCommandList { device: 1, list: 4, list_type: 0, allocator: 3, initial_pso: 0 }, 0, t)?
+        t += 1u64
+        w.write(.CreateRootSignature { device: 1, root_signature: 5, blob: rq_rs_blob.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.CreateComputePipelineState { device: 1, pso: 6, root_signature: 5, cs: rq_cs.view_of(), flags: 0 }, 0, t)?
+        t += 1u64
+        let hd = mk_desc_heap_desc(d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, 4u32, d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE)?
+        w.write(.CreateDescriptorHeap { device: 1, heap: 7, desc: hd.view_of(), cpu_start: 0x4000_0000u64, gpu_start: 0x5000_0000u64 }, 0, t)?
+        t += 1u64
+
+        dxr_emit_buf(mut w, mut t, 1, 100, hp_up.view_of(), 256u64, 0u32, gr_st, va_vb)?
+        dxr_emit_buf(mut w, mut t, 1, 101, hp_up.view_of(), 256u64, 0u32, gr_st, va_xf)?
+        dxr_emit_buf(mut w, mut t, 1, 102, hp_up.view_of(), 256u64, 0u32, gr_st, va_aabb)?
+        dxr_emit_buf(mut w, mut t, 1, 103, hp_up.view_of(), 256u64, 0u32, gr_st, va_inst_up)?
+        dxr_emit_buf(mut w, mut t, 1, 104, hp_up.view_of(), 256u64, 0u32, gr_st, va_inst_late)?
+        dxr_emit_buf(mut w, mut t, 1, 105, hp_def.view_of(), 256u64, 0u32, cd_st, va_inst_def)?
+        dxr_emit_buf(mut w, mut t, 1, 106, hp_up.view_of(), 256u64, 0u32, gr_st, va_ptr_up)?
+        dxr_emit_buf(mut w, mut t, 1, 107, hp_def.view_of(), 256u64, 0u32, cd_st, va_ptr_def)?
+        dxr_emit_buf(mut w, mut t, 1, 110, hp_def.view_of(), 65536u64, uav, as_st, va_blas)?
+        dxr_emit_buf(mut w, mut t, 1, 111, hp_def.view_of(), 65536u64, uav, as_st, va_aabb_as)?
+        dxr_emit_buf(mut w, mut t, 1, 112, hp_def.view_of(), 256u64, uav, as_st, va_eblas)?
+        dxr_emit_buf(mut w, mut t, 1, 120, hp_def.view_of(), 65536u64, uav, as_st, va_tlas_up)?
+        dxr_emit_buf(mut w, mut t, 1, 121, hp_def.view_of(), 65536u64, uav, as_st, va_tlas_late)?
+        dxr_emit_buf(mut w, mut t, 1, 122, hp_def.view_of(), 65536u64, uav, as_st, va_tlas_def)?
+        dxr_emit_buf(mut w, mut t, 1, 123, hp_def.view_of(), 65536u64, uav, as_st, va_tlas_ptr)?
+        dxr_emit_buf(mut w, mut t, 1, 124, hp_def.view_of(), 65536u64, uav, as_st, va_tlas0)?
+        dxr_emit_buf(mut w, mut t, 1, 130, hp_def.view_of(), scr_stride * 10u64, uav, uav_st, va_scr)?
+        dxr_emit_buf(mut w, mut t, 1, 131, hp_def.view_of(), 256u64, uav, uav_st, va_pb)?
+        dxr_emit_buf(mut w, mut t, 1, 132, hp_up.view_of(), 256u64, 0u32, gr_st, va_rays)?
+        dxr_emit_buf(mut w, mut t, 1, 133, hp_def.view_of(), 256u64, uav, uav_st, va_out0)?
+        dxr_emit_buf(mut w, mut t, 1, 134, hp_def.view_of(), 256u64, uav, uav_st, va_out1)?
+        dxr_emit_buf(mut w, mut t, 1, 140, hp_def.view_of(), 256u64, uav, as_st, va_clone)?
+        dxr_emit_buf(mut w, mut t, 1, 141, hp_def.view_of(), 256u64, uav, as_st, va_compact)?
+        dxr_emit_buf(mut w, mut t, 1, 142, hp_def.view_of(), 256u64, uav, uav_st, va_ser)?
+        dxr_emit_buf(mut w, mut t, 1, 143, hp_def.view_of(), 256u64, uav, as_st, va_deser)?
+        dxr_emit_buf(mut w, mut t, 1, 144, hp_up.view_of(), 256u64, 0u32, gr_st, va_bogus)?
+
+        let verts = mk_f32s([0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32])
+        let xform = mk_f32s([
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        ])
+        let aabbs = mk_f32s([-1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        let ib = std.bytes.Bytes.with_capacity(192u64)
+        dxr_push_inst(mut ib, 0.0f32, 0.0f32, 0.0f32, 0x101u32, 0xFFu8, 5u32, 0u8, va_blas)
+        dxr_push_inst(mut ib, 10.0f32, 0.0f32, 0.0f32, 0x202u32, 0xFFu8, 99u32, 0u8, 0u64)
+        dxr_push_inst(mut ib, 4.0f32, 0.0f32, 0.0f32, 0x303u32, 0x02u8, 11u32, 0u8, va_blas)
+        let ib_vec = std.bytes.Bytes.into_vec(move ib)
+        let ptrs = mk_u64s([va_inst_up, 0u64, va_inst_up + 128u64])
+        let rays = mk_f32s([
+            0.25f32, 0.25f32, 10.25f32, 0.25f32, 4.25f32, 0.25f32, -5.0f32, -5.0f32,
+            -5.0f32, -5.0f32, -5.0f32, -5.0f32, -5.0f32, -5.0f32, -5.0f32, -5.0f32,
+        ])
+
+        w.write(.WriteResource { resource: 100, subresource: 0, offset: 0, data: verts.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 101, subresource: 0, offset: 0, data: xform.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 102, subresource: 0, offset: 0, data: aabbs.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 103, subresource: 0, offset: 0, data: ib_vec.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 106, subresource: 0, offset: 0, data: ptrs.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 132, subresource: 0, offset: 0, data: rays.view_of() }, 0, t)?
+        t += 1u64
+
+        // Descriptor-table SRV for `va_tlas_def` (relocated from recorded GPU VA).
+        let tlas_srv = dxr_mk_rtas_srv(va_tlas_def)
+        w.write(.CreateShaderResourceView { resource: 0, desc: .Some(tlas_srv.view_of()), dest: 0x4000_0000u64 }, 0, t)?
+        t += 1u64
+
+        w.write(.CopyBufferRegion { list: 4, dst: 105, dst_offset: 0, src: 103, src_offset: 0, size: 192u64 }, 0, t)?
+        t += 1u64
+        w.write(.CopyBufferRegion { list: 4, dst: 107, dst_offset: 0, src: 106, src_offset: 0, size: 24u64 }, 0, t)?
+        t += 1u64
+
+        let tri_g = dxr_mk_tri_geom(d3d12_extras.RT_GEOMETRY_FLAG_OPAQUE, va_xf, 0u32, 6u32, 0u32, 3u32, 0u64, va_vb, 12u64)
+        let aabb_g = dxr_mk_aabb_geom(d3d12_extras.RT_GEOMETRY_FLAG_OPAQUE, 1u64, va_aabb, 24u64)
+        let pb0 = dxr_mk_postbuild(va_pb, d3d12_extras.RT_POSTBUILD_INFO_COMPACTED_SIZE)
+        let blas_flags = d3d12_extras.RT_BUILD_FLAG_ALLOW_UPDATE | d3d12_extras.RT_BUILD_FLAG_ALLOW_COMPACTION
+
+        w.write(.BuildRaytracingAccelerationStructure {
+            list: 4, dest: va_blas, source: 0, scratch: va_scr, inputs_type: 1, flags: blas_flags,
+            num_descs: 1, descs_layout: 0, instances_va: 0, geometries: tri_g.view_of(), postbuild: pb0.view_of(),
+        }, 0, t)?
+        t += 1u64
+        // In-place BLAS refit (PERFORM_UPDATE).
+        w.write(.BuildRaytracingAccelerationStructure {
+            list: 4, dest: va_blas, source: va_blas, scratch: va_scr + scr_stride, inputs_type: 1,
+            flags: blas_flags | d3d12_extras.RT_BUILD_FLAG_PERFORM_UPDATE,
+            num_descs: 1, descs_layout: 0, instances_va: 0, geometries: tri_g.view_of(), postbuild: b"",
+        }, 0, t)?
+        t += 1u64
+        w.write(.BuildRaytracingAccelerationStructure {
+            list: 4, dest: va_aabb_as, source: 0, scratch: va_scr + scr_stride * 2u64, inputs_type: 1, flags: 0,
+            num_descs: 1, descs_layout: 0, instances_va: 0, geometries: aabb_g.view_of(), postbuild: b"",
+        }, 0, t)?
+        t += 1u64
+        w.write(.BuildRaytracingAccelerationStructure {
+            list: 4, dest: va_eblas, source: 0, scratch: va_scr + scr_stride * 3u64, inputs_type: 1, flags: 0,
+            num_descs: 0, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: b"",
+        }, 0, t)?
+        t += 1u64
+
+        let blas_src_b = mk_u64s([va_blas])
+        let blas_src = trace_format.U64s.from_bytes(blas_src_b.view_of())?
+        w.write(.EmitRaytracingAccelerationStructurePostbuildInfo { list: 4, dest_buffer: va_pb + 8u64, info_type: d3d12_extras.RT_POSTBUILD_INFO_CURRENT_SIZE, sources: blas_src }, 0, t)?
+        t += 1u64
+        w.write(.EmitRaytracingAccelerationStructurePostbuildInfo { list: 4, dest_buffer: va_pb + 16u64, info_type: d3d12_extras.RT_POSTBUILD_INFO_TOOLS_VISUALIZATION, sources: blas_src }, 0, t)?
+        t += 1u64
+        w.write(.EmitRaytracingAccelerationStructurePostbuildInfo { list: 4, dest_buffer: va_pb + 24u64, info_type: d3d12_extras.RT_POSTBUILD_INFO_SERIALIZATION, sources: blas_src }, 0, t)?
+        t += 1u64
+
+        // TLAS: UPLOAD (pre-written), UPLOAD (written AFTER BuildAS before ExecuteCommandLists), DEFAULT, ARRAY_OF_POINTERS, empty.
+        w.write(.BuildRaytracingAccelerationStructure { list: 4, dest: va_tlas_up, source: 0, scratch: va_scr + scr_stride * 4u64, inputs_type: 0, flags: 0, num_descs: 3, descs_layout: 0, instances_va: va_inst_up, geometries: b"", postbuild: b"" }, 0, t)?
+        t += 1u64
+        w.write(.BuildRaytracingAccelerationStructure { list: 4, dest: va_tlas_late, source: 0, scratch: va_scr + scr_stride * 5u64, inputs_type: 0, flags: 0, num_descs: 3, descs_layout: 0, instances_va: va_inst_late, geometries: b"", postbuild: b"" }, 0, t)?
+        t += 1u64
+        w.write(.BuildRaytracingAccelerationStructure { list: 4, dest: va_tlas_def, source: 0, scratch: va_scr + scr_stride * 6u64, inputs_type: 0, flags: 0, num_descs: 3, descs_layout: 0, instances_va: va_inst_def, geometries: b"", postbuild: b"" }, 0, t)?
+        t += 1u64
+        w.write(.BuildRaytracingAccelerationStructure { list: 4, dest: va_tlas_ptr, source: 0, scratch: va_scr + scr_stride * 7u64, inputs_type: 0, flags: 0, num_descs: 3, descs_layout: 1, instances_va: va_ptr_def, geometries: b"", postbuild: b"" }, 0, t)?
+        t += 1u64
+        w.write(.BuildRaytracingAccelerationStructure { list: 4, dest: va_tlas0, source: 0, scratch: va_scr + scr_stride * 8u64, inputs_type: 0, flags: 0, num_descs: 0, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: b"" }, 0, t)?
+        t += 1u64
+
+        // Copy modes: CLONE, COMPACT, same-session SERIALIZE -> DESERIALIZE, plus honest Unsupported for VIS_DECODE & foreign DESERIALIZE.
+        w.write(.CopyRaytracingAccelerationStructure { list: 4, dest: va_clone, source: va_tlas_up, mode: d3d12_extras.RT_AS_COPY_MODE_CLONE }, 0, t)?
+        t += 1u64
+        w.write(.CopyRaytracingAccelerationStructure { list: 4, dest: va_compact, source: va_blas, mode: d3d12_extras.RT_AS_COPY_MODE_COMPACT }, 0, t)?
+        t += 1u64
+        w.write(.CopyRaytracingAccelerationStructure { list: 4, dest: va_ser, source: va_tlas_up, mode: d3d12_extras.RT_AS_COPY_MODE_SERIALIZE }, 0, t)?
+        t += 1u64
+        w.write(.CopyRaytracingAccelerationStructure { list: 4, dest: va_deser, source: va_ser, mode: d3d12_extras.RT_AS_COPY_MODE_DESERIALIZE }, 0, t)?
+        t += 1u64
+        w.write(.CopyRaytracingAccelerationStructure { list: 4, dest: va_deser, source: va_blas, mode: d3d12_extras.RT_AS_COPY_MODE_VISUALIZATION_DECODE }, 0, t)? // unsupported 1
+        t += 1u64
+        w.write(.CopyRaytracingAccelerationStructure { list: 4, dest: va_deser, source: va_bogus, mode: d3d12_extras.RT_AS_COPY_MODE_DESERIALIZE }, 0, t)? // unsupported 2
+        t += 1u64
+
+        // Inline RayQuery dispatch via root SRV (out0) and descriptor-table SRV (out1).
+        let dh_b = mk_u64s([7u64])
+        let dh_u = trace_format.U64s.from_bytes(dh_b.view_of())?
+        let c_root_b = mk_u32s([1u32, 0u32, 0xFFu32, 0u32])
+        let c_root = trace_format.U32s.from_bytes(c_root_b.view_of())?
+        let c_tbl_b = mk_u32s([0u32, 0u32, 0x01u32, 0u32])
+        let c_tbl = trace_format.U32s.from_bytes(c_tbl_b.view_of())?
+        w.write(.SetDescriptorHeaps { list: 4, heaps: dh_u }, 0, t)?
+        t += 1u64
+        w.write(.SetComputeRootSignature { list: 4, root_signature: 5 }, 0, t)?
+        t += 1u64
+        w.write(.SetPipelineState { list: 4, pso: 6 }, 0, t)?
+        t += 1u64
+        w.write(.SetRootDescriptorTable { list: 4, compute: true, param: 0, gpu_handle: 0x5000_0000u64 }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 1, kind: 1u8, gpu_va: va_tlas_def }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 4, kind: 1u8, gpu_va: va_rays }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 2, kind: 2u8, gpu_va: va_out0 }, 0, t)?
+        t += 1u64
+        w.write(.SetRoot32BitConstants { list: 4, compute: true, param: 3, dest_offset: 0, values: c_root }, 0, t)?
+        t += 1u64
+        w.write(.Dispatch { list: 4, x: 1, y: 1, z: 1 }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 2, kind: 2u8, gpu_va: va_out1 }, 0, t)?
+        t += 1u64
+        w.write(.SetRoot32BitConstants { list: 4, compute: true, param: 3, dest_offset: 0, values: c_tbl }, 0, t)?
+        t += 1u64
+        w.write(.Dispatch { list: 4, x: 1, y: 1, z: 1 }, 0, t)?
+        t += 1u64
+
+        // Late upload write (after BuildAS, before ExecuteCommandLists, matching `sync_trace_uploads`).
+        w.write(.WriteResource { resource: 104, subresource: 0, offset: 0, data: ib_vec.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.Close { list: 4 }, 0, t)?
+        t += 1u64
+        let exec_b = mk_u64s([4u64])
+        let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+        w.write(.ExecuteCommandLists { queue: 2, lists: exec_u }, 0, t)?
+        t += 1u64
+
+        let mb = MetalBackend.open(MetalCaptureConfig {})?
+        defer mb.destroy()
+        let rep = replay_trace_metal(w.as_bytes(), mut mb, ReplayOptions.default())?
+        if rep.failed.total != 0u64 {
+            std.r#test.fail_msg("unexpected AS replay failures: ${rep.format()}")
+        }
+        assert rep.unsupported_total() == 2u64
+        assert rep.unsupported.get_cloned("CopyRaytracingAccelerationStructure") == .Some(2u64)
+
+        // Check postbuild info values.
+        let pb_raw = dxr_read_buf_bytes(mut mb, 131u64)?
+        assert std.bytes.load_u64_le(pb_raw.view_of(), 0u64) == 256u64
+        assert std.bytes.load_u64_le(pb_raw.view_of(), 8u64) == 256u64
+        assert std.bytes.load_u64_le(pb_raw.view_of(), 16u64) == 256u64
+        assert std.bytes.load_u64_le(pb_raw.view_of(), 24u64) == 256u64
+        assert std.bytes.load_u64_le(pb_raw.view_of(), 32u64) == 0u64
+
+        // Check all 4 populated TLASes + CLONE + DESERIALIZE have live header & contributions [5, 0, 11].
+        let tlas_pairs: [(u64, u64); 6] = [
+            (120u64, va_tlas_up), (121u64, va_tlas_late), (122u64, va_tlas_def),
+            (123u64, va_tlas_ptr), (140u64, va_clone), (143u64, va_deser),
+        ]
+        for i in 0u64..6u64 {
+            let (rid, rva) = tlas_pairs[i]
+            let live_va = mb_translate_va(mb, rva)?
+            let want_id = mb.rt_accels.get_gpu_resource_id(live_va)
+            assert want_id != 0u64
+            let raw = dxr_read_buf_bytes(mut mb, rid)?
+            let rv = raw.view_of()
+            assert std.bytes.load_u64_le(rv, 0u64) == want_id
+            assert std.bytes.load_u64_le(rv, 8u64) == live_va + 64u64
+            assert std.bytes.load_u32_le(rv, 64u64) == 5u32
+            assert std.bytes.load_u32_le(rv, 68u64) == 0u32
+            assert std.bytes.load_u32_le(rv, 72u64) == 11u32
+        }
+
+        // Check inline RayQuery outputs (root SRV mask 0xFF and descriptor-table SRV mask 0x01).
+        let o0 = dxr_read_buf_bytes(mut mb, 133u64)?
+        let o0v = o0.view_of()
+        assert std.bytes.load_u32_le(o0v, 0u64) == 1u32 && std.bytes.load_u32_le(o0v, 4u64) == 0x101u32
+        assert std.bytes.load_u32_le(o0v, 32u64) == 0u32 // null BLAS skipped
+        assert std.bytes.load_u32_le(o0v, 64u64) == 1u32 && std.bytes.load_u32_le(o0v, 68u64) == 0x303u32
+        assert std.bytes.load_u32_le(o0v, 96u64) == 0u32 // miss
+        let o1 = dxr_read_buf_bytes(mut mb, 134u64)?
+        let o1v = o1.view_of()
+        assert std.bytes.load_u32_le(o1v, 0u64) == 1u32 && std.bytes.load_u32_le(o1v, 4u64) == 0x101u32
+        assert std.bytes.load_u32_le(o1v, 64u64) == 0u32 // masked out (0x01 & 0x02 == 0)
+
+        // Negative control: unknown recorded BLAS VA inside a TLAS instance descriptor triggers relocation fault.
+        let wf = trace_format.Writer.new()
+        let tf: u64 = 1u64
+        wf.write(.CreateDevice { device: 1, feature_level: 0xC100 }, 0, tf)?
+        tf += 1u64
+        wf.write(.CreateCommandQueue { device: 1, queue: 2, desc: qd.view_of() }, 0, tf)?
+        tf += 1u64
+        wf.write(.CreateCommandAllocator { device: 1, allocator: 3, list_type: 0 }, 0, tf)?
+        tf += 1u64
+        wf.write(.CreateCommandList { device: 1, list: 4, list_type: 0, allocator: 3, initial_pso: 0 }, 0, tf)?
+        tf += 1u64
+        dxr_emit_buf(mut wf, mut tf, 1, 10, hp_up.view_of(), 256u64, 0u32, gr_st, 0x7100_0000u64)?
+        dxr_emit_buf(mut wf, mut tf, 1, 11, hp_def.view_of(), 65536u64, uav, as_st, 0x7101_0000u64)?
+        dxr_emit_buf(mut wf, mut tf, 1, 12, hp_def.view_of(), 65536u64, uav, uav_st, 0x7102_0000u64)?
+        let bad_ib = std.bytes.Bytes.with_capacity(64u64)
+        dxr_push_inst(mut bad_ib, 0.0f32, 0.0f32, 0.0f32, 1u32, 0xFFu8, 0u32, 0u8, 0xDEAD_BEEF_0000u64)
+        wf.write(.WriteResource { resource: 10, subresource: 0, offset: 0, data: bad_ib.view_of() }, 0, tf)?
+        tf += 1u64
+        wf.write(.BuildRaytracingAccelerationStructure { list: 4, dest: 0x7101_0000u64, source: 0, scratch: 0x7102_0000u64, inputs_type: 0, flags: 0, num_descs: 1, descs_layout: 0, instances_va: 0x7100_0000u64, geometries: b"", postbuild: b"" }, 0, tf)?
+        tf += 1u64
+        wf.write(.Close { list: 4 }, 0, tf)?
+        tf += 1u64
+        wf.write(.ExecuteCommandLists { queue: 2, lists: exec_u }, 0, tf)?
+        let (frep, _) = replay_metal(wf.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        if frep.failed.total != 1u64 || !dxr_has_fail_substr(frep, "relocation fault") {
+            std.r#test.fail_msg("expected 1 relocation fault failure, got:\n${frep.format()}")
+        }
+    }
+}
+
+test "live metal4 dxr replay state object collection add_to_state_object and dispatch rays" {
+    provide { std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let probe = MetalBackend.open(MetalCaptureConfig {})?
+        let has_rt = d3d12_extras.device_supports_raytracing(probe.dev)?
+        probe.destroy()
+        if !has_rt { return }
+
+        let lib_bytes = dxr_load_fixture("dispatch_rays.lib.dxil")
+        let grs = dxr_global_rs_desc()
+        let lrs = dxr_local_const_rs_desc()
+        let grs_blob = grs.to_blob()?
+        let lrs_blob = lrs.to_blob()?
+
+        // Compute deterministic 32-byte shader IDs (matching `win32-d3d12-com` `GetShaderIdentifier`).
+        let ref_so = d3d12_extras.create_state_object(d3d12_extras.StateObjectDesc {
+            object_type: d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            libraries: [d3d12_extras.DxilLibrarySubobject { bytecode: lib_bytes.clone() }]
+            hit_groups: [
+                d3d12_extras.HitGroupSubobject { export_name: "HG_Main", closest_hit: "ClosestHitMain" }
+                d3d12_extras.HitGroupSubobject { export_name: "HG_Local", closest_hit: "ClosestHitLocal" }
+                d3d12_extras.HitGroupSubobject { export_name: "HG_AnyHit", closest_hit: "ClosestHitMain", any_hit: "AnyHitRejectPrim1" }
+            ]
+            shader_config: .Some(d3d12_extras.ShaderConfigSubobject { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(d3d12_extras.PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+            global_root_sig: .Some(grs)
+            local_root_sigs: [d3d12_extras.LocalRootSignatureSubobject { subobject_index: 7u32, root_signature: lrs }]
+            associations: [d3d12_extras.SubobjectAssociation { target: .SubobjectIndex(7u32), exports: ["ClosestHitLocal"] }]
+        })?
+        let .Some(id_rg) = ref_so.shader_identifier("RayGenMain") else { assert false }
+        let .Some(id_ms0) = ref_so.shader_identifier("MissMain") else { assert false }
+        let .Some(id_ms1) = ref_so.shader_identifier("MissAlt") else { assert false }
+        let .Some(id_hg0) = ref_so.shader_identifier("HG_Main") else { assert false }
+        let .Some(id_hg1) = ref_so.shader_identifier("HG_Local") else { assert false }
+        let .Some(id_hg2) = ref_so.shader_identifier("HG_AnyHit") else { assert false }
+
+        // Collection carrying local root signature + association, merged via EXISTING_COLLECTION.
+        let coll_enc = trace_format.encode_state_object_desc(trace_format.StateObjectDesc {
+            local_root_sigs: [trace_format.StateObjectLocalRootSig { subobject_index: 7u32, root_signature: 11u64 }]
+            associations: [trace_format.StateObjectAssociation { target: .SubobjectIndex(7u32), exports: ["ClosestHitLocal"] }]
+        })?
+        let pipe_enc = trace_format.encode_state_object_desc(trace_format.StateObjectDesc {
+            state_object_flags: d3d12_extras.STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS
+            global_root_signature: 10u64
+            libraries: [trace_format.StateObjectLibrary { bytecode: lib_bytes }]
+            existing_collections: [trace_format.StateObjectCollection { collection: 20u64 }]
+            hit_groups: [
+                trace_format.StateObjectHitGroup { export_name: "HG_Main", closest_hit: "ClosestHitMain" }
+                trace_format.StateObjectHitGroup { export_name: "HG_Local", closest_hit: "ClosestHitLocal" }
+                trace_format.StateObjectHitGroup { export_name: "HG_AnyHit", closest_hit: "ClosestHitMain", any_hit: "AnyHitRejectPrim1" }
+            ]
+            shader_config: .Some(trace_format.StateObjectShaderConfig { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(trace_format.StateObjectPipelineConfig { max_trace_recursion_depth: 1u32 })
+        })?
+        let add_enc = trace_format.encode_state_object_desc(trace_format.StateObjectDesc {
+            hit_groups: [trace_format.StateObjectHitGroup { export_name: "HG_Extra", closest_hit: "ClosestHitMain" }]
+        })?
+
+        let qd = mk_queue_desc(0u32)?
+        let hp_def = mk_heap_props(d3d12_types.HEAP_TYPE_DEFAULT)?
+        let hp_up = mk_heap_props(d3d12_types.HEAP_TYPE_UPLOAD)?
+        let uav = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let as_st = d3d12_resources.STATE_RAYTRACING_ACCELERATION_STRUCTURE
+        let uav_st = d3d12_resources.STATE_UNORDERED_ACCESS
+        let gr_st = d3d12_resources.STATE_GENERIC_READ
+        let cd_st = d3d12_resources.STATE_COPY_DEST
+
+        let va_vb = 0x8000_0001_0000u64
+        let va_inst = 0x8000_0002_0000u64
+        let va_blas = 0x8000_0010_0000u64
+        let va_tlas = 0x8000_0020_0000u64
+        let va_scr = 0x8000_0100_0000u64
+        let va_sbt_up = 0x8000_0030_0000u64
+        let va_sbt_def = 0x8000_0031_0000u64
+        let va_rays = 0x8000_0040_0000u64
+        let va_out_up = 0x8000_0050_0000u64
+        let va_out_def = 0x8000_0051_0000u64
+        let va_out_ms1 = 0x8000_0052_0000u64
+
+        let w = trace_format.Writer.new()
+        let t: u64 = 1u64
+        w.write(.CreateDevice { device: 1, feature_level: 0xC100 }, 0, t)?
+        t += 1u64
+        w.write(.CreateCommandQueue { device: 1, queue: 2, desc: qd.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.CreateCommandAllocator { device: 1, allocator: 3, list_type: 0 }, 0, t)?
+        t += 1u64
+        w.write(.CreateCommandList { device: 1, list: 4, list_type: 0, allocator: 3, initial_pso: 0 }, 0, t)?
+        t += 1u64
+        w.write(.CreateRootSignature { device: 1, root_signature: 10, blob: grs_blob.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.CreateRootSignature { device: 1, root_signature: 11, blob: lrs_blob.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.CreateStateObjectDesc { device: 1, state_object: 20, state_object_type: d3d12_extras.STATE_OBJECT_TYPE_COLLECTION, num_subobjects: 2, num_exports: 0, num_hit_groups: 0, desc: coll_enc.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.CreateStateObjectDesc { device: 1, state_object: 21, state_object_type: d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, num_subobjects: 9, num_exports: 9, num_hit_groups: 3, desc: pipe_enc.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.AddToStateObjectDesc { device: 1, state_object: 22, base: 21, state_object_type: d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, num_subobjects: 1, num_exports: 10, num_hit_groups: 1, desc: add_enc.view_of() }, 0, t)?
+        t += 1u64
+
+        dxr_emit_buf(mut w, mut t, 1, 100, hp_up.view_of(), 256u64, 0u32, gr_st, va_vb)?
+        dxr_emit_buf(mut w, mut t, 1, 101, hp_up.view_of(), 256u64, 0u32, gr_st, va_inst)?
+        dxr_emit_buf(mut w, mut t, 1, 102, hp_def.view_of(), 65536u64, uav, as_st, va_blas)?
+        dxr_emit_buf(mut w, mut t, 1, 103, hp_def.view_of(), 65536u64, uav, as_st, va_tlas)?
+        dxr_emit_buf(mut w, mut t, 1, 104, hp_def.view_of(), 131072u64, uav, uav_st, va_scr)?
+        dxr_emit_buf(mut w, mut t, 1, 105, hp_up.view_of(), 384u64, 0u32, gr_st, va_sbt_up)?
+        dxr_emit_buf(mut w, mut t, 1, 106, hp_def.view_of(), 384u64, 0u32, cd_st, va_sbt_def)?
+        dxr_emit_buf(mut w, mut t, 1, 107, hp_up.view_of(), 256u64, 0u32, gr_st, va_rays)?
+        dxr_emit_buf(mut w, mut t, 1, 108, hp_def.view_of(), 256u64, uav, uav_st, va_out_up)?
+        dxr_emit_buf(mut w, mut t, 1, 109, hp_def.view_of(), 256u64, uav, uav_st, va_out_def)?
+        dxr_emit_buf(mut w, mut t, 1, 110, hp_def.view_of(), 256u64, uav, uav_st, va_out_ms1)?
+
+        let verts = mk_f32s([
+            0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32,
+            2.0f32, 0.0f32, 1.0f32, 3.0f32, 0.0f32, 1.0f32, 2.0f32, 1.0f32, 1.0f32,
+        ])
+        let ib = std.bytes.Bytes.with_capacity(192u64)
+        dxr_push_inst(mut ib, 0.0f32, 0.0f32, 0.0f32, 0x10u32, 0xFFu8, 0u32, 0u8, va_blas)
+        dxr_push_inst(mut ib, 4.0f32, 0.0f32, 0.0f32, 0x20u32, 0xFFu8, 1u32, 0u8, va_blas)
+        dxr_push_inst(mut ib, 8.0f32, 0.0f32, 0.0f32, 0x30u32, 0xFFu8, 2u32, 0u8, va_blas)
+        let sbt = std.bytes.Bytes.zeroed(384u64)
+        let sv = sbt.slice_mut(0u64, 384u64)
+        dxr_copy_id(mut sv, 0u64, id_rg)
+        dxr_copy_id(mut sv, 64u64, id_ms0)
+        dxr_copy_id(mut sv, 96u64, id_ms1)
+        dxr_copy_id(mut sv, 128u64, id_hg0)
+        dxr_copy_id(mut sv, 192u64, id_hg1)
+        std.bytes.store_u32_le_slice(mut sv, 224u64, 0xCAFE_1234u32)
+        std.bytes.store_u32_le_slice(mut sv, 228u64, 5u32)
+        dxr_copy_id(mut sv, 256u64, id_hg2)
+        let rays = mk_f32s([
+            0.25f32, 0.25f32, 4.25f32, 0.25f32, 8.25f32, 0.25f32, 10.25f32, 0.25f32, -5.0f32, 0.0f32,
+        ])
+
+        w.write(.WriteResource { resource: 100, subresource: 0, offset: 0, data: verts.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 101, subresource: 0, offset: 0, data: ib.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 105, subresource: 0, offset: 0, data: sbt.view_of() }, 0, t)?
+        t += 1u64
+        w.write(.WriteResource { resource: 107, subresource: 0, offset: 0, data: rays.view_of() }, 0, t)?
+        t += 1u64
+
+        w.write(.CopyBufferRegion { list: 4, dst: 106, dst_offset: 0, src: 105, src_offset: 0, size: 384u64 }, 0, t)?
+        t += 1u64
+        let tri_g = dxr_mk_tri_geom(0u32, 0u64, 0u32, 6u32, 0u32, 6u32, 0u64, va_vb, 12u64)
+        w.write(.BuildRaytracingAccelerationStructure { list: 4, dest: va_blas, source: 0, scratch: va_scr, inputs_type: 1, flags: 0, num_descs: 1, descs_layout: 0, instances_va: 0, geometries: tri_g.view_of(), postbuild: b"" }, 0, t)?
+        t += 1u64
+        w.write(.BuildRaytracingAccelerationStructure { list: 4, dest: va_tlas, source: 0, scratch: va_scr + 65536u64, inputs_type: 0, flags: 0, num_descs: 3, descs_layout: 0, instances_va: va_inst, geometries: b"", postbuild: b"" }, 0, t)?
+        t += 1u64
+
+        let c0_b = mk_u32s([0u32, 0xFFu32, 0u32, 1u32])
+        let c0 = trace_format.U32s.from_bytes(c0_b.view_of())?
+        let c1_b = mk_u32s([0u32, 0x00u32, 1u32, 1u32])
+        let c1 = trace_format.U32s.from_bytes(c1_b.view_of())?
+        w.write(.SetComputeRootSignature { list: 4, root_signature: 10 }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 0, kind: 1u8, gpu_va: va_tlas }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 2, kind: 1u8, gpu_va: va_rays }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 1, kind: 2u8, gpu_va: va_out_up }, 0, t)?
+        t += 1u64
+        w.write(.SetRoot32BitConstants { list: 4, compute: true, param: 3, dest_offset: 0, values: c0 }, 0, t)?
+        t += 1u64
+
+        // Dispatch 1: base state object (21) with UPLOAD SBT.
+        let dr_up = dxr_mk_dispatch_desc(va_sbt_up, 32u64, va_sbt_up + 64u64, 64u64, 32u64, va_sbt_up + 128u64, 192u64, 64u64, 0, 0, 0, 5, 1, 1)
+        w.write(.SetPipelineState1 { list: 4, state_object: 21 }, 0, t)?
+        t += 1u64
+        w.write(.DispatchRays { list: 4, width: 5, height: 1, depth: 1, desc: dr_up.view_of() }, 0, t)?
+        t += 1u64
+
+        // Dispatch 2: AddToStateObjectDesc (22) with DEFAULT SBT (copied via CopyBufferRegion).
+        let dr_def = dxr_mk_dispatch_desc(va_sbt_def, 32u64, va_sbt_def + 64u64, 64u64, 32u64, va_sbt_def + 128u64, 192u64, 64u64, 0, 0, 0, 5, 1, 1)
+        w.write(.SetPipelineState1 { list: 4, state_object: 22 }, 0, t)?
+        t += 1u64
+        w.write(.SetRootView { list: 4, compute: true, param: 1, kind: 2u8, gpu_va: va_out_def }, 0, t)?
+        t += 1u64
+        w.write(.DispatchRays { list: 4, width: 5, height: 1, depth: 1, desc: dr_def.view_of() }, 0, t)?
+        t += 1u64
+
+        // Dispatch 3: MissAlt (missIndex = 1).
+        let dr_ms1 = dxr_mk_dispatch_desc(va_sbt_up, 32u64, va_sbt_up + 64u64, 64u64, 32u64, va_sbt_up + 128u64, 192u64, 64u64, 0, 0, 0, 1, 1, 1)
+        w.write(.SetRootView { list: 4, compute: true, param: 1, kind: 2u8, gpu_va: va_out_ms1 }, 0, t)?
+        t += 1u64
+        w.write(.SetRoot32BitConstants { list: 4, compute: true, param: 3, dest_offset: 0, values: c1 }, 0, t)?
+        t += 1u64
+        w.write(.DispatchRays { list: 4, width: 1, height: 1, depth: 1, desc: dr_ms1.view_of() }, 0, t)?
+        t += 1u64
+
+        w.write(.Close { list: 4 }, 0, t)?
+        t += 1u64
+        let exec_b = mk_u64s([4u64])
+        let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+        w.write(.ExecuteCommandLists { queue: 2, lists: exec_u }, 0, t)?
+        t += 1u64
+        w.write(.Release { object: 20 }, 0, t)?
+        t += 1u64
+        w.write(.Release { object: 21 }, 0, t)?
+        t += 1u64
+        w.write(.Release { object: 22 }, 0, t)?
+
+        let trace_bytes = w.as_bytes()
+        let st = trace_format.stats(trace_bytes, .None)?
+        assert st.decode_errors.is_empty() && st.dispatches == 3u64
+        let arep = audit_barriers(trace_bytes, .None)?
+        assert arep.state_objects == 2u64 && arep.add_to_state_objects == 1u64
+
+        let mb = MetalBackend.open(MetalCaptureConfig {})?
+        defer mb.destroy()
+        let rep = replay_trace_metal(trace_bytes, mut mb, ReplayOptions.default())?
+        if rep.failed.total != 0u64 || rep.unsupported_total() != 0u64 {
+            std.r#test.fail_msg("unexpected DispatchRays replay report: ${rep.format()}")
+        }
+        assert rep.live_at_end.get_cloned(.StateObject).is_none()
+
+        let out_ids: [u64; 2] = [108u64, 109u64]
+        for oi in 0u64..2u64 {
+            let raw = dxr_read_buf_bytes(mut mb, out_ids[oi])?
+            let rv = raw.view_of()
+            assert std.bytes.load_u32_le(rv, 0u64) == 1u32 && std.bytes.load_u32_le(rv, 4u64) == 0x10u32
+            assert std.bytes.load_u32_le(rv, 32u64) == 1u32 && std.bytes.load_u32_le(rv, 36u64) == 0x25u32
+            assert std.bytes.load_u32_le(rv, 60u64) == 0xCAFE_1234u32
+            assert std.bytes.load_u32_le(rv, 64u64) == 1u32 && std.bytes.load_u32_le(rv, 68u64) == 0x30u32
+            assert (std.bytes.load_u32_le(rv, 92u64) & 0xF000u32) == 0xA000u32
+            assert std.bytes.load_u32_le(rv, 96u64) == 0u32 && std.bytes.load_u32_le(rv, 100u64) == 0xDEAD_0001u32
+            assert std.bytes.load_u32_le(rv, 128u64) == 0u32 && std.bytes.load_u32_le(rv, 132u64) == 0xDEAD_0001u32
+        }
+        let ms1 = dxr_read_buf_bytes(mut mb, 110u64)?
+        assert std.bytes.load_u32_le(ms1.view_of(), 0u64) == 0u32
+        assert std.bytes.load_u32_le(ms1.view_of(), 4u64) == 0xDEAD_0002u32
+        assert std.bytes.load_u32_le(ms1.view_of(), 28u64) == 0x2222u32
+
+        // Negative control: corrupt SBT shader ID triggers execution-time GPU fault 0x2 on ExecuteCommandLists.
+        let wb = trace_format.Writer.new()
+        let tb: u64 = 1u64
+        wb.write(.CreateDevice { device: 1, feature_level: 0xC100 }, 0, tb)?
+        tb += 1u64
+        wb.write(.CreateCommandQueue { device: 1, queue: 2, desc: qd.view_of() }, 0, tb)?
+        tb += 1u64
+        wb.write(.CreateCommandAllocator { device: 1, allocator: 3, list_type: 0 }, 0, tb)?
+        tb += 1u64
+        wb.write(.CreateCommandList { device: 1, list: 4, list_type: 0, allocator: 3, initial_pso: 0 }, 0, tb)?
+        tb += 1u64
+        wb.write(.CreateRootSignature { device: 1, root_signature: 10, blob: grs_blob.view_of() }, 0, tb)?
+        tb += 1u64
+        wb.write(.CreateRootSignature { device: 1, root_signature: 11, blob: lrs_blob.view_of() }, 0, tb)?
+        tb += 1u64
+        wb.write(.CreateStateObjectDesc { device: 1, state_object: 20, state_object_type: d3d12_extras.STATE_OBJECT_TYPE_COLLECTION, num_subobjects: 2, num_exports: 0, num_hit_groups: 0, desc: coll_enc.view_of() }, 0, tb)?
+        tb += 1u64
+        wb.write(.CreateStateObjectDesc { device: 1, state_object: 21, state_object_type: d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, num_subobjects: 9, num_exports: 9, num_hit_groups: 3, desc: pipe_enc.view_of() }, 0, tb)?
+        tb += 1u64
+        dxr_emit_buf(mut wb, mut tb, 1, 105, hp_up.view_of(), 256u64, 0u32, gr_st, va_sbt_up)?
+        let bad_sbt = mk_zeros(256u64)
+        bad_sbt[0] = 0x99u8
+        wb.write(.WriteResource { resource: 105, subresource: 0, offset: 0, data: bad_sbt.view_of() }, 0, tb)?
+        tb += 1u64
+        let dr_bad = dxr_mk_dispatch_desc(va_sbt_up, 32u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1)
+        wb.write(.SetComputeRootSignature { list: 4, root_signature: 10 }, 0, tb)?
+        tb += 1u64
+        wb.write(.SetPipelineState1 { list: 4, state_object: 21 }, 0, tb)?
+        tb += 1u64
+        wb.write(.DispatchRays { list: 4, width: 1, height: 1, depth: 1, desc: dr_bad.view_of() }, 0, tb)?
+        tb += 1u64
+        wb.write(.Close { list: 4 }, 0, tb)?
+        tb += 1u64
+        wb.write(.ExecuteCommandLists { queue: 2, lists: exec_u }, 0, tb)?
+        let (brep, _) = replay_metal(wb.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert brep.failed.total == 1u64
+        assert dxr_has_fail_substr(brep, "native DispatchRays GPU fault 0x2")
+    }
+}

@@ -1,0 +1,1174 @@
+/// Live Metal 4 DXR 1.0/1.1 replay helpers for `MetalBackend`:
+/// - `CreateStateObjectDesc` / `AddToStateObjectDesc` conversion and compilation
+///   via `d3d12_extras.create_state_object_live` / `add_to_state_object_live`,
+/// - `SetPipelineState1` state-object binding,
+/// - `BuildRaytracingAccelerationStructure` (BLAS/TLAS, with GPU-side recorded
+///   GPU VA relocation for TLAS instance descriptors in both `UPLOAD` and
+///   `DEFAULT` heaps, contiguous or `ARRAY_OF_POINTERS`, plus postbuild info),
+/// - `CopyRaytracingAccelerationStructure` and
+///   `EmitRaytracingAccelerationStructurePostbuildInfo`,
+/// - `DispatchRays` (104-byte `D3D12_DISPATCH_RAYS_DESC` parsing, SBT VA
+///   relocation, TLAS lookup, and `RtFaultTracker` execution-time fault checks).
+namespace d3d12_replay
+
+priv const RT_RELOC_SLOTS_PER_CHUNK: u32 = 4096u32
+priv const RT_RELOC_CHUNK_BYTES: u64 = 16384u64
+priv const RT_RELOC_FAULT_UNKNOWN_OR_BAD_VA: u32 = 1u32 << 0
+priv const RT_RELOC_FAULT_AMBIGUOUS_VA: u32 = 1u32 << 1
+priv const RT_VA_ENTRY_BYTES: u64 = 24u64
+
+priv const RT_RELOC_INSTANCES_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct PfVaEntry {
+    ulong rec_base;
+    ulong size;
+    ulong live_base;
+};
+
+struct PfRelocParams {
+    ulong src_va;
+    ulong dst_va;
+    ulong va_table_va;
+    ulong status_va;
+    uint count;
+    uint num_va;
+    uint is_pointers;
+    uint pad;
+};
+
+struct PfD3dInstance {
+    uint words[14];
+    ulong blas;
+};
+
+static_assert(sizeof(PfVaEntry) == 24, "PfVaEntry ABI");
+static_assert(sizeof(PfRelocParams) == 48, "PfRelocParams ABI");
+static_assert(sizeof(PfD3dInstance) == 64, "PfD3dInstance ABI");
+
+static ulong pf_reloc_va(
+    ulong rec_va,
+    ulong need_bytes,
+    ulong align_mask,
+    const device PfVaEntry* tbl,
+    uint num_va,
+    thread uint& fault)
+{
+    if (rec_va == 0ul) return 0ul;
+    if ((rec_va & align_mask) != 0ul) {
+        fault |= 1u;
+        return 0ul;
+    }
+    uint hits = 0u;
+    ulong live = 0ul;
+    for (uint k = 0u; k < num_va; ++k) {
+        ulong base = tbl[k].rec_base;
+        ulong sz = tbl[k].size;
+        if (rec_va >= base) {
+            ulong off = rec_va - base;
+            if (off <= sz && need_bytes <= sz - off) {
+                live = tbl[k].live_base + off;
+                hits += 1u;
+            }
+        }
+    }
+    if (hits == 1u) return live;
+    fault |= (hits > 1u) ? 2u : 1u;
+    return 0ul;
+}
+
+kernel void pf_replay_reloc_instances(
+    constant PfRelocParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= p.count) return;
+    const device PfVaEntry* tbl = reinterpret_cast<const device PfVaEntry*>(p.va_table_va);
+    device PfD3dInstance& dst = reinterpret_cast<device PfD3dInstance*>(p.dst_va)[i];
+    uint fault = 0u;
+    ulong sa = 0ul;
+    if (p.is_pointers != 0u) {
+        ulong rec_ptr = reinterpret_cast<const device ulong*>(p.src_va)[i];
+        if (rec_ptr != 0ul) {
+            sa = pf_reloc_va(rec_ptr, 64ul, 7ul, tbl, p.num_va, fault);
+        }
+    } else {
+        sa = p.src_va + ulong(i) * 64ul;
+    }
+    if (sa != 0ul) {
+        const device PfD3dInstance& src = *reinterpret_cast<const device PfD3dInstance*>(sa);
+        for (uint k = 0u; k < 14u; ++k) {
+            dst.words[k] = src.words[k];
+        }
+        dst.blas = pf_reloc_va(src.blas, 64ul, 255ul, tbl, p.num_va, fault);
+    } else {
+        for (uint k = 0u; k < 14u; ++k) {
+            dst.words[k] = 0u;
+        }
+        dst.blas = 0ul;
+    }
+    if (fault != 0u && p.status_va != 0ul) {
+        atomic_fetch_or_explicit(
+            reinterpret_cast<device atomic_uint*>(p.status_va),
+            fault,
+            memory_order_relaxed);
+    }
+}
+"#
+
+/// Lazily compiled GPU compute kernel and shared `u32` fault-slot pool for
+/// relocating recorded BLAS and `ARRAY_OF_POINTERS` GPU VAs inside TLAS
+/// instance descriptors without passing any foreign capture VA to Metal.
+priv struct DxrRelocState {
+    lib: port_metal4.Library
+    pso: port_metal4.ComputePipeline
+    arg_table: port_metal4.ArgumentTable
+    chunks: Vec<port_metal4.Buffer>
+    next_slot: u32
+    free_slots: Vec<u32>
+    in_use: Set<u32>
+}
+
+priv fn dxr_reloc_new() -> DxrRelocState {
+    DxrRelocState {
+        lib: port_metal4.Library.null()
+        pso: port_metal4.ComputePipeline.null()
+        arg_table: port_metal4.ArgumentTable.null()
+        chunks: []
+        next_slot: 0u32
+        free_slots: []
+        in_use: Set.new()
+    }
+}
+
+priv fn dxr_mtl_err(ctx: str, e: port_metal4.MetalError) -> BackendError {
+    match e {
+        .Unavailable { message } => .Unsupported { reason: "$ctx: $message" }
+        .InvalidArgument { message } | .Failed { message } => .Failed { message: "$ctx: $message" }
+        .OutOfBounds => .Failed { message: "$ctx: out of bounds" }
+    }
+}
+
+priv fn DxrRelocState.ensure_kernel(
+    mut s: DxrRelocState,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi } fails { BackendError } {
+    if !s.pso.is_null() && !s.arg_table.is_null() {
+        return
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail map_res_err(e) }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch {
+        e => fail dxr_mtl_err("DXR reloc compiler", e)
+    }
+    defer port_metal4.release(comp.handle())
+    let lang = if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+    let lib = try {
+        port_metal4.Library.from_source(mtl, RT_RELOC_INSTANCES_MSL, lang, port_metal4.MATH_MODE_SAFE, false)?
+    } catch { e => fail dxr_mtl_err("DXR reloc library", e) }
+    errdefer port_metal4.release(lib.handle())
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    let pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_replay_reloc_instances", opts, "pf-replay-reloc-instances",
+        )?
+    } catch { e => fail dxr_mtl_err("DXR reloc PSO", e) }
+    errdefer port_metal4.release(pso.handle())
+    let tbl = try { port_metal4.ArgumentTable.new(mtl, 1u32, 0u32, 0u32, true)? } catch {
+        e => fail dxr_mtl_err("DXR reloc arg table", e)
+    }
+    s.lib = lib
+    s.pso = pso
+    s.arg_table = tbl
+}
+
+priv fn DxrRelocState.alloc_slot(
+    mut s: DxrRelocState,
+    dev: d3d12_resources.D3d12Device,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let idx: u32 = match (try s.free_slots.pop()) {
+        .Ok(reused) => reused
+        .Err(_) => {
+            if s.next_slot == std.u32.MAX {
+                fail .Failed { message: "DXR relocation fault-slot pool exhausted" }
+            }
+            let chunk_i = (s.next_slot / RT_RELOC_SLOTS_PER_CHUNK).to_u64()
+            if chunk_i >= s.chunks.len() {
+                let mtl = try { dev.mtl_device()? } catch { e => fail map_res_err(e) }
+                let buf = try {
+                    port_metal4.Buffer.new(
+                        mtl, RT_RELOC_CHUNK_BYTES, port_metal4.RESOURCE_STORAGE_SHARED, "pf-replay-reloc-status",
+                    )?
+                } catch { e => fail dxr_mtl_err("DXR reloc fault buffer", e) }
+                if (try dev.add_resident(buf.handle())) is .Err(e) {
+                    port_metal4.release(buf.handle())
+                    fail map_res_err(e)
+                }
+                if (try dev.commit_residency()) is .Err(e) {
+                    let _ = (try dev.remove_resident(buf.handle())).is_ok()
+                    port_metal4.release(buf.handle())
+                    fail map_res_err(e)
+                }
+                s.chunks.push(buf)
+            }
+            let fresh = s.next_slot
+            s.next_slot += 1u32
+            fresh
+        }
+    }
+    let chunk_i = (idx / RT_RELOC_SLOTS_PER_CHUNK).to_u64()
+    let off = (idx % RT_RELOC_SLOTS_PER_CHUNK).to_u64() * 4u64
+    let zeros: [u8; 4] = [0u8; 4]
+    if (try s.chunks[chunk_i].write(off, zeros)) is .Err(e) {
+        s.free_slots.push(idx)
+        fail dxr_mtl_err("DXR reloc fault slot zero", e)
+    }
+    let _ = s.in_use.insert(idx)
+    idx + 1u32
+}
+
+priv fn DxrRelocState.slot_va_and_handle(
+    s: DxrRelocState,
+    slot: u32,
+) -> (u64, port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi } {
+    if slot == 0u32 {
+        return (0u64, port_metal4.MtlHandle.null())
+    }
+    let idx = slot - 1u32
+    let chunk_i = (idx / RT_RELOC_SLOTS_PER_CHUNK).to_u64()
+    if chunk_i >= s.chunks.len() {
+        return (0u64, port_metal4.MtlHandle.null())
+    }
+    let off = (idx % RT_RELOC_SLOTS_PER_CHUNK).to_u64() * 4u64
+    let buf = s.chunks[chunk_i]
+    (buf.gpu_address() + off, buf.handle())
+}
+
+priv fn DxrRelocState.read_and_free(
+    mut s: DxrRelocState,
+    slot: u32,
+) -> u32 needs { port_metal4.Metal4Ffi } {
+    if slot == 0u32 {
+        return 0u32
+    }
+    let idx = slot - 1u32
+    if !s.in_use.remove(idx) {
+        return 0u32
+    }
+    let chunk_i = (idx / RT_RELOC_SLOTS_PER_CHUNK).to_u64()
+    let bits: u32 = if chunk_i < s.chunks.len() {
+        let off = (idx % RT_RELOC_SLOTS_PER_CHUNK).to_u64() * 4u64
+        let raw: [u8; 4] = [0u8; 4]
+        match (try s.chunks[chunk_i].read(off, mut raw)) {
+            .Ok(_) => std.bytes.load_u32_le(raw, 0u64)
+            .Err(_) => 0u32
+        }
+    } else {
+        0u32
+    }
+    s.free_slots.push(idx)
+    bits
+}
+
+priv fn DxrRelocState.free_slot(mut s: DxrRelocState, slot: u32) {
+    if slot == 0u32 {
+        return
+    }
+    let idx = slot - 1u32
+    if s.in_use.remove(idx) {
+        s.free_slots.push(idx)
+    }
+}
+
+priv fn DxrRelocState.destroy(
+    mut s: DxrRelocState,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !dev.is_destroyed() {
+        for i in 0u64..s.chunks.len() {
+            let h = s.chunks[i].handle()
+            if !h.is_null() {
+                let _ = (try dev.remove_resident(h)).is_ok()
+            }
+        }
+        let _ = (try dev.commit_residency()).is_ok()
+    }
+    while (try s.chunks.pop()) is .Ok(buf) {
+        let h = buf.handle()
+        if !h.is_null() {
+            port_metal4.release(h)
+        }
+    }
+    if !s.arg_table.is_null() { port_metal4.release(s.arg_table.handle()) }
+    if !s.pso.is_null() { port_metal4.release(s.pso.handle()) }
+    if !s.lib.is_null() { port_metal4.release(s.lib.handle()) }
+    s = dxr_reloc_new()
+}
+
+priv fn format_rt_reloc_fault_bits(bits: u32) -> str {
+    let out = "TLAS instance descriptor GPU VA relocation fault"
+    let unk = (bits & RT_RELOC_FAULT_UNKNOWN_OR_BAD_VA) != 0u32
+    let amb = (bits & RT_RELOC_FAULT_AMBIGUOUS_VA) != 0u32
+    if unk && amb {
+        out.push(" (unknown/out-of-bounds/misaligned and ambiguous recorded GPU VA)")
+    } else if unk {
+        out.push(" (unknown, out-of-bounds, or misaligned recorded GPU VA)")
+    } else if amb {
+        out.push(" (ambiguous overlapping recorded GPU VA)")
+    }
+    out
+}
+
+priv fn dxr_require_raytracing(b: MetalBackend, op: str) needs { port_metal4.Metal4Ffi } fails { BackendError } {
+    let supported = try { d3d12_extras.device_supports_raytracing(b.dev)? } catch { e => fail map_extras_err(e) }
+    if !supported {
+        fail .Unsupported { reason: "$op: Metal device does not support ray tracing" }
+    }
+}
+
+priv fn dxr_clear_list_state_object(mut b: MetalBackend, list_rec: u64) {
+    let _ = b.list_active_state_object.remove(list_rec)
+    let _ = b.list_unsupported_state_object.remove(list_rec)
+}
+
+/// Discard unsubmitted DXR fault slots and TLAS staging buffers owned by `list_rec`
+/// (called on `Reset`, `Release`, and benchmark reopen — never on `ClearState`).
+priv fn dxr_discard_list_resources(mut b: MetalBackend, list_rec: u64) {
+    if b.list_rt_fault_slots.remove(list_rec) is .Some(slot) {
+        b.rt_faults.free_slot(slot)
+    }
+    if b.list_reloc_fault_slots.remove(list_rec) is .Some(slot) {
+        b.rt_reloc.free_slot(slot)
+    }
+    if b.list_rt_staging_resources.remove(list_rec) is .Some(rids) {
+        for i in 0u64..rids.len() {
+            b.retired_resources.push(rids[i])
+        }
+    }
+}
+
+/// Read and free any deferred DXR fault slots queued against `queue_rec`
+/// (caller must have already waited for `queue_rec` to become idle).
+priv fn dxr_retire_queue_faults(
+    mut b: MetalBackend,
+    queue_rec: u64,
+) -> (u32, u32) needs { port_metal4.Metal4Ffi } {
+    let rt_bits: u32 = 0u32
+    if b.pending_rt_faults.remove(queue_rec) is .Some(slots) {
+        for i in 0u64..slots.len() {
+            rt_bits |= b.rt_faults.read_and_free(slots[i])
+        }
+    }
+    let reloc_bits: u32 = 0u32
+    if b.pending_reloc_faults.remove(queue_rec) is .Some(slots) {
+        for i in 0u64..slots.len() {
+            reloc_bits |= b.rt_reloc.read_and_free(slots[i])
+        }
+    }
+    (rt_bits, reloc_bits)
+}
+
+priv fn dxr_note_fault_bits(mut b: MetalBackend, rt_bits: u32, reloc_bits: u32) {
+    if reloc_bits != 0u32 {
+        mb_note_cleanup_err(mut b, "BuildRaytracingAccelerationStructure", format_rt_reloc_fault_bits(reloc_bits))
+    }
+    if rt_bits != 0u32 {
+        mb_note_cleanup_err(mut b, "DispatchRays", d3d12_extras.format_rt_fault_bits(rt_bits))
+    }
+}
+
+priv fn dxr_handle_execute_faults(
+    mut b: MetalBackend,
+    queue: u64,
+    qid: d3d12_cmdlist.QueueId,
+    rec_ids: [u64],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let batch_rt: Vec<d3d12_extras.RtFaultSlot> = []
+    let batch_reloc: Vec<u32> = []
+    for i in 0u64..rec_ids.len() {
+        let lrec = rec_ids[i]
+        if b.list_rt_staging_resources.remove(lrec) is .Some(rids) {
+            for j in 0u64..rids.len() {
+                b.retired_resources.push(rids[j])
+            }
+        }
+        if b.list_rt_fault_slots.remove(lrec) is .Some(slot) && !slot.is_null() {
+            batch_rt.push(slot)
+        }
+        if b.list_reloc_fault_slots.remove(lrec) is .Some(slot) && slot != 0u32 {
+            batch_reloc.push(slot)
+        }
+    }
+    if batch_rt.is_empty() && batch_reloc.is_empty() {
+        return
+    }
+    let blocked = mb_blocked_queues(b)
+    let is_blocked = for i in 0u64..blocked.len() {
+        if blocked[i] == queue { break true }
+    } else {
+        false
+    }
+    if is_blocked {
+        if !batch_rt.is_empty() {
+            let slot = b.pending_rt_faults.ensure(queue, [])
+            let vals = b.pending_rt_faults.values_view_mut()
+            for i in 0u64..batch_rt.len() { vals[slot].push(batch_rt[i]) }
+        }
+        if !batch_reloc.is_empty() {
+            let slot = b.pending_reloc_faults.ensure(queue, [])
+            let vals = b.pending_reloc_faults.values_view_mut()
+            for i in 0u64..batch_reloc.len() { vals[slot].push(batch_reloc[i]) }
+        }
+        return
+    }
+    try { b.rt.queue_wait_idle(b.dev, qid)? } catch { e => fail map_cmd_err(e) }
+    let _ = b.queue_busy.remove(queue)
+    let _ = b.queue_waits.remove(queue)
+    let _ = b.rt.reap_completed()
+    let (prev_rt, prev_reloc) = dxr_retire_queue_faults(mut b, queue)
+    let rt_bits = prev_rt
+    for i in 0u64..batch_rt.len() {
+        rt_bits |= b.rt_faults.read_and_free(batch_rt[i])
+    }
+    let reloc_bits = prev_reloc
+    for i in 0u64..batch_reloc.len() {
+        reloc_bits |= b.rt_reloc.read_and_free(batch_reloc[i])
+    }
+    if b.queue_busy.is_empty() && b.retired_queues.is_empty() && blocked.is_empty() {
+        b.submitted_since_drain = false
+        mb_flush_retired(mut b)
+    }
+    if reloc_bits != 0u32 {
+        fail .Failed { message: format_rt_reloc_fault_bits(reloc_bits) }
+    }
+    if rt_bits != 0u32 {
+        fail .Failed { message: d3d12_extras.format_rt_fault_bits(rt_bits) }
+    }
+}
+
+priv fn dxr_destroy_state(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    while (try b.retired_state_objects.pop()) is .Ok(so) {
+        so.destroy_with_device(b.dev)
+    }
+    let so_keys = b.state_objects.keys()
+    for i in 0u64..so_keys.len() {
+        if b.state_objects.remove(so_keys[i]) is .Some(so) {
+            so.destroy_with_device(b.dev)
+        }
+    }
+    b.rt_accels.destroy(b.dev)
+    b.rt_faults.destroy(b.dev)
+    b.rt_reloc.destroy(b.dev)
+}
+
+// ---- StateObject conversion & lifecycle --------------------------------------------------------
+
+priv fn dxr_resolve_so_root_sig(
+    b: MetalBackend,
+    rec_id: u64,
+    blob: [u8],
+    what: str,
+) -> dxbc_core.RootSignatureDesc fails { BackendError } {
+    if !blob.is_empty() {
+        return try { dxbc_core.RootSignatureDesc.from_blob(blob)? } catch {
+            e => fail .Failed { message: "$what inline root signature: ${e.message()}" }
+        }
+    }
+    if rec_id == 0u64 {
+        fail .Failed { message: "$what requires a non-zero root signature id or inline blob" }
+    }
+    if b.unsupported_ids.contains(rec_id) {
+        fail .Unsupported { reason: "$what references unsupported root signature ${fmt_hex(rec_id)}" }
+    }
+    let .Some(desc) = b.root_sig_descs.get_view(rec_id) else {
+        fail .Failed { message: "$what: unknown root signature ${fmt_hex(rec_id)}" }
+    }
+    desc.to_owned()
+}
+
+priv fn dxr_convert_state_object_desc(
+    b: MetalBackend,
+    object_type: u32,
+    td: trace_format.StateObjectDesc,
+) -> d3d12_extras.StateObjectDesc fails { BackendError } {
+    let out = d3d12_extras.StateObjectDesc {
+        object_type
+        state_object_flags: td.state_object_flags
+        node_mask: td.node_mask
+    }
+    if td.global_root_signature != 0u64 || !td.global_root_signature_blob.is_empty() {
+        let grs = dxr_resolve_so_root_sig(
+            b,
+            td.global_root_signature,
+            td.global_root_signature_blob.view_of(),
+            "global root signature",
+        )?
+        out.has_global_root_sig = true
+        out.global_root_sig = .Some(move grs)
+    }
+    if td.shader_config is .Some(sc) {
+        out.shader_config = .Some(d3d12_extras.ShaderConfigSubobject {
+            max_payload_size_in_bytes: sc.max_payload_size_in_bytes
+            max_attribute_size_in_bytes: sc.max_attribute_size_in_bytes
+        })
+    }
+    if td.pipeline_config is .Some(pc) {
+        out.pipeline_config = .Some(d3d12_extras.PipelineConfigSubobject {
+            max_trace_recursion_depth: pc.max_trace_recursion_depth
+            flags: pc.flags
+        })
+    }
+    for i in 0u64..td.libraries.len() {
+        let lib = td.libraries[i]
+        let exs: Vec<d3d12_extras.ExportDesc> = Vec.with_capacity(lib.exports.len())
+        for j in 0u64..lib.exports.len() {
+            let ex = lib.exports[j]
+            exs.push(d3d12_extras.ExportDesc {
+                name: ex.name.clone()
+                export_to_rename: ex.export_to_rename.clone()
+                flags: ex.flags
+            })
+        }
+        out.libraries.push(d3d12_extras.DxilLibrarySubobject {
+            bytecode: lib.bytecode.clone()
+            exports: exs
+        })
+    }
+    for i in 0u64..td.existing_collections.len() {
+        let c = td.existing_collections[i]
+        if !c.exports.is_empty() {
+            fail .Unsupported {
+                reason: "EXISTING_COLLECTION export filtering/renaming is not yet supported in d3d12-extras"
+            }
+        }
+        if b.unsupported_ids.contains(c.collection) {
+            fail .Unsupported {
+                reason: "EXISTING_COLLECTION references unsupported or metadata-only collection ${fmt_hex(c.collection)}"
+            }
+        }
+        let .Some(coll) = b.state_objects.get_view(c.collection) else {
+            fail .Failed { message: "EXISTING_COLLECTION: unknown state object ${fmt_hex(c.collection)}" }
+        }
+        try { d3d12_extras.merge_collection_into_desc(mut out, coll)? } catch { e => fail map_extras_err(e) }
+    }
+    for i in 0u64..td.hit_groups.len() {
+        let hg = td.hit_groups[i]
+        out.hit_groups.push(d3d12_extras.HitGroupSubobject {
+            export_name: hg.export_name.clone()
+            hit_group_type: hg.hit_group_type
+            any_hit: hg.any_hit.clone()
+            closest_hit: hg.closest_hit.clone()
+            intersection: hg.intersection.clone()
+        })
+    }
+    for i in 0u64..td.local_root_sigs.len() {
+        let l = td.local_root_sigs[i]
+        let rs_desc = dxr_resolve_so_root_sig(b, l.root_signature, l.blob.view_of(), "local root signature $i")?
+        // Never pass unrelocated recorded GPU VAs or descriptor handles from SBT records to Metal.
+        for pi in 0u64..rs_desc.parameters.len() {
+            match rs_desc.parameters[pi].kind {
+                .Constants { .. } => {}
+                .Descriptor(_, _) | .DescriptorTable(_) => {
+                    fail .Unsupported {
+                        reason: "local root signature $i contains root descriptor or descriptor table (SBT record VA/handle relocation is not yet implemented)"
+                    }
+                }
+            }
+        }
+        out.local_root_sigs.push(d3d12_extras.LocalRootSignatureSubobject {
+            subobject_index: l.subobject_index
+            name: l.name.clone()
+            root_signature: move rs_desc
+        })
+    }
+    for i in 0u64..td.associations.len() {
+        let a = td.associations[i]
+        let target: d3d12_extras.SubobjectAssociationTarget = match a.target {
+            .SubobjectIndex(idx) => .SubobjectIndex(idx)
+            .DxilSubobjectName(name) => .DxilSubobjectName(name.clone())
+        }
+        let exs: Vec<str> = Vec.with_capacity(a.exports.len())
+        for j in 0u64..a.exports.len() {
+            exs.push(a.exports[j].clone())
+        }
+        out.associations.push(d3d12_extras.SubobjectAssociation { target, exports: exs })
+    }
+    out
+}
+
+priv fn dxr_finish_install_state_object(
+    mut b: MetalBackend,
+    op: str,
+    state_object: u64,
+    move so: d3d12_extras.StateObject,
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if so.object_type() == d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE && !so.has_compiled_pipeline() {
+        let msg = so.compile_error() ?? "state object carries no compilable DXIL libraries"
+        let allow_add = (so.flags() & d3d12_extras.STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS) != 0u32
+        if allow_add {
+            let _ = b.unsupported_ids.remove(state_object)
+            b.state_objects.insert(state_object, move so)
+        } else {
+            so.destroy_with_device(b.dev)
+            let _ = b.unsupported_ids.insert(state_object)
+        }
+        fail .Unsupported { reason: "$op ${fmt_hex(state_object)}: $msg" }
+    }
+    let _ = b.unsupported_ids.remove(state_object)
+    b.state_objects.insert(state_object, move so)
+    .Done
+}
+
+priv fn dxr_handle_create_state_object_desc(
+    mut b: MetalBackend,
+    state_object: u64,
+    state_object_type: u32,
+    desc_bytes: [u8],
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if b.state_objects.contains(state_object) {
+        fail .Failed { message: "CreateStateObjectDesc: duplicate still-live state object ${fmt_hex(state_object)}" }
+    }
+    if desc_bytes.is_empty() {
+        let _ = b.unsupported_ids.insert(state_object)
+        fail .Unsupported { reason: "CreateStateObjectDesc ${fmt_hex(state_object)} carries no serialized subobject payload" }
+    }
+    let td = try { trace_format.decode_state_object_desc(desc_bytes)? } catch {
+        e => fail .Failed { message: "CreateStateObjectDesc ${fmt_hex(state_object)}: ${e.message()}" }
+    }
+    let desc = match (try dxr_convert_state_object_desc(b, state_object_type, td)) {
+        .Ok(d) => move d
+        .Err(e) => {
+            if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(state_object) }
+            fail e
+        }
+    }
+    let so = match (try d3d12_extras.create_state_object_live(b.dev, desc)) {
+        .Ok(s) => move s
+        .Err(e) => {
+            let mapped = map_extras_err(e)
+            if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(state_object) }
+            fail mapped
+        }
+    }
+    dxr_finish_install_state_object(mut b, "CreateStateObjectDesc", state_object, move so)?
+}
+
+priv fn dxr_handle_add_to_state_object_desc(
+    mut b: MetalBackend,
+    state_object: u64,
+    base: u64,
+    state_object_type: u32,
+    desc_bytes: [u8],
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if b.state_objects.contains(state_object) {
+        fail .Failed { message: "AddToStateObjectDesc: duplicate still-live state object ${fmt_hex(state_object)}" }
+    }
+    if desc_bytes.is_empty() {
+        let _ = b.unsupported_ids.insert(state_object)
+        fail .Unsupported { reason: "AddToStateObjectDesc ${fmt_hex(state_object)} carries no serialized subobject payload" }
+    }
+    if b.unsupported_ids.contains(base) {
+        let _ = b.unsupported_ids.insert(state_object)
+        fail .Unsupported {
+            reason: "AddToStateObjectDesc references unsupported or metadata-only base state object ${fmt_hex(base)}"
+        }
+    }
+    let td = try { trace_format.decode_state_object_desc(desc_bytes)? } catch {
+        e => fail .Failed { message: "AddToStateObjectDesc ${fmt_hex(state_object)}: ${e.message()}" }
+    }
+    let additions = match (try dxr_convert_state_object_desc(b, state_object_type, td)) {
+        .Ok(d) => move d
+        .Err(e) => {
+            if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(state_object) }
+            fail e
+        }
+    }
+    let .Some(base_so) = b.state_objects.remove(base) else {
+        fail .Failed { message: "AddToStateObjectDesc: unknown base state object ${fmt_hex(base)}" }
+    }
+    let res = try d3d12_extras.add_to_state_object_live(b.dev, base_so, additions)
+    b.state_objects.insert(base, move base_so)
+    let so = match move res {
+        .Ok(s) => move s
+        .Err(e) => {
+            let mapped = map_extras_err(e)
+            if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(state_object) }
+            fail mapped
+        }
+    }
+    dxr_finish_install_state_object(mut b, "AddToStateObjectDesc", state_object, move so)?
+}
+
+priv fn dxr_handle_set_pipeline_state1(
+    mut b: MetalBackend,
+    list: u64,
+    state_object: u64,
+) -> Handled fails { BackendError } {
+    let cl = mb_get_list_id(b, list)?
+    if state_object == 0u64 {
+        try { b.rt.set_pipeline_state1(cl, 0u64)? } catch { e => fail map_cmd_err(e) }
+        dxr_clear_list_state_object(mut b, list)
+        return .Done
+    }
+    if b.unsupported_ids.contains(state_object) {
+        let _ = b.active_mesh_pso.remove(list)
+        let _ = b.list_active_state_object.remove(list)
+        let _ = b.list_unsupported_state_object.insert(list)
+        let _ = (try b.rt.set_pipeline_state1(cl, 0u64)).is_ok()
+        fail .Unsupported {
+            reason: "SetPipelineState1 references unsupported or metadata-only state object ${fmt_hex(state_object)}"
+        }
+    }
+    if !b.state_objects.contains(state_object) {
+        fail .Failed { message: "SetPipelineState1: unknown state object ${fmt_hex(state_object)}" }
+    }
+    try { b.rt.set_pipeline_state1(cl, state_object)? } catch { e => fail map_cmd_err(e) }
+    let _ = b.active_mesh_pso.remove(list)
+    let _ = b.list_unsupported_state_object.remove(list)
+    b.list_active_state_object.insert(list, state_object)
+    .Done
+}
+
+// ---- Acceleration structure build / copy / postbuild -------------------------------------------
+
+priv fn dxr_encode_relocate_tlas_instances(
+    mut b: MetalBackend,
+    list: u64,
+    cl: d3d12_cmdlist.CmdListId,
+    live_src_va: u64,
+    instance_count: u32,
+    array_of_pointers: bool,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let cnt_u64 = instance_count.to_u64()
+    let elem_sz = if array_of_pointers { 8u64 } else { d3d12_extras.RT_INSTANCE_DESC_SIZE }
+    let in_bytes = try { port_bytes.checked_mul_u64(cnt_u64, elem_sz)? } catch {
+        e => fail map_bytes_err(e, "TLAS instance input bytes")
+    }
+    let shs = b.dev.resolve_buffer_va(live_src_va)
+    if shs.is_empty() {
+        fail .Failed { message: "TLAS instances_va does not resolve to a live buffer" }
+    }
+    let sh = shs[0]
+    let rem = sh.end - live_src_va
+    if rem < in_bytes {
+        fail .Failed { message: "TLAS instance buffer remaining ($rem B) < required ($in_bytes B)" }
+    }
+    let src_handle = port_metal4.MtlHandle.null()
+    if (try b.dev.get_resource(sh.resource)) is .Ok(r) {
+        if r.mtl_buffer() is .Some(mb) { src_handle = mb.handle() }
+    }
+
+    let out_raw = try { port_bytes.checked_mul_u64(cnt_u64, d3d12_extras.RT_INSTANCE_DESC_SIZE)? } catch {
+        e => fail map_bytes_err(e, "TLAS instance staging bytes")
+    }
+    let out_size = try { port_bytes.align_up_u64(out_raw, d3d12_extras.RT_AS_BYTE_ALIGNMENT)? } catch {
+        e => fail map_bytes_err(e, "TLAS instance staging align")
+    }
+    let staged_desc = d3d12_resources.buffer_desc(out_size, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    let staged_rid = try {
+        b.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            staged_desc,
+            d3d12_resources.STATE_UNORDERED_ACCESS,
+            .None,
+            "replay-tlas-inst-reloc",
+        )?
+    } catch { e => fail map_res_err(e) }
+
+    let staged_attached = false
+    let prev_slot = b.list_reloc_fault_slots.lookup(list) ?? 0u32
+    let use_slot = prev_slot
+    let slot_allocated = false
+    let run_res: Result<u64, BackendError> = try {
+        try { b.dev.commit_residency()? } catch { e => fail map_res_err(e) }
+        let (staged_va, staged_handle) = try {
+            let sr = b.dev.get_resource(staged_rid)?
+            let h = match sr.mtl_buffer() {
+                .Some(mb) => mb.handle()
+                .None => port_metal4.MtlHandle.null()
+            }
+            (sr.gpu_virtual_address(), h)
+        } catch { e => fail map_res_err(e) }
+        b.rt_reloc.ensure_kernel(b.dev)?
+        if use_slot == 0u32 {
+            use_slot = b.rt_reloc.alloc_slot(b.dev)?
+            slot_allocated = true
+        }
+        let (status_va, status_handle) = b.rt_reloc.slot_va_and_handle(use_slot)
+
+        let n_va = b.va_entries.len()
+        if n_va > std.u32.MAX.to_u64() {
+            fail .Failed { message: "VA table exceeds u32 maximum for TLAS relocation" }
+        }
+        let tbl_cap = if n_va == 0u64 { RT_VA_ENTRY_BYTES } else { n_va * RT_VA_ENTRY_BYTES }
+        let tbl_buf = std.bytes.Bytes.with_capacity(tbl_cap)
+        if n_va == 0u64 {
+            tbl_buf.push_u64_le(0u64)
+            tbl_buf.push_u64_le(0u64)
+            tbl_buf.push_u64_le(0u64)
+        } else {
+            for i in 0u64..n_va {
+                let e = b.va_entries[i]
+                tbl_buf.push_u64_le(e.rec_base)
+                tbl_buf.push_u64_le(e.size)
+                tbl_buf.push_u64_le(e.live_base)
+            }
+        }
+        let va_table_va = try { b.rt.stage_upload_bytes(b.dev, cl, tbl_buf.view_of(), 16u64)? } catch {
+            e => fail map_cmd_err(e)
+        }
+        let pbuf: [u8; 48] = [0u8; 48]
+        std.bytes.store_u64_le_slice(mut pbuf, 0u64, live_src_va)
+        std.bytes.store_u64_le_slice(mut pbuf, 8u64, staged_va)
+        std.bytes.store_u64_le_slice(mut pbuf, 16u64, va_table_va)
+        std.bytes.store_u64_le_slice(mut pbuf, 24u64, status_va)
+        std.bytes.store_u32_le_slice(mut pbuf, 32u64, instance_count)
+        std.bytes.store_u32_le_slice(mut pbuf, 36u64, n_va.to_u32())
+        std.bytes.store_u32_le_slice(mut pbuf, 40u64, if array_of_pointers { 1u32 } else { 0u32 })
+        let pva = try { b.rt.stage_upload_bytes(b.dev, cl, pbuf, 16u64)? } catch {
+            e => fail map_cmd_err(e)
+        }
+
+        let ce = try { b.rt.begin_ext_compute_encoder(b.dev, cl)? } catch { e => fail map_cmd_err(e) }
+        let tg = std.num.min(std.num.max(instance_count, 1u32), 64u32)
+        b.rt_reloc.arg_table.set_address(pva, 0u32)
+        ce.set_pso(b.rt_reloc.pso)
+        ce.set_arg_table(b.rt_reloc.arg_table)
+        ce.dispatch_threads(instance_count, 1u32, 1u32, tg, 1u32, 1u32)
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(),
+            port_metal4.STAGE_DISPATCH,
+            port_metal4.STAGE_DISPATCH,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+        let keep: Vec<port_metal4.MtlHandle> = [b.rt_reloc.pso.handle(), b.rt_reloc.arg_table.handle()]
+        if !src_handle.is_null() { keep.push(src_handle) }
+        if !staged_handle.is_null() { keep.push(staged_handle) }
+        if !status_handle.is_null() { keep.push(status_handle) }
+        try { b.rt.finish_ext_compute_encoder(cl, keep.view_of())? } catch { e => fail map_cmd_err(e) }
+        let list_slot = b.list_rt_staging_resources.ensure(list, [])
+        let vals = b.list_rt_staging_resources.values_view_mut()
+        vals[list_slot].push(staged_rid)
+        staged_attached = true
+        if slot_allocated {
+            b.list_reloc_fault_slots.insert(list, use_slot)
+        }
+        staged_va
+    }
+    match run_res {
+        .Ok(va) => va
+        .Err(e) => {
+            if !staged_attached {
+                let _ = (try b.dev.destroy_resource(staged_rid)).is_ok()
+            }
+            if slot_allocated && !staged_attached {
+                b.rt_reloc.free_slot(use_slot)
+            }
+            fail e
+        }
+    }
+}
+
+priv fn dxr_handle_build_rt_as(
+    mut b: MetalBackend,
+    list: u64,
+    dest: u64,
+    source: u64,
+    scratch: u64,
+    inputs_type: u32,
+    flags: u32,
+    num_descs: u32,
+    descs_layout: u32,
+    instances_va: u64,
+    geometries: [u8],
+    postbuild: [u8],
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let cl = mb_get_list_id(b, list)?
+    dxr_require_raytracing(b, "BuildRaytracingAccelerationStructure")?
+    if descs_layout != d3d12_extras.RT_ELEMENTS_LAYOUT_ARRAY
+        && descs_layout != d3d12_extras.RT_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS
+    {
+        fail .Failed { message: "unknown D3D12_ELEMENTS_LAYOUT $descs_layout" }
+    }
+    if postbuild.len() % RT_POSTBUILD_INFO_DESC_SIZE != 0u64 {
+        fail .Failed {
+            message: "BuildRaytracingAccelerationStructure postbuild length ${postbuild.len()} is not a multiple of $RT_POSTBUILD_INFO_DESC_SIZE"
+        }
+    }
+    let live_dest = mb_translate_va(b, dest)?
+    let live_source = mb_translate_va(b, source)?
+    let live_scratch = mb_translate_va(b, scratch)?
+
+    let pb_count = postbuild.len() / RT_POSTBUILD_INFO_DESC_SIZE
+    let pb_descs: Vec<d3d12_extras.RtPostbuildInfoDesc> = Vec.with_capacity(pb_count)
+    for i in 0u64..pb_count {
+        let off = i * RT_POSTBUILD_INFO_DESC_SIZE
+        let pb_va = mb_translate_va(b, mb_u64(postbuild, off, "RtPostbuildInfoDesc")?)?
+        let pb_type = mb_u32(postbuild, off + 8u64, "RtPostbuildInfoDesc")?
+        pb_descs.push(d3d12_extras.RtPostbuildInfoDesc { dest_va: pb_va, info_type: pb_type })
+    }
+
+    let inputs: d3d12_extras.RaytracingBuildInputs = if inputs_type == d3d12_extras.RT_TYPE_BOTTOM_LEVEL {
+        let expected = try { port_bytes.checked_mul_u64(num_descs.to_u64(), RT_GEOMETRY_DESC_SIZE)? } catch {
+            e => fail map_bytes_err(e, "BLAS geometry byte length")
+        }
+        if geometries.len() != expected {
+            fail .Failed {
+                message: "BuildRaytracingAccelerationStructure: ${geometries.len()} geometry bytes for $num_descs descs (expected $expected)"
+            }
+        }
+        let gvec: Vec<d3d12_extras.RaytracingGeometry> = Vec.with_capacity(num_descs.to_u64())
+        for i in 0u64..num_descs.to_u64() {
+            let off = i * RT_GEOMETRY_DESC_SIZE
+            let gty = mb_u32(geometries, off, "RtGeometryDesc")?
+            let gflags = mb_u32(geometries, off + 4u64, "RtGeometryDesc")?
+            if gty == d3d12_extras.RT_GEOMETRY_TRIANGLES {
+                let transform_3x4 = mb_translate_va(b, mb_u64(geometries, off + 8u64, "RtGeometryTriangles")?)?
+                let index_format = mb_u32(geometries, off + 16u64, "RtGeometryTriangles")?
+                let vertex_format = mb_u32(geometries, off + 20u64, "RtGeometryTriangles")?
+                let index_count = mb_u32(geometries, off + 24u64, "RtGeometryTriangles")?
+                let vertex_count = mb_u32(geometries, off + 28u64, "RtGeometryTriangles")?
+                let index_buffer = mb_translate_va(b, mb_u64(geometries, off + 32u64, "RtGeometryTriangles")?)?
+                let vertex_buffer_start = mb_translate_va(b, mb_u64(geometries, off + 40u64, "RtGeometryTriangles")?)?
+                let vertex_buffer_stride = mb_u64(geometries, off + 48u64, "RtGeometryTriangles")?
+                gvec.push(.Triangles {
+                    flags: gflags
+                    desc: d3d12_extras.RaytracingTrianglesDesc {
+                        transform_3x4
+                        index_format
+                        vertex_format
+                        index_count
+                        vertex_count
+                        index_buffer
+                        vertex_buffer_start
+                        vertex_buffer_stride
+                    }
+                })
+            } else if gty == d3d12_extras.RT_GEOMETRY_PROCEDURAL_AABBS {
+                let aabb_count = mb_u64(geometries, off + 8u64, "RtGeometryAabbs")?
+                let start = mb_translate_va(b, mb_u64(geometries, off + 16u64, "RtGeometryAabbs")?)?
+                let stride = mb_u64(geometries, off + 24u64, "RtGeometryAabbs")?
+                gvec.push(.Aabbs {
+                    flags: gflags
+                    desc: d3d12_extras.RaytracingAabbsDesc { aabb_count, start, stride }
+                })
+            } else {
+                fail .Failed { message: "unknown D3D12_RAYTRACING_GEOMETRY_TYPE $gty" }
+            }
+        }
+        .BottomLevel { flags, geometries: gvec }
+    } else if inputs_type == d3d12_extras.RT_TYPE_TOP_LEVEL {
+        let aop = descs_layout == d3d12_extras.RT_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS
+        let live_inst_raw = if num_descs > 0u32 { mb_translate_va(b, instances_va)? } else { 0u64 }
+        // Validate descriptor, alignment, and scratch budget before encoding relocation work.
+        let check_desc = d3d12_extras.RaytracingBuildDesc {
+            dest_va: live_dest
+            inputs: .TopLevel {
+                flags
+                instance_count: num_descs
+                instance_descs_va: live_inst_raw
+                array_of_pointers: aop
+            }
+            source_va: live_source
+            scratch_va: live_scratch
+        }
+        try { check_desc.validate()? } catch { e => fail map_extras_err(e) }
+        if num_descs == 0u32 {
+            .TopLevel { flags, instance_count: 0u32, instance_descs_va: 0u64, array_of_pointers: false }
+        } else {
+            let pre = try { d3d12_extras.get_as_prebuild_info(b.dev, check_desc.inputs)? } catch {
+                e => fail map_extras_err(e)
+            }
+            let is_update = (flags & d3d12_extras.RT_BUILD_FLAG_PERFORM_UPDATE) != 0u32
+            if is_update && !b.rt_accels.contains(live_source) {
+                fail .Failed { message: "AS update source_va does not refer to a built acceleration structure" }
+            }
+            let need_scr = if is_update { pre.update_scratch_data_size_in_bytes } else { pre.scratch_data_size_in_bytes }
+            let scr_hits = b.dev.resolve_buffer_va(live_scratch)
+            let scr_rem = if scr_hits.is_empty() { 0u64 } else { scr_hits[0].end - live_scratch }
+            if scr_rem < need_scr {
+                fail .Failed { message: "AS scratch buffer remaining ($scr_rem B) < required ($need_scr B)" }
+            }
+            let staged_va = dxr_encode_relocate_tlas_instances(mut b, list, cl, live_inst_raw, num_descs, aop)?
+            .TopLevel { flags, instance_count: num_descs, instance_descs_va: staged_va, array_of_pointers: false }
+        }
+    } else {
+        fail .Failed { message: "unknown D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE $inputs_type" }
+    }
+
+    let build_desc = d3d12_extras.RaytracingBuildDesc {
+        dest_va: live_dest
+        inputs: move inputs
+        source_va: live_source
+        scratch_va: live_scratch
+    }
+    try {
+        d3d12_extras.build_as(mut b.rt, b.dev, cl, mut b.rt_accels, build_desc, pb_descs.view_of())?
+    } catch { e => fail map_extras_err(e) }
+    .Done
+}
+
+priv fn dxr_handle_emit_rt_postbuild_info(
+    mut b: MetalBackend,
+    list: u64,
+    dest_buffer: u64,
+    info_type: u32,
+    sources: trace_format.U64s,
+) -> Handled needs { port_metal4.Metal4Ffi } fails { BackendError } {
+    let cl = mb_get_list_id(b, list)?
+    dxr_require_raytracing(b, "EmitRaytracingAccelerationStructurePostbuildInfo")?
+    if sources.is_empty() {
+        return .Done
+    }
+    let live_dest = mb_translate_va(b, dest_buffer)?
+    let live_sources: Vec<u64> = Vec.with_capacity(sources.len())
+    for i in 0u64..sources.len() {
+        let rec_va = sources.get(i) ?? 0u64
+        live_sources.push(mb_translate_va(b, rec_va)?)
+    }
+    let desc = d3d12_extras.RtPostbuildInfoDesc { dest_va: live_dest, info_type }
+    try {
+        d3d12_extras.emit_as_postbuild_info(mut b.rt, b.dev, cl, b.rt_accels, desc, live_sources.view_of())?
+    } catch { e => fail map_extras_err(e) }
+    .Done
+}
+
+priv fn dxr_handle_copy_rt_as(
+    mut b: MetalBackend,
+    list: u64,
+    dest: u64,
+    source: u64,
+    mode: u32,
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let cl = mb_get_list_id(b, list)?
+    dxr_require_raytracing(b, "CopyRaytracingAccelerationStructure")?
+    let live_dest = mb_translate_va(b, dest)?
+    let live_source = mb_translate_va(b, source)?
+    try {
+        d3d12_extras.copy_as(mut b.rt, b.dev, cl, mut b.rt_accels, live_dest, live_source, mode)?
+    } catch { e => fail map_extras_err(e) }
+    .Done
+}
+
+// ---- DispatchRays ------------------------------------------------------------------------------
+
+priv fn resolve_tlas_va_for_dispatch_rays(
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    reg: d3d12_extras.RtAccelRegistry,
+) -> u64 {
+    if reg.len() == 0u64 {
+        return 0u64
+    }
+    let .Ok(snap) = (try rt.snapshot_indirect_bindings(dev, psos, cmd_id)) else { return 0u64 }
+    let .Some(plan) = snap.compute_slot_plan else { return 0u64 }
+    let args = snap.compute_root_args.view_of()
+    for i in 0u64..plan.params.len() {
+        let p = plan.params[i]
+        if p.kind is .RootDescriptor { kind: .Srv, .. } {
+            let off = p.top_level_offset.to_u64()
+            if off + 8u64 <= args.len() {
+                let va = std.bytes.load_u64_le(args, off)
+                if va != 0u64 && reg.contains(va) {
+                    return va
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn dxr_handle_dispatch_rays(
+    mut b: MetalBackend,
+    list: u64,
+    width: u32,
+    height: u32,
+    depth: u32,
+    desc: [u8],
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let cl = mb_get_list_id(b, list)?
+    if b.list_unsupported_state_object.contains(list) {
+        fail .Unsupported { reason: "DispatchRays bound DXR state object is unsupported or legacy header-only metadata" }
+    }
+    let .Some(so_rec) = b.list_active_state_object.lookup(list) else {
+        fail .Failed { message: "DispatchRays: no DXR state object bound on command list ${fmt_hex(list)}" }
+    }
+    let .Some(so_view) = b.state_objects.get_view(so_rec) else {
+        fail .Failed { message: "DispatchRays: bound DXR state object ${fmt_hex(so_rec)} is no longer live" }
+    }
+    if so_view.object_type() != d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE {
+        fail .Failed { message: "DispatchRays: bound state object ${fmt_hex(so_rec)} is not a raytracing pipeline" }
+    }
+    if !so_view.has_compiled_pipeline() {
+        let msg = so_view.compile_error() ?? "active state object has no compiled Metal 4 raytracing pipeline"
+        fail .Unsupported { reason: "DispatchRays: $msg" }
+    }
+    if desc.len() != DISPATCH_RAYS_DESC_SIZE {
+        fail .Failed { message: "DispatchRays: ${desc.len()}-byte desc (expected $DISPATCH_RAYS_DESC_SIZE)" }
+    }
+    dxr_require_raytracing(b, "DispatchRays")?
+
+    let dw = mb_u32(desc, 88u64, "DispatchRaysDesc")?
+    let dh = mb_u32(desc, 92u64, "DispatchRaysDesc")?
+    let dd = mb_u32(desc, 96u64, "DispatchRaysDesc")?
+    if dw != width || dh != height || dd != depth {
+        fail .Failed {
+            message: "DispatchRays: desc dimensions (${dw}x${dh}x${dd}) disagree with record (${width}x${height}x${depth})"
+        }
+    }
+    let dr_desc = d3d12_extras.DispatchRaysDesc {
+        ray_generation: d3d12_extras.ShaderRecordRange {
+            start_address: mb_translate_va(b, mb_u64(desc, 0u64, "DispatchRaysDesc")?)?
+            size_in_bytes: mb_u64(desc, 8u64, "DispatchRaysDesc")?
+        }
+        miss_shader_table: d3d12_extras.ShaderTableRange {
+            start_address: mb_translate_va(b, mb_u64(desc, 16u64, "DispatchRaysDesc")?)?
+            size_in_bytes: mb_u64(desc, 24u64, "DispatchRaysDesc")?
+            stride_in_bytes: mb_u64(desc, 32u64, "DispatchRaysDesc")?
+        }
+        hit_group_table: d3d12_extras.ShaderTableRange {
+            start_address: mb_translate_va(b, mb_u64(desc, 40u64, "DispatchRaysDesc")?)?
+            size_in_bytes: mb_u64(desc, 48u64, "DispatchRaysDesc")?
+            stride_in_bytes: mb_u64(desc, 56u64, "DispatchRaysDesc")?
+        }
+        callable_shader_table: d3d12_extras.ShaderTableRange {
+            start_address: mb_translate_va(b, mb_u64(desc, 64u64, "DispatchRaysDesc")?)?
+            size_in_bytes: mb_u64(desc, 72u64, "DispatchRaysDesc")?
+            stride_in_bytes: mb_u64(desc, 80u64, "DispatchRaysDesc")?
+        }
+        width: dw
+        height: dh
+        depth: dd
+    }
+    let tlas_va = resolve_tlas_va_for_dispatch_rays(b.dev, b.psos, b.rt, cl, b.rt_accels)
+    let prev_slot = b.list_rt_fault_slots.lookup(list) ?? d3d12_extras.RtFaultSlot.null()
+    let .Some(so) = b.state_objects.remove(so_rec) else {
+        fail .Failed { message: "DispatchRays: bound DXR state object ${fmt_hex(so_rec)} is no longer live" }
+    }
+    let res = try d3d12_extras.dispatch_rays_state_object_tracked(
+        mut b.rt, b.dev, cl, so, dr_desc, b.rt_accels, tlas_va, mut b.rt_faults, prev_slot,
+    )
+    b.state_objects.insert(so_rec, move so)
+    match res {
+        .Ok(next_slot) => {
+            if !next_slot.is_null() && next_slot != prev_slot {
+                b.list_rt_fault_slots.insert(list, next_slot)
+            }
+        }
+        .Err(e) => fail map_extras_err(e)
+    }
+    if b.pass_timing.is_enabled() {
+        bump_list_u32(mut b.list_dispatches, list, 1u32)
+        if b.marker_pass_open {
+            b.pass_timing.record_dispatches(1u32)
+        }
+    }
+    .Done
+}
