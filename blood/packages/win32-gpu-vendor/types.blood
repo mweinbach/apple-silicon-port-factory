@@ -485,3 +485,235 @@ pub fn timestamp_to_filetime(ts: std.time.Timestamp) -> u64 {
     let rem = ns % 1_000_000_000
     win32_abi_core.unix_to_filetime(secs, rem)
 }
+
+// ---------------------------------------------------------------------------
+// Shared cached upscaler key, DRS/fallback metadata, and lifecycle helper
+// ---------------------------------------------------------------------------
+
+/// Cached creation key for an NGX / XeSS backend scaler (56 B <= 64 B).
+@derive(Copy, Default, Eq)
+priv struct UpscalerScalerKey {
+    input_width: u32 = 0
+    input_height: u32 = 0
+    output_width: u32 = 0
+    output_height: u32 = 0
+    color_format: u32 = 0
+    depth_format: u32 = 0
+    motion_format: u32 = 0
+    output_format: u32 = 0
+    flags: u32 = 0
+    min_input_width: u32 = 0
+    min_input_height: u32 = 0
+    render_preset: u32 = 0
+    device_va: u64 = 0
+}
+
+/// Companion DRS and spatial-fallback state for a cached upscaler (24 B <= 64 B).
+@derive(Copy, Default, Eq)
+priv struct UpscalerScalerMeta {
+    spatial_width: u32 = 0
+    spatial_height: u32 = 0
+    last_cw: u32 = 0
+    last_ch: u32 = 0
+    want_temporal: bool = false
+    backend_temporal: bool = false
+    temporal_failed: bool = false
+    saw_dynamic_res: bool = false
+    has_last: bool = false
+}
+
+/// Request parameters for `ensure_cached_upscaler` (> 64 B, non-`Copy`).
+priv struct UpscalerEnsureReq {
+    color_va: u64
+    depth_va: u64
+    motion_va: u64
+    output_va: u64
+    device_va: u64
+    cfg_w: u32
+    cfg_h: u32
+    cw: u32
+    ch: u32
+    ow: u32
+    oh: u32
+    base_flags: u32
+    render_preset: u32
+}
+
+/// Resolve or recreate a cached temporal/spatial backend scaler with live DXGI
+/// formats, DRS sizing (`min_input = (in - 1) / 3 + 1`), spatial fallback when
+/// depth/motion formats are missing or `create_temporal` fails, and retirement
+/// of displaced handles. Returns `.Ok((handle, recreated, dynamic_res))` or
+/// `.Err(hr)` with stale cache state cleared.
+priv fn ensure_cached_upscaler(
+    mut handle: u64,
+    mut has_key: bool,
+    mut cached_key: UpscalerScalerKey,
+    mut meta: UpscalerScalerMeta,
+    req: UpscalerEnsureReq,
+) -> Result<(u64, bool, bool), i32> needs { UpscalerBackendHook } {
+    let out_resized = has_key
+        && (cached_key.output_width != req.ow || cached_key.output_height != req.oh)
+    let subrect_diff = (req.cfg_w != 0u32 && req.cw != 0u32 && req.cw != req.cfg_w)
+        || (req.cfg_h != 0u32 && req.ch != 0u32 && req.ch != req.cfg_h)
+    let size_changed = meta.has_last && (req.cw != meta.last_cw || req.ch != meta.last_ch)
+    let saw_drs = if out_resized {
+        subrect_diff
+    } else {
+        meta.saw_dynamic_res || subrect_diff || size_changed
+    }
+    let has_temporal = req.depth_va != 0u64 && req.motion_va != 0u64
+    let temporal_avail = UpscalerBackendHook.is_available(.Temporal)
+    let spatial_avail = UpscalerBackendHook.is_available(.Spatial)
+    let want_temporal = has_temporal && temporal_avail
+    let color_fmt = UpscalerBackendHook.resource_dxgi_format(req.color_va)
+    let depth_fmt = if want_temporal {
+        UpscalerBackendHook.resource_dxgi_format(req.depth_va)
+    } else {
+        0u32
+    }
+    let motion_fmt = if want_temporal {
+        UpscalerBackendHook.resource_dxgi_format(req.motion_va)
+    } else {
+        0u32
+    }
+    let out_fmt = UpscalerBackendHook.resource_dxgi_format(req.output_va)
+    let in_w = req.cw
+    let in_h = req.ch
+    if want_temporal && req.cw != 0u32 && req.ch != 0u32 {
+        if req.cfg_w != 0u32 && req.cfg_h != 0u32 {
+            in_w = if req.cfg_w >= req.cw { req.cfg_w } else { req.cw }
+            in_h = if req.cfg_h >= req.ch { req.cfg_h } else { req.ch }
+        }
+        if saw_drs {
+            if has_key && !out_resized {
+                if cached_key.input_width > in_w { in_w = cached_key.input_width }
+                if cached_key.input_height > in_h { in_h = cached_key.input_height }
+            }
+            let exceeded_cfg = req.cfg_w == 0u32 || req.cfg_h == 0u32
+                || req.cw > req.cfg_w || req.ch > req.cfg_h
+            if exceeded_cfg {
+                if req.ow != 0u32 && req.cw <= req.ow && req.ow > in_w { in_w = req.ow }
+                if req.oh != 0u32 && req.ch <= req.oh && req.oh > in_h { in_h = req.oh }
+            }
+        }
+        if req.ow != 0u32 && in_w > req.ow && req.cw <= req.ow { in_w = req.ow }
+        if req.oh != 0u32 && in_h > req.oh && req.ch <= req.oh { in_h = req.oh }
+    }
+    let uflags = if want_temporal && saw_drs {
+        req.base_flags | UPSCALER_FLAG_DYNAMIC_RES
+    } else {
+        req.base_flags
+    }
+    let min_in_w = if want_temporal && saw_drs && in_w >= 3u32 { (in_w - 1u32) / 3u32 + 1u32 } else { in_w }
+    let min_in_h = if want_temporal && saw_drs && in_h >= 3u32 { (in_h - 1u32) / 3u32 + 1u32 } else { in_h }
+    let key = UpscalerScalerKey {
+        input_width: in_w
+        input_height: in_h
+        output_width: req.ow
+        output_height: req.oh
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        flags: uflags
+        min_input_width: min_in_w
+        min_input_height: min_in_h
+        render_preset: req.render_preset
+        device_va: req.device_va
+    }
+    let base_matches = has_key && cached_key == key && meta.want_temporal == want_temporal
+    let spatial_matches = meta.backend_temporal
+        || (meta.spatial_width == req.cw && meta.spatial_height == req.ch)
+    if handle != 0u64 && base_matches && spatial_matches {
+        meta = UpscalerScalerMeta {
+            last_cw: req.cw
+            last_ch: req.ch
+            saw_dynamic_res: saw_drs
+            has_last: true
+            ..meta
+        }
+        return .Ok((handle, false, saw_drs))
+    }
+    let temporal_failed = if base_matches { meta.temporal_failed } else { false }
+    let missing_aux_fmt = (depth_fmt == 0u32 || motion_fmt == 0u32)
+        && color_fmt != 0u32 && out_fmt != 0u32
+    let eff_temporal = want_temporal && !temporal_failed && (!missing_aux_fmt || !spatial_avail)
+    let cdesc = UpscalerCreateDesc {
+        input_width: in_w
+        input_height: in_h
+        output_width: req.ow
+        output_height: req.oh
+        color_format: color_fmt
+        depth_format: if eff_temporal { depth_fmt } else { 0u32 }
+        motion_format: if eff_temporal { motion_fmt } else { 0u32 }
+        output_format: out_fmt
+        flags: uflags
+        min_input_width: min_in_w
+        min_input_height: min_in_h
+        render_preset: req.render_preset
+        device_va: req.device_va
+        ..UpscalerCreateDesc.default()
+    }
+    let spatial_desc = UpscalerCreateDesc {
+        input_width: req.cw
+        input_height: req.ch
+        depth_format: 0u32
+        motion_format: 0u32
+        flags: req.base_flags
+        min_input_width: req.cw
+        min_input_height: req.ch
+        ..cdesc
+    }
+    let used_temporal = false
+    let created: Result<u64, i32> = if eff_temporal {
+        match UpscalerBackendHook.create_temporal(cdesc) {
+            .Ok(h) => {
+                used_temporal = true
+                .Ok(h)
+            }
+            .Err(e) => {
+                temporal_failed = true
+                if spatial_avail {
+                    UpscalerBackendHook.create_spatial(spatial_desc)
+                } else {
+                    .Err(e)
+                }
+            }
+        }
+    } else if spatial_avail {
+        UpscalerBackendHook.create_spatial(spatial_desc)
+    } else if !has_temporal && temporal_avail {
+        .Err(E_INVALIDARG)
+    } else {
+        .Err(E_NOTIMPL)
+    }
+    if handle != 0u64 {
+        UpscalerBackendHook.destroy(handle)
+    }
+    match created {
+        .Ok(nh) => {
+            handle = nh
+            has_key = true
+            cached_key = key
+            meta = UpscalerScalerMeta {
+                spatial_width: if used_temporal { 0u32 } else { req.cw }
+                spatial_height: if used_temporal { 0u32 } else { req.ch }
+                last_cw: req.cw
+                last_ch: req.ch
+                want_temporal
+                backend_temporal: used_temporal
+                temporal_failed
+                saw_dynamic_res: saw_drs
+                has_last: true
+            }
+            .Ok((nh, true, saw_drs))
+        }
+        .Err(hr) => {
+            handle = 0u64
+            has_key = false
+            cached_key = UpscalerScalerKey.default()
+            meta = UpscalerScalerMeta.default()
+            .Err(hr)
+        }
+    }
+}

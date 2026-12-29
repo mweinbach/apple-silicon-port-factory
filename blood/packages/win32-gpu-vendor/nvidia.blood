@@ -454,40 +454,147 @@ priv fn ngx_create_flags_to_upscaler(cflags: u32, has_create_flags: bool) -> u32
     uflags
 }
 
-priv fn ngx_create_backend_upscaler(
-    fid: u32,
-    w: u32,
-    h: u32,
-    ow: u32,
-    oh: u32,
-    cflags: u32,
-    has_create_flags: bool,
+priv fn ngx_create_hr_to_result(hr: i32) -> i32 {
+    if hr == E_INVALIDARG {
+        NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+    } else {
+        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+    }
+}
+
+priv fn ngx_backend_mode_available(fid: u32) -> bool needs { UpscalerBackendHook } {
+    match fid {
+        NVSDK_NGX_FEATURE_SUPER_SAMPLING => any_upscaler_available()
+        NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => UpscalerBackendHook.is_available(.TemporalDenoised)
+        NVSDK_NGX_FEATURE_FRAME_GENERATION => UpscalerBackendHook.is_available(.FrameInterp)
+        _ => false
+    }
+}
+
+priv fn ngx_ensure_sr_scaler(
+    mut state: GpuVendorState,
+    idx: u64,
+    f: NgxFeatureBody,
+    color_va: u64,
+    depth_va: u64,
+    motion_va: u64,
+    output_va: u64,
+    rw: u32,
+    rh: u32,
     render_preset: u32,
-    device_va: u64,
-) -> Result<u64, i32> needs { UpscalerBackendHook } {
-    let cdesc = UpscalerCreateDesc {
-        input_width: w
-        input_height: h
-        output_width: ow
-        output_height: oh
-        flags: ngx_create_flags_to_upscaler(cflags, has_create_flags)
+) -> Result<(u64, bool, bool), i32> needs { UpscalerBackendHook } {
+    let req = UpscalerEnsureReq {
+        color_va
+        depth_va
+        motion_va
+        output_va
+        device_va: state.ngx_device_va
+        cfg_w: f.width
+        cfg_h: f.height
+        cw: rw
+        ch: rh
+        ow: f.out_width
+        oh: f.out_height
+        base_flags: ngx_create_flags_to_upscaler(f.create_flags, f.has_create_flags)
         render_preset
-        device_va
+    }
+    let bh = f.backend_handle
+    let prev_key_opt = state.ngx_scaler_keys.lookup(f.guest_handle_va)
+    let has_key = prev_key_opt.is_some()
+    let skey = prev_key_opt ?? UpscalerScalerKey.default()
+    let smeta = state.ngx_scaler_meta.lookup(f.guest_handle_va) ?? UpscalerScalerMeta.default()
+    let ensured = ensure_cached_upscaler(mut bh, mut has_key, mut skey, mut smeta, req)
+    state.ngx_features[idx].backend_handle = bh
+    if has_key {
+        state.ngx_scaler_keys.insert(f.guest_handle_va, skey)
+        state.ngx_scaler_meta.insert(f.guest_handle_va, smeta)
+    } else {
+        let _ = state.ngx_scaler_keys.remove(f.guest_handle_va)
+        let _ = state.ngx_scaler_meta.remove(f.guest_handle_va)
+    }
+    match ensured {
+        .Ok(res) => .Ok(res)
+        .Err(hr) => .Err(ngx_create_hr_to_result(hr))
+    }
+}
+
+priv fn ngx_ensure_rr_scaler(
+    mut state: GpuVendorState,
+    idx: u64,
+    f: NgxFeatureBody,
+    color_va: u64,
+    depth_va: u64,
+    motion_va: u64,
+    output_va: u64,
+    rw: u32,
+    rh: u32,
+    render_preset: u32,
+) -> Result<(u64, bool), i32> needs { UpscalerBackendHook } {
+    let color_fmt = UpscalerBackendHook.resource_dxgi_format(color_va)
+    let depth_fmt = if depth_va != 0u64 {
+        UpscalerBackendHook.resource_dxgi_format(depth_va)
+    } else {
+        0u32
+    }
+    let motion_fmt = if motion_va != 0u64 {
+        UpscalerBackendHook.resource_dxgi_format(motion_va)
+    } else {
+        0u32
+    }
+    let out_fmt = UpscalerBackendHook.resource_dxgi_format(output_va)
+    let flags = ngx_create_flags_to_upscaler(f.create_flags, f.has_create_flags)
+    let key = UpscalerScalerKey {
+        input_width: rw
+        input_height: rh
+        output_width: f.out_width
+        output_height: f.out_height
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        flags
+        min_input_width: 0u32
+        min_input_height: 0u32
+        render_preset
+        device_va: state.ngx_device_va
+    }
+    let old_handle = f.backend_handle
+    if old_handle != 0u64 && state.ngx_scaler_keys.lookup(f.guest_handle_va) == .Some(key) {
+        return .Ok((old_handle, false))
+    }
+    let cdesc = UpscalerCreateDesc {
+        input_width: rw
+        input_height: rh
+        output_width: f.out_width
+        output_height: f.out_height
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        flags
+        render_preset
+        device_va: state.ngx_device_va
         ..UpscalerCreateDesc.default()
     }
-    match fid {
-        NVSDK_NGX_FEATURE_SUPER_SAMPLING => if UpscalerBackendHook.is_available(.Temporal) {
-            UpscalerBackendHook.create_temporal(cdesc)
-        } else {
-            UpscalerBackendHook.create_spatial(cdesc)
+    let created: Result<u64, i32> = if UpscalerBackendHook.is_available(.TemporalDenoised) {
+        UpscalerBackendHook.create_temporal_denoised(cdesc)
+    } else {
+        .Err(E_NOTIMPL)
+    }
+    if old_handle != 0u64 {
+        UpscalerBackendHook.destroy(old_handle)
+    }
+    match created {
+        .Ok(nh) => {
+            state.ngx_features[idx].backend_handle = nh
+            state.ngx_scaler_keys.insert(f.guest_handle_va, key)
+            .Ok((nh, true))
         }
-        NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => UpscalerBackendHook.create_temporal_denoised(cdesc)
-        NVSDK_NGX_FEATURE_FRAME_GENERATION => if UpscalerBackendHook.is_available(.FrameInterp) {
-            .Ok(0u64)
-        } else {
-            .Err(E_NOTIMPL)
+        .Err(hr) => {
+            state.ngx_features[idx].backend_handle = 0u64
+            let _ = state.ngx_scaler_keys.remove(f.guest_handle_va)
+            .Err(ngx_create_hr_to_result(hr))
         }
-        _ => .Err(E_NOTIMPL)
     }
 }
 
@@ -538,6 +645,8 @@ priv fn ngx_shutdown_all(mut state: GpuVendorState) needs { port_guest_mem.Guest
         }
     }
     state.ngx_features.clear()
+    state.ngx_scaler_keys.clear()
+    state.ngx_scaler_meta.clear()
     state.ngx_initialized = false
     state.ngx_device_va = 0u64
 }
@@ -679,19 +788,13 @@ priv fn dispatch_ngx_export_with_host(
                     .Err(code) => hosted_err = .Some(code)
                 }
             }
-            let bh: u64 = 0u64
-            if hosted_handle == 0u64 {
-                match ngx_create_backend_upscaler(
-                    fid, w, h, ow, oh, cflags, has_create_flags, render_preset, state.ngx_device_va,
-                ) {
-                    .Ok(nh) => bh = nh
-                    .Err(_) => {
-                        if hosted_err is .Some(code) && code != NVSDK_NGX_RESULT_SUCCESS {
-                            return code
-                        }
-                        return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
-                    }
+            // Defer local backend scaler creation to first `EvaluateFeature` so
+            // `Color`/`Depth`/`MotionVectors`/`Output` DXGI formats are bound.
+            if hosted_handle == 0u64 && !ngx_backend_mode_available(fid) {
+                if hosted_err is .Some(code) && code != NVSDK_NGX_RESULT_SUCCESS {
+                    return code
                 }
+                return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
             }
             let id = state.ngx_next_feature_id
             state.ngx_next_feature_id += 1u32
@@ -701,12 +804,11 @@ priv fn dispatch_ngx_export_with_host(
                         let _ = NgxDllHostHook.release_feature(kind, hosted_handle)
                     }
                 }
-                if bh != 0u64 { UpscalerBackendHook.destroy(bh) }
                 return NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
             }
             state.ngx_features.push(NgxFeatureBody {
                 guest_handle_va: hva
-                backend_handle: bh
+                backend_handle: 0u64
                 hosted_handle
                 feature_id: fid
                 width: w
@@ -736,6 +838,8 @@ priv fn dispatch_ngx_export_with_host(
                         }
                     }
                     if f.backend_handle != 0u64 { UpscalerBackendHook.destroy(f.backend_handle) }
+                    let _ = state.ngx_scaler_keys.remove(f.guest_handle_va)
+                    let _ = state.ngx_scaler_meta.remove(f.guest_handle_va)
                     retire_com_header(mut state, f.guest_handle_va)
                     state.ngx_features[i] = NgxFeatureBody.default()
                     return NVSDK_NGX_RESULT_SUCCESS
@@ -846,45 +950,58 @@ priv fn dispatch_ngx_export_with_host(
             }
             put_ngx_param(mut state, pslot.body_idx, move pb)
             let bh = f.backend_handle
-            if bh == 0u64 && is_fg {
-                let fi_flags = (if eval.depth_reversed { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
-                    | (if prev_color_va == 0u64 { UPSCALER_FLAG_INTERNAL_HISTORY } else { 0u32 })
-                let fi_desc = UpscalerCreateDesc {
-                    input_width: rw
-                    input_height: rh
-                    output_width: if f.out_width != 0u32 { f.out_width } else { rw }
-                    output_height: if f.out_height != 0u32 { f.out_height } else { rh }
-                    color_format: UpscalerBackendHook.resource_dxgi_format(color_va)
-                    depth_format: UpscalerBackendHook.resource_dxgi_format(depth_va)
-                    motion_format: UpscalerBackendHook.resource_dxgi_format(motion_va)
-                    output_format: UpscalerBackendHook.resource_dxgi_format(output_va)
-                    ui_format: UpscalerBackendHook.resource_dxgi_format(ui_color_va)
-                    flags: fi_flags
-                    device_va: state.ngx_device_va
-                    ..UpscalerCreateDesc.default()
-                }
-                match UpscalerBackendHook.create_frame_interp(fi_desc) {
-                    .Ok(nh) => {
-                        bh = nh
-                        state.ngx_features[found_idx].backend_handle = nh
+            if is_fg {
+                if bh == 0u64 {
+                    let fi_flags = (if eval.depth_reversed { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                        | (if prev_color_va == 0u64 { UPSCALER_FLAG_INTERNAL_HISTORY } else { 0u32 })
+                    let fi_desc = UpscalerCreateDesc {
+                        input_width: rw
+                        input_height: rh
+                        output_width: if f.out_width != 0u32 { f.out_width } else { rw }
+                        output_height: if f.out_height != 0u32 { f.out_height } else { rh }
+                        color_format: UpscalerBackendHook.resource_dxgi_format(color_va)
+                        depth_format: UpscalerBackendHook.resource_dxgi_format(depth_va)
+                        motion_format: UpscalerBackendHook.resource_dxgi_format(motion_va)
+                        output_format: UpscalerBackendHook.resource_dxgi_format(output_va)
+                        ui_format: UpscalerBackendHook.resource_dxgi_format(ui_color_va)
+                        flags: fi_flags
+                        device_va: state.ngx_device_va
+                        ..UpscalerCreateDesc.default()
                     }
-                    .Err(hr) => return if hr == E_INVALIDARG {
-                        NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
-                    } else {
-                        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+                    match UpscalerBackendHook.create_frame_interp(fi_desc) {
+                        .Ok(nh) => {
+                            bh = nh
+                            state.ngx_features[found_idx].backend_handle = nh
+                        }
+                        .Err(hr) => return ngx_create_hr_to_result(hr)
                     }
                 }
-            } else if bh == 0u64 {
-                match ngx_create_backend_upscaler(
-                    f.feature_id, f.width, f.height, f.out_width, f.out_height,
-                    f.create_flags, f.has_create_flags, render_preset, state.ngx_device_va,
+            } else if f.feature_id == NVSDK_NGX_FEATURE_SUPER_SAMPLING {
+                match ngx_ensure_sr_scaler(
+                    mut state, found_idx, f, color_va, depth_va, motion_va, output_va,
+                    rw, rh, render_preset,
                 ) {
-                    .Ok(nh) => {
+                    .Ok((nh, recreated, dynamic_res)) => {
                         bh = nh
-                        state.ngx_features[found_idx].backend_handle = nh
+                        eval.reset = eval.reset || recreated
+                        eval.dynamic_res = dynamic_res
                     }
-                    .Err(_) => return NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+                    .Err(code) => return code
                 }
+            } else if f.feature_id == NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION {
+                match ngx_ensure_rr_scaler(
+                    mut state, found_idx, f, color_va, depth_va, motion_va, output_va,
+                    rw, rh, render_preset,
+                ) {
+                    .Ok((nh, recreated)) => {
+                        bh = nh
+                        eval.reset = eval.reset || recreated
+                        eval.dynamic_res = false
+                    }
+                    .Err(code) => return code
+                }
+            } else {
+                return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
             }
             let hr = UpscalerBackendHook.evaluate(bh, eval)
             if hr >= 0i32 {

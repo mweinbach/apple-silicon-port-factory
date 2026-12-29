@@ -2565,3 +2565,746 @@ test "w34c streamline dlss and dlss_rr formats drs lifecycle fallback and invali
         st3.destroy()
     }
 }
+
+// `MockDeferredScalerProbe` control/log layout (128 B):
+//   +0x00: create_temporal_cnt (u32), +0x04: create_spatial_cnt (u32),
+//   +0x08: create_denoised_cnt (u32), +0x0C: destroy_cnt (u32),
+//   +0x10: color_fmt (u32), +0x14: depth_fmt (u32), +0x18: motion_fmt (u32), +0x1C: out_fmt (u32),
+//   +0x20: in_w (u32), +0x24: in_h (u32), +0x28: out_w (u32), +0x2C: out_h (u32),
+//   +0x30: min_in_w (u32), +0x34: min_in_h (u32), +0x38: flags (u32), +0x3C: eval_reset (u32),
+//   +0x40: next_id (u64), +0x48: last_destroyed (u64), +0x50: last_eval_handle (u64),
+//   +0x58: eval_dyn_res (u32), +0x5C: eval_hr_override (u32; 0=S_OK, 1=E_INVALIDARG, 2=E_FAIL),
+//   +0x60: render_preset (u32), +0x64: eval_flag_bits (u32),
+//   +0x68: device_va (u64), +0x70: create_err_override (u32; 0=auto, 1=E_INVALIDARG, 2=E_FAIL, 3=E_NOTIMPL, 4=E_OUTOFMEMORY),
+//   +0x74: eval_cnt (u32)
+priv layer MockDeferredScalerProbe(
+    log_va: u64,
+    allow_temporal: bool,
+    allow_spatial: bool,
+    allow_denoised: bool,
+    allow_fi: bool,
+): UpscalerBackendHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available(mode: UpscalerMode) -> bool {
+        match mode {
+            .Temporal => allow_temporal
+            .Spatial => allow_spatial
+            .TemporalDenoised => allow_denoised
+            .FrameInterp => allow_fi
+        }
+    }
+    fn create_spatial(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0x04u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x04u64, n)
+        let _ = guest_wr_u32(log_va + 0x10u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 0x14u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 0x18u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 0x1Cu64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 0x20u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 0x24u64, desc.input_height)
+        let _ = guest_wr_u32(log_va + 0x28u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 0x2Cu64, desc.output_height)
+        let _ = guest_wr_u32(log_va + 0x30u64, desc.min_input_width)
+        let _ = guest_wr_u32(log_va + 0x34u64, desc.min_input_height)
+        let _ = guest_wr_u32(log_va + 0x38u64, desc.flags)
+        let _ = guest_wr_u32(log_va + 0x60u64, desc.render_preset)
+        let _ = guest_wr_u64(log_va + 0x68u64, desc.device_va)
+        if desc.color_format == 0u32 || desc.output_format == 0u32
+            || desc.input_width == 0u32 || desc.input_height == 0u32
+            || desc.output_width < desc.input_width || desc.output_height < desc.input_height
+        {
+            return .Err(E_INVALIDARG)
+        }
+        let next = (guest_rd_u64(log_va + 0x40u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u64(log_va + 0x40u64, next)
+        .Ok(0x6200u64 + next)
+    }
+    fn create_temporal(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0x00u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x00u64, n)
+        let _ = guest_wr_u32(log_va + 0x10u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 0x14u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 0x18u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 0x1Cu64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 0x20u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 0x24u64, desc.input_height)
+        let _ = guest_wr_u32(log_va + 0x28u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 0x2Cu64, desc.output_height)
+        let _ = guest_wr_u32(log_va + 0x30u64, desc.min_input_width)
+        let _ = guest_wr_u32(log_va + 0x34u64, desc.min_input_height)
+        let _ = guest_wr_u32(log_va + 0x38u64, desc.flags)
+        let _ = guest_wr_u32(log_va + 0x60u64, desc.render_preset)
+        let _ = guest_wr_u64(log_va + 0x68u64, desc.device_va)
+        let ov = guest_rd_u32(log_va + 0x70u64) ?? 0u32
+        if ov == 1u32 { return .Err(E_INVALIDARG) }
+        if ov == 2u32 { return .Err(E_FAIL) }
+        if ov == 3u32 { return .Err(E_NOTIMPL) }
+        if ov == 4u32 { return .Err(E_OUTOFMEMORY) }
+        if desc.color_format == 0u32 || desc.depth_format == 0u32
+            || desc.motion_format == 0u32 || desc.output_format == 0u32
+            || desc.input_width == 0u32 || desc.input_height == 0u32
+            || desc.output_width < desc.input_width || desc.output_height < desc.input_height
+        {
+            return .Err(E_INVALIDARG)
+        }
+        if desc.color_format == 87u32 {
+            return .Err(E_FAIL)
+        }
+        let next = (guest_rd_u64(log_va + 0x40u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u64(log_va + 0x40u64, next)
+        .Ok(0x6100u64 + next)
+    }
+    fn create_temporal_denoised(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0x08u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x08u64, n)
+        let _ = guest_wr_u32(log_va + 0x10u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 0x14u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 0x18u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 0x1Cu64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 0x20u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 0x24u64, desc.input_height)
+        let _ = guest_wr_u32(log_va + 0x28u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 0x2Cu64, desc.output_height)
+        let _ = guest_wr_u32(log_va + 0x38u64, desc.flags)
+        let _ = guest_wr_u32(log_va + 0x60u64, desc.render_preset)
+        let _ = guest_wr_u64(log_va + 0x68u64, desc.device_va)
+        if desc.color_format == 0u32 || desc.depth_format == 0u32
+            || desc.motion_format == 0u32 || desc.output_format == 0u32
+            || desc.input_width == 0u32 || desc.output_width == 0u32
+        {
+            return .Err(E_INVALIDARG)
+        }
+        if desc.color_format == 87u32 {
+            return .Err(E_NOTIMPL)
+        }
+        let next = (guest_rd_u64(log_va + 0x40u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u64(log_va + 0x40u64, next)
+        .Ok(0x6300u64 + next)
+    }
+    fn create_frame_interp(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn destroy(handle: u64) {
+        let n = (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x0Cu64, n)
+        let _ = guest_wr_u64(log_va + 0x48u64, handle)
+    }
+    fn evaluate(handle: u64, desc: UpscalerEvalDesc) -> i32 {
+        let ec = (guest_rd_u32(log_va + 0x74u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0x74u64, ec)
+        let _ = guest_wr_u64(log_va + 0x50u64, handle)
+        let _ = guest_wr_u32(log_va + 0x3Cu64, if desc.reset { 1u32 } else { 0u32 })
+        let _ = guest_wr_u32(log_va + 0x58u64, if desc.dynamic_res { 1u32 } else { 0u32 })
+        let ebits = (if desc.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
+            | (if desc.depth_reversed { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+            | (if desc.auto_exposure { UPSCALER_FLAG_AUTO_EXPOSURE } else { 0u32 })
+            | (if desc.output_res_mv { UPSCALER_FLAG_OUTPUT_RES_MV } else { 0u32 })
+            | (if desc.jittered_mv { UPSCALER_FLAG_JITTERED_MV } else { 0u32 })
+        let _ = guest_wr_u32(log_va + 0x64u64, ebits)
+        let ov = guest_rd_u32(log_va + 0x5Cu64) ?? 0u32
+        if ov == 1u32 { E_INVALIDARG } else if ov == 2u32 { E_FAIL } else { S_OK }
+    }
+    fn generate_reactive_mask(_desc: UpscalerReactiveMaskDesc) -> i32 { E_NOTIMPL }
+    fn resource_dxgi_format(resource_va: u64) -> u32 {
+        match resource_va {
+            0xA001u64 => 10u32 // RGBA16F
+            0xA002u64 => 28u32 // RGBA8_UNORM
+            0xA003u64 => 87u32 // BGRA8_UNORM (triggers temporal err in probe)
+            0xA004u64 => 0u32  // unknown color
+            0xD001u64 => 40u32 // D32_FLOAT
+            0xD002u64 => 41u32 // R32_FLOAT
+            0xD003u64 => 0u32  // unknown depth
+            0xE001u64 => 34u32 // R16G16_FLOAT
+            0xE002u64 => 16u32 // R32G32B32A32_FLOAT
+            0xE003u64 => 0u32  // unknown motion
+            0xB001u64 => 10u32 // RGBA16F
+            0xB002u64 => 24u32 // R10G10B10A2_UNORM
+            _ => 0u32
+        }
+    }
+}
+
+priv fn xess_test_write_init(
+    va: u64,
+    ow: u32,
+    oh: u32,
+    quality: u32,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(va, XESS_D3D12_INIT_PARAMS_SIZE)
+    let _ = guest_wr_u32(va + 0x00u64, ow)
+    let _ = guest_wr_u32(va + 0x04u64, oh)
+    let _ = guest_wr_u32(va + 0x08u64, quality)
+    let _ = guest_wr_u32(va + 0x0Cu64, flags)
+}
+
+priv fn xess_test_write_exec(
+    va: u64,
+    color_va: u64,
+    vel_va: u64,
+    depth_va: u64,
+    out_va: u64,
+    in_w: u32,
+    in_h: u32,
+    reset: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(va, 0x50u64)
+    let _ = guest_wr_u64(va + 0x00u64, color_va)
+    let _ = guest_wr_u64(va + 0x08u64, vel_va)
+    let _ = guest_wr_u64(va + 0x10u64, depth_va)
+    let _ = guest_wr_u64(va + 0x28u64, out_va)
+    let _ = guest_wr_u32(va + 0x38u64, 0x3F80_0000u32)
+    let _ = guest_wr_u32(va + 0x3Cu64, reset)
+    let _ = guest_wr_u32(va + 0x40u64, in_w)
+    let _ = guest_wr_u32(va + 0x44u64, in_h)
+}
+
+test "w35 ngx sr and rr deferred creation formats drs fallback cleanup and invalidarg" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.Unsupported,
+    } {
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let _ = guest_zero(base, 0x400u64)
+        let log_va = base + 0x000u64
+        let out_va = base + 0x100u64
+
+        // 1. Availability checks at CreateFeature time: FI-only rejects SR & RR;
+        //    temporal+spatial without TemporalDenoised rejects RR.
+        let st_avail = GpuVendorState.new()
+        provide { MockDeferredScalerProbe(log_va, false, false, false, true) } {
+            let .Some(p) = alloc_raw_params(mut st_avail, false) else { assert false; return }
+            let _ = guest_wr_u64(out_va, 0xDEADu64)
+            assert ext_call_exp(mut st_avail, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+            assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
+            let _ = guest_wr_u64(out_va, 0xDEADu64)
+            assert ext_call_exp(mut st_avail, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+            assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
+            destroy_raw_params(mut st_avail, p)
+        }
+        provide { MockDeferredScalerProbe(log_va, true, true, false, false) } {
+            let .Some(p) = alloc_raw_params(mut st_avail, false) else { assert false; return }
+            assert ext_call_exp(mut st_avail, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+            destroy_raw_params(mut st_avail, p)
+        }
+        st_avail.destroy()
+
+        // 2. NGX SR: deferred create, 4 formats, DRS reuse (both subrect & promotion),
+        //    format/preset/device_va recreation & retirement, spatial fallback + recovery,
+        //    E_INVALIDARG mapping, and ReleaseFeature / Shutdown cleanup.
+        let _ = guest_zero(log_va, 0x80u64)
+        let st = GpuVendorState.new()
+        provide { MockDeferredScalerProbe(log_va, true, true, true, false) } {
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Init", Win64Args.from_host_call(1, 0, 0xD120u64, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let .Some(p) = alloc_raw_params(mut st, false) else { assert false; return }
+            param_set_ui(mut st, p, "Width", 1920u32)
+            param_set_ui(mut st, p, "Height", 1080u32)
+            param_set_ui(mut st, p, "OutWidth", 1920u32)
+            param_set_ui(mut st, p, "OutHeight", 1080u32)
+            param_set_i(mut st, p, "DLSS.Feature.Create.Flags", (NVSDK_NGX_DLSS_FLAG_IS_HDR | NVSDK_NGX_DLSS_FLAG_MV_LOW_RES | NVSDK_NGX_DLSS_FLAG_DEPTH_INVERTED).cast_signed())
+            param_set_i(mut st, p, "PerfQualityValue", 2i32)
+            param_set_ui(mut st, p, "DLSS.Hint.Render.Preset.Quality", 3u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let f_sr = guest_rd_u64(out_va) ?? 0u64
+            assert f_sr != 0u64
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 9u32) == 0u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 9u32) == 0u32
+
+            // Bind textures & DRS subrect 1280x720 < 1920x1080; first eval populates all 4 formats & DRS bounds.
+            param_set_ptr(mut st, p, "Color", 0xA001u64)
+            param_set_ptr(mut st, p, "Depth", 0xD001u64)
+            param_set_ptr(mut st, p, "MotionVectors", 0xE001u64)
+            param_set_ptr(mut st, p, "Output", 0xB002u64)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 1280u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 720u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x10u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 0x14u64) ?? 0u32) == 40u32
+            assert (guest_rd_u32(log_va + 0x18u64) ?? 0u32) == 34u32
+            assert (guest_rd_u32(log_va + 0x1Cu64) ?? 0u32) == 24u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u32(log_va + 0x24u64) ?? 0u32) == 1080u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 640u32
+            assert (guest_rd_u32(log_va + 0x34u64) ?? 0u32) == 360u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & (UPSCALER_FLAG_HDR | UPSCALER_FLAG_DEPTH_REVERSED | UPSCALER_FLAG_DYNAMIC_RES)) == (UPSCALER_FLAG_HDR | UPSCALER_FLAG_DEPTH_REVERSED | UPSCALER_FLAG_DYNAMIC_RES)
+            assert (guest_rd_u32(log_va + 0x60u64) ?? 0u32) == 3u32
+            assert (guest_rd_u64(log_va + 0x68u64) ?? 0u64) == 0xD120u64
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x58u64) ?? 0u32) == 1u32
+            let h1 = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+
+            // DRS grow 1280x720 -> 1600x900 -> 1920x1080 reuses h1 without reset.
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 1600u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 900u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 0u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 0u32
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 1920u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 1080u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+
+            // Color format change recreates scaler, destroys h1, sets reset=true.
+            param_set_ptr(mut st, p, "Color", 0xA002u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == h1
+            assert (guest_rd_u32(log_va + 0x10u64) ?? 0u32) == 28u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+
+            // Render preset change recreates scaler & retires previous handle.
+            let h2 = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+            param_set_ui(mut st, p, "DLSS.Hint.Render.Preset.Quality", 5u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 3u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == h2
+            assert (guest_rd_u32(log_va + 0x60u64) ?? 0u32) == 5u32
+
+            // Missing depth format falls back directly to spatial sized to cw x ch (960x540) without DYNAMIC_RES.
+            param_set_ptr(mut st, p, "Color", 0xA001u64)
+            param_set_ptr(mut st, p, "Depth", 0xD003u64)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 960u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 540u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 3u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 960u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) == 0u32
+
+            // Resizing subrect while on spatial recreates spatial.
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 1120u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 630u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1120u32
+
+            // Temporal create failure (format 87) falls back to spatial and caches without retrying;
+            // restoring format 10 recovers temporal.
+            param_set_ptr(mut st, p, "Color", 0xA003u64)
+            param_set_ptr(mut st, p, "Depth", 0xD001u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 4u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 3u32
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 4u32
+            param_set_ptr(mut st, p, "Color", 0xA001u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 5u32
+
+            // Unknown color format (0) -> E_INVALIDARG -> INVALID_PARAMETER, retiring stale handle once.
+            let h_live = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+            let d_before = guest_rd_u32(log_va + 0x0Cu64) ?? 0u32
+            param_set_ptr(mut st, p, "Color", 0xA004u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == d_before + 1u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == h_live
+            // ReleaseFeature does NOT double-destroy cleared handle.
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature", Win64Args.from_host_call(f_sr, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == d_before + 1u32
+
+            // Fixed-res -> DRS promotion when subrect grows past cfg (1280x720 -> 1600x900 -> 1440x810).
+            let _ = guest_zero(log_va, 0x80u64)
+            param_reset(mut st, p)
+            param_set_ui(mut st, p, "Width", 1280u32)
+            param_set_ui(mut st, p, "Height", 720u32)
+            param_set_ui(mut st, p, "OutWidth", 1920u32)
+            param_set_ui(mut st, p, "OutHeight", 1080u32)
+            param_set_ptr(mut st, p, "Color", 0xA001u64)
+            param_set_ptr(mut st, p, "Depth", 0xD001u64)
+            param_set_ptr(mut st, p, "MotionVectors", 0xE001u64)
+            param_set_ptr(mut st, p, "Output", 0xB001u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let f_sr2 = guest_rd_u64(out_va) ?? 0u64
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr2, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1280u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) == 0u32
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 1600u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 900u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr2, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 640u32
+            assert ((guest_rd_u32(log_va + 0x38u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) != 0u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 1440u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 810u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr2, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            // ReleaseFeature destroys active handle.
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature", Win64Args.from_host_call(f_sr2, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 2u32
+
+            // Shrink-only DRS within cfg=1280x720 uses min_input=(in-1)/3+1 = 427x240.
+            let _ = guest_zero(log_va, 0x80u64)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 960u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 540u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let f_sr3 = guest_rd_u64(out_va) ?? 0u64
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sr3, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1280u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 427u32
+            assert (guest_rd_u32(log_va + 0x34u64) ?? 0u32) == 240u32
+
+            // 3. NGX RR: deferred create, 4 formats, reuse, recreate on format/dim/preset change,
+            //    E_INVALIDARG & E_NOTIMPL mapping, evaluate E_INVALIDARG vs E_FAIL, and Shutdown cleanup.
+            let _ = guest_zero(log_va, 0x80u64)
+            param_reset(mut st, p)
+            param_set_ui(mut st, p, "Width", 1280u32)
+            param_set_ui(mut st, p, "Height", 720u32)
+            param_set_ui(mut st, p, "OutWidth", 1920u32)
+            param_set_ui(mut st, p, "OutHeight", 1080u32)
+            param_set_i(mut st, p, "PerfQualityValue", 2i32)
+            param_set_ui(mut st, p, "RayReconstruction.Hint.Render.Preset.Quality", 7u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let f_rr = guest_rd_u64(out_va) ?? 0u64
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 9u32) == 0u32
+            param_set_ptr(mut st, p, "Color", 0xA001u64)
+            param_set_ptr(mut st, p, "Depth", 0xD001u64)
+            param_set_ptr(mut st, p, "MotionVectors", 0xE001u64)
+            param_set_ptr(mut st, p, "Output", 0xB001u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_rr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x10u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 0x14u64) ?? 0u32) == 40u32
+            assert (guest_rd_u32(log_va + 0x18u64) ?? 0u32) == 34u32
+            assert (guest_rd_u32(log_va + 0x1Cu64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 0x60u64) ?? 0u32) == 7u32
+            assert (guest_rd_u32(log_va + 0x58u64) ?? 1u32) == 0u32
+            let rr_h1 = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+
+            // Same key reuses rr_h1.
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_rr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 0u32
+
+            // Depth format change (40 -> 41) recreates RR scaler & retires rr_h1.
+            param_set_ptr(mut st, p, "Depth", 0xD002u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_rr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x14u64) ?? 0u32) == 41u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == rr_h1
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+
+            // Subrect dim change recreates RR scaler; evaluate E_INVALIDARG / E_FAIL propagate cleanly.
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", 1600u32)
+            param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", 900u32)
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 1u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_rr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER)
+            assert (guest_rd_u32(log_va + 0x08u64) ?? 0u32) == 3u32
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 2u32)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_rr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR)
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 0u32)
+
+            // Unknown depth format -> INVALID_PARAMETER; E_NOTIMPL -> FEATURE_NOT_SUPPORTED.
+            param_set_ptr(mut st, p, "Depth", 0xD003u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_rr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 3u32
+            param_set_ptr(mut st, p, "Depth", 0xD001u64)
+            param_set_ptr(mut st, p, "Color", 0xA003u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_rr, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+
+            // Shutdown destroys remaining live f_sr3 handle (and does not double-destroy f_rr).
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Shutdown", Win64Args.default()) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 4u32
+            assert st.ngx_scaler_keys.is_empty() && st.ngx_scaler_meta.is_empty()
+            destroy_raw_params(mut st, p)
+        }
+        st.destroy()
+
+        // 4. Temporal-only backend: missing depth format & null Depth/MV map to INVALID_PARAMETER;
+        //    create_temporal E_FAIL maps to FEATURE_NOT_SUPPORTED.
+        let _ = guest_zero(log_va, 0x80u64)
+        let st2 = GpuVendorState.new()
+        provide { MockDeferredScalerProbe(log_va, true, false, false, false) } {
+            let .Some(p) = alloc_raw_params(mut st2, false) else { assert false; return }
+            param_set_ui(mut st2, p, "Width", 1280u32)
+            param_set_ui(mut st2, p, "Height", 720u32)
+            param_set_ui(mut st2, p, "OutWidth", 1920u32)
+            param_set_ui(mut st2, p, "OutHeight", 1080u32)
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let feat = guest_rd_u64(out_va) ?? 0u64
+            param_set_ptr(mut st2, p, "Color", 0xA001u64)
+            param_set_ptr(mut st2, p, "Depth", 0xD003u64)
+            param_set_ptr(mut st2, p, "MotionVectors", 0xE001u64)
+            param_set_ptr(mut st2, p, "Output", 0xB001u64)
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, feat, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER)
+            param_set_ptr(mut st2, p, "Depth", 0u64)
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, feat, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER)
+            param_set_ptr(mut st2, p, "Depth", 0xD001u64)
+            param_set_ptr(mut st2, p, "Color", 0xA003u64)
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, feat, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+            destroy_raw_params(mut st2, p)
+        }
+        st2.destroy()
+    }
+}
+
+test "w35 xess deferred init formats flags drs fallback reinit destroy and invalidarg" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.Unsupported,
+    } {
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let _ = guest_zero(base, 0x400u64)
+        let log_va = base + 0x000u64
+        let out_va = base + 0x100u64
+        let init_va = base + 0x140u64
+        let exec_va = base + 0x1C0u64
+        let got_va = base + 0x240u64
+
+        // 1. Availability & parameter validation in xess_init_with_hook.
+        let st = GpuVendorState.new()
+        provide { MockDeferredScalerProbe(log_va, false, false, true, true) } {
+            xess_test_write_init(init_va, 1920u32, 1080u32, XESS_QUALITY_SETTING_QUALITY, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12CreateContext", Win64Args.from_host_call(0xD120u64, out_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_UNSUPPORTED_DEVICE)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(1u64, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_UNSUPPORTED_DEVICE)
+        }
+
+        // 2. Full lifecycle: deferred create, init flags preservation, 4 formats, DRS promotion & reuse,
+        //    format change, spatial fallback + recovery, re-init cleanup, failed re-init preservation,
+        //    and destroy cleanup (plus no double-destroy after create error).
+        let ctx = 0u64
+        provide { MockDeferredScalerProbe(log_va, true, true, false, false) } {
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12CreateContext", Win64Args.from_host_call(0xD120u64, out_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            ctx = guest_rd_u64(out_va) ?? 0u64
+            assert ctx != 0u64
+
+            // Execute before init -> UNINITIALIZED.
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB001u64, 1129u32, 635u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_UNINITIALIZED)
+
+            // Invalid init params (ow=0, bad quality, byte_size < 16) -> INVALID_ARGUMENT.
+            xess_test_write_init(init_va, 0u32, 1080u32, XESS_QUALITY_SETTING_QUALITY, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(ctx, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            xess_test_write_init(init_va, 1920u32, 1080u32, 999u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(ctx, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            assert xess_init_with_hook(mut st, ctx, init_va, 8u64) == XESS_RESULT_ERROR_INVALID_ARGUMENT
+
+            // Valid init with all flags (incl. LDR_INPUT_COLOR -> HDR cleared) defers scaler creation.
+            let all_flags = XESS_INIT_FLAG_INVERTED_DEPTH
+                | XESS_INIT_FLAG_HIGH_RES_MV
+                | XESS_INIT_FLAG_JITTERED_MV
+                | XESS_INIT_FLAG_LDR_INPUT_COLOR
+                | XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE
+                | XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK
+            xess_test_write_init(init_va, 1920u32, 1080u32, XESS_QUALITY_SETTING_QUALITY, all_flags)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(ctx, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 9u32) == 0u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 9u32) == 0u32
+
+            // Zero input dims rejected before create.
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB001u64, 0u32, 635u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 9u32) == 0u32
+
+            // First execute at optimal 1129x635 populates all 4 formats, flags, device_va, reset=true, non-DRS.
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB002u64, 1129u32, 635u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x10u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 0x14u64) ?? 0u32) == 40u32
+            assert (guest_rd_u32(log_va + 0x18u64) ?? 0u32) == 34u32
+            assert (guest_rd_u32(log_va + 0x1Cu64) ?? 0u32) == 24u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1129u32
+            assert (guest_rd_u32(log_va + 0x24u64) ?? 0u32) == 635u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 1129u32
+            let want_create_flags = UPSCALER_FLAG_DEPTH_REVERSED
+                | UPSCALER_FLAG_OUTPUT_RES_MV
+                | UPSCALER_FLAG_JITTERED_MV
+                | UPSCALER_FLAG_AUTO_EXPOSURE
+                | UPSCALER_FLAG_REACTIVE_MASK
+            assert (guest_rd_u32(log_va + 0x38u64) ?? 0u32) == want_create_flags
+            assert (guest_rd_u32(log_va + 0x64u64) ?? 0u32) == (want_create_flags & (0xFFFF_FFFFu32 ^ UPSCALER_FLAG_REACTIVE_MASK))
+            assert (guest_rd_u64(log_va + 0x68u64) ?? 0u64) == 0xD120u64
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x58u64) ?? 1u32) == 0u32
+            let xh1 = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+
+            // Repeat execute reuses xh1 with reset=false.
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 1u32) == 0u32
+
+            // DRS growth above opt (1129x635 -> 1600x900) promotes to 1920x1080 DRS (min 640x360), retires xh1.
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB002u64, 1600u32, 900u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == xh1
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 640u32
+            assert (guest_rd_u32(log_va + 0x34u64) ?? 0u32) == 360u32
+            assert (guest_rd_u32(log_va + 0x38u64) ?? 0u32) == (want_create_flags | UPSCALER_FLAG_DYNAMIC_RES)
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x58u64) ?? 0u32) == 1u32
+
+            // Subsequent DRS shrink to 960x540 reuses handle without reset.
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB002u64, 960u32, 540u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 1u32) == 0u32
+
+            // Motion format change (34 -> 16) recreates & retires previous handle.
+            let xh2 = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE002u64, 0xD001u64, 0xB002u64, 960u32, 540u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 3u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == xh2
+            assert (guest_rd_u32(log_va + 0x18u64) ?? 0u32) == 16u32
+
+            // Missing motion format (0) -> spatial fallback at 960x540; temporal create failure (87) -> cached spatial;
+            // restoring format 10 recovers temporal.
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE003u64, 0xD001u64, 0xB002u64, 960u32, 540u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 3u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 960u32
+            xess_test_write_exec(exec_va, 0xA003u64, 0xE001u64, 0xD001u64, 0xB002u64, 960u32, 540u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 4u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 2u32
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 4u32
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB002u64, 960u32, 540u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 5u32
+
+            // Failed re-init (ow=0) does NOT destroy the cached handle.
+            let d_pre_bad = guest_rd_u32(log_va + 0x0Cu64) ?? 0u32
+            let h_pre_reinit = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+            xess_test_write_init(init_va, 0u32, 720u32, XESS_QUALITY_SETTING_AA, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(ctx, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == d_pre_bad
+
+            // Valid re-init (1280x720, AA, HDR default) destroys cached handle immediately, defers new create,
+            // resets DRS latch, and updates GetInitParams.
+            xess_test_write_init(init_va, 1280u32, 720u32, XESS_QUALITY_SETTING_AA, XESS_INIT_FLAG_INVERTED_DEPTH)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(ctx, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == d_pre_bad + 1u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == h_pre_reinit
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 5u32
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12GetInitParams", Win64Args.from_host_call(ctx, got_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(got_va + 0x00u64) ?? 0u32) == 1280u32
+            assert (guest_rd_u32(got_va + 0x0Cu64) ?? 0u32) == XESS_INIT_FLAG_INVERTED_DEPTH
+
+            // Execute at 1280x720 creates non-DRS HDR + INVERTED_DEPTH scaler with reset=true.
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB001u64, 1280u32, 720u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 6u32
+            assert (guest_rd_u32(log_va + 0x38u64) ?? 0u32) == (UPSCALER_FLAG_HDR | UPSCALER_FLAG_DEPTH_REVERSED)
+            assert (guest_rd_u32(log_va + 0x3Cu64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 0x58u64) ?? 1u32) == 0u32
+
+            // Unknown color format (0) -> INVALID_ARGUMENT, destroys stale handle; context stays initialized.
+            let d_pre_err = guest_rd_u32(log_va + 0x0Cu64) ?? 0u32
+            xess_test_write_exec(exec_va, 0xA004u64, 0xE001u64, 0xD001u64, 0xB001u64, 1280u32, 720u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == d_pre_err + 1u32
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB001u64, 1280u32, 720u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == 8u32
+            let h_final = guest_rd_u64(log_va + 0x50u64) ?? 0u64
+
+            // Evaluate E_INVALIDARG vs E_FAIL mapping.
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 1u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 2u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(ctx, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_DEVICE)
+            let _ = guest_wr_u32(log_va + 0x5Cu64, 0u32)
+
+            // DestroyContext destroys active handle once.
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessDestroyContext", Win64Args.from_host_call(ctx, 0, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == d_pre_err + 2u32
+            assert (guest_rd_u64(log_va + 0x48u64) ?? 0u64) == h_final
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessDestroyContext", Win64Args.from_host_call(ctx, 0, 0, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_CONTEXT)
+
+            // Create a fresh context for the unavailable-backend init check below.
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12CreateContext", Win64Args.from_host_call(0xD120u64, out_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            ctx = guest_rd_u64(out_va) ?? 0u64
+        }
+        provide { MockDeferredScalerProbe(log_va, false, false, true, true) } {
+            xess_test_write_init(init_va, 1920u32, 1080u32, XESS_QUALITY_SETTING_QUALITY, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(ctx, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_UNSUPPORTED_DEVICE)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessDestroyContext", Win64Args.from_host_call(ctx, 0, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+        }
+
+        // 3. Temporal-only XeSS: error-code mapping (E_INVALIDARG, E_FAIL, E_NOTIMPL, E_OUTOFMEMORY)
+        //    and immediate DRS under AA quality when input < output.
+        let _ = guest_zero(log_va, 0x80u64)
+        provide { MockDeferredScalerProbe(log_va, true, false, false, false) } {
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12CreateContext", Win64Args.from_host_call(0xD121u64, out_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            let c2 = guest_rd_u64(out_va) ?? 0u64
+            xess_test_write_init(init_va, 1920u32, 1080u32, XESS_QUALITY_SETTING_AA, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(c2, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD003u64, 0xB001u64, 1280u32, 720u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(c2, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            xess_test_write_exec(exec_va, 0xA001u64, 0u64, 0xD001u64, 0xB001u64, 1280u32, 720u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(c2, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_INVALID_ARGUMENT)
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB001u64, 1280u32, 720u32, 0u32)
+            let _ = guest_wr_u32(log_va + 0x70u64, 2u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(c2, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_DEVICE)
+            let _ = guest_wr_u32(log_va + 0x70u64, 3u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(c2, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_UNSUPPORTED_DEVICE)
+            let _ = guest_wr_u32(log_va + 0x70u64, 4u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(c2, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY)
+            let _ = guest_wr_u32(log_va + 0x70u64, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(c2, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            let ct = guest_rd_u32(log_va + 0x00u64) ?? 0u32
+            assert (guest_rd_u32(log_va + 0x20u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u32(log_va + 0x30u64) ?? 0u32) == 640u32
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB001u64, 1600u32, 900u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(c2, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 0u32) == ct
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessDestroyContext", Win64Args.from_host_call(c2, 0, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 1u32
+        }
+
+        // 4. Spatial-only backend for both NGX SR and XeSS defers create until first execute/evaluate.
+        let _ = guest_zero(log_va, 0x80u64)
+        provide { MockDeferredScalerProbe(log_va, false, true, false, false) } {
+            let .Some(p) = alloc_raw_params(mut st, false) else { assert false; return }
+            param_set_ui(mut st, p, "Width", 1280u32)
+            param_set_ui(mut st, p, "Height", 720u32)
+            param_set_ui(mut st, p, "OutWidth", 1920u32)
+            param_set_ui(mut st, p, "OutHeight", 1080u32)
+            param_set_ptr(mut st, p, "Color", 0xA001u64)
+            param_set_ptr(mut st, p, "Depth", 0xD001u64)
+            param_set_ptr(mut st, p, "MotionVectors", 0xE001u64)
+            param_set_ptr(mut st, p, "Output", 0xB001u64)
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let f_sp = guest_rd_u64(out_va) ?? 0u64
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 9u32) == 0u32
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, f_sp, p, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 9u32) == 0u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 1u32
+            assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature", Win64Args.from_host_call(f_sp, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            destroy_raw_params(mut st, p)
+
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12CreateContext", Win64Args.from_host_call(0xD122u64, out_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            let x_sp = guest_rd_u64(out_va) ?? 0u64
+            xess_test_write_init(init_va, 1920u32, 1080u32, XESS_QUALITY_SETTING_QUALITY, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(x_sp, init_va, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 9u32) == 1u32
+            xess_test_write_exec(exec_va, 0xA001u64, 0xE001u64, 0xD001u64, 0xB001u64, 1129u32, 635u32, 0u32)
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(x_sp, 0x9000u64, exec_va, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x00u64) ?? 9u32) == 0u32
+            assert (guest_rd_u32(log_va + 0x04u64) ?? 0u32) == 2u32
+            assert ext_call_exp(mut st, DLL_LIBXESS, "xessDestroyContext", Win64Args.from_host_call(x_sp, 0, 0, 0, 0)) == i32_to_rax(XESS_RESULT_SUCCESS)
+            assert (guest_rd_u32(log_va + 0x0Cu64) ?? 0u32) == 2u32
+        }
+        st.destroy()
+    }
+}

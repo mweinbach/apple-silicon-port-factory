@@ -529,14 +529,17 @@ test "ngx dlss auto_exposure bitfix, mv flags, subrect origins, and render prese
             param_set_ptr(mut st, pva, "Output", 0xA4u64)
 
             // `DO_SHARPENING` (`1 << 5`) alone MUST NOT set `AUTO_EXPOSURE`.
+            // Backend scaler creation is deferred to `EvaluateFeature`.
             param_set_i(mut st, pva, "DLSS.Feature.Create.Flags", NVSDK_NGX_DLSS_FLAG_DO_SHARPENING.cast_signed())
             assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), pva, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
             let h1 = guest_rd_u64(out_va) ?? 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 0u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h1, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 1u32
             let cf1 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_FLAGS)
             assert (cf1 & UPSCALER_FLAG_AUTO_EXPOSURE) == 0u32
             // Non-zero create flags without `MV_LOW_RES` -> `OUTPUT_RES_MV`.
             assert (cf1 & UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
-            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h1, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
             let ef1 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_FLAGS)
             assert (ef1 & DC_EF_AUTO_EXP) == 0u32
             assert (ef1 & DC_EF_OUT_RES_MV) != 0u32
@@ -559,12 +562,14 @@ test "ngx dlss auto_exposure bitfix, mv flags, subrect origins, and render prese
             param_set_ui(mut st, pva, "DLSS.Output.Subrect.Base.Y", 20u32)
             assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), pva, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
             let h2 = guest_rd_u64(out_va) ?? 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 1u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h2, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 2u32
             let cf2 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_FLAGS)
             assert (cf2 & UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
             assert (cf2 & UPSCALER_FLAG_JITTERED_MV) != 0u32
             assert (cf2 & UPSCALER_FLAG_OUTPUT_RES_MV) == 0u32
             assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_PRESET) == 11u32
-            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h2, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
             let ef2 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_FLAGS)
             assert (ef2 & DC_EF_AUTO_EXP) != 0u32
             assert (ef2 & DC_EF_JITTER_MV) != 0u32
@@ -602,7 +607,12 @@ test "ngx dlss auto_exposure bitfix, mv flags, subrect origins, and render prese
             param_set_ui(mut st, pva, "OutHeight", 1080u32)
             param_set_i(mut st, pva, "PerfQualityValue", 2i32)
             param_set_ui(mut st, pva, "RayReconstruction.Hint.Render.Preset.Quality", 7u32)
+            let cnt_before_rr = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT)
             assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION.to_u64(), pva, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let h_rr = guest_rd_u64(out_va) ?? 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == cnt_before_rr
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h_rr, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == cnt_before_rr + 1u32
             assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_PRESET) == 7u32
             destroy_raw_params(mut st, pva)
         }
@@ -1001,13 +1011,14 @@ test "ngx raw parameter helpers, init device args, and host delegation" {
             assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_REL_CNT) == 1u32
             assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_REL_H) == 0x9001u64
 
-            // SR with preset 13 -> `try_use_native_dlss45` bypasses hosted DLL, sets `auto_dlss45`.
+            // SR with preset 13 -> `try_use_native_dlss45` bypasses hosted DLL, defers backend create, sets `auto_dlss45`.
             param_set_ui(mut st, pf, "DLSS.Hint.Render.Preset.Quality", 13u32)
             assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), pf, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
             let h_45 = guest_rd_u64(out_va) ?? 0u64
             assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_CREATE_CNT) == 1u32
-            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 0u32
             assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h_45, pf, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 1u32
             assert (port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_FLAGS) & DC_EF_AUTO_DLSS45) != 0u32
 
             // Hosted FG failure propagates honestly (no silent MetalFX fallback); `Shutdown1` releases hosted handle.

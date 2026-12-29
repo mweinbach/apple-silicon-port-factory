@@ -382,6 +382,8 @@ priv struct XessContextBody {
     legacy_scale: bool
     out_w: u32
     out_h: u32
+    opt_w: u32
+    opt_h: u32
     quality: u32
     init_flags: u32
     network_model: u32
@@ -391,6 +393,10 @@ priv struct XessContextBody {
     vel_scale_y: u32
     exposure_mult: u32
     backend_handle: u64
+    first_eval: bool
+    has_scaler_key: bool
+    scaler_key: UpscalerScalerKey
+    scaler_meta: UpscalerScalerMeta
     raw_init_params: Vec<u8>
 }
 
@@ -403,6 +409,8 @@ priv fn XessContextBody.empty(gen: u32) -> XessContextBody {
         legacy_scale: false
         out_w: 0u32
         out_h: 0u32
+        opt_w: 0u32
+        opt_h: 0u32
         quality: XESS_QUALITY_SETTING_QUALITY
         init_flags: 0u32
         network_model: 0u32
@@ -412,7 +420,34 @@ priv fn XessContextBody.empty(gen: u32) -> XessContextBody {
         vel_scale_y: 0x3F80_0000u32
         exposure_mult: 0x3F80_0000u32
         backend_handle: 0u64
+        first_eval: true
+        has_scaler_key: false
+        scaler_key: UpscalerScalerKey.default()
+        scaler_meta: UpscalerScalerMeta.default()
         raw_init_params: Vec.new()
+    }
+}
+
+priv fn xess_init_flags_to_upscaler(flags: u32) -> u32 {
+    let uflags = 0u32
+    if (flags & XESS_INIT_FLAG_LDR_INPUT_COLOR) == 0u32 { uflags = uflags | UPSCALER_FLAG_HDR }
+    if (flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0u32 { uflags = uflags | UPSCALER_FLAG_DEPTH_REVERSED }
+    if (flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) != 0u32 { uflags = uflags | UPSCALER_FLAG_AUTO_EXPOSURE }
+    if (flags & XESS_INIT_FLAG_HIGH_RES_MV) != 0u32 { uflags = uflags | UPSCALER_FLAG_OUTPUT_RES_MV }
+    if (flags & XESS_INIT_FLAG_JITTERED_MV) != 0u32 { uflags = uflags | UPSCALER_FLAG_JITTERED_MV }
+    if (flags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK) != 0u32 { uflags = uflags | UPSCALER_FLAG_REACTIVE_MASK }
+    uflags
+}
+
+priv fn xess_create_hr_to_result(hr: i32) -> i32 {
+    if hr == E_INVALIDARG {
+        XESS_RESULT_ERROR_INVALID_ARGUMENT
+    } else if hr == E_OUTOFMEMORY {
+        XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY
+    } else if hr == E_NOTIMPL {
+        XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+    } else {
+        XESS_RESULT_ERROR_DEVICE
     }
 }
 
@@ -506,7 +541,7 @@ pub fn xess_init_with_hook(
     params_va: u64,
     byte_size: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
-    if params_va == 0u64 {
+    if params_va == 0u64 || byte_size < XESS_D3D11_INIT_PARAMS_SIZE {
         return XESS_RESULT_ERROR_INVALID_ARGUMENT
     }
     if !any_upscaler_available() {
@@ -532,46 +567,27 @@ pub fn xess_init_with_hook(
         UpscalerBackendHook.destroy(body.backend_handle)
         body.backend_handle = 0u64
     }
-    let uflags = 0u32
-    if (flags & XESS_INIT_FLAG_LDR_INPUT_COLOR) == 0u32 { uflags = uflags | UPSCALER_FLAG_HDR }
-    if (flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0u32 { uflags = uflags | UPSCALER_FLAG_DEPTH_REVERSED }
-    if (flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) != 0u32 { uflags = uflags | UPSCALER_FLAG_AUTO_EXPOSURE }
-    if (flags & XESS_INIT_FLAG_HIGH_RES_MV) != 0u32 { uflags = uflags | UPSCALER_FLAG_OUTPUT_RES_MV }
-    if (flags & XESS_INIT_FLAG_JITTERED_MV) != 0u32 { uflags = uflags | UPSCALER_FLAG_JITTERED_MV }
-    if (flags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK) != 0u32 { uflags = uflags | UPSCALER_FLAG_REACTIVE_MASK }
-    let cdesc = UpscalerCreateDesc {
-        input_width: opt_in.x
-        input_height: opt_in.y
-        output_width: ow
-        output_height: oh
-        flags: uflags
-        device_va: body.device_va
-        ..UpscalerCreateDesc.default()
-    }
-    let created: Result<u64, i32> = if UpscalerBackendHook.is_available(.Temporal) {
-        UpscalerBackendHook.create_temporal(cdesc)
-    } else if UpscalerBackendHook.is_available(.Spatial) {
-        UpscalerBackendHook.create_spatial(cdesc)
-    } else {
-        .Err(E_NOTIMPL)
-    }
-    let .Ok(bh) = created else {
-        put_xess_ctx(mut state, idx, move body)
-        return XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
-    }
+    // Defer backend scaler creation to first `xess_execute_with_hook` so texture
+    // DXGI formats (`pColorTexture`/`pVelocityTexture`/`pDepthTexture`/`pOutputTexture`)
+    // can be resolved cleanly.
     body.initialized = true
     body.out_w = ow
     body.out_h = oh
+    body.opt_w = opt_in.x
+    body.opt_h = opt_in.y
     body.quality = quality
     body.init_flags = flags
-    body.backend_handle = bh
+    body.first_eval = true
+    body.has_scaler_key = false
+    body.scaler_key = UpscalerScalerKey.default()
+    body.scaler_meta = UpscalerScalerMeta.default()
     body.raw_init_params = move raw
     put_xess_ctx(mut state, idx, move body)
     XESS_RESULT_SUCCESS
 }
 
 pub fn xess_execute_with_hook(
-    state: GpuVendorState,
+    mut state: GpuVendorState,
     ctx: u64,
     cmd_list_va: u64,
     params_va: u64,
@@ -586,8 +602,7 @@ pub fn xess_execute_with_hook(
     let .Some(idx) = resolve_xess_slot(state, ctx) else {
         return XESS_RESULT_ERROR_INVALID_CONTEXT
     }
-    let body = state.xess_contexts[idx]
-    if !body.initialized || body.backend_handle == 0u64 {
+    if !state.xess_contexts[idx].initialized {
         return XESS_RESULT_ERROR_UNINITIALIZED
     }
     let color_va = guest_rd_u64(params_va + 0x00u64) ?? 0u64
@@ -596,15 +611,51 @@ pub fn xess_execute_with_hook(
     let exp_va = guest_rd_u64(params_va + 0x18u64) ?? 0u64
     let resp_va = guest_rd_u64(params_va + 0x20u64) ?? 0u64
     let out_va = guest_rd_u64(params_va + 0x28u64) ?? 0u64
-    if color_va == 0u64 || out_va == 0u64 {
+    let in_w = guest_rd_u32(params_va + 0x40u64) ?? 0u32
+    let in_h = guest_rd_u32(params_va + 0x44u64) ?? 0u32
+    if color_va == 0u64 || out_va == 0u64 || in_w == 0u32 || in_h == 0u32 {
         return XESS_RESULT_ERROR_INVALID_ARGUMENT
     }
+    let body = take_xess_ctx(mut state, idx)
     let jx = std.f32.from_bits(guest_rd_u32(params_va + 0x30u64) ?? 0u32) * std.f32.from_bits(body.jitter_scale_x)
     let jy = std.f32.from_bits(guest_rd_u32(params_va + 0x34u64) ?? 0u32) * std.f32.from_bits(body.jitter_scale_y)
     let exp_s = std.f32.from_bits(guest_rd_u32(params_va + 0x38u64) ?? 0x3F80_0000u32) * std.f32.from_bits(body.exposure_mult)
     let reset = (guest_rd_u32(params_va + 0x3Cu64) ?? 0u32) != 0u32
-    let in_w = guest_rd_u32(params_va + 0x40u64) ?? 0u32
-    let in_h = guest_rd_u32(params_va + 0x44u64) ?? 0u32
+    let out_w = body.out_w
+    let out_h = body.out_h
+    let init_flags = body.init_flags
+    let vel_scale_x = body.vel_scale_x
+    let vel_scale_y = body.vel_scale_y
+    let first_eval = body.first_eval
+    let req = UpscalerEnsureReq {
+        color_va
+        depth_va
+        motion_va: vel_va
+        output_va: out_va
+        device_va: body.device_va
+        cfg_w: body.opt_w
+        cfg_h: body.opt_h
+        cw: in_w
+        ch: in_h
+        ow: out_w
+        oh: out_h
+        base_flags: xess_init_flags_to_upscaler(init_flags)
+        render_preset: 0u32
+    }
+    let bh = body.backend_handle
+    let has_key = body.has_scaler_key
+    let skey = body.scaler_key
+    let smeta = body.scaler_meta
+    let ensured = ensure_cached_upscaler(mut bh, mut has_key, mut skey, mut smeta, req)
+    body.backend_handle = bh
+    body.has_scaler_key = has_key
+    body.scaler_key = skey
+    body.scaler_meta = smeta
+    put_xess_ctx(mut state, idx, move body)
+    let (active_h, recreated, dynamic_res) = match ensured {
+        .Ok(res) => res
+        .Err(hr) => return xess_create_hr_to_result(hr)
+    }
     let eval = UpscalerEvalDesc {
         context_id: ctx
         cmd_list_va
@@ -616,23 +667,34 @@ pub fn xess_execute_with_hook(
         output_va: out_va
         render_width: in_w
         render_height: in_h
-        output_width: body.out_w
-        output_height: body.out_h
+        output_width: out_w
+        output_height: out_h
         jitter_x_bits: std.f32.to_bits(jx)
         jitter_y_bits: std.f32.to_bits(jy)
-        mv_scale_x_bits: body.vel_scale_x
-        mv_scale_y_bits: body.vel_scale_y
+        mv_scale_x_bits: vel_scale_x
+        mv_scale_y_bits: vel_scale_y
         exposure_scale_bits: std.f32.to_bits(exp_s)
-        reset
-        depth_reversed: (body.init_flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0u32
-        is_hdr: (body.init_flags & XESS_INIT_FLAG_LDR_INPUT_COLOR) == 0u32
-        auto_exposure: (body.init_flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) != 0u32
-        output_res_mv: (body.init_flags & XESS_INIT_FLAG_HIGH_RES_MV) != 0u32
-        jittered_mv: (body.init_flags & XESS_INIT_FLAG_JITTERED_MV) != 0u32
+        reset: reset || first_eval || recreated
+        depth_reversed: (init_flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0u32
+        is_hdr: (init_flags & XESS_INIT_FLAG_LDR_INPUT_COLOR) == 0u32
+        auto_exposure: (init_flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) != 0u32
+        dynamic_res
+        output_res_mv: (init_flags & XESS_INIT_FLAG_HIGH_RES_MV) != 0u32
+        jittered_mv: (init_flags & XESS_INIT_FLAG_JITTERED_MV) != 0u32
         ..UpscalerEvalDesc.default()
     }
-    if UpscalerBackendHook.evaluate(body.backend_handle, eval) >= 0i32 {
+    let hr = UpscalerBackendHook.evaluate(active_h, eval)
+    if hr >= 0i32 {
+        if first_eval {
+            let b = take_xess_ctx(mut state, idx)
+            b.first_eval = false
+            put_xess_ctx(mut state, idx, move b)
+        }
         XESS_RESULT_SUCCESS
+    } else if hr == E_INVALIDARG {
+        XESS_RESULT_ERROR_INVALID_ARGUMENT
+    } else if hr == E_OUTOFMEMORY {
+        XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY
     } else {
         XESS_RESULT_ERROR_DEVICE
     }
@@ -657,7 +719,7 @@ priv fn dispatch_xess_common(
     //     19=get_prof, 20=select_net, 21=get_build_status, 22=get_props
     match op {
         0u32 => xess_create_context_with_hook(mut state, ctx, a0)
-        1u32 => xess_execute_with_hook(state, ctx, a0, a1, true)
+        1u32 => xess_execute_with_hook(mut state, ctx, a0, a1, true)
         2u32 => {
             if a0 == 0u64 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
             let _ = guest_zero(a0, init_size)
@@ -744,7 +806,7 @@ priv fn dispatch_xess_common(
             }
             xess_set_pair_f32(ctx, f0, f1)
         }
-        16u32 => xess_execute_with_hook(state, ctx, 0u64, a0, false)
+        16u32 => xess_execute_with_hook(mut state, ctx, 0u64, a0, false)
         17u32 => {
             if resolve_xess_slot(state, ctx) is .Some(idx) {
                 let b = take_xess_ctx(mut state, idx)
