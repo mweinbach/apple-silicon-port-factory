@@ -1,8 +1,11 @@
 #include "check.h"
 #include <aclapi.h>
 
+static int one_way;
+
 static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (msg == WM_APP+1) return (LRESULT)(w+l);
+    if (msg == WM_APP+2) { ++one_way; return 0; }
     return DefWindowProcW(h, msg, w, l);
 }
 int main(void) {
@@ -13,6 +16,9 @@ int main(void) {
     CHECK(win && PostMessageW(win, WM_APP+1, 7, 13));
     MSG msg;
     CHECK(PeekMessageW(&msg, win, WM_APP+1, WM_APP+1, PM_REMOVE) && DispatchMessageW(&msg) == 20);
+    CHECK(SendMessageCallbackW(win, WM_APP+2, 0, 0, NULL, 1) && !one_way);
+    PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+    CHECK(one_way == 1);
     CHECK(DestroyWindow(win) && UnregisterClassW(cls.lpszClassName, cls.hInstance));
     UINT border = 0, hover = 0;
     CHECK(SystemParametersInfoW(SPI_GETFOCUSBORDERWIDTH, 0, &border, 0) && border == (UINT)GetSystemMetrics(SM_CXFOCUSBORDER) && border);

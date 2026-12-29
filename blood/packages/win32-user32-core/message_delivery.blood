@@ -384,7 +384,9 @@ priv fn send_callback_one(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u
     let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
     let .Some(flp) = User32CoreHost.forward_touch_lparam(hwnd, w.tid, msg, lp) else { return WIN32_FALSE }
     let tid = current_tid()
-    if w.tid == tid {
+    // A null completion routine is a one-way send. Queue it for the
+    // receiving thread's next message pump, even if we own the window.
+    if w.tid == tid && cb != 0u64 {
         let prev_src = set_input_source(mut state, tid, 0u32, 0u32)
         User32CoreHost.dispatch_callwndproc_hook(hwnd, msg, wp, flp, true)
         let res = User32CoreHost.call_window_proc(hwnd, msg, wp, flp) ?? 0u64

@@ -121,6 +121,12 @@ priv fn t4s_dispatch_d(
                     .None => t4_ok(mut rep, 0u64)
                 }
             }
+            // Publish an early asynchronous result here. Waiting until
+            // WndProc returns races the sender's next PeekMessage.
+            if (req.a0 & CALLBACK_REPLY_TAG) != 0u64 {
+                let _ = complete_callback_send(ctx, req.a0, req.a1)
+                return t4_ok(mut rep, 1u64)
+            }
             let _ = t4s_with_state(ctx) { mut st => st.ext_replies.insert(req.a0, req.a1) }
             t4_ok(mut rep, 1u64)
         }
@@ -133,6 +139,7 @@ priv fn t4s_dispatch_d(
         0xB7u64 => {
             let tid = if req.a0 != 0u64 { t4s_lo32_u(req.a0) } else { t4_cur_tid(ctx.h) }
             let _ = t4s_with_state(ctx) { mut st =>
+                let _ = st.callback_sends.remove(tid)
                 let _ = st.queues.remove(tid)
                 let _ = st.attached_tids.remove(tid)
                 let _ = st.wake_masks.remove(tid)
@@ -228,16 +235,7 @@ priv fn t4s_dispatch_d(
             t4_ok(mut rep, 1u64)
         }
         0xC0u64 => {
-            let ok = t4s_with_uga(ctx.h) { mut u =>
-                win32_user_gdi_advapi.post_message_w(mut u.user32, req.a0, t4s_lo32_u(req.a1), req.a2, req.a3) != 0i32
-            } ?? false
-            if ok {
-                notify_uga_msg_wake(ctx.h)
-                if req.a4 != 0u64 && t4s_can_invoke_hooks(ctx.h) {
-                    let cb_args: [u64; 4] = [req.a0, t4s_lo32_u(req.a1).to_u64(), req.a5, 0u64]
-                    let _ = t4_call_guest(ctx, req.a4, cb_args)
-                }
-            }
+            let ok = queue_callback_send(ctx, req.a0, t4s_lo32_u(req.a1), req.a2, req.a3, req.a4, req.a5)
             t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
         }
         0xC1u64 => {

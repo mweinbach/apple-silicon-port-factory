@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace port_runner
+
+// SendMessageCallback uses the receiving thread's sent-message pump. Its
+// result is delivered through the originator's pump. Neither step consumes
+// a posted MSG, even with PM_NOREMOVE or a restrictive message filter.
+priv const CALLBACK_REPLY_TAG: u64 = 0x8000_0000_0000_0000u64
+
+@derive(Copy)
+priv struct AsyncWindowSend {
+    sender: u32
+    hwnd: u64
+    message: u32
+    wp: u64
+    lp: u64
+    callback: u64
+    data: u64
+    result: u64
+    complete: bool
+}
+
+priv fn queue_callback_send(
+    ctx: WaveHostCtx, hwnd: u64, msg: u32, wp: u64, lp: u64, cb: u64, data: u64,
+) -> bool needs { RunnerHostServices } {
+    let sender = t4_cur_tid(ctx.h)
+    let owner = t4s_with_uga<u32>(ctx.h) { mut u => win32_user_gdi_advapi.t4_window_owner_tid(u, hwnd) } ?? 0u32
+    if owner == 0u32 || sender == 0u32 { return false }
+    queue_window_delivery(ctx, owner, AsyncWindowSend {
+        sender, hwnd, message: msg, wp, lp, callback: cb, data, result: 0u64, complete: false,
+    })
+}
+
+priv fn queue_window_delivery(
+    ctx: WaveHostCtx, tid: u32, item: AsyncWindowSend,
+) -> bool needs { RunnerHostServices } {
+    let ok = t4s_with_state(ctx) { mut st =>
+        let batch = st.callback_sends.remove(tid) ?? []
+        if batch.len() >= win32_user_gdi_advapi.MAX_POSTED_MESSAGES {
+            st.callback_sends.insert(tid, move batch)
+            false
+        } else {
+            batch.push(item)
+            st.callback_sends.insert(tid, move batch)
+            true
+        }
+    } ?? false
+    if ok {
+        t4_wake_notify_all(ctx.h, T4S_WAKE_QUEUE_TAG | tid.to_u64())
+        notify_uga_msg_wake(ctx.h)
+    }
+    ok
+}
+
+// ReplyMessage and normal return compete for exactly one completion.
+// Do not hold the queue lease across either the wake or the next guest call.
+priv fn complete_callback_send(
+    ctx: WaveHostCtx, key: u64, value: u64,
+) -> bool needs { RunnerHostServices } {
+    let sent: Option<AsyncWindowSend> = t4s_with_state(ctx) { mut st => st.async_replies.remove(key) } ?? .None
+    let .Some(item) = sent else { return false }
+    if item.callback == 0u64 { return true }
+    item.result = value
+    item.complete = true
+    queue_window_delivery(ctx, item.sender, item)
+}
+
+// Detach the batch and drop the state lease before invoking either guest.
+// Reentrant sends join the next pump. Destruction of the target invalidates
+// a pending delivery without converting it into a posted message.
+priv fn drain_callback_sends(
+    h: RunnerHandle,
+) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
+    let tid = t4_cur_tid(h)
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return false }
+    defer close_wave_host_ctx(move ctx)
+    let pending: Vec<AsyncWindowSend> = t4s_with_state(ctx) { mut st => st.callback_sends.remove(tid) ?? [] } ?? []
+    if pending.is_empty() { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    for i in 0u64..pending.len() {
+        let item = pending[i]
+        if item.complete {
+            if item.sender == tid && item.callback != 0u64 {
+                let _ = t4_call_guest(ctx, item.callback, [item.hwnd, item.message.to_u64(), item.data, item.result])
+            }
+            continue
+        }
+        let owner = t4s_with_uga<u32>(h) { mut u => win32_user_gdi_advapi.t4_window_owner_tid(u, item.hwnd) } ?? 0u32
+        if owner != tid { continue }
+        let .Some(pg) = acquire_burst_page(h) else {
+            let _ = queue_window_delivery(ctx, tid, item)
+            continue
+        }
+        // Reserve a separate identifier for ReplyMessage, which may supply
+        // the result before the window procedure returns its own LRESULT.
+        let key = t4s_with_state(ctx) { mut st =>
+            st.callback_seq += 1u64
+            let next = st.callback_seq | CALLBACK_REPLY_TAG
+            st.async_replies.insert(next, item)
+            next
+        } ?? 0u64
+        if key == 0u64 {
+            release_burst_page(h, pg)
+            let _ = queue_window_delivery(ctx, tid, item)
+            continue
+        }
+        let args: [u64; 7] = [tid.to_u64(), key, item.hwnd, item.message.to_u64(), item.wp, item.lp, 1u64]
+        for j in 0u64..args.len() { port_guest_mem.GuestMemSys.wr_u64(pg.0 + 8u64 * j, args[j]) }
+        let before = w26_on_xthread_send_enter(item.sender.to_u64(), item.hwnd)
+        let sent = w25_call_u32(28u64, pg.0, 0u64, 0u64, 0u64, 0u64)
+        w26_on_xthread_send_exit(item.sender.to_u64(), before)
+        release_burst_page(h, pg)
+        if sent is .Some(rv) {
+            let _ = complete_callback_send(ctx, key, rv)
+        } else {
+            // A busy shard has not entered the window procedure. Retry on
+            // the next pump only if the send has not already completed.
+            let pending_item: Option<AsyncWindowSend> = t4s_with_state(ctx) { mut st => st.async_replies.remove(key) } ?? .None
+            if pending_item is .Some(retry) {
+                let _ = queue_window_delivery(ctx, tid, retry)
+            }
+        }
+    }
+    true
+}

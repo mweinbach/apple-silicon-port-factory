@@ -10969,8 +10969,11 @@ priv fn dispatch_uga_get_message(
     }
     let idle_start_ns: u64 = 0u64
     loop {
-        if runner_drain_xthread_send_msgs(h) { idle_start_ns = 0u64 }
         let seen_epoch = load_uga_msg_epoch(h)
+        // Sample before draining. A sender may wake us while a window
+        // procedure is running, before we enter the blocking wait.
+        if drain_callback_sends(h) { idle_start_ns = 0u64 }
+        if runner_drain_xthread_send_msgs(h) { idle_start_ns = 0u64 }
         let .Some((got, bad_hwnd)) = peek_uga_message_inplace(h, id, msg_va, hwnd, f_min, f_max) else {
             return reentrant_busy_action(h, "GetMessage")
         }
