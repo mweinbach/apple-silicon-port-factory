@@ -1,0 +1,2768 @@
+// SPDX-License-Identifier: MIT
+/// Metal 4 pipeline compilation (50 production PSOs across 5 tiers),
+/// lifetime-aliased activation pool, 256-byte-aligned parameter slab,
+/// boundary capture buffers, and 71/31-block graph recorder/encoder for
+/// OpenDLSS-NR.
+///
+/// Zero global or TLS slots, zero raw struct casts, zero `Ptr.read`/`MutPtr.write`:
+/// callers own `NrKernels`, `ActivationPool`, and `GraphPlan`, releasing each
+/// via idempotent `.destroy(dev)`.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License, `src/nr_graph.cpp`) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/graph.rs`.
+/// Contains zero NVIDIA software, headers, or model weights.
+namespace opendlss_nr_metal
+
+/// Selector identifying any of the 47 graph-dispatched production PSOs
+/// (the remaining 3 of 50 — `preprocess_proxy`, `preprocess_frame`,
+/// `composite_frame` — live on `OpsKernels` and are dispatched directly).
+@derive(Copy, Eq, Show)
+pub enum PsoId {
+    OpsF32ToF16
+    OpsDownsampleFp8
+    OpsPostBlend
+    OpsUpsampleResidual
+    WindowNorm
+    GlobalNorm
+    ExactGemmFp8
+    ExactGemmF16
+    ExactWinAttn
+    ExactGlobAttn
+    // Fast Metal 4.1 FP8 MPP (0=64x32, 1=64x64, 2=32x64)
+    FastGemmFp8Plain(u64)
+    FastGemmFp8Epi(u64)
+    FastGemmF16_16x32
+    FastGemmF16_32x16
+    FastFusedBlock32
+    FastFusedMlpExpert
+    FastFusedMlpS512
+    FastFusedNormWinAttn
+    FastGlobNorm
+    FastGlobAttn
+    FastOpsDownsampleFp8
+    FastOpsPostBlend
+    FastOpsUpsampleResidual
+    // Metal 4.0+ INT8 MPP (0=64x32, 1=64x64, 2=32x64) + FP16-only helpers
+    OpsF32ToF16Fast
+    OpsDownsampleF16
+    OpsPostBlendF16
+    OpsUpsampleResidualF16
+    OpsF16ToE4Soft
+    GemmF16M4_16x32
+    GemmF16M4_32x16
+    QuantI8Sg
+    QuantI8Tg
+    GemmI8(u64)
+    FusedBlock32I8
+    FusedMlpExpertI8
+    FusedNormWinAttnI8
+    FusedGlobAttnI8
+    // Metal 4.1 27.3+ OCP MXINT8 (block-32 UE8M0)
+    QuantMxI8
+    GemmMxI8(u64)
+}
+
+/// 9 baseline ops pipelines (compiled on all Metal 4.0+ devices).
+priv struct OpsKernels {
+    pub f32_to_f16: port_metal4.ComputePipeline
+    pub downsample_fp8: port_metal4.ComputePipeline
+    pub post_blend: port_metal4.ComputePipeline
+    pub upsample_residual: port_metal4.ComputePipeline
+    pub window_norm: port_metal4.ComputePipeline
+    pub global_norm: port_metal4.ComputePipeline
+    pub preprocess_proxy: port_metal4.ComputePipeline
+    pub preprocess_frame: port_metal4.ComputePipeline
+    pub composite_frame: port_metal4.ComputePipeline
+}
+
+priv fn OpsKernels.null() -> OpsKernels {
+    let n = port_metal4.ComputePipeline.null()
+    OpsKernels {
+        f32_to_f16: n, downsample_fp8: n, post_blend: n, upsample_residual: n
+        window_norm: n, global_norm: n, preprocess_proxy: n, preprocess_frame: n
+        composite_frame: n
+    }
+}
+
+priv fn OpsKernels.release_all(k: OpsKernels) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(k.f32_to_f16.handle())
+    port_metal4.release(k.downsample_fp8.handle())
+    port_metal4.release(k.post_blend.handle())
+    port_metal4.release(k.upsample_residual.handle())
+    port_metal4.release(k.window_norm.handle())
+    port_metal4.release(k.global_norm.handle())
+    port_metal4.release(k.preprocess_proxy.handle())
+    port_metal4.release(k.preprocess_frame.handle())
+    port_metal4.release(k.composite_frame.handle())
+}
+
+/// 4 Ada F13/F24 exact-reference pipelines (compiled on all Metal 4.0+ devices).
+@derive(Copy, Eq)
+priv struct ExactKernels {
+    pub gemm_fp8: port_metal4.ComputePipeline
+    pub gemm_f16: port_metal4.ComputePipeline
+    pub win_attn: port_metal4.ComputePipeline
+    pub glob_attn: port_metal4.ComputePipeline
+}
+
+priv fn ExactKernels.null() -> ExactKernels {
+    let n = port_metal4.ComputePipeline.null()
+    ExactKernels { gemm_fp8: n, gemm_f16: n, win_attn: n, glob_attn: n }
+}
+
+priv fn ExactKernels.release_all(k: ExactKernels) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(k.gemm_fp8.handle())
+    port_metal4.release(k.gemm_f16.handle())
+    port_metal4.release(k.win_attn.handle())
+    port_metal4.release(k.glob_attn.handle())
+}
+
+/// 17 fast Metal 4.1 FP8 E4M3 MPP pipelines.
+priv struct FastKernels {
+    pub gemm_plain: [port_metal4.ComputePipeline; 3]
+    pub gemm_epi: [port_metal4.ComputePipeline; 3]
+    pub gemm_f16_16x32: port_metal4.ComputePipeline
+    pub gemm_f16_32x16: port_metal4.ComputePipeline
+    pub fused_block32: port_metal4.ComputePipeline
+    pub fused_mlp_expert: port_metal4.ComputePipeline
+    pub fused_mlp_s512: port_metal4.ComputePipeline
+    pub fused_norm_win_attn: port_metal4.ComputePipeline
+    pub glob_norm: port_metal4.ComputePipeline
+    pub glob_attn: port_metal4.ComputePipeline
+    pub ops_downsample: port_metal4.ComputePipeline
+    pub ops_post_blend: port_metal4.ComputePipeline
+    pub ops_upsample_res: port_metal4.ComputePipeline
+}
+
+priv fn FastKernels.release_all(k: FastKernels) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..3u64 {
+        port_metal4.release(k.gemm_plain[i].handle())
+        port_metal4.release(k.gemm_epi[i].handle())
+    }
+    port_metal4.release(k.gemm_f16_16x32.handle())
+    port_metal4.release(k.gemm_f16_32x16.handle())
+    port_metal4.release(k.fused_block32.handle())
+    port_metal4.release(k.fused_mlp_expert.handle())
+    port_metal4.release(k.fused_mlp_s512.handle())
+    port_metal4.release(k.fused_norm_win_attn.handle())
+    port_metal4.release(k.glob_norm.handle())
+    port_metal4.release(k.glob_attn.handle())
+    port_metal4.release(k.ops_downsample.handle())
+    port_metal4.release(k.ops_post_blend.handle())
+    port_metal4.release(k.ops_upsample_res.handle())
+}
+
+/// 16 Metal 4.0+ INT8 MPP and FP16-only helper pipelines.
+priv struct Int8Kernels {
+    pub ops_f32_to_f16_fast: port_metal4.ComputePipeline
+    pub ops_downsample_f16: port_metal4.ComputePipeline
+    pub ops_post_blend_f16: port_metal4.ComputePipeline
+    pub ops_upsample_res_f16: port_metal4.ComputePipeline
+    pub ops_f16_to_e4_soft: port_metal4.ComputePipeline
+    pub gemm_f16_16x32: port_metal4.ComputePipeline
+    pub gemm_f16_32x16: port_metal4.ComputePipeline
+    pub quant_sg: port_metal4.ComputePipeline
+    pub quant_tg: port_metal4.ComputePipeline
+    pub gemm: [port_metal4.ComputePipeline; 3]
+    pub fused_block32: port_metal4.ComputePipeline
+    pub fused_mlp_expert: port_metal4.ComputePipeline
+    pub fused_norm_win_attn: port_metal4.ComputePipeline
+    pub fused_glob_attn: port_metal4.ComputePipeline
+}
+
+priv fn Int8Kernels.release_all(k: Int8Kernels) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(k.ops_f32_to_f16_fast.handle())
+    port_metal4.release(k.ops_downsample_f16.handle())
+    port_metal4.release(k.ops_post_blend_f16.handle())
+    port_metal4.release(k.ops_upsample_res_f16.handle())
+    port_metal4.release(k.ops_f16_to_e4_soft.handle())
+    port_metal4.release(k.gemm_f16_16x32.handle())
+    port_metal4.release(k.gemm_f16_32x16.handle())
+    port_metal4.release(k.quant_sg.handle())
+    port_metal4.release(k.quant_tg.handle())
+    for i in 0u64..3u64 {
+        port_metal4.release(k.gemm[i].handle())
+    }
+    port_metal4.release(k.fused_block32.handle())
+    port_metal4.release(k.fused_mlp_expert.handle())
+    port_metal4.release(k.fused_norm_win_attn.handle())
+    port_metal4.release(k.fused_glob_attn.handle())
+}
+
+/// 4 Metal 4.1 27.3+ OCP MXINT8 (block-32 UE8M0) pipelines.
+@derive(Copy, Eq)
+priv struct MxInt8Kernels {
+    pub quant: port_metal4.ComputePipeline
+    pub gemm: [port_metal4.ComputePipeline; 3]
+}
+
+priv fn MxInt8Kernels.release_all(k: MxInt8Kernels) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(k.quant.handle())
+    for i in 0u64..3u64 {
+        port_metal4.release(k.gemm[i].handle())
+    }
+}
+
+/// Caller-owned bundle of up to 50 compiled OpenDLSS-NR Metal 4 compute PSOs
+/// across the 5 tiers (`ops`, `exact`, `fast`, `int8`, `mxint8`) plus the
+/// compiled `MTLLibrary` (retained for test-only selftest/fast-winattn PSOs).
+/// Call `kernels.destroy(dev)` when finished (idempotent).
+pub struct NrKernels {
+    priv lib: port_metal4.Library
+    priv ops: OpsKernels
+    priv exact: ExactKernels
+    priv fast: Option<FastKernels>
+    priv fast_err: str
+    priv int8: Option<Int8Kernels>
+    priv int8_err: str
+    priv mxint8: Option<MxInt8Kernels>
+    priv mxint8_err: str
+    priv destroyed: bool
+}
+
+priv fn mk_pso_tg(
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+    name: str,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+    mut created: Vec<port_metal4.MtlHandle>,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let total = tx * ty * tz
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    opts.max_total_threads_per_tg = total
+    opts.req_tg_x = tx
+    opts.req_tg_y = ty
+    opts.req_tg_z = tz
+    opts.tg_size_mult_exec_width = if (total % 32u32) == 0u32 { 1u32 } else { 0u32 }
+    let pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            compiler,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            lib,
+            name,
+            opts,
+            name,
+        )?
+    } catch {
+        e => fail err_from_metal("PSO $name", e)
+    }
+    created.push(pso.handle())
+    pso
+}
+
+priv fn lib_has_function(
+    lib: port_metal4.Library,
+    name: str,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    match (try lib.new_function(name)) {
+        .Ok(probe_fn) => {
+            port_metal4.release(probe_fn.handle())
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn compile_msl_library(
+    dev: port_metal4.Device,
+    src: str,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi } fails { NrError } {
+    // Force Safe/Precise math and IEEE RNE (`round_to_zero = false`) so every
+    // f16 publication stays exact even when RTZ is enabled globally.
+    let v41 = try port_metal4.Library.from_source(
+        dev, src, port_metal4.LANG_VERSION_4_1, port_metal4.MATH_MODE_SAFE, false,
+    )
+    if v41 is .Ok(lib) {
+        return lib
+    }
+    let v40 = try port_metal4.Library.from_source(
+        dev, src, port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false,
+    )
+    if v40 is .Ok(lib) {
+        return lib
+    }
+    try {
+        port_metal4.Library.from_source(
+            dev, src, port_metal4.LANG_VERSION_DEFAULT, port_metal4.MATH_MODE_SAFE, false,
+        )?
+    } catch {
+        e => fail err_from_metal("compile MSL failed", e)
+    }
+}
+
+priv fn compile_fast_tier(
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+) -> FastKernels needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(17u64)
+    let res = try {
+        let p0 = mk_pso_tg(compiler, lib, "nr_gemm_fp8_fast_plain_64x32", 128u32, 1u32, 1u32, mut created)?
+        let p1 = mk_pso_tg(compiler, lib, "nr_gemm_fp8_fast_plain_64x64", 128u32, 1u32, 1u32, mut created)?
+        let p2 = mk_pso_tg(compiler, lib, "nr_gemm_fp8_fast_plain_32x64", 128u32, 1u32, 1u32, mut created)?
+        let e0 = mk_pso_tg(compiler, lib, "nr_gemm_fp8_fast_epi_64x32", 128u32, 1u32, 1u32, mut created)?
+        let e1 = mk_pso_tg(compiler, lib, "nr_gemm_fp8_fast_epi_64x64", 128u32, 1u32, 1u32, mut created)?
+        let e2 = mk_pso_tg(compiler, lib, "nr_gemm_fp8_fast_epi_32x64", 128u32, 1u32, 1u32, mut created)?
+        let f16_a = mk_pso_tg(compiler, lib, "nr_gemm_f16_fast_16x32", 128u32, 1u32, 1u32, mut created)?
+        let f16_b = mk_pso_tg(compiler, lib, "nr_gemm_f16_fast_32x16", 128u32, 1u32, 1u32, mut created)?
+        let fb32 = mk_pso_tg(compiler, lib, "nr_fused_block32_fast", 128u32, 1u32, 1u32, mut created)?
+        let fme = mk_pso_tg(compiler, lib, "nr_fused_mlp_expert_fast", 128u32, 1u32, 1u32, mut created)?
+        let fms = mk_pso_tg(compiler, lib, "nr_fused_mlp_s512_fast", 128u32, 1u32, 1u32, mut created)?
+        let fnw = mk_pso_tg(compiler, lib, "nr_fused_norm_winattn_fast", 128u32, 1u32, 1u32, mut created)?
+        let gn = mk_pso_tg(compiler, lib, "nr_global_normalize_fast", 128u32, 1u32, 1u32, mut created)?
+        let ga = mk_pso_tg(compiler, lib, "nr_global_attend_fast", 128u32, 1u32, 1u32, mut created)?
+        let od = mk_pso_tg(compiler, lib, "nr_ops_downsample_fp8_fast", 8u32, 4u32, 4u32, mut created)?
+        let op = mk_pso_tg(compiler, lib, "nr_ops_post_blend_fast", 8u32, 4u32, 4u32, mut created)?
+        let ou = mk_pso_tg(compiler, lib, "nr_ops_upsample_residual_fast", 8u32, 4u32, 4u32, mut created)?
+        FastKernels {
+            gemm_plain: [p0, p1, p2]
+            gemm_epi: [e0, e1, e2]
+            gemm_f16_16x32: f16_a
+            gemm_f16_32x16: f16_b
+            fused_block32: fb32
+            fused_mlp_expert: fme
+            fused_mlp_s512: fms
+            fused_norm_win_attn: fnw
+            glob_norm: gn
+            glob_attn: ga
+            ops_downsample: od
+            ops_post_blend: op
+            ops_upsample_res: ou
+        }
+    }
+    match res {
+        .Ok(k) => k
+        .Err(e) => {
+            release_list(created)
+            fail e
+        }
+    }
+}
+
+priv fn compile_int8_tier(
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+) -> Int8Kernels needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(16u64)
+    let res = try {
+        let f2h = mk_pso_tg(compiler, lib, "nr_ops_f32_to_f16_fast", 256u32, 1u32, 1u32, mut created)?
+        let od = mk_pso_tg(compiler, lib, "nr_ops_downsample_f16", 8u32, 4u32, 4u32, mut created)?
+        let op = mk_pso_tg(compiler, lib, "nr_ops_post_blend_f16", 8u32, 4u32, 4u32, mut created)?
+        let ou = mk_pso_tg(compiler, lib, "nr_ops_upsample_residual_f16", 8u32, 4u32, 4u32, mut created)?
+        let h2e = mk_pso_tg(compiler, lib, "nr_ops_f16_to_e4_soft", 256u32, 1u32, 1u32, mut created)?
+        let f16_a = mk_pso_tg(compiler, lib, "nr_gemm_f16_m4_16x32", 128u32, 1u32, 1u32, mut created)?
+        let f16_b = mk_pso_tg(compiler, lib, "nr_gemm_f16_m4_32x16", 128u32, 1u32, 1u32, mut created)?
+        let qsg = mk_pso_tg(compiler, lib, "nr_quant_f16_to_i8_sg", 128u32, 1u32, 1u32, mut created)?
+        let qtg = mk_pso_tg(compiler, lib, "nr_quant_f16_to_i8_tg", 128u32, 1u32, 1u32, mut created)?
+        let g0 = mk_pso_tg(compiler, lib, "nr_gemm_i8_64x32", 128u32, 1u32, 1u32, mut created)?
+        let g1 = mk_pso_tg(compiler, lib, "nr_gemm_i8_64x64", 128u32, 1u32, 1u32, mut created)?
+        let g2 = mk_pso_tg(compiler, lib, "nr_gemm_i8_32x64", 128u32, 1u32, 1u32, mut created)?
+        let fb32 = mk_pso_tg(compiler, lib, "nr_fused_block32_i8", 128u32, 1u32, 1u32, mut created)?
+        let fme = mk_pso_tg(compiler, lib, "nr_fused_mlp_expert_i8", 128u32, 1u32, 1u32, mut created)?
+        let fnw = mk_pso_tg(compiler, lib, "nr_fused_norm_winattn_i8", 128u32, 1u32, 1u32, mut created)?
+        let fga = mk_pso_tg(compiler, lib, "nr_fused_global_attn_i8", 128u32, 1u32, 1u32, mut created)?
+        Int8Kernels {
+            ops_f32_to_f16_fast: f2h
+            ops_downsample_f16: od
+            ops_post_blend_f16: op
+            ops_upsample_res_f16: ou
+            ops_f16_to_e4_soft: h2e
+            gemm_f16_16x32: f16_a
+            gemm_f16_32x16: f16_b
+            quant_sg: qsg
+            quant_tg: qtg
+            gemm: [g0, g1, g2]
+            fused_block32: fb32
+            fused_mlp_expert: fme
+            fused_norm_win_attn: fnw
+            fused_glob_attn: fga
+        }
+    }
+    match res {
+        .Ok(k) => k
+        .Err(e) => {
+            release_list(created)
+            fail e
+        }
+    }
+}
+
+priv fn compile_mxint8_tier(
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+) -> MxInt8Kernels needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(4u64)
+    let res = try {
+        let q = mk_pso_tg(compiler, lib, "nr_quant_f16_to_mxi8", 128u32, 1u32, 1u32, mut created)?
+        let g0 = mk_pso_tg(compiler, lib, "nr_gemm_mxi8_64x32", 128u32, 1u32, 1u32, mut created)?
+        let g1 = mk_pso_tg(compiler, lib, "nr_gemm_mxi8_64x64", 128u32, 1u32, 1u32, mut created)?
+        let g2 = mk_pso_tg(compiler, lib, "nr_gemm_mxi8_32x64", 128u32, 1u32, 1u32, mut created)?
+        MxInt8Kernels { quant: q, gemm: [g0, g1, g2] }
+    }
+    match res {
+        .Ok(k) => k
+        .Err(e) => {
+            release_list(created)
+            fail e
+        }
+    }
+}
+
+/// Compile the combined OpenDLSS-NR MSL library and all supported precision tiers
+/// on `dev`. Always requires `ops` (9 PSOs) and `exact` (4 PSOs); probes the 3
+/// optional tier sentinel kernels (`nr_gemm_fp8_fast_plain_64x32`,
+/// `nr_gemm_i8_64x32`, `nr_gemm_mxi8_64x32`) via `Library.new_function`.
+pub fn NrKernels.compile(
+    dev: metal_core.device.Device,
+) -> NrKernels needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let src = combined_msl_source()
+    let lib = compile_msl_library(dev.dev, src)?
+    let compiler = match (try port_metal4.Compiler.new(dev.dev)) {
+        .Ok(c) => c
+        .Err(e) => {
+            port_metal4.release(lib.handle())
+            fail err_from_metal("newCompiler", e)
+        }
+    }
+    defer port_metal4.release(compiler.handle())
+
+    let base_created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(13u64)
+    let base_res = try {
+        let ops = OpsKernels {
+            f32_to_f16: mk_pso_tg(compiler, lib, "nr_ops_f32_to_f16", 256u32, 1u32, 1u32, mut base_created)?
+            downsample_fp8: mk_pso_tg(compiler, lib, "nr_ops_downsample_fp8", 256u32, 1u32, 1u32, mut base_created)?
+            post_blend: mk_pso_tg(compiler, lib, "nr_ops_post_blend", 256u32, 1u32, 1u32, mut base_created)?
+            upsample_residual: mk_pso_tg(compiler, lib, "nr_ops_upsample_residual", 256u32, 1u32, 1u32, mut base_created)?
+            window_norm: mk_pso_tg(compiler, lib, "nr_window_normalize", 256u32, 1u32, 1u32, mut base_created)?
+            global_norm: mk_pso_tg(compiler, lib, "nr_global_normalize", 256u32, 1u32, 1u32, mut base_created)?
+            preprocess_proxy: mk_pso_tg(compiler, lib, "nr_preprocess_proxy", 8u32, 8u32, 1u32, mut base_created)?
+            preprocess_frame: mk_pso_tg(compiler, lib, "nr_preprocess_frame", 8u32, 8u32, 1u32, mut base_created)?
+            composite_frame: mk_pso_tg(compiler, lib, "nr_composite_frame", 8u32, 8u32, 1u32, mut base_created)?
+        }
+        let exact = ExactKernels {
+            gemm_fp8: mk_pso_tg(compiler, lib, "nr_gemm_fp8_exact", 16u32, 16u32, 1u32, mut base_created)?
+            gemm_f16: mk_pso_tg(compiler, lib, "nr_gemm_f16_exact", 16u32, 16u32, 1u32, mut base_created)?
+            win_attn: mk_pso_tg(compiler, lib, "nr_window_attend_exact", 128u32, 1u32, 1u32, mut base_created)?
+            glob_attn: mk_pso_tg(compiler, lib, "nr_global_attend_exact", 128u32, 1u32, 1u32, mut base_created)?
+        }
+        (move ops, move exact)
+    }
+    let (ops, exact) = match base_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            release_list(base_created)
+            port_metal4.release(lib.handle())
+            fail e
+        }
+    }
+
+    let (fast, fast_err): (Option<FastKernels>, str) = if lib_has_function(lib, "nr_gemm_fp8_fast_plain_64x32") {
+        match (try compile_fast_tier(compiler, lib)) {
+            .Ok(k) => (.Some(move k), "")
+            .Err(e) => (.None, e.message())
+        }
+    } else {
+        (.None, "nr: fast MPP FP8 E4M3 kernels require Metal 4.1 (macOS/iOS 27+)")
+    }
+
+    let (int8, int8_err): (Option<Int8Kernels>, str) = if lib_has_function(lib, "nr_gemm_i8_64x32") {
+        match (try compile_int8_tier(compiler, lib)) {
+            .Ok(k) => (.Some(move k), "")
+            .Err(e) => (.None, e.message())
+        }
+    } else {
+        (.None, "nr: INT8 MPP kernels require Metal 4.0+ TensorOps (macOS/iOS 26+)")
+    }
+
+    let (mxint8, mxint8_err): (Option<MxInt8Kernels>, str) = if lib_has_function(lib, "nr_gemm_mxi8_64x32") {
+        match (try compile_mxint8_tier(compiler, lib)) {
+            .Ok(k) => (.Some(move k), "")
+            .Err(e) => (.None, e.message())
+        }
+    } else {
+        (.None, "nr: MXINT8 block-scaled kernels require Metal 4.1 multiplane tensors (macOS/iOS 27.3+)")
+    }
+
+    NrKernels {
+        lib: lib
+        ops: move ops
+        exact: move exact
+        fast: move fast
+        fast_err: move fast_err
+        int8: move int8
+        int8_err: move int8_err
+        mxint8: move mxint8
+        mxint8_err: move mxint8_err
+        destroyed: false
+    }
+}
+
+/// Compile an additional kernel (e.g. `nr_selftest_*` or `nr_window_attend_fast`)
+/// from `ks`'s compiled MSL library. Caller owns the returned PSO handle.
+priv fn nr_kernels_compile_extra(
+    ks: NrKernels,
+    dev: metal_core.device.Device,
+    name: str,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { NrError } {
+    if ks.destroyed || ks.lib.is_null() {
+        fail .Destroyed { message: "nr: kernels have been destroyed" }
+    }
+    let compiler = try { port_metal4.Compiler.new(dev.dev)? } catch {
+        e => fail err_from_metal("newCompiler", e)
+    }
+    defer port_metal4.release(compiler.handle())
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(1u64)
+    mk_pso_tg(compiler, ks.lib, name, tx, ty, tz, mut created)?
+}
+
+/// Pure tier-coupling validator: both `Fast` and `MxInt8` also require `Int8`
+/// (`Fast` dispatches `OpsF32ToF16Fast`; `MxInt8` shares `OpsF32ToF16Fast`,
+/// `OpsF16ToE4Soft`, and `GemmF16M4_*`).
+priv fn check_precision_tiers(
+    p: NrPrecision,
+    has_fast: bool,
+    fast_err: str,
+    has_int8: bool,
+    int8_err: str,
+    has_mxint8: bool,
+    mxint8_err: str,
+) fails { NrError } {
+    match p {
+        .Exact => {}
+        .Fast => {
+            if !has_fast {
+                fail .UnsupportedPrecision {
+                    message: "$fast_err (set PORT_NR_PRECISION=int8 or exact)"
+                }
+            }
+            if !has_int8 {
+                fail .UnsupportedPrecision { message: int8_err.clone() }
+            }
+        }
+        .Int8 => {
+            if !has_int8 {
+                fail .UnsupportedPrecision { message: int8_err.clone() }
+            }
+        }
+        .MxInt8 => {
+            if !has_int8 {
+                fail .UnsupportedPrecision { message: int8_err.clone() }
+            }
+            if !has_mxint8 {
+                fail .UnsupportedPrecision { message: mxint8_err.clone() }
+            }
+        }
+    }
+}
+
+/// Verify `ks` is live and supports `p` (enforcing `Fast` and `MxInt8` both
+/// also require `Int8`).
+pub fn NrKernels.check_precision(ks: NrKernels, p: NrPrecision) fails { NrError } {
+    if ks.destroyed {
+        fail .Destroyed { message: "nr: kernels have been destroyed" }
+    }
+    check_precision_tiers(
+        p,
+        ks.fast.is_some(),
+        ks.fast_err,
+        ks.int8.is_some(),
+        ks.int8_err,
+        ks.mxint8.is_some(),
+        ks.mxint8_err,
+    )?
+}
+
+/// Return true if the `fast` tier (and its required `int8` helper tier) compiled.
+pub fn NrKernels.has_fast(ks: NrKernels) -> bool {
+    !ks.destroyed && ks.fast.is_some() && ks.int8.is_some()
+}
+
+/// Return true if the `int8` tier compiled.
+pub fn NrKernels.has_int8(ks: NrKernels) -> bool {
+    !ks.destroyed && ks.int8.is_some()
+}
+
+/// Return true if the `mxint8` tier (and its required `int8` helper tier) compiled.
+pub fn NrKernels.has_mxint8(ks: NrKernels) -> bool {
+    !ks.destroyed && ks.mxint8.is_some() && ks.int8.is_some()
+}
+
+/// Return true if the raw `fast` PSOs compiled (ignoring `int8` coupling).
+priv fn nr_kernels_has_raw_fast(ks: NrKernels) -> bool {
+    !ks.destroyed && ks.fast.is_some()
+}
+
+/// Return true if the raw `mxint8` PSOs compiled (ignoring `int8` coupling).
+priv fn nr_kernels_has_raw_mxint8(ks: NrKernels) -> bool {
+    !ks.destroyed && ks.mxint8.is_some()
+}
+
+/// Return the number of compiled production PSOs (13..=50).
+pub fn NrKernels.compiled_pso_count(ks: NrKernels) -> u32 {
+    if ks.destroyed {
+        return 0u32
+    }
+    let n: u32 = 13u32
+    if ks.fast.is_some() { n += 17u32 }
+    if ks.int8.is_some() { n += 16u32 }
+    if ks.mxint8.is_some() { n += 4u32 }
+    n
+}
+
+/// Return all supported `NrPrecision` modes in preference order.
+pub fn NrKernels.available_precisions(ks: NrKernels) -> Vec<NrPrecision> {
+    let out: Vec<NrPrecision> = Vec.with_capacity(4u64)
+    if ks.destroyed {
+        return out
+    }
+    let all: [NrPrecision; 4] = [.Fast, .Int8, .MxInt8, .Exact]
+    for i in 0u64..4u64 {
+        if (try ks.check_precision(all[i])).is_ok() {
+            out.push(all[i])
+        }
+    }
+    out
+}
+
+priv fn checked_tile_idx(i: u64) -> u64 fails { NrError } {
+    if i >= 3u64 {
+        fail .InvalidArgument { message: "nr: invalid MPP tile index $i (expected 0..3)" }
+    }
+    i
+}
+
+/// Resolve `id` to its compiled `ComputePipeline`.
+pub fn NrKernels.pso(ks: NrKernels, id: PsoId) -> port_metal4.ComputePipeline fails { NrError } {
+    if ks.destroyed {
+        fail .Destroyed { message: "nr: kernels have been destroyed" }
+    }
+    match id {
+        .OpsF32ToF16 => ks.ops.f32_to_f16
+        .OpsDownsampleFp8 => ks.ops.downsample_fp8
+        .OpsPostBlend => ks.ops.post_blend
+        .OpsUpsampleResidual => ks.ops.upsample_residual
+        .WindowNorm => ks.ops.window_norm
+        .GlobalNorm => ks.ops.global_norm
+        .ExactGemmFp8 => ks.exact.gemm_fp8
+        .ExactGemmF16 => ks.exact.gemm_f16
+        .ExactWinAttn => ks.exact.win_attn
+        .ExactGlobAttn => ks.exact.glob_attn
+        .FastGemmFp8Plain(i) => {
+            let ti = checked_tile_idx(i)?
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.gemm_plain[ti]
+        }
+        .FastGemmFp8Epi(i) => {
+            let ti = checked_tile_idx(i)?
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.gemm_epi[ti]
+        }
+        .FastGemmF16_16x32 => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.gemm_f16_16x32
+        }
+        .FastGemmF16_32x16 => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.gemm_f16_32x16
+        }
+        .FastFusedBlock32 => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.fused_block32
+        }
+        .FastFusedMlpExpert => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.fused_mlp_expert
+        }
+        .FastFusedMlpS512 => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.fused_mlp_s512
+        }
+        .FastFusedNormWinAttn => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.fused_norm_win_attn
+        }
+        .FastGlobNorm => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.glob_norm
+        }
+        .FastGlobAttn => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.glob_attn
+        }
+        .FastOpsDownsampleFp8 => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.ops_downsample
+        }
+        .FastOpsPostBlend => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.ops_post_blend
+        }
+        .FastOpsUpsampleResidual => {
+            let .Some(fk) = ks.fast else { fail .UnsupportedPrecision { message: ks.fast_err.clone() } }
+            fk.ops_upsample_res
+        }
+        .OpsF32ToF16Fast => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.ops_f32_to_f16_fast
+        }
+        .OpsDownsampleF16 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.ops_downsample_f16
+        }
+        .OpsPostBlendF16 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.ops_post_blend_f16
+        }
+        .OpsUpsampleResidualF16 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.ops_upsample_res_f16
+        }
+        .OpsF16ToE4Soft => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.ops_f16_to_e4_soft
+        }
+        .GemmF16M4_16x32 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.gemm_f16_16x32
+        }
+        .GemmF16M4_32x16 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.gemm_f16_32x16
+        }
+        .QuantI8Sg => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.quant_sg
+        }
+        .QuantI8Tg => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.quant_tg
+        }
+        .GemmI8(i) => {
+            let ti = checked_tile_idx(i)?
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.gemm[ti]
+        }
+        .FusedBlock32I8 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.fused_block32
+        }
+        .FusedMlpExpertI8 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.fused_mlp_expert
+        }
+        .FusedNormWinAttnI8 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.fused_norm_win_attn
+        }
+        .FusedGlobAttnI8 => {
+            let .Some(ik) = ks.int8 else { fail .UnsupportedPrecision { message: ks.int8_err.clone() } }
+            ik.fused_glob_attn
+        }
+        .QuantMxI8 => {
+            let .Some(mk) = ks.mxint8 else { fail .UnsupportedPrecision { message: ks.mxint8_err.clone() } }
+            mk.quant
+        }
+        .GemmMxI8(i) => {
+            let ti = checked_tile_idx(i)?
+            let .Some(mk) = ks.mxint8 else { fail .UnsupportedPrecision { message: ks.mxint8_err.clone() } }
+            mk.gemm[ti]
+        }
+    }
+}
+
+/// Return true after `NrKernels.destroy(dev)` has been called.
+pub fn NrKernels.is_destroyed(ks: NrKernels) -> bool {
+    ks.destroyed
+}
+
+/// Idempotently release every compiled compute pipeline and the MSL library.
+pub fn NrKernels.destroy(
+    mut ks: NrKernels,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi } {
+    let _ = dev
+    if ks.destroyed {
+        return
+    }
+    ks.destroyed = true
+    ks.ops.release_all()
+    ks.ops = OpsKernels.null()
+    ks.exact.release_all()
+    ks.exact = ExactKernels.null()
+    if std.mem.take(mut ks.fast) is .Some(fk) {
+        fk.release_all()
+    }
+    if std.mem.take(mut ks.int8) is .Some(ik) {
+        ik.release_all()
+    }
+    if std.mem.take(mut ks.mxint8) is .Some(mk) {
+        mk.release_all()
+    }
+    if !ks.lib.is_null() {
+        port_metal4.release(ks.lib.handle())
+        ks.lib = port_metal4.Library.null()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifetime-aliased ActivationPool, ParamSlab, CapturedBoundary, and GraphPlan
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct PoolSlot {
+    pub buf: port_metal4.Buffer
+    pub gpu_va: u64
+    pub bytes: u64
+    pub in_use: bool
+}
+
+/// Lifetime-aliased pool of private GPU activation buffers (best-fit reuse).
+/// Call `pool.destroy(dev)` when finished (idempotent).
+pub struct ActivationPool {
+    priv slots: Vec<PoolSlot>
+    priv live_bytes: u64
+    priv peak_live_bytes: u64
+}
+
+/// Create an empty `ActivationPool`.
+pub fn ActivationPool.new() -> ActivationPool {
+    ActivationPool { slots: [], live_bytes: 0u64, peak_live_bytes: 0u64 }
+}
+
+/// Acquire a private resident buffer slot of at least `bytes` (rounded up to 4 KiB).
+pub fn ActivationPool.acquire(
+    mut p: ActivationPool,
+    dev: metal_core.device.Device,
+    bytes: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let base = std.num.max(bytes, 256u64)
+    let want = try { port_bytes.align_up_u64(base, 4096u64)? } catch {
+        _ => fail .Overflow { message: "nr: activation buffer size overflow ($bytes)" }
+    }
+    let best_idx: Option<u64> = .None
+    let best_bytes: u64 = std.u64.MAX
+    for i in 0u64..p.slots.len() {
+        let s = p.slots[i]
+        if !s.in_use && s.bytes >= want && s.bytes < best_bytes {
+            best_idx = .Some(i)
+            best_bytes = s.bytes
+        }
+    }
+    let idx: u64 = match best_idx {
+        .Some(i) => i
+        .None => {
+            let buf = alloc_private_buf(dev, want, "port_nr_act")?
+            let va = buf.gpu_address()
+            p.slots.push(PoolSlot { buf: buf, gpu_va: va, bytes: want, in_use: false })
+            p.slots.len() - 1u64
+        }
+    }
+    p.slots[idx].in_use = true
+    p.live_bytes += p.slots[idx].bytes
+    if p.live_bytes > p.peak_live_bytes {
+        p.peak_live_bytes = p.live_bytes
+    }
+    idx
+}
+
+/// Release slot `idx` back to the pool for reuse.
+pub fn ActivationPool.release(mut p: ActivationPool, idx: u64) {
+    if idx < p.slots.len() && p.slots[idx].in_use {
+        p.slots[idx].in_use = false
+        p.live_bytes = std.u64.saturating_sub(p.live_bytes, p.slots[idx].bytes)
+    }
+}
+
+/// Return the GPU virtual address of slot `idx`.
+pub fn ActivationPool.va(p: ActivationPool, idx: u64) -> u64 {
+    p.slots[idx].gpu_va
+}
+
+/// Return the `Buffer` handle of slot `idx`.
+pub fn ActivationPool.buffer(p: ActivationPool, idx: u64) -> port_metal4.Buffer {
+    p.slots[idx].buf
+}
+
+/// Return total allocated bytes across all slots in `p`.
+pub fn ActivationPool.total_allocated_bytes(p: ActivationPool) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..p.slots.len() {
+        total += p.slots[i].bytes
+    }
+    total
+}
+
+/// Return the peak simultaneously live bytes observed in `p`.
+pub fn ActivationPool.peak_live_bytes(p: ActivationPool) -> u64 {
+    p.peak_live_bytes
+}
+
+/// Return the count of slots currently marked `in_use`.
+pub fn ActivationPool.in_use_count(p: ActivationPool) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..p.slots.len() {
+        if p.slots[i].in_use {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Append all backing buffer handles in `p` to `keep`.
+priv fn activation_pool_push_handles(p: ActivationPool, mut keep: Vec<port_metal4.MtlHandle>) {
+    for i in 0u64..p.slots.len() {
+        keep.push(p.slots[i].buf.handle())
+    }
+}
+
+/// Idempotently remove all backing buffers from `dev`'s residency set and release them.
+pub fn ActivationPool.destroy(
+    mut p: ActivationPool,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..p.slots.len() {
+        retire_resident(dev, p.slots[i].buf.handle())
+    }
+    p.slots.clear()
+    p.live_bytes = 0u64
+}
+
+/// Snapshot which pool slots are currently in use (for rollback on error).
+priv fn ActivationPool.snapshot_in_use(p: ActivationPool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(p.slots.len())
+    for i in 0u64..p.slots.len() {
+        out.push(p.slots[i].in_use)
+    }
+    out
+}
+
+/// Release any slot that was not marked `in_use` when `snap` was captured.
+priv fn ActivationPool.restore_in_use(mut p: ActivationPool, snap: [bool]) {
+    let live: u64 = 0u64
+    for i in 0u64..p.slots.len() {
+        let keep_used = if i < snap.len() { snap[i] } else { false }
+        p.slots[i].in_use = keep_used
+        if keep_used {
+            live += p.slots[i].bytes
+        }
+    }
+    p.live_bytes = live
+}
+
+/// 256-byte-aligned CPU staging slab of constant-buffer parameter records.
+pub struct ParamSlab {
+    pub buf: std.bytes.Bytes
+}
+
+/// Create an empty `ParamSlab`.
+pub fn ParamSlab.new() -> ParamSlab {
+    ParamSlab { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a `ParamSlab` pre-sized for `cap_bytes`.
+pub fn ParamSlab.with_capacity(cap_bytes: u64) -> ParamSlab {
+    ParamSlab { buf: std.bytes.Bytes.with_capacity(cap_bytes) }
+}
+
+/// Return the current byte length of `s`.
+pub fn ParamSlab.len(s: ParamSlab) -> u64 {
+    s.buf.len()
+}
+
+priv fn ParamSlab.finish_slot(mut s: ParamSlab, start: u64, expected_payload: u64) -> u64 {
+    let written = s.buf.len() - start
+    assert written == expected_payload
+    if written < PARAM_STRIDE {
+        push_zero_bytes(mut s.buf, PARAM_STRIDE - written)
+    }
+    start
+}
+
+priv fn ParamSlab.push_gemm_fp8(mut s: ParamSlab, p: NrGemmFp8Params) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_GEMM_FP8_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_gemm_f16(mut s: ParamSlab, p: NrGemmF16Params) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_GEMM_F16_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_ops(mut s: ParamSlab, p: NrOpsParams) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_OPS_PARAMS_BYTES)
+}
+
+pub fn ParamSlab.push_norm(mut s: ParamSlab, p: NrNormParams) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_NORM_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_win_attn(mut s: ParamSlab, p: NrWinAttnParams) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_WIN_ATTN_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_glob_attn(mut s: ParamSlab, p: NrGlobAttnParams) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_GLOB_ATTN_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_fused_win_attn(mut s: ParamSlab, p: NrFusedWinAttnParams) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_FUSED_WIN_ATTN_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_fused_mlp(mut s: ParamSlab, p: NrFusedMlpParams) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_FUSED_MLP_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_fused_block32(mut s: ParamSlab, p: NrFusedBlock32Params) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_FUSED_BLOCK32_PARAMS_BYTES)
+}
+
+pub fn ParamSlab.push_quant(mut s: ParamSlab, p: NrQuantParams) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_QUANT_PARAMS_BYTES)
+}
+
+priv fn ParamSlab.push_gemm_i8(mut s: ParamSlab, p: NrGemmI8Params) -> u64 {
+    let off = s.buf.len()
+    p.append_le(mut s.buf)
+    s.finish_slot(off, NR_GEMM_I8_PARAMS_BYTES)
+}
+
+@derive(Copy, Eq)
+priv struct Grid3 {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+@derive(Copy, Eq)
+priv enum RecordedOp {
+    Dispatch {
+        pso: PsoId
+        param_off: u64
+        grid: Grid3
+        tg: Grid3
+    }
+    CopyBoundary {
+        capture_idx: u64
+        src_slot: u64
+        valid_bytes: u64
+    }
+}
+
+/// Shared-memory readback buffer for one captured reference boundary tensor.
+/// Released via `GraphPlan.destroy(dev)`.
+pub struct CapturedBoundary {
+    pub name: str
+    pub valid_bytes: u64
+    priv buf: port_metal4.Buffer
+}
+
+/// Read `c.valid_bytes` after GPU completion (safe `Buffer.read`, zero `Ptr.read`).
+pub fn CapturedBoundary.read_bytes(
+    c: CapturedBoundary,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi } fails { NrError } {
+    if c.buf.is_null() {
+        fail .Destroyed { message: "nr: capture buffer ${c.name} has been destroyed" }
+    }
+    let out = zero_vec(c.valid_bytes)
+    if c.valid_bytes > 0u64 {
+        try { c.buf.read(0u64, mut out)? } catch {
+            e => fail err_from_metal("read capture ${c.name}", e)
+        }
+    }
+    out
+}
+
+priv fn CapturedBoundary.destroy(
+    mut c: CapturedBoundary,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !c.buf.is_null() {
+        retire_resident(dev, c.buf.handle())
+        c.buf = port_metal4.Buffer.null()
+    }
+}
+
+/// Replayable sequence of compute dispatches and optional boundary captures
+/// recorded by `record_network`. Call `plan.destroy(dev)` when done (idempotent).
+pub struct GraphPlan {
+    pub dispatches: u32
+    priv ops: Vec<RecordedOp>
+    pub slab: ParamSlab
+    pub captures: Vec<CapturedBoundary>
+}
+
+/// Idempotently destroy any boundary capture buffers owned by `plan`.
+pub fn GraphPlan.destroy(
+    mut plan: GraphPlan,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..plan.captures.len() {
+        plan.captures[i].destroy(dev)
+    }
+    plan.captures.clear()
+}
+
+// ---------------------------------------------------------------------------
+// 71/31-block graph recorder
+// ---------------------------------------------------------------------------
+
+priv const FULL_LEVEL: u64 = 5u64
+
+@derive(Copy, Eq)
+priv struct Act {
+    pub slot: u64
+    pub va: u64
+    pub rows: u32
+    pub channels: u32
+    pub format: NrFormat
+}
+
+priv fn Act.valid_bytes(a: Act) -> u64 {
+    a.rows.to_u64() * a.channels.to_u64() * a.format.bytes()
+}
+
+priv fn split_grid(total: u32) -> (u32, u32) {
+    if total <= 65_535u32 {
+        (std.num.max(total, 1u32), 1u32)
+    } else {
+        (65_535u32, div_ceil_u32(total, 65_535u32))
+    }
+}
+
+/// Select the MPP matmul tile index `(0=64x32, 1=64x64, 2=32x64)` and `(bm, bn)`.
+pub fn select_mpp_tile(rows: u32, n: u32) -> (u64, u32, u32) {
+    if (n % 64u32) != 0u32 {
+        (0u64, 64u32, 32u32)
+    } else if rows <= 256u32 {
+        (2u64, 32u32, 64u32)
+    } else {
+        (1u64, 64u32, 64u32)
+    }
+}
+
+priv fn lookup_quant(
+    model: NrModel,
+    precision: NrPrecision,
+    fp8_va: u64,
+) -> (u64, u64) fails { NrError } {
+    if precision == .MxInt8 {
+        model.lookup_mxint8(fp8_va)?
+    } else {
+        model.lookup_int8(fp8_va)?
+    }
+}
+
+priv struct Recorder {
+    pub pool: ActivationPool
+    pub precision: NrPrecision
+    pub capture_boundaries: bool
+    pub ops: Vec<RecordedOp>
+    pub slab: ParamSlab
+    pub captures: Vec<CapturedBoundary>
+    pub dispatches: u32
+    pub window_phases: [u32; 6]
+}
+
+priv fn Recorder.alloc(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    rows: u32,
+    channels: u32,
+    format: NrFormat,
+) -> Act needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let alloc_rows = align_rows(rows).to_u64()
+    let bytes = checked_mul(checked_mul(alloc_rows, channels.to_u64(), "act elems")?, format.bytes(), "act bytes")?
+    let slot = r.pool.acquire(dev, bytes)?
+    let va = r.pool.va(slot)
+    Act { slot: slot, va: va, rows: rows, channels: channels, format: format }
+}
+
+priv fn Recorder.alloc_raw(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    bytes: u64,
+) -> (u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let slot = r.pool.acquire(dev, std.num.max(bytes, 16u64))?
+    (slot, r.pool.va(slot))
+}
+
+priv fn Recorder.free(mut r: Recorder, act: Act) {
+    r.pool.release(act.slot)
+}
+
+priv fn Recorder.take_phase(mut r: Recorder, level_idx: u64) -> u32 {
+    let p = r.window_phases[level_idx]
+    r.window_phases[level_idx] = p + 1u32
+    p
+}
+
+priv fn Recorder.emit(mut r: Recorder, pso: PsoId, param_off: u64, grid: Grid3, tg: Grid3) {
+    r.ops.push(.Dispatch { pso: pso, param_off: param_off, grid: grid, tg: tg })
+    r.dispatches += 1u32
+}
+
+priv fn Recorder.capture(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    name: str,
+    act: Act,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if !r.capture_boundaries {
+        return
+    }
+    let temp_e4: Option<Act> = .None
+    let src_act = if act.format == .F16 {
+        let tmp = r.alloc(dev, act.rows, act.channels, .E4)?
+        let count = act.rows * act.channels
+        let off = r.slab.push_ops(NrOpsParams { in16_va: act.va, out8_va: tmp.va, count: count })
+        let (gx, gy) = split_grid(div_ceil_u32(count, 256u32))
+        r.emit(.OpsF16ToE4Soft, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+        temp_e4 = .Some(tmp)
+        tmp
+    } else {
+        act
+    }
+    let vb = src_act.valid_bytes()
+    let buf = alloc_shared_buf(dev, std.num.max(vb, 16u64), "port_nr_capture")?
+    let capture_idx = r.captures.len()
+    r.captures.push(CapturedBoundary { name: name.clone(), valid_bytes: vb, buf: buf })
+    r.ops.push(.CopyBoundary { capture_idx: capture_idx, src_slot: src_act.slot, valid_bytes: vb })
+    if temp_e4 is .Some(tmp) {
+        r.free(tmp)
+    }
+}
+
+priv fn Recorder.f32_to_f16(mut r: Recorder, src_va: u64, dst: Act) {
+    let count = dst.rows * dst.channels
+    let off = r.slab.push_ops(NrOpsParams {
+        in32_va: src_va
+        out16_va: dst.va
+        count: count
+        channels: dst.channels
+    })
+    if r.precision == .Exact {
+        let (gx, gy) = split_grid(div_ceil_u32(count, 256u32))
+        r.emit(.OpsF32ToF16, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+    } else {
+        let (gx, gy) = split_grid(div_ceil_u32(count / 4u32, 256u32))
+        r.emit(.OpsF32ToF16Fast, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+    }
+}
+
+priv fn Recorder.emit_ops_3d(mut r: Recorder, pso: PsoId, off: u64, channels: u32, out_w: u32, out_h: u32) {
+    let ch4 = channels >> 2u32
+    r.emit(
+        pso,
+        off,
+        Grid3 {
+            x: std.num.max(div_ceil_u32(ch4, 8u32), 1u32)
+            y: std.num.max(div_ceil_u32(out_w, 4u32), 1u32)
+            z: std.num.max(div_ceil_u32(out_h, 4u32), 1u32)
+        },
+        Grid3 { x: 8u32, y: 4u32, z: 4u32 },
+    )
+}
+
+priv fn Recorder.downsample_fp8(mut r: Recorder, src: Act, dst: Act, in_lv: NrLevel, out_lv: NrLevel) {
+    let count = dst.rows * dst.channels
+    let off = r.slab.push_ops(NrOpsParams {
+        in16_va: src.va
+        out8_va: dst.va
+        count: count
+        channels: dst.channels
+        in_w: in_lv.width
+        in_h: in_lv.height
+        out_w: out_lv.width
+        out_h: out_lv.height
+    })
+    if r.precision == .Fast {
+        r.emit_ops_3d(.FastOpsDownsampleFp8, off, dst.channels, out_lv.width, out_lv.height)
+    } else {
+        let (gx, gy) = split_grid(div_ceil_u32(count, 256u32))
+        r.emit(.OpsDownsampleFp8, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+    }
+}
+
+priv fn Recorder.upsample_residual(
+    mut r: Recorder,
+    proj: Act,
+    skip: Act,
+    scale_va: u64,
+    out_e4: Act,
+    out_f16: Option<Act>,
+    low: NrLevel,
+    high: NrLevel,
+) {
+    let count = out_e4.rows * out_e4.channels
+    let out16_va: u64 = match out_f16 { .Some(a) => a.va, .None => 0u64 }
+    let dual: u32 = if out_f16.is_some() { 1u32 } else { 0u32 }
+    let off = r.slab.push_ops(NrOpsParams {
+        in16_va: proj.va
+        skip8_va: skip.va
+        aux_a_va: scale_va
+        out8_va: out_e4.va
+        out16_va: out16_va
+        count: count
+        channels: out_e4.channels
+        in_w: low.width
+        in_h: low.height
+        out_w: high.width
+        out_h: high.height
+        dual: dual
+    })
+    if r.precision == .Fast {
+        r.emit_ops_3d(.FastOpsUpsampleResidual, off, out_e4.channels, high.width, high.height)
+    } else {
+        let (gx, gy) = split_grid(div_ceil_u32(count, 256u32))
+        r.emit(.OpsUpsampleResidual, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+    }
+}
+
+priv fn Recorder.post_blend(
+    mut r: Recorder,
+    low: Act,
+    adapter: Act,
+    scale_a_va: u64,
+    scale_b_va: u64,
+    out_f16: Act,
+    out_e4: Act,
+    low_lv: NrLevel,
+    full_lv: NrLevel,
+) {
+    let count = out_e4.rows * out_e4.channels
+    let off = r.slab.push_ops(NrOpsParams {
+        in8_va: low.va
+        skip8_va: adapter.va
+        aux_a_va: scale_a_va
+        aux_b_va: scale_b_va
+        out8_va: out_e4.va
+        out16_va: out_f16.va
+        count: count
+        channels: out_e4.channels
+        in_w: low_lv.width
+        in_h: low_lv.height
+        out_w: full_lv.width
+        out_h: full_lv.height
+        dual: 1u32
+    })
+    if r.precision == .Fast {
+        r.emit_ops_3d(.FastOpsPostBlend, off, out_e4.channels, full_lv.width, full_lv.height)
+    } else {
+        let (gx, gy) = split_grid(div_ceil_u32(count, 256u32))
+        r.emit(.OpsPostBlend, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+    }
+}
+
+priv fn Recorder.gemm_fp8(
+    mut r: Recorder,
+    input: Act,
+    weights_va: u64,
+    k: u32,
+    n: u32,
+    batches: u32,
+    broadcast: bool,
+    partition: u32,
+    silu: bool,
+    residual: Option<Act>,
+    scale_va: Option<u64>,
+    out_f16: Option<Act>,
+    out_e4: Option<Act>,
+) fails { NrError } {
+    let out_stride: u32 = match out_f16 {
+        .Some(a) => a.channels
+        .None => match out_e4 {
+            .Some(b) => b.channels
+            .None => fail .InvalidArgument { message: "nr: gemm_fp8 needs at least one output" }
+        }
+    }
+    let flags: u32 = 0u32
+    if silu { flags |= F_SILU }
+    if broadcast { flags |= F_BROADCAST_INPUT }
+    if out_f16.is_none() && out_e4.is_some() {
+        flags |= F_QUANTIZE
+    } else if out_f16.is_some() && out_e4.is_some() {
+        flags |= F_DUAL
+    }
+    let res_va: u64 = match residual {
+        .Some(res) => {
+            flags |= F_RESIDUAL
+            if res.format == .E4 { flags |= F_RESIDUAL_E4 }
+            if scale_va.is_some() { flags |= F_SCALE_RESIDUAL }
+            res.va
+        }
+        .None => 0u64
+    }
+    let off = r.slab.push_gemm_fp8(NrGemmFp8Params {
+        a_va: input.va
+        b_va: weights_va
+        out_f16_va: match out_f16 { .Some(a) => a.va, .None => 0u64 }
+        out_e4_va: match out_e4 { .Some(a) => a.va, .None => 0u64 }
+        res_va: res_va
+        aux_va: scale_va ?? 0u64
+        rows: input.rows
+        k: k
+        n: n
+        input_stride: input.channels
+        output_stride: out_stride
+        batches: batches
+        partition: partition
+        flags: flags
+    })
+    match r.precision {
+        .Exact => {
+            let col_groups = div_ceil_u32(n, 16u32)
+            let (gy, gz) = split_grid(div_ceil_u32(input.rows, 16u32))
+            r.emit(
+                .ExactGemmFp8,
+                off,
+                Grid3 { x: batches * col_groups, y: gy, z: gz },
+                Grid3 { x: 16u32, y: 16u32, z: 1u32 },
+            )
+        }
+        .Fast => {
+            let (tidx, bm, bn) = select_mpp_tile(input.rows, n)
+            let col_groups = div_ceil_u32(n, bn)
+            let (gy, gz) = split_grid(div_ceil_u32(input.rows, bm))
+            let is_plain = out_f16.is_some() && out_e4.is_none() && residual.is_none() && !silu
+            let pso: PsoId = if is_plain { .FastGemmFp8Plain(tidx) } else { .FastGemmFp8Epi(tidx) }
+            r.emit(
+                pso,
+                off,
+                Grid3 { x: batches * col_groups, y: gy, z: gz },
+                Grid3 { x: 128u32, y: 1u32, z: 1u32 },
+            )
+        }
+        .Int8 | .MxInt8 => fail .InvalidArgument { message: "nr: gemm_fp8 called in quantized precision" }
+    }
+}
+
+priv fn Recorder.gemm_f16(
+    mut r: Recorder,
+    input: Act,
+    weights_va: u64,
+    k: u32,
+    n: u32,
+    padded_n: u32,
+    out_va: u64,
+    out_e4_va: u64,
+    flags: u32,
+) {
+    let off = r.slab.push_gemm_f16(NrGemmF16Params {
+        a_va: input.va
+        b_va: weights_va
+        out_va: out_va
+        out_e4_va: out_e4_va
+        rows: input.rows
+        k: k
+        n: n
+        padded_n: padded_n
+        flags: flags
+    })
+    match r.precision {
+        .Exact => {
+            let (gy, gz) = split_grid(div_ceil_u32(input.rows, 16u32))
+            r.emit(
+                .ExactGemmF16,
+                off,
+                Grid3 { x: div_ceil_u32(n, 16u32), y: gy, z: gz },
+                Grid3 { x: 16u32, y: 16u32, z: 1u32 },
+            )
+        }
+        .Fast => {
+            let (pso, bn): (PsoId, u32) = if k == 16u32 && padded_n == 32u32 {
+                (.FastGemmF16_16x32, 32u32)
+            } else {
+                (.FastGemmF16_32x16, 16u32)
+            }
+            let (gy, gz) = split_grid(div_ceil_u32(input.rows, 64u32))
+            r.emit(pso, off, Grid3 { x: div_ceil_u32(n, bn), y: gy, z: gz }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+        }
+        .Int8 | .MxInt8 => {
+            let (pso, bn): (PsoId, u32) = if k == 16u32 && padded_n == 32u32 {
+                (.GemmF16M4_16x32, 32u32)
+            } else {
+                (.GemmF16M4_32x16, 16u32)
+            }
+            let (gy, gz) = split_grid(div_ceil_u32(input.rows, 64u32))
+            r.emit(pso, off, Grid3 { x: div_ceil_u32(n, bn), y: gy, z: gz }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+        }
+    }
+}
+
+priv fn Recorder.window_norm(mut r: Recorder, qkv: Act, scale_va: u64, out: Act, heads: u32, channels: u32) {
+    let off = r.slab.push_norm(NrNormParams {
+        qkv_va: qkv.va
+        scale_va: scale_va
+        out_va: out.va
+        tokens: qkv.rows
+        padded_tokens: qkv.rows
+        heads: heads
+        channels: channels
+    })
+    let (gx, gy) = split_grid(div_ceil_u32(qkv.rows * heads, 256u32))
+    r.emit(.WindowNorm, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+}
+
+priv fn Recorder.window_attend(
+    mut r: Recorder,
+    norm: Act,
+    prior_va: u64,
+    out: Act,
+    lv: NrLevel,
+    channels: u32,
+    heads: u32,
+    phase: u32,
+) {
+    let (shift_x, shift_y) = window_phase(phase)
+    let windows_x = div_ceil_u32(lv.width + shift_x, 8u32)
+    let windows_y = div_ceil_u32(lv.height + shift_y, 8u32)
+    let window_count = windows_x * windows_y
+    let off = r.slab.push_win_attn(NrWinAttnParams {
+        qkv_va: norm.va
+        prior_va: prior_va
+        out_va: out.va
+        width: lv.width
+        height: lv.height
+        channels: channels
+        heads: heads
+        shift_x: shift_x
+        shift_y: shift_y
+        windows_x: windows_x
+        window_count: window_count
+    })
+    let (gy, gz) = split_grid(window_count)
+    r.emit(.ExactWinAttn, off, Grid3 { x: heads, y: gy, z: gz }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+}
+
+priv fn Recorder.fused_norm_window_attend(
+    mut r: Recorder,
+    pso: PsoId,
+    qkv: Act,
+    scale_va: u64,
+    prior_va: u64,
+    out: Act,
+    lv: NrLevel,
+    channels: u32,
+    heads: u32,
+    phase: u32,
+) {
+    let (shift_x, shift_y) = window_phase(phase)
+    let windows_x = div_ceil_u32(lv.width + shift_x, 8u32)
+    let windows_y = div_ceil_u32(lv.height + shift_y, 8u32)
+    let window_count = windows_x * windows_y
+    let off = r.slab.push_fused_win_attn(NrFusedWinAttnParams {
+        qkv_va: qkv.va
+        scale_va: scale_va
+        prior_va: prior_va
+        out_va: out.va
+        width: lv.width
+        height: lv.height
+        channels: channels
+        heads: heads
+        shift_x: shift_x
+        shift_y: shift_y
+        windows_x: windows_x
+        window_count: window_count
+    })
+    let (gy, gz) = split_grid(window_count)
+    r.emit(pso, off, Grid3 { x: heads, y: gy, z: gz }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+}
+
+priv fn Recorder.encode_fused_block(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    state: Act,
+    bw: FusedBlockWeights,
+    lv: NrLevel,
+    phase: u32,
+    ffn_skip_override: Option<Act>,
+    want_e4: bool,
+    want_f16: bool,
+) -> (Option<Act>, Option<Act>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let rows = lv.rows()
+    let ch = bw.channels
+    let residual = ffn_skip_override ?? state
+    let is_expert = bw.expert_count > 0u32
+
+    if r.precision == .Fast && !is_expert {
+        let out_e4: Option<Act> = if want_e4 { .Some(r.alloc(dev, rows, ch, .E4)?) } else { .None }
+        let out_f16: Option<Act> = if want_f16 { .Some(r.alloc(dev, rows, ch, .F16)?) } else { .None }
+        let (shift_x, shift_y) = window_phase(phase)
+        let windows_x = div_ceil_u32(lv.width + shift_x, 8u32)
+        let windows_y = div_ceil_u32(lv.height + shift_y, 8u32)
+        let window_count = windows_x * windows_y
+        let flags: u32 = 0u32
+        if residual.format == .F16 { flags |= FB_SKIP_F16 }
+        if out_e4.is_some() { flags |= FB_OUT_E4 }
+        if out_f16.is_some() { flags |= FB_OUT_F16 }
+        let off = r.slab.push_fused_block32(NrFusedBlock32Params {
+            in_va: state.va
+            skip_va: residual.va
+            w1_va: bw.w1_va
+            w2_va: bw.w2_va
+            qkv_va: bw.qkv_va
+            proj_va: bw.proj_va
+            ffn_skip_va: bw.ffn_skip_scale_va
+            attn_skip_va: bw.attn_skip_scale_va
+            attn_scale_va: bw.attn_scale_va
+            prior_va: bw.prior_va
+            out_e4_va: match out_e4 { .Some(a) => a.va, .None => 0u64 }
+            out_f16_va: match out_f16 { .Some(a) => a.va, .None => 0u64 }
+            width: lv.width
+            height: lv.height
+            shift_x: shift_x
+            shift_y: shift_y
+            windows_x: windows_x
+            window_count: window_count
+            flags: flags
+        })
+        let (gx, gy) = split_grid(window_count)
+        r.emit(.FastFusedBlock32, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+        return (out_e4, out_f16)
+    }
+
+    let ffn_f16: Option<Act> = if !is_expert { .Some(r.alloc(dev, rows, ch, .F16)?) } else { .None }
+    let ffn_e4 = r.alloc(dev, rows, ch, .E4)?
+
+    if is_expert {
+        let e = bw.expert_count
+        let ffn_narrow = r.alloc(dev, rows, ch, .E4)?
+        if r.precision == .Fast {
+            let off = r.slab.push_fused_mlp(NrFusedMlpParams {
+                in_va: state.va
+                w1_va: bw.w1_va
+                w2_va: bw.w2_va
+                out_va: ffn_narrow.va
+                rows: rows
+                k: ch
+                hidden: 128u32
+                n: 32u32
+                input_stride: ch
+                output_stride: ch
+                batches: e
+            })
+            let (gy, gz) = split_grid(div_ceil_u32(rows, 64u32))
+            r.emit(.FastFusedMlpExpert, off, Grid3 { x: e, y: gy, z: gz }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+        } else {
+            let ffn_mid = r.alloc(dev, rows, e * 128u32, .E4)?
+            r.gemm_fp8(state, bw.w1_va, ch, 128u32, e, true, 0u32, true, .None, .None, .None, .Some(ffn_mid))?
+            r.gemm_fp8(ffn_mid, bw.w2_va, 128u32, 32u32, e, false, 0u32, false, .None, .None, .None, .Some(ffn_narrow))?
+            r.free(ffn_mid)
+        }
+        r.gemm_fp8(ffn_narrow, bw.w3_va, ch, ch, 1u32, false, 0u32, false, .Some(residual), .Some(bw.ffn_skip_scale_va), .None, .Some(ffn_e4))?
+        r.free(ffn_narrow)
+    } else {
+        let ffn_mid = r.alloc(dev, rows, 128u32, .E4)?
+        r.gemm_fp8(state, bw.w1_va, ch, 128u32, 1u32, false, 0u32, true, .None, .None, .None, .Some(ffn_mid))?
+        r.gemm_fp8(ffn_mid, bw.w2_va, 128u32, ch, 1u32, false, 0u32, false, .Some(residual), .Some(bw.ffn_skip_scale_va), ffn_f16, .Some(ffn_e4))?
+        r.free(ffn_mid)
+    }
+
+    let qkv = r.alloc(dev, rows, ch * 3u32, .F16)?
+    r.gemm_fp8(ffn_e4, bw.qkv_va, ch, ch * 3u32, 1u32, false, 0u32, false, .None, .None, .Some(qkv), .None)?
+    let attended = r.alloc(dev, rows, ch, .E4)?
+    if r.precision == .Fast {
+        r.fused_norm_window_attend(.FastFusedNormWinAttn, qkv, bw.attn_scale_va, bw.prior_va, attended, lv, ch, bw.heads, phase)
+        r.free(qkv)
+    } else {
+        let norm = r.alloc(dev, rows, ch * 3u32, .E4)?
+        r.window_norm(qkv, bw.attn_scale_va, norm, bw.heads, ch)
+        r.free(qkv)
+        r.window_attend(norm, bw.prior_va, attended, lv, ch, bw.heads, phase)
+        r.free(norm)
+    }
+
+    let attn_skip = if is_expert { ffn_e4 } else { ffn_f16 ?? ffn_e4 }
+    let out_e4: Option<Act> = if want_e4 { .Some(r.alloc(dev, rows, ch, .E4)?) } else { .None }
+    let out_f16: Option<Act> = if want_f16 { .Some(r.alloc(dev, rows, ch, .F16)?) } else { .None }
+    r.gemm_fp8(attended, bw.proj_va, ch, ch, 1u32, false, 0u32, false, .Some(attn_skip), .Some(bw.attn_skip_scale_va), out_f16, out_e4)?
+    r.free(attended)
+    r.free(ffn_e4)
+    if ffn_f16 is .Some(f) {
+        r.free(f)
+    }
+    (out_e4, out_f16)
+}
+
+priv fn Recorder.encode_split_block(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    state: Act,
+    sw: Split512Weights,
+    lv: NrLevel,
+    phase: u32,
+    want_f16: bool,
+) -> (Act, Option<Act>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let rows = lv.rows()
+    let ch = 512u32
+    let branch = r.alloc(dev, rows, 512u32, .E4)?
+    r.gemm_fp8(state, sw.w1_va, 512u32, 512u32, 1u32, false, 0u32, false, .None, .None, .None, .Some(branch))?
+    let layer0 = r.alloc(dev, rows, 512u32, .E4)?
+    if r.precision == .Fast {
+        let off = r.slab.push_fused_mlp(NrFusedMlpParams {
+            in_va: branch.va
+            w1_va: sw.w2_va
+            w2_va: sw.w3_va
+            out_va: layer0.va
+            rows: rows
+            k: 64u32
+            hidden: 256u32
+            n: 64u32
+            input_stride: 512u32
+            output_stride: 512u32
+            batches: 8u32
+        })
+        let (gy, gz) = split_grid(div_ceil_u32(rows, 64u32))
+        r.emit(.FastFusedMlpS512, off, Grid3 { x: 8u32, y: gy, z: gz }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+    } else {
+        let middle = r.alloc(dev, rows, 2048u32, .E4)?
+        r.gemm_fp8(branch, sw.w2_va, 64u32, 256u32, 8u32, false, 0u32, true, .None, .None, .None, .Some(middle))?
+        r.gemm_fp8(middle, sw.w3_va, 256u32, 64u32, 8u32, false, 0u32, false, .None, .None, .None, .Some(layer0))?
+        r.free(middle)
+    }
+    r.free(branch)
+
+    let ffn_res = r.alloc(dev, rows, 512u32, .E4)?
+    r.gemm_fp8(layer0, sw.ffn_va, 512u32, 512u32, 1u32, false, 0u32, false, .Some(state), .Some(sw.ffn_skip_scale_va), .None, .Some(ffn_res))?
+    r.free(layer0)
+
+    let qkv = r.alloc(dev, rows, 1536u32, .F16)?
+    r.gemm_fp8(ffn_res, sw.qkv_va, 512u32, 1536u32, 1u32, false, 0u32, false, .None, .None, .Some(qkv), .None)?
+    let attended = r.alloc(dev, rows, 512u32, .E4)?
+    if r.precision == .Fast {
+        r.fused_norm_window_attend(.FastFusedNormWinAttn, qkv, sw.attn_scale_va, sw.prior_va, attended, lv, ch, 16u32, phase)
+        r.free(qkv)
+    } else {
+        let norm = r.alloc(dev, rows, 1536u32, .E4)?
+        r.window_norm(qkv, sw.attn_scale_va, norm, 16u32, ch)
+        r.free(qkv)
+        r.window_attend(norm, sw.prior_va, attended, lv, ch, 16u32, phase)
+        r.free(norm)
+    }
+
+    let out_e4 = r.alloc(dev, rows, 512u32, .E4)?
+    let out_f16: Option<Act> = if want_f16 { .Some(r.alloc(dev, rows, 512u32, .F16)?) } else { .None }
+    r.gemm_fp8(attended, sw.proj_va, 512u32, 512u32, 1u32, false, 0u32, false, .Some(ffn_res), .Some(sw.attn_skip_scale_va), out_f16, .Some(out_e4))?
+    r.free(attended)
+    r.free(ffn_res)
+    (out_e4, out_f16)
+}
+
+priv fn Recorder.encode_vit(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    model: NrModel,
+    initial_state: Act,
+    geom: NrGeometry,
+) -> Act needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let state = initial_state
+    let tokens = geom.vit_tokens()
+    let padded = geom.padded_vit_tokens()
+    let ch = 1024u32
+    let heads = 32u32
+    for i in 0u64..model.vit.len() {
+        let vw = model.vit[i]
+        let block = model.topology.vit_first + i.to_u32()
+        let expanded = r.alloc(dev, tokens, 4096u32, .E4)?
+        r.gemm_fp8(state, vw.expand_va, 1024u32, 4096u32, 1u32, false, 0u32, true, .None, .None, .None, .Some(expanded))?
+        let ffn_res = r.alloc(dev, tokens, 1024u32, .E4)?
+        r.gemm_fp8(expanded, vw.contract_va, 4096u32, 1024u32, 1u32, false, 1024u32, false, .Some(state), .Some(vw.ffn_skip_scale_va), .None, .Some(ffn_res))?
+        r.free(expanded)
+        r.free(state)
+
+        let qkv = r.alloc(dev, tokens, 3072u32, .F16)?
+        r.gemm_fp8(ffn_res, vw.qkv_va, 1024u32, 3072u32, 1u32, false, 512u32, false, .None, .None, .Some(qkv), .None)?
+        let norm = r.alloc(dev, padded, 3072u32, .E4)?
+        let noff = r.slab.push_norm(NrNormParams {
+            qkv_va: qkv.va
+            scale_va: vw.attn_scale_va
+            out_va: norm.va
+            tokens: tokens
+            padded_tokens: padded
+            heads: heads
+            channels: ch
+        })
+        if r.precision == .Fast {
+            let (gx, gy) = split_grid(div_ceil_u32(padded * heads, 4u32))
+            r.emit(.FastGlobNorm, noff, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+        } else {
+            let (gx, gy) = split_grid(div_ceil_u32(padded * heads, 256u32))
+            r.emit(.GlobalNorm, noff, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 256u32, y: 1u32, z: 1u32 })
+        }
+        r.free(qkv)
+
+        let attended = r.alloc(dev, tokens, 1024u32, .E4)?
+        let goff = r.slab.push_glob_attn(NrGlobAttnParams {
+            qkv_va: norm.va
+            out_va: attended.va
+            tokens: tokens
+            padded_tokens: padded
+            heads: heads
+            channels: ch
+        })
+        let (pso, q_tile): (PsoId, u32) = match r.precision {
+            .Exact => (.ExactGlobAttn, 16u32)
+            .Fast => (.FastGlobAttn, 32u32)
+            .Int8 | .MxInt8 => fail .InvalidArgument { message: "nr: encode_vit called in quantized precision" }
+        }
+        r.emit(
+            pso,
+            goff,
+            Grid3 { x: heads, y: div_ceil_u32(tokens, q_tile), z: 1u32 },
+            Grid3 { x: 128u32, y: 1u32, z: 1u32 },
+        )
+        r.free(norm)
+
+        let next = r.alloc(dev, tokens, 1024u32, .E4)?
+        r.gemm_fp8(attended, vw.proj_va, 1024u32, 1024u32, 1u32, false, 256u32, false, .Some(ffn_res), .Some(vw.attn_skip_scale_va), .None, .Some(next))?
+        r.free(attended)
+        r.free(ffn_res)
+        r.capture(dev, "block-$block", next)?
+        state = next
+    }
+    state
+}
+
+// ---- Quantized (INT8 / MXINT8) graph helpers (all inter-layer state is F16) ----
+
+priv fn Recorder.quant_f16_i8(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    input: Act,
+    k: u32,
+    a_batches: u32,
+) -> ((u64, u64), (u64, u64)) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let alloc_rows = align_rows(input.rows).to_u64()
+    let q = r.alloc_raw(dev, checked_mul(alloc_rows, input.channels.to_u64(), "quant i8 q")?)?
+    let s = r.alloc_raw(dev, checked_mul(checked_mul(alloc_rows, a_batches.to_u64(), "quant i8 s")?, 4u64, "quant i8 sb")?)?
+    let off = r.slab.push_quant(NrQuantParams {
+        in_va: input.va
+        out_va: q.1
+        scale_va: s.1
+        rows: input.rows
+        k: k
+        in_stride: input.channels
+        out_stride: input.channels
+        batches: a_batches
+    })
+    let total = input.rows * a_batches
+    if k <= 512u32 {
+        let (gx, gy) = split_grid(div_ceil_u32(total, 4u32))
+        r.emit(.QuantI8Sg, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+    } else {
+        let (gx, gy) = split_grid(total)
+        r.emit(.QuantI8Tg, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+    }
+    (q, s)
+}
+
+priv fn Recorder.quant_f16_mxi8(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    input: Act,
+) -> ((u64, u64), (u64, u64)) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let alloc_rows = align_rows(input.rows).to_u64()
+    let ch = input.channels.to_u64()
+    let q = r.alloc_raw(dev, checked_mul(alloc_rows, ch, "quant mxi8 q")?)?
+    let s = r.alloc_raw(dev, checked_mul(alloc_rows, ch / 32u64, "quant mxi8 s")?)?
+    let off = r.slab.push_quant(NrQuantParams {
+        in_va: input.va
+        out_va: q.1
+        scale_va: s.1
+        rows: input.rows
+        k: input.channels
+        in_stride: input.channels
+        out_stride: input.channels
+        batches: 1u32
+    })
+    let total_blocks = input.rows * (input.channels / 32u32)
+    let (gx, gy) = split_grid(div_ceil_u32(total_blocks, 4u32))
+    r.emit(.QuantMxI8, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+    (q, s)
+}
+
+priv fn Recorder.gemm_quant(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    model: NrModel,
+    input: Act,
+    fp8_weights_va: u64,
+    k: u32,
+    n: u32,
+    batches: u32,
+    broadcast: bool,
+    silu: bool,
+    residual: Option<Act>,
+    scale_va: Option<u64>,
+    out_f16: Act,
+    clamp_e4: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let (bw_va, bs_va) = lookup_quant(model, r.precision, fp8_weights_va)?
+    let is_mx = r.precision == .MxInt8
+    let a_batches: u32 = if broadcast { 1u32 } else { batches }
+    let (qa, qas) = if is_mx {
+        r.quant_f16_mxi8(dev, input)?
+    } else {
+        r.quant_f16_i8(dev, input, k, a_batches)?
+    }
+    let flags: u32 = if clamp_e4 { F_QUANTIZE } else { 0u32 }
+    if silu { flags |= F_SILU }
+    if broadcast { flags |= F_BROADCAST_INPUT }
+    if residual.is_some() {
+        flags |= F_RESIDUAL
+        if scale_va.is_some() { flags |= F_SCALE_RESIDUAL }
+    }
+    let off = r.slab.push_gemm_i8(NrGemmI8Params {
+        a_va: qa.1
+        a_s_va: qas.1
+        b_va: bw_va
+        b_s_va: bs_va
+        out_va: out_f16.va
+        res_va: match residual { .Some(res) => res.va, .None => 0u64 }
+        aux_va: scale_va ?? 0u64
+        rows: input.rows
+        k: k
+        n: n
+        input_stride: input.channels
+        output_stride: out_f16.channels
+        batches: batches
+        flags: flags
+    })
+    let (tidx, bm, bn) = select_mpp_tile(input.rows, n)
+    let col_groups = div_ceil_u32(n, bn)
+    let (gy, gz) = split_grid(div_ceil_u32(input.rows, bm))
+    let pso: PsoId = if is_mx { .GemmMxI8(tidx) } else { .GemmI8(tidx) }
+    r.emit(
+        pso,
+        off,
+        Grid3 { x: batches * col_groups, y: gy, z: gz },
+        Grid3 { x: 128u32, y: 1u32, z: 1u32 },
+    )
+    r.pool.release(qa.0)
+    r.pool.release(qas.0)
+}
+
+priv fn Recorder.downsample_f16(mut r: Recorder, src: Act, dst: Act, in_lv: NrLevel, out_lv: NrLevel) {
+    let off = r.slab.push_ops(NrOpsParams {
+        in16_va: src.va
+        out16_va: dst.va
+        count: dst.rows * dst.channels
+        channels: dst.channels
+        in_w: in_lv.width
+        in_h: in_lv.height
+        out_w: out_lv.width
+        out_h: out_lv.height
+    })
+    r.emit_ops_3d(.OpsDownsampleF16, off, dst.channels, out_lv.width, out_lv.height)
+}
+
+priv fn Recorder.upsample_residual_f16(
+    mut r: Recorder,
+    proj: Act,
+    skip: Act,
+    scale_va: u64,
+    out_f16: Act,
+    low: NrLevel,
+    high: NrLevel,
+) {
+    let off = r.slab.push_ops(NrOpsParams {
+        in16_va: proj.va
+        skip8_va: skip.va
+        aux_a_va: scale_va
+        out16_va: out_f16.va
+        count: out_f16.rows * out_f16.channels
+        channels: out_f16.channels
+        in_w: low.width
+        in_h: low.height
+        out_w: high.width
+        out_h: high.height
+    })
+    r.emit_ops_3d(.OpsUpsampleResidualF16, off, out_f16.channels, high.width, high.height)
+}
+
+priv fn Recorder.post_blend_f16(
+    mut r: Recorder,
+    low: Act,
+    adapter: Act,
+    scale_a_va: u64,
+    scale_b_va: u64,
+    out_f16: Act,
+    low_lv: NrLevel,
+    full_lv: NrLevel,
+) {
+    let off = r.slab.push_ops(NrOpsParams {
+        in16_va: low.va
+        skip8_va: adapter.va
+        aux_a_va: scale_a_va
+        aux_b_va: scale_b_va
+        out16_va: out_f16.va
+        count: out_f16.rows * out_f16.channels
+        channels: out_f16.channels
+        in_w: low_lv.width
+        in_h: low_lv.height
+        out_w: full_lv.width
+        out_h: full_lv.height
+    })
+    r.emit_ops_3d(.OpsPostBlendF16, off, out_f16.channels, full_lv.width, full_lv.height)
+}
+
+priv fn Recorder.encode_fused_block_quant(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    model: NrModel,
+    state: Act,
+    bw: FusedBlockWeights,
+    lv: NrLevel,
+    phase: u32,
+) -> Act needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let rows = lv.rows()
+    let ch = bw.channels
+    let is_expert = bw.expert_count > 0u32
+    if r.precision == .Int8 && !is_expert {
+        let out = r.alloc(dev, rows, ch, .F16)?
+        let (shift_x, shift_y) = window_phase(phase)
+        let windows_x = div_ceil_u32(lv.width + shift_x, 8u32)
+        let windows_y = div_ceil_u32(lv.height + shift_y, 8u32)
+        let window_count = windows_x * windows_y
+        let (w1, w1s) = lookup_quant(model, r.precision, bw.w1_va)?
+        let (w2, w2s) = lookup_quant(model, r.precision, bw.w2_va)?
+        let (qkv, qkvs) = lookup_quant(model, r.precision, bw.qkv_va)?
+        let (proj, projs) = lookup_quant(model, r.precision, bw.proj_va)?
+        let off = r.slab.push_fused_block32(NrFusedBlock32Params {
+            in_va: state.va
+            skip_va: state.va
+            w1_va: w1
+            w2_va: w2
+            qkv_va: qkv
+            proj_va: proj
+            w1_s_va: w1s
+            w2_s_va: w2s
+            qkv_s_va: qkvs
+            proj_s_va: projs
+            ffn_skip_va: bw.ffn_skip_scale_va
+            attn_skip_va: bw.attn_skip_scale_va
+            attn_scale_va: bw.attn_scale_va
+            prior_va: bw.prior_va
+            out_f16_va: out.va
+            width: lv.width
+            height: lv.height
+            shift_x: shift_x
+            shift_y: shift_y
+            windows_x: windows_x
+            window_count: window_count
+        })
+        let (gx, gy) = split_grid(window_count)
+        r.emit(.FusedBlock32I8, off, Grid3 { x: gx, y: gy, z: 1u32 }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+        return out
+    }
+
+    let ffn = r.alloc(dev, rows, ch, .F16)?
+    if is_expert {
+        let e = bw.expert_count
+        let ffn_narrow = r.alloc(dev, rows, ch, .F16)?
+        if r.precision == .Int8 {
+            let (qa, qas) = r.quant_f16_i8(dev, state, ch, 1u32)?
+            let (w1, w1s) = lookup_quant(model, r.precision, bw.w1_va)?
+            let (w2, w2s) = lookup_quant(model, r.precision, bw.w2_va)?
+            let off = r.slab.push_fused_mlp(NrFusedMlpParams {
+                in_va: qa.1
+                in_s_va: qas.1
+                w1_va: w1
+                w2_va: w2
+                w1_s_va: w1s
+                w2_s_va: w2s
+                out_va: ffn_narrow.va
+                rows: rows
+                k: ch
+                hidden: 128u32
+                n: 32u32
+                input_stride: ch
+                output_stride: ch
+                batches: e
+            })
+            let (gy, gz) = split_grid(div_ceil_u32(rows, 64u32))
+            r.emit(.FusedMlpExpertI8, off, Grid3 { x: e, y: gy, z: gz }, Grid3 { x: 128u32, y: 1u32, z: 1u32 })
+            r.pool.release(qa.0)
+            r.pool.release(qas.0)
+        } else {
+            let ffn_mid = r.alloc(dev, rows, e * 128u32, .F16)?
+            r.gemm_quant(dev, model, state, bw.w1_va, ch, 128u32, e, true, true, .None, .None, ffn_mid, true)?
+            r.gemm_quant(dev, model, ffn_mid, bw.w2_va, 128u32, 32u32, e, false, false, .None, .None, ffn_narrow, true)?
+            r.free(ffn_mid)
+        }
+        r.gemm_quant(dev, model, ffn_narrow, bw.w3_va, ch, ch, 1u32, false, false, .Some(state), .Some(bw.ffn_skip_scale_va), ffn, true)?
+        r.free(ffn_narrow)
+    } else {
+        let ffn_mid = r.alloc(dev, rows, 128u32, .F16)?
+        r.gemm_quant(dev, model, state, bw.w1_va, ch, 128u32, 1u32, false, true, .None, .None, ffn_mid, true)?
+        r.gemm_quant(dev, model, ffn_mid, bw.w2_va, 128u32, ch, 1u32, false, false, .Some(state), .Some(bw.ffn_skip_scale_va), ffn, true)?
+        r.free(ffn_mid)
+    }
+
+    let qkv = r.alloc(dev, rows, ch * 3u32, .F16)?
+    r.gemm_quant(dev, model, ffn, bw.qkv_va, ch, ch * 3u32, 1u32, false, false, .None, .None, qkv, false)?
+    let attended = r.alloc(dev, rows, ch, .F16)?
+    r.fused_norm_window_attend(.FusedNormWinAttnI8, qkv, bw.attn_scale_va, bw.prior_va, attended, lv, ch, bw.heads, phase)
+    r.free(qkv)
+    let out = r.alloc(dev, rows, ch, .F16)?
+    r.gemm_quant(dev, model, attended, bw.proj_va, ch, ch, 1u32, false, false, .Some(ffn), .Some(bw.attn_skip_scale_va), out, true)?
+    r.free(attended)
+    r.free(ffn)
+    out
+}
+
+priv fn Recorder.encode_split_block_quant(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    model: NrModel,
+    state: Act,
+    sw: Split512Weights,
+    lv: NrLevel,
+    phase: u32,
+) -> Act needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let rows = lv.rows()
+    let branch = r.alloc(dev, rows, 512u32, .F16)?
+    r.gemm_quant(dev, model, state, sw.w1_va, 512u32, 512u32, 1u32, false, false, .None, .None, branch, true)?
+    let middle = r.alloc(dev, rows, 2048u32, .F16)?
+    r.gemm_quant(dev, model, branch, sw.w2_va, 64u32, 256u32, 8u32, false, true, .None, .None, middle, true)?
+    r.free(branch)
+    let layer0 = r.alloc(dev, rows, 512u32, .F16)?
+    r.gemm_quant(dev, model, middle, sw.w3_va, 256u32, 64u32, 8u32, false, false, .None, .None, layer0, true)?
+    r.free(middle)
+    let ffn = r.alloc(dev, rows, 512u32, .F16)?
+    r.gemm_quant(dev, model, layer0, sw.ffn_va, 512u32, 512u32, 1u32, false, false, .Some(state), .Some(sw.ffn_skip_scale_va), ffn, true)?
+    r.free(layer0)
+    let qkv = r.alloc(dev, rows, 1536u32, .F16)?
+    r.gemm_quant(dev, model, ffn, sw.qkv_va, 512u32, 1536u32, 1u32, false, false, .None, .None, qkv, false)?
+    let attended = r.alloc(dev, rows, 512u32, .F16)?
+    r.fused_norm_window_attend(.FusedNormWinAttnI8, qkv, sw.attn_scale_va, sw.prior_va, attended, lv, 512u32, 16u32, phase)
+    r.free(qkv)
+    let out = r.alloc(dev, rows, 512u32, .F16)?
+    r.gemm_quant(dev, model, attended, sw.proj_va, 512u32, 512u32, 1u32, false, false, .Some(ffn), .Some(sw.attn_skip_scale_va), out, true)?
+    r.free(attended)
+    r.free(ffn)
+    out
+}
+
+priv fn Recorder.encode_vit_quant(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    model: NrModel,
+    initial_state: Act,
+    geom: NrGeometry,
+) -> Act needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let state = initial_state
+    let tokens = geom.vit_tokens()
+    let padded = geom.padded_vit_tokens()
+    for i in 0u64..model.vit.len() {
+        let vw = model.vit[i]
+        let block = model.topology.vit_first + i.to_u32()
+        let expanded = r.alloc(dev, tokens, 4096u32, .F16)?
+        r.gemm_quant(dev, model, state, vw.expand_va, 1024u32, 4096u32, 1u32, false, true, .None, .None, expanded, true)?
+        let ffn = r.alloc(dev, tokens, 1024u32, .F16)?
+        r.gemm_quant(dev, model, expanded, vw.contract_va, 4096u32, 1024u32, 1u32, false, false, .Some(state), .Some(vw.ffn_skip_scale_va), ffn, true)?
+        r.free(expanded)
+        r.free(state)
+
+        let qkv = r.alloc(dev, tokens, 3072u32, .F16)?
+        r.gemm_quant(dev, model, ffn, vw.qkv_va, 1024u32, 3072u32, 1u32, false, false, .None, .None, qkv, false)?
+        let attended = r.alloc(dev, tokens, 1024u32, .F16)?
+        let goff = r.slab.push_fused_win_attn(NrFusedWinAttnParams {
+            qkv_va: qkv.va
+            scale_va: vw.attn_scale_va
+            out_va: attended.va
+            width: tokens
+            height: padded
+            channels: 1024u32
+            heads: 32u32
+        })
+        r.emit(
+            .FusedGlobAttnI8,
+            goff,
+            Grid3 { x: 32u32, y: div_ceil_u32(tokens, 32u32), z: 1u32 },
+            Grid3 { x: 128u32, y: 1u32, z: 1u32 },
+        )
+        r.free(qkv)
+
+        let next = r.alloc(dev, tokens, 1024u32, .F16)?
+        r.gemm_quant(dev, model, attended, vw.proj_va, 1024u32, 1024u32, 1u32, false, false, .Some(ffn), .Some(vw.attn_skip_scale_va), next, true)?
+        r.free(attended)
+        r.free(ffn)
+        r.capture(dev, "block-$block", next)?
+        state = next
+    }
+    state
+}
+
+priv fn record_network_quant(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    model: NrModel,
+    geom: NrGeometry,
+    features_va: u64,
+    head_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let full_lv = NrLevel { width: geom.full_width, height: geom.full_height }
+    let full_rows = geom.full_rows()
+    let d0 = geom.levels[0u64]
+    let d1 = geom.levels[1u64]
+    let d2 = geom.levels[2u64]
+    let d3 = geom.levels[3u64]
+    let d4 = geom.levels[4u64]
+    let d5 = geom.levels[5u64]
+
+    let in_f16 = r.alloc(dev, full_rows, 16u32, .F16)?
+    r.f32_to_f16(features_va, in_f16)
+    let proj_f16 = r.alloc(dev, full_rows, 32u32, .F16)?
+    r.gemm_f16(in_f16, model.input_adapter_va, 16u32, 32u32, 32u32, proj_f16.va, 0u64, 0u32)
+    r.free(in_f16)
+
+    let ph0 = r.take_phase(FULL_LEVEL)
+    let adapter = r.encode_fused_block_quant(dev, model, proj_f16, model.pre_block, full_lv, ph0)?
+    r.free(proj_f16)
+    r.capture(dev, "block-0", adapter)?
+
+    let state = r.alloc(dev, d0.rows(), 32u32, .F16)?
+    r.downsample_f16(adapter, state, full_lv, d0)
+    r.capture(dev, "transition-0-1", state)?
+
+    for i in 0u64..model.enc32.len() {
+        let block = 1u32 + i.to_u32()
+        let ph = r.take_phase(0u64)
+        let next = r.encode_fused_block_quant(dev, model, state, model.enc32[i], d0, ph)?
+        r.free(state)
+        state = next
+        r.capture(dev, "block-$block", state)?
+    }
+    let skip32 = state
+    let down32 = r.alloc(dev, d1.rows(), 32u32, .F16)?
+    r.downsample_f16(skip32, down32, d0, d1)
+    let stage_in = r.alloc(dev, d1.rows(), 64u32, .F16)?
+    r.gemm_quant(dev, model, down32, model.enc32_to_64_va, 32u32, 64u32, 1u32, false, false, .None, .None, stage_in, true)?
+    r.free(down32)
+    let e32_last = model.topology.enc32_last
+    r.capture(dev, "transition-$e32_last-${e32_last + 1u32}", stage_in)?
+
+    let enc_cur: [NrLevel; 3] = [d1, d2, d3]
+    let enc_next: [NrLevel; 3] = [d2, d3, d4]
+    let skips: [Act; 3] = [skip32, skip32, skip32]
+    for s in 0u64..3u64 {
+        let cur_lv = enc_cur[s]
+        let next_lv = enc_next[s]
+        let lv_idx = s + 1u64
+        let ch = model.enc_stages[s].channels
+        let first_blk = model.enc_stages[s].first_block
+        let n_blk = model.enc_stages[s].blocks.len()
+        let st = stage_in
+        for i in 0u64..n_blk {
+            let block = first_blk + i.to_u32()
+            let ph = r.take_phase(lv_idx)
+            let next = r.encode_fused_block_quant(dev, model, st, model.enc_stages[s].blocks[i], cur_lv, ph)?
+            r.free(st)
+            st = next
+            r.capture(dev, "block-$block", st)?
+        }
+        skips[s] = st
+        let pooled = r.alloc(dev, next_lv.rows(), ch, .F16)?
+        r.downsample_f16(st, pooled, cur_lv, next_lv)
+        let next = r.alloc(dev, next_lv.rows(), ch * 2u32, .F16)?
+        r.gemm_quant(dev, model, pooled, model.enc_stages[s].trans_va, ch, ch * 2u32, 1u32, false, false, .None, .None, next, true)?
+        r.free(pooled)
+        let last_blk = model.topology.enc_last[s]
+        r.capture(dev, "transition-$last_blk-${last_blk + 1u32}", next)?
+        stage_in = next
+    }
+
+    let st512 = stage_in
+    for i in 0u64..model.enc512.len() {
+        let block = model.topology.enc512_first + i.to_u32()
+        let ph = r.take_phase(4u64)
+        let next = r.encode_split_block_quant(dev, model, st512, model.enc512[i], d4, ph)?
+        r.free(st512)
+        st512 = next
+        r.capture(dev, "block-$block", st512)?
+    }
+    let skip512 = st512
+    let tokens = geom.vit_tokens()
+    let pooled512 = r.alloc(dev, tokens, 512u32, .F16)?
+    r.downsample_f16(skip512, pooled512, d4, d5)
+    let vit_in = r.alloc(dev, tokens, 1024u32, .F16)?
+    r.gemm_quant(dev, model, pooled512, model.enc512_to_vit_va, 512u32, 1024u32, 1u32, false, false, .None, .None, vit_in, true)?
+    r.free(pooled512)
+
+    let vit_out = r.encode_vit_quant(dev, model, vit_in, geom)?
+    let proj512 = r.alloc(dev, tokens, 512u32, .F16)?
+    r.gemm_quant(dev, model, vit_out, model.dec512_proj_va, 1024u32, 512u32, 1u32, false, false, .None, .None, proj512, false)?
+    r.free(vit_out)
+    let merged512 = r.alloc(dev, d4.rows(), 512u32, .F16)?
+    r.upsample_residual_f16(proj512, skip512, model.dec512_scale_va, merged512, d5, d4)
+    r.free(proj512)
+    r.free(skip512)
+    r.capture(dev, "block-${model.topology.dec512_transition}", merged512)?
+
+    let dst512 = merged512
+    for i in 0u64..model.dec512.len() {
+        let block = model.topology.dec512_first + i.to_u32()
+        let ph = r.take_phase(4u64)
+        let next = r.encode_split_block_quant(dev, model, dst512, model.dec512[i], d4, ph)?
+        r.free(dst512)
+        dst512 = next
+        r.capture(dev, "block-$block", dst512)?
+    }
+    stage_in = dst512
+
+    let dec_low: [NrLevel; 4] = [d4, d3, d2, d1]
+    let dec_high: [NrLevel; 4] = [d3, d2, d1, d0]
+    let dec_lv_idx: [u64; 4] = [3u64, 2u64, 1u64, 0u64]
+    let dec_skips: [Act; 4] = [skips[2u64], skips[1u64], skips[0u64], skip32]
+    for s in 0u64..4u64 {
+        let low_lv = dec_low[s]
+        let high_lv = dec_high[s]
+        let lv_idx = dec_lv_idx[s]
+        let skip = dec_skips[s]
+        let ch = model.dec_stages[s].channels
+        let first_blk = model.dec_stages[s].first_block
+        let n_blk = model.dec_stages[s].blocks.len()
+        let proj = r.alloc(dev, low_lv.rows(), ch, .F16)?
+        r.gemm_quant(dev, model, stage_in, model.dec_stages[s].upsample_va, ch * 2u32, ch, 1u32, false, false, .None, .None, proj, false)?
+        r.free(stage_in)
+        let st = r.alloc(dev, high_lv.rows(), ch, .F16)?
+        r.upsample_residual_f16(proj, skip, model.dec_stages[s].transition_scale_va, st, low_lv, high_lv)
+        r.free(proj)
+        r.free(skip)
+        for i in 0u64..n_blk {
+            let block = first_blk + i.to_u32()
+            let ph = r.take_phase(lv_idx)
+            let next = r.encode_fused_block_quant(dev, model, st, model.dec_stages[s].blocks[i], high_lv, ph)?
+            r.free(st)
+            st = next
+            r.capture(dev, "block-$block", st)?
+        }
+        stage_in = st
+    }
+
+    let merged = r.alloc(dev, full_rows, 32u32, .F16)?
+    r.post_blend_f16(stage_in, adapter, model.post_input_scale_va, model.post_adapter_scale_va, merged, d0, full_lv)
+    r.free(stage_in)
+    r.free(adapter)
+    let ph_post = r.take_phase(FULL_LEVEL)
+    let post_out = r.encode_fused_block_quant(dev, model, merged, model.post_block, full_lv, ph_post)?
+    r.free(merged)
+    r.gemm_f16(post_out, model.head_va, 32u32, 4u32, 16u32, head_va, 0u64, F_OUT_F32)
+    r.free(post_out)
+}
+
+priv fn expect_act(opt: Option<Act>, label: str) -> Act fails { NrError } {
+    match opt {
+        .Some(a) => a
+        .None => fail .Metal { message: "nr: missing expected activation ($label)" }
+    }
+}
+
+priv fn record_network_fp8(
+    mut r: Recorder,
+    dev: metal_core.device.Device,
+    model: NrModel,
+    geom: NrGeometry,
+    features_va: u64,
+    head_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let full_lv = NrLevel { width: geom.full_width, height: geom.full_height }
+    let full_rows = geom.full_rows()
+    let d0 = geom.levels[0u64]
+    let d1 = geom.levels[1u64]
+    let d2 = geom.levels[2u64]
+    let d3 = geom.levels[3u64]
+    let d4 = geom.levels[4u64]
+    let d5 = geom.levels[5u64]
+
+    // Pre: f32->f16, 16->32 adapter, block 0, 2x downsample.
+    let in_f16 = r.alloc(dev, full_rows, 16u32, .F16)?
+    r.f32_to_f16(features_va, in_f16)
+    let proj_f16 = r.alloc(dev, full_rows, 32u32, .F16)?
+    let proj_e4 = r.alloc(dev, full_rows, 32u32, .E4)?
+    r.gemm_f16(in_f16, model.input_adapter_va, 16u32, 32u32, 32u32, proj_f16.va, proj_e4.va, F_DUAL)
+    r.free(in_f16)
+
+    let ph0 = r.take_phase(FULL_LEVEL)
+    let (adapter_opt, adapter_raw_opt) = r.encode_fused_block(dev, proj_e4, model.pre_block, full_lv, ph0, .Some(proj_f16), true, true)?
+    r.free(proj_e4)
+    r.free(proj_f16)
+    let adapter = expect_act(adapter_opt, "adapter")?
+    let adapter_raw = expect_act(adapter_raw_opt, "adapter_raw")?
+    r.capture(dev, "block-0", adapter)?
+
+    let state = r.alloc(dev, d0.rows(), 32u32, .E4)?
+    r.downsample_fp8(adapter_raw, state, full_lv, d0)
+    r.free(adapter_raw)
+    r.capture(dev, "transition-0-1", state)?
+
+    // Encoder 32 (blocks 1..=enc32_last)
+    let e32_last = model.topology.enc32_last
+    let raw_trans: Option<Act> = .None
+    for i in 0u64..model.enc32.len() {
+        let block = 1u32 + i.to_u32()
+        let last = block == e32_last
+        let ph = r.take_phase(0u64)
+        let (next_opt, raw) = r.encode_fused_block(dev, state, model.enc32[i], d0, ph, .None, true, last)?
+        r.free(state)
+        state = expect_act(next_opt, "enc32")?
+        r.capture(dev, "block-$block", state)?
+        if last {
+            raw_trans = raw
+        }
+    }
+    let skip32 = state
+    let down32 = r.alloc(dev, d1.rows(), 32u32, .E4)?
+    let rt32 = expect_act(raw_trans, "enc32 raw_trans")?
+    r.downsample_fp8(rt32, down32, d0, d1)
+    r.free(rt32)
+    let stage_in = r.alloc(dev, d1.rows(), 64u32, .E4)?
+    r.gemm_fp8(down32, model.enc32_to_64_va, 32u32, 64u32, 1u32, false, 0u32, false, .None, .None, .None, .Some(stage_in))?
+    r.free(down32)
+    r.capture(dev, "transition-$e32_last-${e32_last + 1u32}", stage_in)?
+
+    // Encoder 64 / 128 / 256
+    let enc_cur: [NrLevel; 3] = [d1, d2, d3]
+    let enc_next: [NrLevel; 3] = [d2, d3, d4]
+    let skips: [Act; 3] = [skip32, skip32, skip32]
+    for s in 0u64..3u64 {
+        let cur_lv = enc_cur[s]
+        let next_lv = enc_next[s]
+        let lv_idx = s + 1u64
+        let ch = model.enc_stages[s].channels
+        let first_blk = model.enc_stages[s].first_block
+        let n_blk = model.enc_stages[s].blocks.len()
+        let st = stage_in
+        let raw_t: Option<Act> = .None
+        for i in 0u64..n_blk {
+            let block = first_blk + i.to_u32()
+            let last = i + 1u64 == n_blk
+            let ph = r.take_phase(lv_idx)
+            let (next_opt, raw) = r.encode_fused_block(dev, st, model.enc_stages[s].blocks[i], cur_lv, ph, .None, true, last)?
+            r.free(st)
+            st = expect_act(next_opt, "enc_stage")?
+            r.capture(dev, "block-$block", st)?
+            if last {
+                raw_t = raw
+            }
+        }
+        skips[s] = st
+        let pooled = r.alloc(dev, next_lv.rows(), ch, .E4)?
+        let rt = expect_act(raw_t, "enc_stage raw_t")?
+        r.downsample_fp8(rt, pooled, cur_lv, next_lv)
+        r.free(rt)
+        let next = r.alloc(dev, next_lv.rows(), ch * 2u32, .E4)?
+        r.gemm_fp8(pooled, model.enc_stages[s].trans_va, ch, ch * 2u32, 1u32, false, 0u32, false, .None, .None, .None, .Some(next))?
+        r.free(pooled)
+        let last_blk = model.topology.enc_last[s]
+        r.capture(dev, "transition-$last_blk-${last_blk + 1u32}", next)?
+        stage_in = next
+    }
+
+    // Encoder 512 + ViT + Decoder 512
+    let st512 = stage_in
+    let raw_512: Option<Act> = .None
+    let n_enc512 = model.enc512.len()
+    for i in 0u64..n_enc512 {
+        let block = model.topology.enc512_first + i.to_u32()
+        let last = i + 1u64 == n_enc512
+        let ph = r.take_phase(4u64)
+        let (next, raw) = r.encode_split_block(dev, st512, model.enc512[i], d4, ph, last)?
+        r.free(st512)
+        st512 = next
+        r.capture(dev, "block-$block", st512)?
+        if last {
+            raw_512 = raw
+        }
+    }
+    let skip512 = st512
+    let tokens = geom.vit_tokens()
+    let pooled512 = r.alloc(dev, tokens, 512u32, .E4)?
+    let rt512 = expect_act(raw_512, "enc512 raw_512")?
+    r.downsample_fp8(rt512, pooled512, d4, d5)
+    r.free(rt512)
+    let vit_in = r.alloc(dev, tokens, 1024u32, .E4)?
+    r.gemm_fp8(pooled512, model.enc512_to_vit_va, 512u32, 1024u32, 1u32, false, 0u32, false, .None, .None, .None, .Some(vit_in))?
+    r.free(pooled512)
+
+    let vit_out = r.encode_vit(dev, model, vit_in, geom)?
+
+    let proj512 = r.alloc(dev, tokens, 512u32, .F16)?
+    r.gemm_fp8(vit_out, model.dec512_proj_va, 1024u32, 512u32, 1u32, false, 256u32, false, .None, .None, .Some(proj512), .None)?
+    r.free(vit_out)
+    let merged512 = r.alloc(dev, d4.rows(), 512u32, .E4)?
+    r.upsample_residual(proj512, skip512, model.dec512_scale_va, merged512, .None, d5, d4)
+    r.free(proj512)
+    r.free(skip512)
+    r.capture(dev, "block-${model.topology.dec512_transition}", merged512)?
+
+    let dst512 = merged512
+    for i in 0u64..model.dec512.len() {
+        let block = model.topology.dec512_first + i.to_u32()
+        let ph = r.take_phase(4u64)
+        let (next, _) = r.encode_split_block(dev, dst512, model.dec512[i], d4, ph, false)?
+        r.free(dst512)
+        dst512 = next
+        r.capture(dev, "block-$block", dst512)?
+    }
+    stage_in = dst512
+
+    // Decoder 256 / 128 / 64 / 32
+    let dec_low: [NrLevel; 4] = [d4, d3, d2, d1]
+    let dec_high: [NrLevel; 4] = [d3, d2, d1, d0]
+    let dec_lv_idx: [u64; 4] = [3u64, 2u64, 1u64, 0u64]
+    let dec_skips: [Act; 4] = [skips[2u64], skips[1u64], skips[0u64], skip32]
+    for s in 0u64..4u64 {
+        let low_lv = dec_low[s]
+        let high_lv = dec_high[s]
+        let lv_idx = dec_lv_idx[s]
+        let skip = dec_skips[s]
+        let ch = model.dec_stages[s].channels
+        let first_blk = model.dec_stages[s].first_block
+        let n_blk = model.dec_stages[s].blocks.len()
+        let proj = r.alloc(dev, low_lv.rows(), ch, .F16)?
+        r.gemm_fp8(stage_in, model.dec_stages[s].upsample_va, ch * 2u32, ch, 1u32, false, 0u32, false, .None, .None, .Some(proj), .None)?
+        r.free(stage_in)
+        let merged = r.alloc(dev, high_lv.rows(), ch, .E4)?
+        let raw_merged: Option<Act> = if ch == 32u32 { .Some(r.alloc(dev, high_lv.rows(), 32u32, .F16)?) } else { .None }
+        r.upsample_residual(proj, skip, model.dec_stages[s].transition_scale_va, merged, raw_merged, low_lv, high_lv)
+        r.free(proj)
+        r.free(skip)
+
+        let st = merged
+        let raw_ov = raw_merged
+        for i in 0u64..n_blk {
+            let block = first_blk + i.to_u32()
+            let ph = r.take_phase(lv_idx)
+            let (next_opt, _) = r.encode_fused_block(dev, st, model.dec_stages[s].blocks[i], high_lv, ph, raw_ov, true, false)?
+            r.free(st)
+            if raw_ov is .Some(rm) {
+                r.free(rm)
+                raw_ov = .None
+            }
+            st = expect_act(next_opt, "dec_stage")?
+            r.capture(dev, "block-$block", st)?
+        }
+        stage_in = st
+    }
+
+    // Post block + 32->4 f16->f32 head
+    let raw_merged = r.alloc(dev, full_rows, 32u32, .F16)?
+    let merged = r.alloc(dev, full_rows, 32u32, .E4)?
+    r.post_blend(stage_in, adapter, model.post_input_scale_va, model.post_adapter_scale_va, raw_merged, merged, d0, full_lv)
+    r.free(stage_in)
+    r.free(adapter)
+
+    let ph_post = r.take_phase(FULL_LEVEL)
+    let (_, raw_post_opt) = r.encode_fused_block(dev, merged, model.post_block, full_lv, ph_post, .Some(raw_merged), false, true)?
+    r.free(merged)
+    r.free(raw_merged)
+    let raw_post = expect_act(raw_post_opt, "raw_post")?
+    r.gemm_f16(raw_post, model.head_va, 32u32, 4u32, 16u32, head_va, 0u64, F_OUT_F32)
+    r.free(raw_post)
+}
+
+/// Record the full 71-block or 31-block OpenDLSS-NR network graph into a
+/// replayable `GraphPlan`. Lazily builds the `int8`/`mxint8` weight bank on
+/// `model` when required. `features_va` points to `f32 [full_rows][16]` and
+/// `head_va` points to `f32 [full_rows][4]`.
+pub fn record_network(
+    dev: metal_core.device.Device,
+    mut model: NrModel,
+    geom: NrGeometry,
+    precision: NrPrecision,
+    mut pool: ActivationPool,
+    features_va: u64,
+    head_va: u64,
+    capture_boundaries: bool,
+) -> GraphPlan needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if model.is_destroyed() {
+        fail .Destroyed { message: "nr: model has been destroyed" }
+    }
+    let is_quant = match precision {
+        .Int8 => {
+            model.ensure_int8(dev)?
+            true
+        }
+        .MxInt8 => {
+            model.ensure_mxint8(dev)?
+            true
+        }
+        .Fast | .Exact => false
+    }
+    let initial_in_use = pool.in_use_count()
+    let snap = pool.snapshot_in_use()
+    let moved_pool = std.mem.replace(mut pool, ActivationPool.new())
+    let rec = Recorder {
+        pool: move moved_pool
+        precision: precision
+        capture_boundaries: capture_boundaries
+        ops: Vec.with_capacity(600u64)
+        slab: ParamSlab.with_capacity(600u64 * PARAM_STRIDE)
+        captures: []
+        dispatches: 0u32
+        window_phases: [0u32; 6]
+    }
+    let res = if is_quant {
+        try record_network_quant(mut rec, dev, model, geom, features_va, head_va)
+    } else {
+        try record_network_fp8(mut rec, dev, model, geom, features_va, head_va)
+    }
+    let final_in_use = rec.pool.in_use_count()
+    pool = std.mem.replace(mut rec.pool, ActivationPool.new())
+    match res {
+        .Err(e) => {
+            pool.restore_in_use(snap)
+            for i in 0u64..rec.captures.len() {
+                rec.captures[i].destroy(dev)
+            }
+            fail e
+        }
+        .Ok(()) => {
+            if final_in_use != initial_in_use {
+                pool.restore_in_use(snap)
+                for i in 0u64..rec.captures.len() {
+                    rec.captures[i].destroy(dev)
+                }
+                fail .Metal {
+                    message: "nr: activation slot leak in record_network (initial=$initial_in_use, final=$final_in_use)"
+                }
+            }
+            GraphPlan {
+                dispatches: rec.dispatches
+                ops: move rec.ops
+                slab: move rec.slab
+                captures: move rec.captures
+            }
+        }
+    }
+}
+
+/// Encode a recorded `GraphPlan` into an already-open `ComputeEncoder` after
+/// uploading `plan.slab.buf` at `slab_va`, appending every used pipeline and
+/// capture buffer handle to `keep`.
+priv fn encode_plan_tracked(
+    enc: port_metal4.ComputeEncoder,
+    table: port_metal4.ArgumentTable,
+    ks: NrKernels,
+    pool: ActivationPool,
+    plan: GraphPlan,
+    slab_va: u64,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let last_pso: Option<PsoId> = .None
+    for i in 0u64..plan.ops.len() {
+        match plan.ops[i] {
+            .Dispatch { pso, param_off, grid, tg } => {
+                table.set_address(metal_core.wrapping_add_u64(slab_va, param_off), 0u32)
+                enc.set_arg_table(table)
+                if last_pso != .Some(pso) {
+                    let pipe = ks.pso(pso)?
+                    enc.set_pso(pipe)
+                    keep.push(pipe.handle())
+                    last_pso = .Some(pso)
+                }
+                enc.dispatch_threadgroups(grid.x, grid.y, grid.z, tg.x, tg.y, tg.z)
+                dispatch_barrier(enc)
+            }
+            .CopyBoundary { capture_idx, src_slot, valid_bytes } => {
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    enc.handle(),
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.STAGE_BLIT,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+                let src = pool.buffer(src_slot)
+                let dst = plan.captures[capture_idx].buf
+                keep.push(dst.handle())
+                if valid_bytes > 0u64 {
+                    try { enc.copy_buffer(src, 0u64, dst, 0u64, valid_bytes)? } catch {
+                        e => fail err_from_metal("copy boundary ${plan.captures[capture_idx].name}", e)
+                    }
+                }
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    enc.handle(),
+                    port_metal4.STAGE_BLIT,
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
+        }
+    }
+}
+
+/// Encode a recorded `GraphPlan` into an already-open `ComputeEncoder` after
+/// uploading `plan.slab.buf` at `slab_va` (synchronous callers that keep `ks`,
+/// `pool`, and `plan` alive through GPU completion).
+pub fn encode_plan(
+    enc: port_metal4.ComputeEncoder,
+    table: port_metal4.ArgumentTable,
+    ks: NrKernels,
+    pool: ActivationPool,
+    plan: GraphPlan,
+    slab_va: u64,
+) needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let last_pso: Option<PsoId> = .None
+    for i in 0u64..plan.ops.len() {
+        match plan.ops[i] {
+            .Dispatch { pso, param_off, grid, tg } => {
+                table.set_address(metal_core.wrapping_add_u64(slab_va, param_off), 0u32)
+                enc.set_arg_table(table)
+                if last_pso != .Some(pso) {
+                    enc.set_pso(ks.pso(pso)?)
+                    last_pso = .Some(pso)
+                }
+                enc.dispatch_threadgroups(grid.x, grid.y, grid.z, tg.x, tg.y, tg.z)
+                dispatch_barrier(enc)
+            }
+            .CopyBoundary { capture_idx, src_slot, valid_bytes } => {
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    enc.handle(),
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.STAGE_BLIT,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+                let src = pool.buffer(src_slot)
+                let dst = plan.captures[capture_idx].buf
+                if valid_bytes > 0u64 {
+                    try { enc.copy_buffer(src, 0u64, dst, 0u64, valid_bytes)? } catch {
+                        e => fail err_from_metal("copy boundary ${plan.captures[capture_idx].name}", e)
+                    }
+                }
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    enc.handle(),
+                    port_metal4.STAGE_BLIT,
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
+        }
+    }
+}

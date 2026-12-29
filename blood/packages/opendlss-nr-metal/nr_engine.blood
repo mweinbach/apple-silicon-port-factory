@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: MIT
+/// Caller-owned OpenDLSS-NR Metal 4 runtime (`NrEngine`), configuration
+/// (`NrPrecision`, `NrStyle`, `NrConfig`), per-frame hook input
+/// (`FrameHookInput`), and benchmark/run result types (`NrBenchResult`,
+/// `NrRunOutput`).
+///
+/// Zero global or TLS slots, zero `.Fs`/`.Env`/`.Clock` capabilities: every
+/// GPU object (pipelines, model weights, ping-pong `RGBA16Float` history
+/// textures, and per-context `ActivationPool`s) is owned by `NrEngine` and
+/// released via idempotent `.destroy(dev)`.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/mod.rs`.
+/// Contains zero NVIDIA software, headers, or model weights.
+namespace opendlss_nr_metal
+
+/// Maximum number of cached `(context_id, w, h)` temporal contexts (LRU).
+pub const MAX_CONTEXTS: u64 = 16u64
+
+/// Matrix-multiplication precision mode.
+@derive(Copy, Eq, Show)
+pub enum NrPrecision {
+    /// Metal 4.1 MPP `metal_fp8_e4m3_format` `matmul2d` (fused C=32/MLP/norm+attn).
+    Fast
+    /// Metal 4.0+ MPP `int8_t x int8_t -> int32_t` (per-channel weight, dynamic
+    /// per-row activation; targets Metal 4.0+ devices without FP8 tensor support).
+    Int8
+    /// Metal 4.1 (27.3+) OCP MXINT8 (`int8_t` + block-32 UE8M0 scale plane -> `half`).
+    MxInt8
+    /// Software Ada F13/F24 fixed-point dot product (slow, bit-exact reference).
+    Exact
+}
+
+/// Parse a precision string (matching `PORT_NR_PRECISION`; defaults to `Fast`).
+pub fn NrPrecision.parse(raw: str) -> NrPrecision {
+    match trim_ascii_lower(raw) {
+        "exact" | "ref" | "f13" => .Exact
+        "int8" | "i8" => .Int8
+        "mxint8" | "mxi8" => .MxInt8
+        _ => .Fast
+    }
+}
+
+/// Strictly parse a CLI `--precision` string (`fast`, `int8`/`i8`,
+/// `mxint8`/`mxi8`, `exact`), returning `.None` on unrecognized values.
+pub fn NrPrecision.parse_strict(raw: str) -> Option<NrPrecision> {
+    match trim_ascii_lower(raw) {
+        "fast" => .Some(.Fast)
+        "int8" | "i8" => .Some(.Int8)
+        "mxint8" | "mxi8" => .Some(.MxInt8)
+        "exact" => .Some(.Exact)
+        _ => .None
+    }
+}
+
+/// Return the canonical lowercase name of `p`.
+pub fn NrPrecision.as_str(p: NrPrecision) -> str {
+    match p {
+        .Fast => "fast"
+        .Int8 => "int8"
+        .MxInt8 => "mxint8"
+        .Exact => "exact"
+    }
+}
+
+/// Built-in CG2R style preset.
+@derive(Copy, Eq, Show)
+pub enum NrStyle {
+    Off
+    Natural
+    Cinematic
+}
+
+/// Parse a style preset string (`1`/`natural`/`nat`, `2`/`cinematic`/`cine`, else `Off`).
+pub fn NrStyle.parse(raw: str) -> NrStyle {
+    match trim_ascii_lower(raw) {
+        "1" | "natural" | "nat" => .Natural
+        "2" | "cinematic" | "cine" => .Cinematic
+        _ => .Off
+    }
+}
+
+/// Return the shader scalar value (`0.0`, `1.0`, or `2.0`) for `s`.
+pub fn NrStyle.as_f32(s: NrStyle) -> f32 {
+    match s {
+        .Off => 0.0f32
+        .Natural => 1.0f32
+        .Cinematic => 2.0f32
+    }
+}
+
+/// Runtime OpenDLSS-NR configuration resolved from `PORT_NR*` knobs.
+/// Callers supply lookups via `NrConfig.from_lookup` so this package stays `caps: []`.
+@derive(Show)
+pub struct NrConfig {
+    pub enabled: bool = false
+    pub model_dir: Option<str> = .None
+    pub precision: NrPrecision = .Fast
+    pub verify_hashes: bool = true
+    pub temporal: bool = true
+    pub style: NrStyle = .Off
+    pub intensity: f32 = 1.0f32
+    pub color_strength: f32 = 1.0f32
+    pub paper_white: f32 = 1.0f32
+    pub local_tone: f32 = 1.0f32
+    pub local_structure: f32 = 1.0f32
+    pub skin_structure: f32 = -1.0f32
+    pub auto_mask: bool = true
+}
+
+/// Return the default (disabled, `Fast`, `Off` style, `temporal = true`) config.
+pub fn NrConfig.defaults() -> NrConfig {
+    NrConfig {}
+}
+
+priv fn parse_bool_knob(raw: str) -> bool {
+    match trim_ascii_lower(raw) {
+        "1" | "true" | "yes" | "on" => true
+        _ => false
+    }
+}
+
+priv fn lookup_nonempty(get: str -> Option<str>, name: str) -> Option<str> {
+    match get(name) {
+        .Some(v) => {
+            if v.trim().is_empty() { .None } else { .Some(v) }
+        }
+        .None => .None
+    }
+}
+
+priv fn lookup_f32(get: str -> Option<str>, name: str, default: f32, lo: f32, hi: f32) -> f32 {
+    let .Some(raw) = lookup_nonempty(get, name) else {
+        return default
+    }
+    let .Ok(v64) = try std.num.parse_f64(raw.trim()) else {
+        return default
+    }
+    let v = v64.to_f32()
+    if !std.f32.is_finite(v) {
+        return default
+    }
+    std.f32.clamp(v, lo, hi)
+}
+
+/// Parse `NrConfig` from a caller-provided key/value lookup closure (e.g.
+/// wrapping `std.sys.Env.var` in a caller with `.Env`), keeping `caps: []`.
+pub fn NrConfig.from_lookup(get: str -> Option<str>) -> NrConfig {
+    let model_dir = lookup_nonempty(get, "PORT_NR_MODEL")
+    let enabled = match lookup_nonempty(get, "PORT_NR") {
+        .Some(v) => parse_bool_knob(v)
+        .None => false
+    }
+    let precision: NrPrecision = match lookup_nonempty(get, "PORT_NR_PRECISION") {
+        .Some(v) => NrPrecision.parse(v)
+        .None => .Fast
+    }
+    let verify_hashes = match lookup_nonempty(get, "PORT_NR_VERIFY") {
+        .Some(v) => parse_bool_knob(v)
+        .None => true
+    }
+    let temporal = match lookup_nonempty(get, "PORT_NR_TEMPORAL") {
+        .Some(v) => parse_bool_knob(v)
+        .None => true
+    }
+    let style: NrStyle = match lookup_nonempty(get, "PORT_NR_STYLE") {
+        .Some(v) => NrStyle.parse(v)
+        .None => .Off
+    }
+    let skin_raw = lookup_f32(get, "PORT_NR_SKIN_STRUCTURE", -1.0f32, -1.0f32, 2.0f32)
+    let auto_mask = match lookup_nonempty(get, "PORT_NR_AUTO_MASK") {
+        .Some(v) => parse_bool_knob(v)
+        .None => true
+    }
+    NrConfig {
+        enabled: enabled
+        model_dir: move model_dir
+        precision: precision
+        verify_hashes: verify_hashes
+        temporal: temporal
+        style: style
+        intensity: lookup_f32(get, "PORT_NR_INTENSITY", 1.0f32, 0.0f32, 1.0f32)
+        color_strength: lookup_f32(get, "PORT_NR_COLOR_STRENGTH", 1.0f32, 0.0f32, 1.0f32)
+        paper_white: lookup_f32(get, "PORT_NR_PAPER_WHITE", 1.0f32, 0.05f32, 10_000.0f32)
+        local_tone: lookup_f32(get, "PORT_NR_LOCAL_TONE", 1.0f32, 0.0f32, 2.0f32)
+        local_structure: lookup_f32(get, "PORT_NR_LOCAL_STRUCTURE", 1.0f32, 0.0f32, 2.0f32)
+        skin_structure: if skin_raw < 0.0f32 { -1.0f32 } else { skin_raw }
+        auto_mask: auto_mask
+    }
+}
+
+/// Per-frame GPU hook inputs passed to `NrEngine.encode_frame`.
+/// Intentionally omits `@derive(Copy)` (`> 64 B`).
+pub struct FrameHookInput {
+    pub context_id: u64
+    pub render_size: [u32; 2]
+    pub out_size: [u32; 2]
+    pub src_tex: port_metal4.Texture
+    pub src_origin: [u32; 2]
+    pub dst_tex: port_metal4.Texture
+    pub dst_origin: [u32; 2]
+    pub fmt: u32
+    pub motion_tex: Option<port_metal4.Texture>
+    pub motion_origin: [u32; 2]
+    pub mv_max: [u32; 2]
+    pub motion_vector_scale: [f32; 2]
+    pub out_res_mv: bool
+    pub jitter_offset: [f32; 2]
+    pub jittered_mv: bool
+    pub exposure_tex: Option<port_metal4.Texture>
+    pub reset: bool
+}
+
+/// Timing and memory summary returned by `NrSession.bench`.
+/// Uses `MTL4CommitFeedback` GPU execution timestamps (`gpu_end_time - gpu_start_time`),
+/// requiring no `.Clock` capability. Omits `@derive(Copy)` (`> 64 B`).
+@derive(Show)
+pub struct NrBenchResult {
+    pub block_count: u32
+    pub precision: NrPrecision
+    pub geometry: NrGeometry
+    pub dispatches: u32
+    pub weight_bytes: u64
+    pub pool_bytes: u64
+    pub peak_live_bytes: u64
+    pub min_ms: f64
+    pub median_ms: f64
+    pub mean_ms: f64
+}
+
+/// Output of one synchronous `NrSession.run_features` execution.
+pub struct NrRunOutput {
+    pub head: Vec<f32>
+    pub boundaries: Map<str, Vec<u8>>
+    pub dispatches: u32
+    pub elapsed_ms: f64
+    pub pool_bytes: u64
+    pub peak_live_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv struct CtxKey {
+    pub context_id: u64
+    pub w: u32
+    pub h: u32
+}
+
+priv struct NrContext {
+    pub key: CtxKey
+    pub geom: NrGeometry
+    pub hist: [port_metal4.Texture; 2]
+    pub write_idx: u64
+    pub initialized: bool
+    pub frame_seed: u32
+    pub last_render_size: [u32; 2]
+    pub prev_jitter: [f32; 2]
+    pub last_used: u64
+    pub pool: ActivationPool
+    pub features_slot: u64
+    pub head_slot: u64
+}
+
+priv fn new_history_texture(
+    dev: metal_core.device.Device,
+    w: u32,
+    h: u32,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    alloc_tex2d(
+        dev,
+        w,
+        h,
+        port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+        port_metal4.STORAGE_MODE_PRIVATE,
+        port_metal4.TEXTURE_USAGE_SHADER_READ | port_metal4.TEXTURE_USAGE_SHADER_WRITE,
+        "port_nr_history",
+    )?
+}
+
+priv fn NrContext.new(
+    dev: metal_core.device.Device,
+    key: CtxKey,
+    geom: NrGeometry,
+    render_size: [u32; 2],
+    jitter: [f32; 2],
+    tick: u64,
+) -> NrContext needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let h0 = new_history_texture(dev, key.w, key.h)?
+    let h1 = match (try new_history_texture(dev, key.w, key.h)) {
+        .Ok(t) => t
+        .Err(e) => {
+            retire_resident(dev, h0.handle())
+            fail e
+        }
+    }
+    let pool = ActivationPool.new()
+    let full_alloc = align_rows(geom.full_rows()).to_u64()
+    let slots_res = try {
+        let feat_slot = pool.acquire(dev, checked_mul(full_alloc, 64u64, "ctx features")?)?
+        let head_slot = pool.acquire(dev, checked_mul(full_alloc, 16u64, "ctx head")?)?
+        (feat_slot, head_slot)
+    }
+    let (features_slot, head_slot) = match slots_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            pool.destroy(dev)
+            retire_resident(dev, h0.handle())
+            retire_resident(dev, h1.handle())
+            fail e
+        }
+    }
+    NrContext {
+        key: key
+        geom: geom
+        hist: [h0, h1]
+        write_idx: 0u64
+        initialized: false
+        frame_seed: 0u32
+        last_render_size: render_size
+        prev_jitter: jitter
+        last_used: tick
+        pool: move pool
+        features_slot: features_slot
+        head_slot: head_slot
+    }
+}
+
+priv fn NrContext.retire(
+    mut c: NrContext,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    retire_resident(dev, c.hist[0u64].handle())
+    retire_resident(dev, c.hist[1u64].handle())
+    c.hist = [port_metal4.Texture.null(), port_metal4.Texture.null()]
+    c.pool.destroy(dev)
+}
+
+/// Reusable, caller-owned OpenDLSS-NR Metal 4 runtime (loaded model + compiled
+/// kernels + bounded LRU of per-context ping-pong history and activation pools).
+///
+/// Zero global or TLS slots; call `engine.destroy(dev)` once referencing GPU
+/// work completes (idempotent).
+pub struct NrEngine {
+    pub config: NrConfig
+    pub model: NrModel
+    priv kernels: Option<NrKernels>
+    priv contexts: Vec<NrContext>
+    priv tick: u64
+    priv destroyed: bool
+}
+
+/// Construct an `NrEngine` from caller-supplied `manifest_json` and `stages`
+/// bytes on `dev`. Validates `config.precision` against compiled tiers and
+/// eagerly builds the `int8`/`mxint8` weight bank when required.
+pub fn NrEngine.from_bytes(
+    dev: metal_core.device.Device,
+    manifest_json: str,
+    stages: [NrNamedBytes],
+    move config: NrConfig,
+) -> NrEngine needs { NrSys } fails { NrError } {
+    let ks = NrKernels.compile(dev)?
+    if (try ks.check_precision(config.precision)) is .Err(e) {
+        ks.destroy(dev)
+        fail e
+    }
+    let model = match (try NrModel.load_bytes(dev, manifest_json, stages, config.verify_hashes)) {
+        .Ok(m) => m
+        .Err(e) => {
+            ks.destroy(dev)
+            fail e
+        }
+    }
+    let q_res: Result<(), NrError> = match config.precision {
+        .Int8 => try model.ensure_int8(dev)
+        .MxInt8 => try model.ensure_mxint8(dev)
+        .Fast | .Exact => .Ok(())
+    }
+    if q_res is .Err(e) {
+        model.destroy(dev)
+        ks.destroy(dev)
+        fail e
+    }
+    NrEngine {
+        config: move config
+        model: move model
+        kernels: .Some(move ks)
+        contexts: []
+        tick: 1u64
+        destroyed: false
+    }
+}
+
+/// Return a copy of the loaded model's `NrTopology`.
+pub fn NrEngine.topology(e: NrEngine) -> NrTopology {
+    clone_topology(e.model.topology)
+}
+
+/// Return the loaded model's block count (`71` or `31`).
+pub fn NrEngine.block_count(e: NrEngine) -> u32 {
+    e.model.topology.block_count
+}
+
+/// Return the precision tiers currently supported by `e`'s compiled kernels.
+pub fn NrEngine.available_precisions(e: NrEngine) -> Vec<NrPrecision> {
+    if e.destroyed {
+        return []
+    }
+    match e.kernels {
+        .Some(ks) => ks.available_precisions()
+        .None => []
+    }
+}
+
+/// Return true if `e` supports `p` (and has not been destroyed).
+pub fn NrEngine.has_precision(e: NrEngine, p: NrPrecision) -> bool {
+    if e.destroyed {
+        return false
+    }
+    match e.kernels {
+        .Some(ks) => (try ks.check_precision(p)).is_ok()
+        .None => false
+    }
+}
+
+/// Return the number of currently cached temporal contexts (`<= MAX_CONTEXTS`).
+pub fn NrEngine.context_count(e: NrEngine) -> u64 {
+    e.contexts.len()
+}
+
+/// Return true after `NrEngine.destroy(dev)` has been called.
+pub fn NrEngine.is_destroyed(e: NrEngine) -> bool {
+    e.destroyed
+}
+
+/// Encode `preprocess_frame -> NR network -> composite_frame` into an open
+/// `MTL4ComputeCommandEncoder` (caller must ensure `src_tex != dst_tex` and
+/// restore its own argument table/PSO). Appends engine-owned Metal handles
+/// referenced by this frame to `keep` so async callers can retain them across
+/// GPU execution.
+pub fn NrEngine.encode_frame(
+    mut e: NrEngine,
+    dev: metal_core.device.Device,
+    enc: port_metal4.ComputeEncoder,
+    table: port_metal4.ArgumentTable,
+    mut ring: metal_core.upload.PooledUploadRing,
+    input: FrameHookInput,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if e.destroyed || e.kernels.is_none() {
+        fail .Destroyed { message: "nr: engine has been destroyed" }
+    }
+    let precision = e.config.precision
+    if e.kernels is .Some(ks_chk) {
+        ks_chk.check_precision(precision)?
+    }
+    let w = input.out_size[0u64]
+    let h = input.out_size[1u64]
+    let geom = NrGeometry.from_valid(w, h)?
+    let key = CtxKey { context_id: input.context_id, w: w, h: h }
+    let tick = e.tick
+    e.tick = wrapping_inc_u64(e.tick)
+
+    let found_idx: Option<u64> = .None
+    for i in 0u64..e.contexts.len() {
+        if e.contexts[i].key == key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let evicted: Option<NrContext> = .None
+    let idx: u64 = match found_idx {
+        .Some(i) => i
+        .None => {
+            if e.contexts.len() >= MAX_CONTEXTS {
+                let lru_idx: u64 = 0u64
+                let lru_tick = e.contexts[0u64].last_used
+                for j in 1u64..e.contexts.len() {
+                    if e.contexts[j].last_used < lru_tick {
+                        lru_tick = e.contexts[j].last_used
+                        lru_idx = j
+                    }
+                }
+                if (try e.contexts.swap_remove(lru_idx)) is .Ok(old) {
+                    evicted = .Some(move old)
+                }
+            }
+            let fresh = NrContext.new(dev, key, geom, input.render_size, input.jitter_offset, tick)?
+            e.contexts.push(move fresh)
+            e.contexts.len() - 1u64
+        }
+    }
+    defer {
+        if std.mem.take(mut evicted) is .Some(old_ctx) {
+            let mut_old = move old_ctx
+            mut_old.retire(dev)
+        }
+    }
+
+    e.contexts[idx].last_used = tick
+    let reset = input.reset || !e.contexts[idx].initialized || !e.config.temporal
+    let seed = e.contexts[idx].frame_seed
+    e.contexts[idx].frame_seed = wrapping_inc_u32(e.contexts[idx].frame_seed)
+
+    let jx: f32 = if std.f32.is_finite(input.jitter_offset[0u64]) { input.jitter_offset[0u64] } else { 0.0f32 }
+    let jy: f32 = if std.f32.is_finite(input.jitter_offset[1u64]) { input.jitter_offset[1u64] } else { 0.0f32 }
+    let mv_ref_w = std.num.max(if input.out_res_mv { w } else { input.render_size[0u64] }, 1u32).to_f32()
+    let mv_ref_h = std.num.max(if input.out_res_mv { h } else { input.render_size[1u64] }, 1u32).to_f32()
+    let mv_uv_x: f32 = if std.f32.is_finite(input.motion_vector_scale[0u64]) {
+        input.motion_vector_scale[0u64] / mv_ref_w
+    } else {
+        0.0f32
+    }
+    let mv_uv_y: f32 = if std.f32.is_finite(input.motion_vector_scale[1u64]) {
+        input.motion_vector_scale[1u64] / mv_ref_h
+    } else {
+        0.0f32
+    }
+    let same_render = e.contexts[idx].last_render_size[0u64] == input.render_size[0u64]
+        && e.contexts[idx].last_render_size[1u64] == input.render_size[1u64]
+    let mv_jit_x: f32 = if input.jittered_mv && !reset && same_render {
+        (e.contexts[idx].prev_jitter[0u64] - jx) / std.num.max(input.render_size[0u64], 1u32).to_f32()
+    } else {
+        0.0f32
+    }
+    let mv_jit_y: f32 = if input.jittered_mv && !reset && same_render {
+        (e.contexts[idx].prev_jitter[1u64] - jy) / std.num.max(input.render_size[1u64], 1u32).to_f32()
+    } else {
+        0.0f32
+    }
+    let write_idx = e.contexts[idx].write_idx
+    let read_idx = write_idx ^ 1u64
+    let hist_prev = e.contexts[idx].hist[read_idx]
+    let hist_next = e.contexts[idx].hist[write_idx]
+    e.contexts[idx].write_idx = read_idx
+    e.contexts[idx].initialized = true
+    e.contexts[idx].last_render_size = input.render_size
+    e.contexts[idx].prev_jitter = [jx, jy]
+
+    let is_float_hdr = input.fmt == port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+        || input.fmt == PIXEL_FORMAT_RG11B10_FLOAT
+        || input.fmt == port_metal4.PIXEL_FORMAT_RGBA32_FLOAT
+    let is_linear_ldr = input.fmt == port_metal4.PIXEL_FORMAT_RGBA8_UNORM_SRGB
+        || input.fmt == port_metal4.PIXEL_FORMAT_BGRA8_UNORM_SRGB
+    let flags: u32 = 0u32
+    if !reset {
+        flags |= FRAME_HISTORY_VALID
+    }
+    if input.motion_tex.is_some() {
+        flags |= FRAME_HAS_MOTION
+    }
+    if input.exposure_tex.is_some() {
+        flags |= FRAME_HAS_EXPOSURE
+    }
+    if is_float_hdr {
+        flags |= FRAME_FLOAT_HDR
+    } else if is_linear_ldr {
+        flags |= FRAME_LINEAR_LDR
+    }
+
+    let g_copy = e.contexts[idx].geom
+    let feat_va = e.contexts[idx].pool.va(e.contexts[idx].features_slot)
+    let head_va = e.contexts[idx].pool.va(e.contexts[idx].head_slot)
+    let auto_mask_f: f32 = if e.config.auto_mask { 1.0f32 } else { 0.0f32 }
+    let style_f = e.config.style.as_f32()
+
+    let base_fp = NrFrameParams {
+        buf_va: feat_va
+        full_w: g_copy.full_width
+        full_h: g_copy.full_height
+        valid_w: w
+        valid_h: h
+        src_origin_x: input.src_origin[0u64]
+        src_origin_y: input.src_origin[1u64]
+        mv_origin_x: input.motion_origin[0u64]
+        mv_origin_y: input.motion_origin[1u64]
+        mv_max_x: input.mv_max[0u64]
+        mv_max_y: input.mv_max[1u64]
+        out_origin_x: input.dst_origin[0u64]
+        out_origin_y: input.dst_origin[1u64]
+        mv_uv_scale_x: mv_uv_x
+        mv_uv_scale_y: mv_uv_y
+        mv_jitter_x: mv_jit_x
+        mv_jitter_y: mv_jit_y
+        auto_mask: auto_mask_f
+        paper_white: e.config.paper_white
+        color_strength: e.config.color_strength
+        intensity: e.config.intensity
+        local_tone: e.config.local_tone
+        local_structure: e.config.local_structure
+        skin_structure: e.config.skin_structure
+        style: style_f
+        blend_scale: e.model.blend_scale
+        seed: seed
+        flags: flags
+        pad0: 0u32
+    }
+    let pre_bytes = base_fp.to_bytes()
+    base_fp.buf_va = head_va
+    let comp_bytes = base_fp.to_bytes()
+
+    let pool = std.mem.replace(mut e.contexts[idx].pool, ActivationPool.new())
+    let plan_res = try record_network(dev, mut e.model, g_copy, precision, mut pool, feat_va, head_va, false)
+    e.contexts[idx].pool = move pool
+    let plan = match plan_res {
+        .Ok(pl) => pl
+        .Err(err) => fail err
+    }
+    defer plan.destroy(dev)
+
+    let pre_va = try { ring.alloc_addr(dev, pre_bytes, PARAM_STRIDE)? } catch {
+        err => fail err_from_core("upload preprocess params", err)
+    }
+    let comp_va = try { ring.alloc_addr(dev, comp_bytes, PARAM_STRIDE)? } catch {
+        err => fail err_from_core("upload composite params", err)
+    }
+    let slab_va = try { ring.alloc_addr(dev, plan.slab.buf, PARAM_STRIDE)? } catch {
+        err => fail err_from_core("upload graph param slab", err)
+    }
+
+    let .Some(ks) = e.kernels else {
+        fail .Destroyed { message: "nr: engine has been destroyed" }
+    }
+    let motion_bind = input.motion_tex ?? hist_prev
+    let exp_bind = input.exposure_tex ?? hist_prev
+
+    table.set_address(pre_va, 0u32)
+    table.set_texture(input.src_tex.gpu_resource_id(), 0u32)
+    table.set_texture(hist_prev.gpu_resource_id(), 1u32)
+    table.set_texture(motion_bind.gpu_resource_id(), 2u32)
+    table.set_texture(exp_bind.gpu_resource_id(), 3u32)
+    enc.set_arg_table(table)
+    enc.set_pso(ks.ops.preprocess_frame)
+    enc.dispatch_threadgroups(
+        div_ceil_u32(g_copy.full_width, 8u32),
+        div_ceil_u32(g_copy.full_height, 8u32),
+        1u32,
+        8u32,
+        8u32,
+        1u32,
+    )
+    dispatch_barrier(enc)
+
+    encode_plan_tracked(enc, table, ks, e.contexts[idx].pool, plan, slab_va, mut keep)?
+
+    table.set_address(comp_va, 0u32)
+    table.set_texture(input.src_tex.gpu_resource_id(), 0u32)
+    table.set_texture(hist_prev.gpu_resource_id(), 1u32)
+    table.set_texture(motion_bind.gpu_resource_id(), 2u32)
+    table.set_texture(exp_bind.gpu_resource_id(), 3u32)
+    table.set_texture(input.dst_tex.gpu_resource_id(), 4u32)
+    table.set_texture(hist_next.gpu_resource_id(), 5u32)
+    enc.set_arg_table(table)
+    enc.set_pso(ks.ops.composite_frame)
+    enc.dispatch_threadgroups(
+        div_ceil_u32(w, 8u32),
+        div_ceil_u32(h, 8u32),
+        1u32,
+        8u32,
+        8u32,
+        1u32,
+    )
+
+    keep.push(ks.ops.preprocess_frame.handle())
+    keep.push(ks.ops.composite_frame.handle())
+    keep.push(e.model.buffer().handle())
+    if e.model.int8_buffer() is .Some(b8) {
+        keep.push(b8.handle())
+    }
+    if e.model.mxint8_buffer() is .Some(bmx) {
+        keep.push(bmx.handle())
+    }
+    keep.push(hist_prev.handle())
+    keep.push(hist_next.handle())
+    activation_pool_push_handles(e.contexts[idx].pool, mut keep)
+}
+
+/// Evict and retire all cached temporal contexts for `context_id`.
+pub fn NrEngine.evict_context(
+    mut e: NrEngine,
+    dev: metal_core.device.Device,
+    context_id: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while i < e.contexts.len() {
+        if e.contexts[i].key.context_id == context_id {
+            if (try e.contexts.swap_remove(i)) is .Ok(old) {
+                let mut_old = move old
+                mut_old.retire(dev)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Idempotently destroy `e`, retiring all cached contexts, model weight
+/// buffers, and compiled Metal 4 pipelines (leaving `dev` alive for caller).
+pub fn NrEngine.destroy(
+    mut e: NrEngine,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if e.destroyed {
+        return
+    }
+    e.destroyed = true
+    let empty: Vec<NrContext> = []
+    let drained = std.mem.replace(mut e.contexts, move empty)
+    for i in 0u64..drained.len() {
+        drained[i].retire(dev)
+    }
+    e.model.destroy(dev)
+    if std.mem.take(mut e.kernels) is .Some(ks) {
+        let mut_ks = move ks
+        mut_ks.destroy(dev)
+    }
+}

@@ -1,0 +1,1856 @@
+// SPDX-License-Identifier: MIT
+/// Live Metal 4 GPU and integration tests for `opendlss_nr_metal`.
+///
+/// Always exercises `ops` and `exact` tiers on the live Metal 4 device (never
+/// skipped). Optional `int8`, `fast`, and `mxint8` tier checks run whenever
+/// the host device exposes those sentinel kernels; optional `PORT_NR_NUMERICS_BIN`
+/// cross-check runs when set.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/tests.rs`.
+namespace opendlss_nr_metal
+
+@derive(Copy, Eq)
+priv struct TestRng {
+    pub state: u32
+}
+
+priv fn TestRng.next(mut r: TestRng) -> u32 {
+    r.state ^= r.state << 13u32
+    r.state ^= r.state >> 17u32
+    r.state ^= r.state << 5u32
+    r.state
+}
+
+priv fn TestRng.small_e4(mut r: TestRng) -> u8 {
+    let v = r.next()
+    let sign = ((v >> 7u32) & 1u32).to_u8()
+    let exp = (3u32 + (v & 3u32)).to_u8() // 2^-4 .. 2^-1
+    let man = ((v >> 2u32) & 7u32).to_u8()
+    (sign << 7u8) | (exp << 3u8) | man
+}
+
+priv fn finite_half(draw: u32) -> u16 {
+    let b = (draw & 0xFFFFu32).to_u16()
+    if (b & 0x7C00u16) == 0x7C00u16 {
+        b & 0x7BFFu16
+    } else {
+        b
+    }
+}
+
+priv fn is_half_nan(b: u16) -> bool {
+    (b & 0x7C00u16) == 0x7C00u16 && (b & 0x03FFu16) != 0u16
+}
+
+priv fn e4_ulp_dist(a: u8, b: u8) -> u32 {
+    if ((a ^ b) & 0x80u8) == 0u8 {
+        let d = a.to_i32() - b.to_i32()
+        (if d < 0i32 { -d } else { d }).to_u32()
+    } else {
+        (a & 0x7Fu8).to_u32() + (b & 0x7Fu8).to_u32()
+    }
+}
+
+priv fn u16_slice_to_bytes(data: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        out.push_u16_le(data[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u32_slice_to_bytes(data: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 4u64)
+    for i in 0u64..data.len() {
+        out.push_u32_le(data[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bytes_to_u16_vec(bytes: [u8]) -> Vec<u16> {
+    let n = bytes.len() / 2u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(std.bytes.load_u16_le(bytes, i * 2u64))
+    }
+    out
+}
+
+priv fn bytes_to_u32_vec(bytes: [u8]) -> Vec<u32> {
+    let n = bytes.len() / 4u64
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(std.bytes.load_u32_le(bytes, i * 4u64))
+    }
+    out
+}
+
+priv fn make_f32_filled(len: u64, val: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(val)
+    }
+    out
+}
+
+priv fn make_shared_bytes(
+    dev: metal_core.device.Device,
+    data: [u8],
+    label: str,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let b = alloc_shared_buf(dev, std.num.max(data.len(), 16u64), label)?
+    if !data.is_empty() {
+        let wr = try write_buf(b, 0u64, data, label)
+        if wr is .Err(e) {
+            retire_resident(dev, b.handle())
+            fail e
+        }
+    }
+    b
+}
+
+priv fn read_shared_bytes(
+    b: port_metal4.Buffer,
+    len: u64,
+    label: str,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let out = zero_vec(len)
+    if len > 0u64 {
+        try { b.read(0u64, mut out)? } catch {
+            e => fail err_from_metal("read $label", e)
+        }
+    }
+    out
+}
+
+priv struct GpuRunner {
+    pub dev: metal_core.device.Device
+    pub queue: port_metal4.CommandQueue
+    pub alloc: port_metal4.CommandAllocator
+    pub cb: port_metal4.CommandBuffer
+    pub table: port_metal4.ArgumentTable
+    pub ring: metal_core.upload.PooledUploadRing
+}
+
+priv fn GpuRunner.new(
+    dev: metal_core.device.Device,
+) -> GpuRunner needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let queue = try { port_metal4.CommandQueue.new_labeled(dev.dev, "nr_test")? } catch {
+        e => fail err_from_metal("test queue", e)
+    }
+    dev.attach_residency(queue)
+    let alloc = match (try port_metal4.CommandAllocator.new(dev.dev)) {
+        .Ok(a) => a
+        .Err(e) => {
+            port_metal4.release(queue.handle())
+            fail err_from_metal("test alloc", e)
+        }
+    }
+    let cb = match (try port_metal4.CommandBuffer.new(dev.dev)) {
+        .Ok(c) => c
+        .Err(e) => {
+            port_metal4.release(alloc.handle())
+            port_metal4.release(queue.handle())
+            fail err_from_metal("test cb", e)
+        }
+    }
+    let table = match (try new_nr_table(dev.dev, "nr_test")) {
+        .Ok(t) => t
+        .Err(e) => {
+            port_metal4.release(cb.handle())
+            port_metal4.release(alloc.handle())
+            port_metal4.release(queue.handle())
+            fail e
+        }
+    }
+    GpuRunner {
+        dev: dev.clone()
+        queue: queue
+        alloc: alloc
+        cb: cb
+        table: table
+        ring: metal_core.upload.PooledUploadRing.new(dev)
+    }
+}
+
+priv fn GpuRunner.run_single(
+    mut r: GpuRunner,
+    pso: port_metal4.ComputePipeline,
+    params_bytes: [u8],
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    r.ring.reset_sync()
+    let pva = try { r.ring.alloc_addr(r.dev, params_bytes, PARAM_STRIDE)? } catch {
+        e => fail err_from_core("upload test params", e)
+    }
+    r.alloc.reset()
+    r.cb.begin(r.alloc)
+    let enc = try { r.cb.compute_encoder()? } catch {
+        e => {
+            r.cb.end()
+            fail err_from_metal("test compute_encoder", e)
+        }
+    }
+    r.table.set_address(pva, 0u32)
+    enc.set_arg_table(r.table)
+    enc.set_pso(pso)
+    enc.dispatch_threadgroups(gx, gy, gz, tx, ty, tz)
+    enc.end()
+    port_metal4.release(enc.handle())
+    r.cb.end()
+    let _ = submit_cb_and_wait_ms(r.dev, r.queue, r.cb)?
+}
+
+priv fn GpuRunner.destroy(
+    mut r: GpuRunner,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    r.ring.recycle()
+    port_metal4.release(r.table.handle())
+    port_metal4.release(r.cb.handle())
+    port_metal4.release(r.alloc.handle())
+    port_metal4.release(r.queue.handle())
+    r.dev.commit_residency()
+}
+
+priv fn read_numerics_bin_if_set() -> Option<Map<str, Vec<u8>>> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw_p) = std.sys.Env.var("PORT_NR_NUMERICS_BIN") else {
+        return .None
+    }
+    let p = raw_p.trim()
+    if p.is_empty() {
+        return .None
+    }
+    let .Ok(bytes) = try std.sys.Fs.read(p) else {
+        return .None
+    }
+    if bytes.len() < 12u64 {
+        return .None
+    }
+    let magic = std.bytes.of_str("NRNUM001")
+    for i in 0u64..8u64 {
+        if bytes[i] != magic[i] {
+            return .None
+        }
+    }
+    let count = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    let off: u64 = 12u64
+    let map: Map<str, Vec<u8>> = Map.new()
+    for _ in 0u64..count {
+        if off + 8u64 > bytes.len() {
+            return .None
+        }
+        let tag = std.text.from_utf8_lossy(bytes[off..off + 4u64])
+        let len = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+        off += 8u64
+        if off + len > bytes.len() {
+            return .None
+        }
+        let payload = bytes.slice(off, off + len)
+        map.insert(move tag, move payload)
+        off += len
+    }
+    .Some(move map)
+}
+
+priv fn softmax64_pair(s: [f32; 64], p: u64, par: u64) -> f32 {
+    let k = p * 2u64 + par
+    let a = round_f16(s[k] + s[k + 8u64])
+    let b = round_f16(s[k + 16u64] + s[k + 24u64])
+    let c = round_f16(s[k + 32u64] + s[k + 40u64])
+    let d = round_f16(s[k + 48u64] + s[k + 56u64])
+    let ab = round_f16(a + b)
+    let abc = round_f16(ab + c)
+    round_f16(abc + d)
+}
+
+priv fn softmax64_ref(s: [f32; 64]) -> f32 {
+    let e0 = round_f16(softmax64_pair(s, 0u64, 0u64) + softmax64_pair(s, 1u64, 0u64))
+    let e1 = round_f16(e0 + softmax64_pair(s, 2u64, 0u64))
+    let even = round_f16(e1 + softmax64_pair(s, 3u64, 0u64))
+    let o0 = round_f16(softmax64_pair(s, 0u64, 1u64) + softmax64_pair(s, 1u64, 1u64))
+    let o1 = round_f16(o0 + softmax64_pair(s, 2u64, 1u64))
+    let odd = round_f16(o1 + softmax64_pair(s, 3u64, 1u64))
+    round_f16(even + odd)
+}
+
+priv fn format_tiers(ks: NrKernels) -> str {
+    let ps = ks.available_precisions()
+    let names: Vec<str> = Vec.with_capacity(ps.len())
+    for i in 0u64..ps.len() {
+        names.push(ps[i].as_str())
+    }
+    std.text.join(names, ",")
+}
+
+priv fn require_dev() -> metal_core.device.Device needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let .Some(dev) = metal_core.device() else {
+        fail .Unavailable { message: "no Metal 4 device on host" }
+    }
+    dev
+}
+
+test "nr param struct byte sizes and le serialization" {
+    let b1 = (NrGemmFp8Params { a_va: 0x0102_0304_0506_0708u64, pad1: 0xDEAD_BEEFu32 }).to_bytes()
+    assert b1.len() == 88u64 && b1.len() == NR_GEMM_FP8_PARAMS_BYTES
+    assert std.bytes.load_u64_le(b1, 0u64) == 0x0102_0304_0506_0708u64
+    assert std.bytes.load_u32_le(b1, 84u64) == 0xDEAD_BEEFu32
+
+    let b2 = (NrGemmF16Params { flags: F_OUT_F32, pad0: 0x1122_3344u32 }).to_bytes()
+    assert b2.len() == 56u64 && b2.len() == NR_GEMM_F16_PARAMS_BYTES
+    assert std.bytes.load_u32_le(b2, 48u64) == F_OUT_F32
+    assert std.bytes.load_u32_le(b2, 52u64) == 0x1122_3344u32
+
+    let b3 = (NrOpsParams { out16_va: 0xAABB_CCDD_EEFF_0011u64, dual: 1u32 }).to_bytes()
+    assert b3.len() == 96u64 && b3.len() == NR_OPS_PARAMS_BYTES
+    assert std.bytes.load_u64_le(b3, 56u64) == 0xAABB_CCDD_EEFF_0011u64
+    assert std.bytes.load_u32_le(b3, 88u64) == 1u32
+
+    assert (NrNormParams {}).to_bytes().len() == 40u64
+    assert (NrWinAttnParams { window_count: 77u32 }).to_bytes().len() == 56u64
+    assert (NrGlobAttnParams { pad1: 9u32 }).to_bytes().len() == 40u64
+
+    let b7 = (NrPreprocessProxyParams { seed: 42u32, auto_mask: 1.0f32, style: 2.0f32 }).to_bytes()
+    assert b7.len() == 64u64 && b7.len() == NR_PREPROCESS_PROXY_PARAMS_BYTES
+    assert std.bytes.load_u32_le(b7, 40u64) == 42u32
+    assert std.bytes.load_u32_le(b7, 44u64) == std.f32.to_bits(1.0f32)
+    assert std.bytes.load_u32_le(b7, 60u64) == std.f32.to_bits(2.0f32)
+
+    let b8 = (NrFrameParams { buf_va: 0x1000u64, mv_uv_scale_x: 0.5f32, blend_scale: 0.75f32, flags: FRAME_FLOAT_HDR }).to_bytes()
+    assert b8.len() == 120u64 && b8.len() == NR_FRAME_PARAMS_BYTES
+    assert std.bytes.load_u64_le(b8, 0u64) == 0x1000u64
+    assert std.bytes.load_u32_le(b8, 56u64) == std.f32.to_bits(0.5f32)
+    assert std.bytes.load_u32_le(b8, 104u64) == std.f32.to_bits(0.75f32)
+    assert std.bytes.load_u32_le(b8, 112u64) == FRAME_FLOAT_HDR
+
+    assert (NrFusedWinAttnParams {}).to_bytes().len() == 64u64
+    assert (NrFusedMlpParams {}).to_bytes().len() == 88u64
+    let b11 = (NrFusedBlock32Params { out_f16_va: 0x7777u64, flags: FB_OUT_F16 }).to_bytes()
+    assert b11.len() == 160u64 && b11.len() == NR_FUSED_BLOCK32_PARAMS_BYTES
+    assert std.bytes.load_u64_le(b11, 120u64) == 0x7777u64
+    assert std.bytes.load_u32_le(b11, 152u64) == FB_OUT_F16
+
+    assert (NrQuantParams {}).to_bytes().len() == 48u64
+    assert (NrGemmI8Params {}).to_bytes().len() == 88u64
+
+    let b14 = (NrSelftestParams { in_va: 0x11u64, out_va: 0x22u64, count: 256u32, pad0: 0u32 }).to_bytes()
+    assert b14.len() == 24u64 && b14.len() == NR_SELFTEST_PARAMS_BYTES
+    assert std.bytes.load_u32_le(b14, 16u64) == 256u32
+
+    // ParamSlab pads every record to 256 bytes with trailing zeros.
+    let slab = ParamSlab.new()
+    let o0 = slab.push_norm(NrNormParams { heads: 8u32 })
+    let o1 = slab.push_quant(NrQuantParams { k: 128u32 })
+    assert o0 == 0u64 && o1 == 256u64 && slab.len() == 512u64
+    let slab_vec = std.bytes.Bytes.into_vec(move slab.buf)
+    assert std.bytes.load_u32_le(slab_vec, 32u64) == 8u32
+    assert slab_vec[40u64] == 0u8 && slab_vec[255u64] == 0u8
+    assert std.bytes.load_u32_le(slab_vec, 256u64 + 28u64) == 128u32
+}
+
+test "nr activation pool best fit reuse and idempotent destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let .Ok(dev) = try require_dev() else { std.r#test.fail_msg("no Metal 4 device"); return }
+        let pool = ActivationPool.new()
+        defer pool.destroy(dev)
+        let .Ok(s_big) = try pool.acquire(dev, 12_000u64) else { std.r#test.fail_msg("acq big"); return }
+        let .Ok(s_mid) = try pool.acquire(dev, 8_000u64) else { std.r#test.fail_msg("acq mid"); return }
+        assert pool.in_use_count() == 2u64
+        assert pool.total_allocated_bytes() == 12_288u64 + 8_192u64
+        assert pool.peak_live_bytes() == 12_288u64 + 8_192u64
+        pool.release(s_big)
+        pool.release(s_mid)
+        assert pool.in_use_count() == 0u64
+        // Best-fit must pick the 8 KiB slot (s_mid) over the 12 KiB slot (s_big).
+        let .Ok(s_fit) = try pool.acquire(dev, 5_000u64) else { std.r#test.fail_msg("acq fit"); return }
+        assert s_fit == s_mid && pool.total_allocated_bytes() == 20_480u64
+        pool.release(s_fit)
+        pool.destroy(dev)
+        pool.destroy(dev)
+        assert pool.in_use_count() == 0u64 && pool.total_allocated_bytes() == 0u64
+    }
+}
+
+test "nr config defaults lookup parsing and tier coupling" {
+    let d = NrConfig.from_lookup { _ => .None }
+    assert !d.enabled
+    assert d.precision == .Fast
+    assert d.style == .Off
+    assert d.verify_hashes
+    assert d.temporal
+    assert d.auto_mask
+    assert std.f32.abs(d.intensity - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(d.skin_structure - (-1.0f32)) < 1.0e-6f32
+
+    let c = NrConfig.from_lookup { k =>
+        match k {
+            "PORT_NR" => .Some("1")
+            "PORT_NR_MODEL" => .Some("/models/nr")
+            "PORT_NR_PRECISION" => .Some("exact")
+            "PORT_NR_STYLE" => .Some("cinematic")
+            "PORT_NR_INTENSITY" => .Some("0.75")
+            "PORT_NR_PAPER_WHITE" => .Some("2.5")
+            "PORT_NR_TEMPORAL" => .Some("0")
+            "PORT_NR_AUTO_MASK" => .Some("0")
+            "PORT_NR_VERIFY" => .Some("false")
+            "PORT_NR_SKIN_STRUCTURE" => .Some("0.5")
+            _ => .None
+        }
+    }
+    assert c.enabled
+    assert c.model_dir == .Some("/models/nr")
+    assert c.precision == .Exact
+    assert c.style == .Cinematic
+    assert !c.verify_hashes && !c.temporal && !c.auto_mask
+    assert std.f32.abs(c.intensity - 0.75f32) < 1.0e-6f32
+    assert std.f32.abs(c.paper_white - 2.5f32) < 1.0e-6f32
+    assert std.f32.abs(c.skin_structure - 0.5f32) < 1.0e-6f32
+
+    assert NrPrecision.parse("fast") == .Fast
+    assert NrPrecision.parse("int8") == .Int8 && NrPrecision.parse("i8") == .Int8
+    assert NrPrecision.parse("mxint8") == .MxInt8 && NrPrecision.parse("MXI8") == .MxInt8
+    assert NrPrecision.parse("ref") == .Exact && NrPrecision.parse("f13") == .Exact
+    assert NrPrecision.parse("unknown") == .Fast
+    assert NrPrecision.parse_strict("unknown").is_none()
+    assert NrPrecision.parse_strict("i8") == .Some(.Int8)
+    assert NrPrecision.Fast.as_str() == "fast"
+    assert NrPrecision.Int8.as_str() == "int8"
+    assert NrPrecision.MxInt8.as_str() == "mxint8"
+    assert NrPrecision.Exact.as_str() == "exact"
+    assert NrStyle.parse("natural") == .Natural && NrStyle.Natural.as_f32() == 1.0f32
+    assert NrStyle.parse("2") == .Cinematic && NrStyle.Cinematic.as_f32() == 2.0f32
+    assert NrStyle.Off.as_f32() == 0.0f32
+
+    // Fast and MxInt8 both strictly require Int8 helper kernels.
+    assert (try check_precision_tiers(.Fast, true, "no fast", false, "no int8", false, "no mx")) is .Err(.UnsupportedPrecision { .. })
+    assert (try check_precision_tiers(.MxInt8, false, "no fast", false, "no int8", true, "no mx")) is .Err(.UnsupportedPrecision { .. })
+    assert (try check_precision_tiers(.Fast, true, "", true, "", false, "")).is_ok()
+    assert (try check_precision_tiers(.MxInt8, false, "", true, "", true, "")).is_ok()
+    assert (try check_precision_tiers(.Exact, false, "no fast", false, "no int8", false, "no mx")).is_ok()
+}
+
+test "nr scalar cpu and gpu match all halfs and optional numerics bin" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let .Ok(dev) = try require_dev() else {
+            std.r#test.fail_msg("no Metal 4 device on host")
+            return
+        }
+        let .Ok(ks) = try NrKernels.compile(dev) else {
+            std.r#test.fail_msg("NrKernels.compile failed")
+            return
+        }
+        defer ks.destroy(dev)
+        let .Ok(runner) = try GpuRunner.new(dev) else {
+            std.r#test.fail_msg("GpuRunner.new failed")
+            return
+        }
+        defer runner.destroy()
+
+        let _ = dbg("nr kernels compiled: pso_count=${ks.compiled_pso_count()} tiers=[${format_tiers(ks)}] raw_fast=${nr_kernels_has_raw_fast(ks)} int8=${ks.has_int8()} raw_mxint8=${nr_kernels_has_raw_mxint8(ks)}")
+        let sections = read_numerics_bin_if_set()
+        let dummy_in = match (try make_shared_bytes(dev, zero_vec(16u64), "st_dummy")) {
+            .Ok(b) => b
+            .Err(e) => { std.r#test.fail_msg(e.message()); return }
+        }
+        defer retire_resident(dev, dummy_in.handle())
+
+        // 1. e4m3_encode over all 65536 half patterns
+        let .Ok(pso_e4) = try nr_kernels_compile_extra(ks, dev, "nr_selftest_e4m3_encode", 256u32, 1u32, 1u32) else {
+            std.r#test.fail_msg("compile nr_selftest_e4m3_encode failed"); return
+        }
+        defer port_metal4.release(pso_e4.handle())
+        let .Ok(out_e4) = try alloc_shared_buf(dev, 65536u64, "st_e4") else {
+            std.r#test.fail_msg("alloc st_e4 failed"); return
+        }
+        defer retire_resident(dev, out_e4.handle())
+        let p_e4 = (NrSelftestParams { in_va: dummy_in.gpu_address(), out_va: out_e4.gpu_address(), count: 65536u32 }).to_bytes()
+        assert (try runner.run_single(pso_e4, p_e4, 256u32, 1u32, 1u32, 256u32, 1u32, 1u32)).is_ok()
+        let .Ok(gpu_e4) = try read_shared_bytes(out_e4, 65536u64, "st_e4") else {
+            std.r#test.fail_msg("read st_e4 failed"); return
+        }
+        for i in 0u64..65536u64 {
+            assert gpu_e4[i] == e4m3_from_f16_bits(i.to_u16())
+        }
+        if sections is .Some(sec) {
+            if sec.get_view("E4EN") is .Some(exp) {
+                assert gpu_e4.len() == exp.len()
+                for i in 0u64..exp.len() { assert gpu_e4[i] == exp[i] }
+            }
+        }
+
+        // 2. e4m3_decode over all 256 bytes
+        let .Ok(pso_dec) = try nr_kernels_compile_extra(ks, dev, "nr_selftest_e4m3_decode", 256u32, 1u32, 1u32) else {
+            std.r#test.fail_msg("compile nr_selftest_e4m3_decode failed"); return
+        }
+        defer port_metal4.release(pso_dec.handle())
+        let .Ok(out_dec) = try alloc_shared_buf(dev, 256u64 * 4u64, "st_dec") else {
+            std.r#test.fail_msg("alloc st_dec failed"); return
+        }
+        defer retire_resident(dev, out_dec.handle())
+        let p_dec = (NrSelftestParams { in_va: dummy_in.gpu_address(), out_va: out_dec.gpu_address(), count: 256u32 }).to_bytes()
+        assert (try runner.run_single(pso_dec, p_dec, 1u32, 1u32, 1u32, 256u32, 1u32, 1u32)).is_ok()
+        let .Ok(raw_dec) = try read_shared_bytes(out_dec, 256u64 * 4u64, "st_dec") else {
+            std.r#test.fail_msg("read st_dec failed"); return
+        }
+        let gpu_dec = bytes_to_u32_vec(raw_dec)
+        for i in 0u64..256u64 {
+            assert gpu_dec[i] == std.f32.to_bits(e4m3_to_f32_zero_nan(i.to_u8()))
+        }
+        if sections is .Some(sec) {
+            if sec.get_view("E4DE") is .Some(exp) {
+                for i in 0u64..256u64 {
+                    if (i & 0x7Fu64) == 0u64 || (i & 0x7Fu64) == 0x7Fu64 { continue }
+                    assert gpu_dec[i] == std.bytes.load_u32_le(exp.view_of(), i * 4u64)
+                }
+            }
+        }
+
+        // 3. f16_bits
+        let f16_count: u64 = 8192u64
+        if sections is .Some(sec) {
+            if sec.get_view("F16B") is .Some(exp) { f16_count = exp.len() / 2u64 }
+        }
+        let rng = TestRng { state: 0x9E37_79B9u32 }
+        let f16_in: Vec<u32> = Vec.with_capacity(f16_count)
+        for _ in 0u64..f16_count { f16_in.push(rng.next()) }
+        let .Ok(in_f16) = try make_shared_bytes(dev, u32_slice_to_bytes(f16_in), "st_f16in") else {
+            std.r#test.fail_msg("alloc st_f16in failed"); return
+        }
+        defer retire_resident(dev, in_f16.handle())
+        let .Ok(out_f16) = try alloc_shared_buf(dev, f16_count * 2u64, "st_f16out") else {
+            std.r#test.fail_msg("alloc st_f16out failed"); return
+        }
+        defer retire_resident(dev, out_f16.handle())
+        let .Ok(pso_f16) = try nr_kernels_compile_extra(ks, dev, "nr_selftest_f16_bits", 256u32, 1u32, 1u32) else {
+            std.r#test.fail_msg("compile nr_selftest_f16_bits failed"); return
+        }
+        defer port_metal4.release(pso_f16.handle())
+        let p_f16 = (NrSelftestParams { in_va: in_f16.gpu_address(), out_va: out_f16.gpu_address(), count: f16_count.to_u32() }).to_bytes()
+        assert (try runner.run_single(pso_f16, p_f16, div_ceil_u32(f16_count.to_u32(), 256u32), 1u32, 1u32, 256u32, 1u32, 1u32)).is_ok()
+        let .Ok(raw_f16) = try read_shared_bytes(out_f16, f16_count * 2u64, "st_f16out") else {
+            std.r#test.fail_msg("read st_f16out failed"); return
+        }
+        let gpu_f16 = bytes_to_u16_vec(raw_f16)
+        for i in 0u64..f16_count {
+            assert gpu_f16[i] == f16_bits(std.f32.from_bits(f16_in[i]))
+            if sections is .Some(sec) {
+                if sec.get_view("F16B") is .Some(exp) {
+                    let e = std.bytes.load_u16_le(exp.view_of(), i * 2u64)
+                    assert gpu_f16[i] == e || (is_half_nan(gpu_f16[i]) && is_half_nan(e))
+                }
+            }
+        }
+
+        // 4. silu, exp_weight, vit_exp_weight over all finite half patterns
+        let h_names: [str; 3] = ["nr_selftest_silu", "nr_selftest_exp_weight", "nr_selftest_vit_exp_weight"]
+        let .Ok(out_h) = try alloc_shared_buf(dev, 65536u64 * 2u64, "st_h16") else {
+            std.r#test.fail_msg("alloc st_h16 failed"); return
+        }
+        defer retire_resident(dev, out_h.handle())
+        let p_h = (NrSelftestParams { in_va: dummy_in.gpu_address(), out_va: out_h.gpu_address(), count: 65536u32 }).to_bytes()
+        for kind in 0u64..3u64 {
+            let .Ok(pso_h) = try nr_kernels_compile_extra(ks, dev, h_names[kind], 256u32, 1u32, 1u32) else {
+                std.r#test.fail_msg("compile ${h_names[kind]} failed"); return
+            }
+            let r_ok = try runner.run_single(pso_h, p_h, 256u32, 1u32, 1u32, 256u32, 1u32, 1u32)
+            port_metal4.release(pso_h.handle())
+            assert r_ok.is_ok()
+            let .Ok(raw_h) = try read_shared_bytes(out_h, 65536u64 * 2u64, "st_h16") else {
+                std.r#test.fail_msg("read st_h16 failed"); return
+            }
+            let got_h = bytes_to_u16_vec(raw_h)
+            for i in 0u64..65536u64 {
+                let b = i.to_u16()
+                if (b & 0x7C00u16) == 0x7C00u16 { continue }
+                let x = f16_to_f32(b)
+                let want: u16 = if kind == 0u64 {
+                    f16_bits(mp_cubic_silu(x))
+                } else if kind == 1u64 {
+                    f16_bits(exp_weight(x))
+                } else {
+                    f16_bits(vit_exp_weight(x))
+                }
+                assert got_h[i] == want
+                if kind <= 1u64 {
+                    if sections is .Some(sec) {
+                        let tag: str = if kind == 0u64 { "SILU" } else { "EXPW" }
+                        if sec.get_view(tag) is .Some(exp) {
+                            assert got_h[i] == std.bytes.load_u16_le(exp.view_of(), i * 2u64)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. ada_fp8_fdpa16
+        let n8: u64 = 2048u64
+        if sections is .Some(sec) {
+            if sec.get_view("FDP8") is .Some(exp) { n8 = exp.len() / 2u64 }
+        }
+        let rng8 = TestRng { state: 0x85EB_CA6Bu32 }
+        let packed8 = std.bytes.Bytes.with_capacity(n8 * 33u64 * 4u64)
+        let exp8_cpu: Vec<u16> = Vec.with_capacity(n8)
+        let a8: [f32; 16] = [0.0f32; 16]
+        let b8: [f32; 16] = [0.0f32; 16]
+        for _ in 0u64..n8 {
+            for j in 0u64..16u64 {
+                a8[j] = e4m3_to_f32_zero_nan((rng8.next() & 0xFFu32).to_u8())
+                packed8.push_u32_le(std.f32.to_bits(a8[j]))
+            }
+            for j in 0u64..16u64 {
+                b8[j] = e4m3_to_f32_zero_nan((rng8.next() & 0xFFu32).to_u8())
+                packed8.push_u32_le(std.f32.to_bits(b8[j]))
+            }
+            let acc = f16_to_f32(finite_half(rng8.next()))
+            packed8.push_u32_le(std.f32.to_bits(acc))
+            exp8_cpu.push(f16_bits(ada_fp8_fdpa16(a8, b8, acc)))
+        }
+        let .Ok(in8) = try make_shared_bytes(dev, packed8, "st_fdp8_in") else {
+            std.r#test.fail_msg("alloc st_fdp8_in failed"); return
+        }
+        defer retire_resident(dev, in8.handle())
+        let .Ok(out8) = try alloc_shared_buf(dev, n8 * 2u64, "st_fdp8_out") else {
+            std.r#test.fail_msg("alloc st_fdp8_out failed"); return
+        }
+        defer retire_resident(dev, out8.handle())
+        let .Ok(pso8) = try nr_kernels_compile_extra(ks, dev, "nr_selftest_fdpa_fp8", 256u32, 1u32, 1u32) else {
+            std.r#test.fail_msg("compile nr_selftest_fdpa_fp8 failed"); return
+        }
+        defer port_metal4.release(pso8.handle())
+        let p8 = (NrSelftestParams { in_va: in8.gpu_address(), out_va: out8.gpu_address(), count: n8.to_u32() }).to_bytes()
+        assert (try runner.run_single(pso8, p8, div_ceil_u32(n8.to_u32(), 256u32), 1u32, 1u32, 256u32, 1u32, 1u32)).is_ok()
+        let .Ok(raw8) = try read_shared_bytes(out8, n8 * 2u64, "st_fdp8_out") else {
+            std.r#test.fail_msg("read st_fdp8_out failed"); return
+        }
+        let gpu8 = bytes_to_u16_vec(raw8)
+        for i in 0u64..n8 {
+            assert gpu8[i] == exp8_cpu[i]
+            if sections is .Some(sec) {
+                if sec.get_view("FDP8") is .Some(exp) {
+                    assert gpu8[i] == std.bytes.load_u16_le(exp.view_of(), i * 2u64)
+                }
+            }
+        }
+
+        // 6. ada_f16_fdpa8
+        let n16: u64 = 2048u64
+        if sections is .Some(sec) {
+            if sec.get_view("FD16") is .Some(exp) { n16 = exp.len() / 2u64 }
+        }
+        let rng16 = TestRng { state: 0xC2B2_AE35u32 }
+        let packed16 = std.bytes.Bytes.with_capacity(n16 * 17u64 * 4u64)
+        let exp16_cpu: Vec<u16> = Vec.with_capacity(n16)
+        let a16: [f32; 8] = [0.0f32; 8]
+        let b16: [f32; 8] = [0.0f32; 8]
+        for _ in 0u64..n16 {
+            for j in 0u64..8u64 {
+                a16[j] = f16_to_f32(finite_half(rng16.next()))
+                packed16.push_u32_le(std.f32.to_bits(a16[j]))
+            }
+            for j in 0u64..8u64 {
+                b16[j] = f16_to_f32(finite_half(rng16.next()))
+                packed16.push_u32_le(std.f32.to_bits(b16[j]))
+            }
+            let acc = f16_to_f32(finite_half(rng16.next()))
+            packed16.push_u32_le(std.f32.to_bits(acc))
+            exp16_cpu.push(f16_bits(ada_f16_fdpa8(a16, b16, acc)))
+        }
+        let .Ok(in16) = try make_shared_bytes(dev, packed16, "st_fdp16_in") else {
+            std.r#test.fail_msg("alloc st_fdp16_in failed"); return
+        }
+        defer retire_resident(dev, in16.handle())
+        let .Ok(out16) = try alloc_shared_buf(dev, n16 * 2u64, "st_fdp16_out") else {
+            std.r#test.fail_msg("alloc st_fdp16_out failed"); return
+        }
+        defer retire_resident(dev, out16.handle())
+        let .Ok(pso16) = try nr_kernels_compile_extra(ks, dev, "nr_selftest_fdpa_f16", 256u32, 1u32, 1u32) else {
+            std.r#test.fail_msg("compile nr_selftest_fdpa_f16 failed"); return
+        }
+        defer port_metal4.release(pso16.handle())
+        let p16 = (NrSelftestParams { in_va: in16.gpu_address(), out_va: out16.gpu_address(), count: n16.to_u32() }).to_bytes()
+        assert (try runner.run_single(pso16, p16, div_ceil_u32(n16.to_u32(), 256u32), 1u32, 1u32, 256u32, 1u32, 1u32)).is_ok()
+        let .Ok(raw16) = try read_shared_bytes(out16, n16 * 2u64, "st_fdp16_out") else {
+            std.r#test.fail_msg("read st_fdp16_out failed"); return
+        }
+        let gpu16 = bytes_to_u16_vec(raw16)
+        for i in 0u64..n16 {
+            assert gpu16[i] == exp16_cpu[i]
+            if sections is .Some(sec) {
+                if sec.get_view("FD16") is .Some(exp) {
+                    assert gpu16[i] == std.bytes.load_u16_le(exp.view_of(), i * 2u64)
+                }
+            }
+        }
+        // Idempotent kernel destroy check
+        ks.destroy(dev)
+        assert ks.is_destroyed()
+        assert ks.compiled_pso_count() == 0u32
+        assert (try ks.check_precision(.Exact)) is .Err(.Destroyed { .. })
+    }
+}
+
+priv fn check_gemm_fp8_case(
+    dev: metal_core.device.Device,
+    ks: NrKernels,
+    mut runner: GpuRunner,
+    mut rng: TestRng,
+    rows: u32,
+    k: u32,
+    n: u32,
+    batches: u32,
+    broadcast: bool,
+    partition: u32,
+    flags: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let in_stride: u32 = if broadcast { k } else { k * batches }
+    let out_stride = n * batches
+    let a_n = (rows * in_stride).to_u64()
+    let b_n = (batches * n * k).to_u64()
+    let o_n = (rows * out_stride).to_u64()
+    let a_bytes: Vec<u8> = Vec.with_capacity(a_n)
+    for _ in 0u64..a_n { a_bytes.push(rng.small_e4()) }
+    let b_bytes: Vec<u8> = Vec.with_capacity(b_n)
+    for _ in 0u64..b_n { b_bytes.push(rng.small_e4()) }
+    let res_e4: Vec<u8> = Vec.with_capacity(o_n)
+    for _ in 0u64..o_n { res_e4.push(rng.small_e4()) }
+    let res_f16: Vec<u16> = Vec.with_capacity(o_n)
+    for _ in 0u64..o_n { res_f16.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+    let aux_f16 = make_u16_filled(n.to_u64(), 0x3800u16)
+
+    let ba = make_shared_bytes(dev, a_bytes, "ga")?
+    defer retire_resident(dev, ba.handle())
+    let bb = make_shared_bytes(dev, b_bytes, "gb")?
+    defer retire_resident(dev, bb.handle())
+    let bre = make_shared_bytes(dev, res_e4, "gre")?
+    defer retire_resident(dev, bre.handle())
+    let brf = make_shared_bytes(dev, u16_slice_to_bytes(res_f16), "grf")?
+    defer retire_resident(dev, brf.handle())
+    let baux = make_shared_bytes(dev, u16_slice_to_bytes(aux_f16), "gaux")?
+    defer retire_resident(dev, baux.handle())
+    let out16_ex = alloc_shared_buf(dev, o_n * 2u64, "go16e")?
+    defer retire_resident(dev, out16_ex.handle())
+    let out8_ex = alloc_shared_buf(dev, o_n, "go8e")?
+    defer retire_resident(dev, out8_ex.handle())
+
+    let res_va: u64 = if (flags & F_RESIDUAL_E4) != 0u32 { bre.gpu_address() } else { brf.gpu_address() }
+    let p = NrGemmFp8Params {
+        a_va: ba.gpu_address(), b_va: bb.gpu_address()
+        out_f16_va: out16_ex.gpu_address(), out_e4_va: out8_ex.gpu_address()
+        res_va: res_va, aux_va: baux.gpu_address()
+        rows: rows, k: k, n: n
+        input_stride: in_stride, output_stride: out_stride
+        batches: batches, partition: partition, flags: flags
+    }
+    runner.run_single(ks.pso(.ExactGemmFp8)?, p.to_bytes(), batches * div_ceil_u32(n, 16u32), div_ceil_u32(rows, 16u32), 1u32, 16u32, 16u32, 1u32)?
+    let g16 = bytes_to_u16_vec(read_shared_bytes(out16_ex, o_n * 2u64, "go16e")?)
+    let g8 = read_shared_bytes(out8_ex, o_n, "go8e")?
+
+    let k64 = k.to_u64()
+    let n64 = n.to_u64()
+    let is64 = in_stride.to_u64()
+    let os64 = out_stride.to_u64()
+    for r in 0u64..rows.to_u64() {
+        for b in 0u64..batches.to_u64() {
+            let a_off = r * is64 + (if broadcast { 0u64 } else { b * k64 })
+            for c in 0u64..n64 {
+                let b_off = (b * n64 + c) * k64
+                let oidx = r * os64 + b * n64 + c
+                let init: f32 = if (flags & F_RESIDUAL) != 0u32 {
+                    let rv = if (flags & F_RESIDUAL_E4) != 0u32 {
+                        e4m3_to_f32_zero_nan(res_e4[oidx])
+                    } else {
+                        f16_to_f32(res_f16[oidx])
+                    }
+                    if (flags & F_SCALE_RESIDUAL) != 0u32 { round_f16(rv * f16_to_f32(aux_f16[c])) } else { rv }
+                } else {
+                    0.0f32
+                }
+                let v = ref_gemm_fp8_element(a_bytes[a_off..a_off + k64], b_bytes[b_off..b_off + k64], k64, partition.to_u64(), init)
+                if (flags & F_SILU) != 0u32 { v = mp_cubic_silu(v) }
+                let hb = f16_bits(v)
+                if (flags & (F_QUANTIZE | F_DUAL)) != 0u32 && g8[oidx] != e4m3_from_f16_bits(hb) {
+                    fail .Metal { message: "exact gemm e4 mismatch (${rows}x${k}x${n} b=$b r=$r c=$c)" }
+                }
+                if (flags & F_QUANTIZE) == 0u32 && g16[oidx] != hb {
+                    fail .Metal { message: "exact gemm f16 mismatch (${rows}x${k}x${n} b=$b r=$r c=$c)" }
+                }
+            }
+        }
+    }
+
+    if nr_kernels_has_raw_fast(ks) {
+        let out16_fa = alloc_shared_buf(dev, o_n * 2u64, "go16f")?
+        defer retire_resident(dev, out16_fa.handle())
+        let out8_fa = alloc_shared_buf(dev, o_n, "go8f")?
+        defer retire_resident(dev, out8_fa.handle())
+        p.out_f16_va = out16_fa.gpu_address()
+        p.out_e4_va = out8_fa.gpu_address()
+        let (tidx, bm, bn) = select_mpp_tile(rows, n)
+        runner.run_single(ks.pso(.FastGemmFp8Epi(tidx))?, p.to_bytes(), batches * div_ceil_u32(n, bn), div_ceil_u32(rows, bm), 1u32, 128u32, 1u32, 1u32)?
+        let f8 = read_shared_bytes(out8_fa, o_n, "go8f")?
+        let f16v = bytes_to_u16_vec(read_shared_bytes(out16_fa, o_n * 2u64, "go16f")?)
+        let max_diff = 0.0f32
+        let worst_ev = 0.0f32
+        let sum_sq: f64 = 0.0
+        for i in 0u64..o_n {
+            if (flags & (F_QUANTIZE | F_DUAL)) != 0u32 {
+                if (f8[i] & 0x7Fu8) == 0x7Fu8 {
+                    fail .Metal { message: "fast gemm produced NaN at $i" }
+                }
+                let fv = e4m3_to_f32_zero_nan(f8[i])
+                let ev = e4m3_to_f32_zero_nan(g8[i])
+                let d = std.f32.abs(fv - ev)
+                sum_sq += d.to_f64() * d.to_f64()
+                if d > max_diff {
+                    max_diff = d
+                    worst_ev = ev
+                }
+                let _ = e4_ulp_dist(f8[i], g8[i])
+            } else {
+                let d = std.f32.abs(f16_to_f32(f16v[i]) - f16_to_f32(g16[i]))
+                sum_sq += d.to_f64() * d.to_f64()
+                if d > max_diff { max_diff = d }
+            }
+        }
+        let rmse = std.f64.sqrt(sum_sq / o_n.to_f64())
+        if rmse >= 0.05 {
+            fail .Metal { message: "fast vs exact gemm (${rows}x${k}x${n}) RMSE=${fmt_f64_6(rmse)}" }
+        }
+        let lim: f32 = if (flags & (F_QUANTIZE | F_DUAL)) != 0u32 {
+            std.f32.max(std.f32.abs(worst_ev) * 0.25f32, 0.25f32)
+        } else {
+            0.1f32
+        }
+        if max_diff > lim {
+            fail .Metal { message: "fast vs exact gemm (${rows}x${k}x${n}) max_diff=${fmt_f64_6(max_diff.to_f64())}" }
+        }
+    }
+}
+
+priv fn check_gemm_f16_case(
+    dev: metal_core.device.Device,
+    ks: NrKernels,
+    mut runner: GpuRunner,
+    mut rng: TestRng,
+    k: u32,
+    n: u32,
+    pn: u32,
+    flags: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let rows = 80u32
+    let a: Vec<u16> = Vec.with_capacity((rows * k).to_u64())
+    for _ in 0u64..(rows * k).to_u64() { a.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+    let b: Vec<u16> = Vec.with_capacity((k * pn).to_u64())
+    for _ in 0u64..(k * pn).to_u64() { b.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+    let ba = make_shared_bytes(dev, u16_slice_to_bytes(a), "fa")?
+    defer retire_resident(dev, ba.handle())
+    let bb = make_shared_bytes(dev, u16_slice_to_bytes(b), "fb")?
+    defer retire_resident(dev, bb.handle())
+    let o_n = (rows * n).to_u64()
+    let bo = alloc_shared_buf(dev, o_n * 4u64, "fo")?
+    defer retire_resident(dev, bo.handle())
+    let be = alloc_shared_buf(dev, o_n, "fe")?
+    defer retire_resident(dev, be.handle())
+
+    let p = NrGemmF16Params {
+        a_va: ba.gpu_address(), b_va: bb.gpu_address()
+        out_va: bo.gpu_address(), out_e4_va: be.gpu_address()
+        rows: rows, k: k, n: n, padded_n: pn, flags: flags
+    }
+    runner.run_single(ks.pso(.ExactGemmF16)?, p.to_bytes(), div_ceil_u32(n, 16u32), div_ceil_u32(rows, 16u32), 1u32, 16u32, 16u32, 1u32)?
+    let out_f32 = (flags & F_OUT_F32) != 0u32
+    let gv_f32: Vec<f32> = if out_f32 { bytes_to_f32_vec(read_shared_bytes(bo, o_n * 4u64, "fo")?) } else { [] }
+    let gv_f16: Vec<u16> = if !out_f32 { bytes_to_u16_vec(read_shared_bytes(bo, o_n * 2u64, "fo")?) } else { [] }
+    let ge = read_shared_bytes(be, o_n, "fe")?
+
+    let k64 = k.to_u64()
+    let n64 = n.to_u64()
+    for r in 0u64..rows.to_u64() {
+        for c in 0u64..n64 {
+            let rv = ref_gemm_f16_element(a[r * k64..(r + 1u64) * k64], b, k64, pn.to_u64(), c)
+            let hb = f16_bits(rv)
+            let idx = r * n64 + c
+            if out_f32 {
+                if std.f32.to_bits(gv_f32[idx]) != std.f32.to_bits(f16_to_f32(hb)) {
+                    fail .Metal { message: "exact f16 gemm f32 mismatch ($k x $n r=$r c=$c)" }
+                }
+            } else {
+                if gv_f16[idx] != hb || ge[idx] != e4m3_from_f16_bits(hb) {
+                    fail .Metal { message: "exact f16 gemm dual mismatch ($k x $n r=$r c=$c)" }
+                }
+            }
+        }
+    }
+    if nr_kernels_has_raw_fast(ks) {
+        let bo_f = alloc_shared_buf(dev, o_n * 4u64, "fo_f")?
+        defer retire_resident(dev, bo_f.handle())
+        let be_f = alloc_shared_buf(dev, o_n, "fe_f")?
+        defer retire_resident(dev, be_f.handle())
+        p.out_va = bo_f.gpu_address()
+        p.out_e4_va = be_f.gpu_address()
+        let (id, bn): (PsoId, u32) = if k == 16u32 { (.FastGemmF16_16x32, 32u32) } else { (.FastGemmF16_32x16, 16u32) }
+        runner.run_single(ks.pso(id)?, p.to_bytes(), div_ceil_u32(n, bn), div_ceil_u32(rows, 64u32), 1u32, 128u32, 1u32, 1u32)?
+        let max_diff = 0.0f32
+        if out_f32 {
+            let fv = bytes_to_f32_vec(read_shared_bytes(bo_f, o_n * 4u64, "fo_f")?)
+            for i in 0u64..fv.len() { max_diff = std.f32.max(max_diff, std.f32.abs(fv[i] - gv_f32[i])) }
+        } else {
+            let fv = bytes_to_u16_vec(read_shared_bytes(bo_f, o_n * 2u64, "fo_f")?)
+            for i in 0u64..fv.len() { max_diff = std.f32.max(max_diff, std.f32.abs(f16_to_f32(fv[i]) - f16_to_f32(gv_f16[i]))) }
+        }
+        if max_diff >= 0.05f32 {
+            fail .Metal { message: "fast vs exact f16 gemm (${k}x${n}) max_diff=${fmt_f64_6(max_diff.to_f64())}" }
+        }
+    }
+}
+
+test "nr gemm fp8 f16 window and global attend match cpu reference" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let .Ok(dev) = try require_dev() else { std.r#test.fail_msg("no Metal 4 device"); return }
+        let .Ok(ks) = try NrKernels.compile(dev) else { std.r#test.fail_msg("compile failed"); return }
+        defer ks.destroy(dev)
+        let .Ok(runner) = try GpuRunner.new(dev) else { std.r#test.fail_msg("runner failed"); return }
+        defer runner.destroy()
+        let rng = TestRng { state: 0x1234_5678u32 }
+
+        assert (try check_gemm_fp8_case(dev, ks, mut runner, mut rng, 96u32, 32u32, 32u32, 1u32, false, 0u32, F_SILU | F_QUANTIZE)).is_ok()
+        assert (try check_gemm_fp8_case(dev, ks, mut runner, mut rng, 96u32, 64u32, 128u32, 2u32, true, 0u32, F_SILU | F_QUANTIZE | F_BROADCAST_INPUT)).is_ok()
+        assert (try check_gemm_fp8_case(dev, ks, mut runner, mut rng, 96u32, 128u32, 32u32, 2u32, false, 0u32, F_QUANTIZE)).is_ok()
+        assert (try check_gemm_fp8_case(dev, ks, mut runner, mut rng, 96u32, 256u32, 64u32, 1u32, false, 0u32, F_RESIDUAL | F_SCALE_RESIDUAL | F_DUAL)).is_ok()
+        assert (try check_gemm_fp8_case(dev, ks, mut runner, mut rng, 96u32, 512u32, 64u32, 1u32, false, 256u32, F_RESIDUAL | F_RESIDUAL_E4 | F_SCALE_RESIDUAL | F_QUANTIZE)).is_ok()
+
+        assert (try check_gemm_f16_case(dev, ks, mut runner, mut rng, 16u32, 32u32, 32u32, F_DUAL)).is_ok()
+        assert (try check_gemm_f16_case(dev, ks, mut runner, mut rng, 32u32, 4u32, 16u32, F_OUT_F32)).is_ok()
+
+        // Window attention (12x12, 2 heads, shift=(4,4), -Inf prior entries)
+        let w = 12u32
+        let h = 12u32
+        let heads = 2u32
+        let ch = heads * 32u32
+        let qkv_n = (w * h * ch * 3u32).to_u64()
+        let qkv: Vec<u8> = Vec.with_capacity(qkv_n)
+        for _ in 0u64..qkv_n { qkv.push(rng.small_e4()) }
+        let prior_n = (heads * 64u32 * 64u32).to_u64()
+        let prior: Vec<u16> = Vec.with_capacity(prior_n)
+        for _ in 0u64..prior_n { prior.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+        prior[3u64] = 0xFC00u16
+        prior[4096u64 + 17u64] = 0xFC00u16
+
+        let .Ok(bq) = try make_shared_bytes(dev, qkv, "wq") else { std.r#test.fail_msg("wq"); return }
+        defer retire_resident(dev, bq.handle())
+        let .Ok(bp) = try make_shared_bytes(dev, u16_slice_to_bytes(prior), "wp") else { std.r#test.fail_msg("wp"); return }
+        defer retire_resident(dev, bp.handle())
+        let wo_n = (w * h * ch).to_u64()
+        let .Ok(bo_ex) = try alloc_shared_buf(dev, wo_n, "wo_ex") else { std.r#test.fail_msg("wo_ex"); return }
+        defer retire_resident(dev, bo_ex.handle())
+        let wx = div_ceil_u32(w + 4u32, 8u32)
+        let wy = div_ceil_u32(h + 4u32, 8u32)
+        let wp = NrWinAttnParams {
+            qkv_va: bq.gpu_address(), prior_va: bp.gpu_address(), out_va: bo_ex.gpu_address()
+            width: w, height: h, channels: ch, heads: heads
+            shift_x: 4u32, shift_y: 4u32, windows_x: wx, window_count: wx * wy
+        }
+        let .Ok(p_wa) = try ks.pso(.ExactWinAttn) else { std.r#test.fail_msg("pso wa"); return }
+        assert (try runner.run_single(p_wa, wp.to_bytes(), heads, wx * wy, 1u32, 128u32, 1u32, 1u32)).is_ok()
+        let .Ok(got_ex) = try read_shared_bytes(bo_ex, wo_n, "wo_ex") else { std.r#test.fail_msg("read wo_ex"); return }
+        for hd in 0u64..heads.to_u64() {
+            for win in 0u32..(wx * wy) {
+                let win_x = ((win % wx) * 8u32).to_i32() - 4i32
+                let win_y = ((win / wx) * 8u32).to_i32() - 4i32
+                let rw = ref_window_attend(qkv, w.to_u64(), h.to_u64(), heads.to_u64(), hd, win_x, win_y, prior[hd * 4096u64..(hd + 1u64) * 4096u64])
+                for ql in 0u64..64u64 {
+                    let qx = win_x + (ql & 7u64).to_i32()
+                    let qy = win_y + (ql >> 3u64).to_i32()
+                    if qx < 0i32 || qy < 0i32 || qx >= w.to_i32() || qy >= h.to_i32() { continue }
+                    for c in 0u64..32u64 {
+                        let oidx = (qy.to_u64() * w.to_u64() + qx.to_u64()) * ch.to_u64() + hd * 32u64 + c
+                        assert got_ex[oidx] == rw[ql * 32u64 + c]
+                    }
+                }
+            }
+        }
+        if nr_kernels_has_raw_fast(ks) {
+            let .Ok(bo_fa) = try alloc_shared_buf(dev, wo_n, "wo_fa") else { std.r#test.fail_msg("wo_fa"); return }
+            defer retire_resident(dev, bo_fa.handle())
+            let .Ok(fast_win_pso) = try nr_kernels_compile_extra(ks, dev, "nr_window_attend_fast", 128u32, 1u32, 1u32) else {
+                std.r#test.fail_msg("compile nr_window_attend_fast failed"); return
+            }
+            defer port_metal4.release(fast_win_pso.handle())
+            wp.out_va = bo_fa.gpu_address()
+            assert (try runner.run_single(fast_win_pso, wp.to_bytes(), heads, wx * wy, 1u32, 128u32, 1u32, 1u32)).is_ok()
+            let .Ok(got_fa) = try read_shared_bytes(bo_fa, wo_n, "wo_fa") else { std.r#test.fail_msg("read wo_fa"); return }
+            let max_diff = 0.0f32
+            for i in 0u64..wo_n {
+                assert (got_fa[i] & 0x7Fu8) != 0x7Fu8
+                max_diff = std.f32.max(max_diff, std.f32.abs(e4m3_to_f32_zero_nan(got_fa[i]) - e4m3_to_f32_zero_nan(got_ex[i])))
+            }
+            assert max_diff < 0.15f32
+        }
+
+        // Streamed global ViT attention (tokens=75, padded=128, 2 heads)
+        let tokens = 75u32
+        let padded = 128u32
+        let g_heads = 2u32
+        let g_ch = g_heads * 32u32
+        let stride3 = (g_ch * 3u32).to_u64()
+        let g_qkv = zero_vec(padded.to_u64() * stride3)
+        for t in 0u64..tokens.to_u64() {
+            for c in 0u64..stride3 { g_qkv[t * stride3 + c] = rng.small_e4() }
+        }
+        let .Ok(bgq) = try make_shared_bytes(dev, g_qkv, "gq") else { std.r#test.fail_msg("gq"); return }
+        defer retire_resident(dev, bgq.handle())
+        let go_n = (tokens * g_ch).to_u64()
+        let .Ok(bgo_ex) = try alloc_shared_buf(dev, go_n, "go_gex") else { std.r#test.fail_msg("go_gex"); return }
+        defer retire_resident(dev, bgo_ex.handle())
+        let gp = NrGlobAttnParams {
+            qkv_va: bgq.gpu_address(), out_va: bgo_ex.gpu_address()
+            tokens: tokens, padded_tokens: padded, heads: g_heads, channels: g_ch
+        }
+        let .Ok(p_ga) = try ks.pso(.ExactGlobAttn) else { std.r#test.fail_msg("pso ga"); return }
+        assert (try runner.run_single(p_ga, gp.to_bytes(), g_heads, div_ceil_u32(tokens, 16u32), 1u32, 128u32, 1u32, 1u32)).is_ok()
+        let .Ok(got_gex) = try read_shared_bytes(bgo_ex, go_n, "go_gex") else { std.r#test.fail_msg("read go_gex"); return }
+
+        let av: [f32; 16] = [0.0f32; 16]
+        let bv: [f32; 16] = [0.0f32; 16]
+        let sc: [f32; 64] = [0.0f32; 64]
+        let wt: [u8; 64] = [0u8; 64]
+        let o_acc: [f32; 32] = [0.0f32; 32]
+        let corr = round_f16(vit_exp_weight(0.0f32) * (padded - tokens).to_f32())
+        for hd in 0u64..g_heads.to_u64() {
+            let hb = hd * 96u64
+            for q in 0u64..tokens.to_u64() {
+                let total = 0.0f32
+                for c in 0u64..32u64 { o_acc[c] = 0.0f32 }
+                let kb: u64 = 0u64
+                while kb < padded.to_u64() {
+                    for kr in 0u64..64u64 {
+                        let acc = 0.0f32
+                        for g in 0u64..2u64 {
+                            for c in 0u64..16u64 {
+                                av[c] = e4m3_to_f32_zero_nan(g_qkv[q * stride3 + hb + g * 16u64 + c])
+                                bv[c] = e4m3_to_f32_zero_nan(g_qkv[(kb + kr) * stride3 + hb + 32u64 + g * 16u64 + c])
+                            }
+                            acc = ada_fp8_fdpa16(av, bv, acc)
+                        }
+                        let ew = vit_exp_weight(acc)
+                        sc[kr] = ew
+                        wt[kr] = e4m3_from_f16_bits(f16_bits(ew))
+                    }
+                    total = round_f16(total + softmax64_ref(sc))
+                    for c in 0u64..32u64 {
+                        let acc = o_acc[c]
+                        for g in 0u64..4u64 {
+                            for j in 0u64..16u64 {
+                                av[j] = e4m3_to_f32_zero_nan(wt[g * 16u64 + j])
+                                bv[j] = e4m3_to_f32_zero_nan(g_qkv[(kb + g * 16u64 + j) * stride3 + hb + 64u64 + c])
+                            }
+                            acc = ada_fp8_fdpa16(av, bv, acc)
+                        }
+                        o_acc[c] = acc
+                    }
+                    kb += 64u64
+                }
+                let rcp = round_f16(1.0f32 / round_f16(total - corr))
+                for c in 0u64..32u64 {
+                    let want = e4m3_from_f16_bits(f16_bits(round_f16(o_acc[c] * rcp)))
+                    assert got_gex[q * g_ch.to_u64() + hd * 32u64 + c] == want
+                }
+            }
+        }
+        if nr_kernels_has_raw_fast(ks) {
+            let .Ok(bgo_fa) = try alloc_shared_buf(dev, go_n, "go_gfa") else { std.r#test.fail_msg("go_gfa"); return }
+            defer retire_resident(dev, bgo_fa.handle())
+            gp.out_va = bgo_fa.gpu_address()
+            let .Ok(p_gfa) = try ks.pso(.FastGlobAttn) else { std.r#test.fail_msg("pso gfa"); return }
+            assert (try runner.run_single(p_gfa, gp.to_bytes(), g_heads, div_ceil_u32(tokens, 32u32), 1u32, 128u32, 1u32, 1u32)).is_ok()
+            let .Ok(got_gfa) = try read_shared_bytes(bgo_fa, go_n, "go_gfa") else { std.r#test.fail_msg("read go_gfa"); return }
+            let max_diff = 0.0f32
+            for i in 0u64..go_n {
+                assert (got_gfa[i] & 0x7Fu8) != 0x7Fu8
+                max_diff = std.f32.max(max_diff, std.f32.abs(e4m3_to_f32_zero_nan(got_gfa[i]) - e4m3_to_f32_zero_nan(got_gex[i])))
+            }
+            assert max_diff < 0.25f32
+        }
+    }
+}
+
+priv fn all_finite_f32(xs: [f32]) -> bool {
+    for i in 0u64..xs.len() {
+        if !std.f32.is_finite(xs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn block_shape_31(b: u32, geom: NrGeometry) -> (NrLevel, u32) {
+    let d0 = geom.levels[0u64]
+    let d1 = geom.levels[1u64]
+    let d2 = geom.levels[2u64]
+    let d3 = geom.levels[3u64]
+    let d4 = geom.levels[4u64]
+    let d5 = geom.levels[5u64]
+    if b == 0u32 {
+        (NrLevel { width: geom.full_width, height: geom.full_height }, 32u32)
+    } else if b <= 2u32 || (b >= 28u32 && b <= 29u32) {
+        (d0, 32u32)
+    } else if (b >= 3u32 && b <= 4u32) || (b >= 26u32 && b <= 27u32) {
+        (d1, 64u32)
+    } else if (b >= 5u32 && b <= 6u32) || (b >= 24u32 && b <= 25u32) {
+        (d2, 128u32)
+    } else if (b >= 7u32 && b <= 8u32) || (b >= 22u32 && b <= 23u32) {
+        (d3, 256u32)
+    } else if (b >= 9u32 && b <= 10u32) || (b >= 19u32 && b <= 21u32) {
+        (d4, 512u32)
+    } else {
+        (d5, 1024u32)
+    }
+}
+
+priv fn run_hook_smoke(
+    dev: metal_core.device.Device,
+    manifest: str,
+    stages: [NrNamedBytes],
+    prec: NrPrecision,
+) needs { NrSys } fails { NrError } {
+    let cfg = NrConfig.defaults()
+    cfg.enabled = true
+    cfg.verify_hashes = false
+    cfg.precision = prec
+    let engine = NrEngine.from_bytes(dev, manifest, stages, move cfg)?
+    defer engine.destroy(dev)
+    if engine.block_count() != 31u32 || engine.topology().block_count != 31u32 {
+        fail .Metal { message: "engine topology mismatch" }
+    }
+    if !engine.has_precision(prec) || !engine.available_precisions().contains(prec) {
+        fail .Metal { message: "engine missing requested precision ${prec.as_str()}" }
+    }
+    let runner = GpuRunner.new(dev)?
+    defer runner.destroy()
+
+    let w = 64u32
+    let h = 64u32
+    let src_tex = alloc_tex2d(dev, w, h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "nr_hook_src")?
+    defer retire_resident(dev, src_tex.handle())
+    let dst_tex = alloc_tex2d(dev, w, h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_WRITE | port_metal4.TEXTURE_USAGE_SHADER_READ, "nr_hook_dst")?
+    defer retire_resident(dev, dst_tex.handle())
+    let mv_tex = alloc_tex2d(dev, w, h, port_metal4.PIXEL_FORMAT_RG16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "nr_hook_mv")?
+    defer retire_resident(dev, mv_tex.handle())
+
+    let src_bytes = std.bytes.Bytes.with_capacity((w * h * 8u32).to_u64())
+    let half_q = f16_bits(0.25f32)
+    let half_1 = f16_bits(1.0f32)
+    for _ in 0u64..(w * h).to_u64() {
+        src_bytes.push_u16_le(half_q)
+        src_bytes.push_u16_le(half_q)
+        src_bytes.push_u16_le(half_q)
+        src_bytes.push_u16_le(half_1)
+    }
+    try { src_tex.replace_region(0u32, 0u32, 0u32, w, h, 1u32, 0u32, 0u32, src_bytes, (w * 8u32).to_u64(), 0u64)? } catch {
+        e => fail err_from_metal("upload hook src", e)
+    }
+    let mv_bytes = zero_vec((w * h * 4u32).to_u64())
+    try { mv_tex.replace_region(0u32, 0u32, 0u32, w, h, 1u32, 0u32, 0u32, mv_bytes, (w * 4u32).to_u64(), 0u64)? } catch {
+        e => fail err_from_metal("upload hook mv", e)
+    }
+
+    let ctx_id = 0x51A0u64
+    let keep: Vec<port_metal4.MtlHandle> = Vec.with_capacity(128u64)
+    for frame in 0u32..2u32 {
+        keep.clear()
+        runner.ring.reset_sync()
+        runner.alloc.reset()
+        runner.cb.begin(runner.alloc)
+        let enc = try { runner.cb.compute_encoder()? } catch {
+            e => { runner.cb.end(); fail err_from_metal("hook enc", e) }
+        }
+        let inp = FrameHookInput {
+            context_id: ctx_id
+            render_size: [w, h]
+            out_size: [w, h]
+            src_tex: src_tex
+            src_origin: [0u32, 0u32]
+            dst_tex: dst_tex
+            dst_origin: [0u32, 0u32]
+            fmt: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+            motion_tex: .Some(mv_tex)
+            motion_origin: [0u32, 0u32]
+            mv_max: [w - 1u32, h - 1u32]
+            motion_vector_scale: [1.0f32, 1.0f32]
+            out_res_mv: true
+            jitter_offset: [0.0f32, 0.0f32]
+            jittered_mv: false
+            exposure_tex: .None
+            reset: frame == 0u32
+        }
+        let er = try engine.encode_frame(dev, enc, runner.table, mut runner.ring, inp, mut keep)
+        enc.end()
+        port_metal4.release(enc.handle())
+        runner.cb.end()
+        if er is .Err(e) { fail e }
+        let _ = submit_cb_and_wait_ms(dev, runner.queue, runner.cb)?
+        if keep.is_empty() {
+            fail .Metal { message: "hook encode_frame returned empty keep list" }
+        }
+    }
+    let rb = zero_vec((w * h * 8u32).to_u64())
+    try { dst_tex.get_bytes(mut rb, (w * 8u32).to_u64(), 0u64, 0u32, 0u32, 0u32, w, h, 1u32, 0u32, 0u32)? } catch {
+        e => fail err_from_metal("readback hook dst", e)
+    }
+    for i in 0u64..(w * h * 4u32).to_u64() {
+        let v = f16_to_f32(std.bytes.load_u16_le(rb, i * 2u64))
+        if !std.f32.is_finite(v) {
+            fail .Metal { message: "hook output non-finite at $i for ${prec.as_str()}" }
+        }
+    }
+    if engine.context_count() != 1u64 {
+        fail .Metal { message: "expected 1 cached context, got ${engine.context_count()}" }
+    }
+    engine.evict_context(dev, ctx_id)
+    engine.evict_context(dev, 0xDEADu64)
+    if engine.context_count() != 0u64 {
+        fail .Metal { message: "expected 0 contexts after evict" }
+    }
+    engine.destroy(dev)
+    engine.destroy(dev)
+    if !engine.is_destroyed() || engine.has_precision(prec) || !engine.available_precisions().is_empty() {
+        fail .Metal { message: "engine not marked destroyed" }
+    }
+}
+
+test "nr synthetic 31 block session parity compare bench and hook" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, dlss45_metal.Dlss45Sha256Ffi } {
+        let .Ok(dev) = try require_dev() else { std.r#test.fail_msg("no Metal 4 device"); return }
+        let .Ok((manifest, stages)) = try build_synthetic_model_bytes(31u32, 42u32) else {
+            std.r#test.fail_msg("build_synthetic_model_bytes(31) failed"); return
+        }
+
+        // Corrupt stage hash must be rejected by NrSession.open_bytes(..., true).
+        let orig = stages[0u64].data[0u64]
+        stages[0u64].data[0u64] = orig ^ 0xFFu8
+        assert (try NrSession.open_bytes(dev, manifest, stages, true)) is .Err(.HashMismatch { .. })
+        stages[0u64].data[0u64] = orig
+
+        let .Ok(sess) = try NrSession.open_bytes(dev, manifest, stages, true) else {
+            std.r#test.fail_msg("NrSession.open_bytes(31) failed"); return
+        }
+        defer sess.destroy()
+        assert sess.block_count() == 31u32
+        assert sess.topology().block_count == 31u32
+        assert sess.has_precision(.Exact)
+        assert sess.available_precisions().contains(.Exact)
+        let _ = sess.device()
+
+        let .Ok(geom) = try NrGeometry.from_valid(33u32, 33u32) else {
+            std.r#test.fail_msg("from_valid(33, 33)"); return
+        }
+        assert geom.full_width == 320u32 && geom.full_height == 320u32
+
+        // Exercise preprocess_proxy on a 33x33 RGBA32F proxy.
+        let proxy = make_f32_filled(33u64 * 33u64 * 4u64, 0.25f32)
+        let cond = Conditioning {
+            local_tone: 1.0f32, local_structure: 1.0f32, skin_structure: -1.0f32
+            style: 0.0f32, auto_mask: true, seed: 7u32
+        }
+        let .Ok(proxy_feat) = try sess.preprocess_proxy(geom, proxy, 33u32, 33u32, cond) else {
+            std.r#test.fail_msg("preprocess_proxy failed"); return
+        }
+        assert proxy_feat.len() == geom.full_rows().to_u64() * 16u64
+        assert all_finite_f32(proxy_feat)
+
+        let feats = make_f32_filled(geom.full_rows().to_u64() * 16u64, 0.125f32)
+        let .Ok(exact_run) = try sess.run_features(geom, feats, .Exact, true) else {
+            std.r#test.fail_msg("exact 31-block run failed"); return
+        }
+        assert exact_run.boundaries.len() == 35u64
+        assert all_finite_f32(exact_run.head)
+        assert exact_run.dispatches > 0u32 && exact_run.pool_bytes > 0u64
+
+        // Round-trip fixture parity check (must pass bit-exact against captured boundaries + head).
+        let files: Vec<NrNamedBytes> = Vec.with_capacity(38u64)
+        let sizes: Vec<NrFileSize> = Vec.with_capacity(38u64)
+        let feat_bytes = f32_slice_to_le_bytes(feats)
+        let head_bytes = f32_slice_to_le_bytes(exact_run.head)
+        sizes.push(NrFileSize { name: "features.bin", byte_len: feat_bytes.len() })
+        files.push(NrNamedBytes { name: "features.bin", data: move feat_bytes })
+        sizes.push(NrFileSize { name: "head.bin", byte_len: head_bytes.len() })
+        files.push(NrNamedBytes { name: "head.bin", data: move head_bytes })
+
+        let blocks_json: Vec<str> = []
+        let trans_json: Vec<str> = []
+        let tp = sess.topology()
+        let names = tp.reference_boundary_names()
+        for i in 0u64..names.len() {
+            let name = names[i]
+            let .Some(bdata) = exact_run.boundaries.lookup(name) else {
+                std.r#test.fail_msg("missing boundary $name"); return
+            }
+            let fname = "$name.bin"
+            sizes.push(NrFileSize { name: fname.clone(), byte_len: bdata.len() })
+            files.push(NrNamedBytes { name: fname.clone(), data: move bdata })
+            if name.starts_with("transition-") {
+                let id = name[11u64..name.len()]
+                let (lv, ch): (NrLevel, u32) = match id {
+                    "0-1" => (geom.levels[0u64], 32u32)
+                    "2-3" => (geom.levels[1u64], 64u32)
+                    "4-5" => (geom.levels[2u64], 128u32)
+                    "6-7" => (geom.levels[3u64], 256u32)
+                    _ => (geom.levels[4u64], 512u32)
+                }
+                trans_json.push("{\"id\":\"$id\",\"width\":${lv.width},\"height\":${lv.height},\"channels\":$ch,\"file\":\"$fname\"}")
+            } else {
+                let b_str = name[6u64..name.len()]
+                let b_u64 = std.num.parse_u64(b_str) ?? 0u64
+                let b = b_u64.to_u32()
+                let (lv, ch) = block_shape_31(b, geom)
+                blocks_json.push("{\"block\":$b,\"width\":${lv.width},\"height\":${lv.height},\"channels\":$ch,\"file\":\"$fname\"}")
+            }
+        }
+        let b_joined = std.text.join(blocks_json, ",")
+        let t_joined = std.text.join(trans_json, ",")
+        let fman = "{\"sourceDimensions\":[33,33],\"fullDimensions\":[320,320],\"inputFeatures\":{\"file\":\"features.bin\"},\"checks\":[\"boundaries\",\"head\"],\"blocks\":[$b_joined],\"transitions\":[$t_joined],\"referenceHead\":{\"file\":\"head.bin\"}}"
+        let .Ok(plan) = try nr_plan_fixture(fman, 31u32, sizes) else {
+            std.r#test.fail_msg("nr_plan_fixture(31) failed"); return
+        }
+        let .Ok(report) = try sess.verify_fixture(plan, files, .Exact, 2u64) else {
+            std.r#test.fail_msg("verify_fixture(31, Exact) failed"); return
+        }
+        assert report.failures == 0u64
+        assert report.bit_exact == 36u64
+        assert report.repeatable
+        assert report.instrumented_matches_production
+
+        // Exercise bench on Exact (always runs) and on every supported optional tier.
+        let .Ok(br_ex) = try sess.bench(33u32, 33u32, .Exact, 0u64, 1u64) else {
+            std.r#test.fail_msg("bench(31, Exact) failed"); return
+        }
+        assert br_ex.block_count == 31u32 && br_ex.precision == .Exact
+        assert br_ex.dispatches > 0u32 && br_ex.weight_bytes > 0u64
+        assert br_ex.pool_bytes > 0u64 && br_ex.peak_live_bytes <= br_ex.pool_bytes
+        assert br_ex.min_ms >= 0.0
+
+        // Exercise compare_vs_exact on Exact and on all supported accelerated tiers.
+        let cands: [NrPrecision; 3] = [.Fast, .Int8, .MxInt8]
+        for ci in 0u64..3u64 {
+            let prec = cands[ci]
+            if !sess.has_precision(prec) { continue }
+            let .Ok(cand_run) = try sess.run_features(geom, feats, prec, true) else {
+                std.r#test.fail_msg("31-block ${prec.as_str()} run failed"); return
+            }
+            assert cand_run.boundaries.len() == 35u64
+            assert all_finite_f32(cand_run.head)
+            let .Ok(cmp) = try sess.compare_vs_exact(geom, feats, prec) else {
+                std.r#test.fail_msg("compare_vs_exact(${prec.as_str()}) failed"); return
+            }
+            assert cmp.count == geom.full_rows().to_u64() * 4u64
+            assert cmp.non_finite_fast == 0u64 && cmp.non_finite_exact == 0u64
+            assert std.f64.is_finite(cmp.rmse)
+            let _ = dbg("nr 31-block 320x320 [${prec.as_str()}]: dispatches=${cand_run.dispatches} cand_ms=${fmt_f64_6(cmp.fast_ms)} exact_ms=${fmt_f64_6(cmp.exact_ms)} rmse=${fmt_f64_6(cmp.rmse)} psnr=${fmt_f64_6(cmp.psnr_db)}")
+        }
+        if !sess.has_precision(.Fast) && !sess.has_precision(.Int8) && !sess.has_precision(.MxInt8) {
+            let .Ok(cmp_ex) = try sess.compare_vs_exact(geom, feats, .Exact) else {
+                std.r#test.fail_msg("compare_vs_exact(Exact) failed"); return
+            }
+            assert cmp_ex.exact_bits == cmp_ex.count && cmp_ex.rmse == 0.0
+        }
+
+        // Exercise NrEngine post-upscale hook across 2 frames on Exact + supported optional tiers.
+        let hook_precs: [NrPrecision; 3] = [.Exact, .Fast, .Int8]
+        for hi in 0u64..3u64 {
+            let prec = hook_precs[hi]
+            if !sess.has_precision(prec) { continue }
+            let hr = try run_hook_smoke(dev, manifest, stages, prec)
+            assert hr.is_ok()
+        }
+
+        // Idempotent session destroy and post-destroy guards.
+        sess.destroy()
+        sess.destroy()
+        assert sess.is_destroyed()
+        assert sess.available_precisions().is_empty()
+        assert (try sess.bench(33u32, 33u32, .Exact, 0u64, 1u64)) is .Err(.Destroyed { .. })
+    }
+}
+
+test "nr synthetic 71 block session load and run" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, dlss45_metal.Dlss45Sha256Ffi } {
+        let .Ok(dev) = try require_dev() else { std.r#test.fail_msg("no Metal 4 device"); return }
+        let .Ok((manifest, stages)) = try build_synthetic_model_bytes(71u32, 99u32) else {
+            std.r#test.fail_msg("build_synthetic_model_bytes(71) failed"); return
+        }
+        let .Ok(s71) = try NrSession.open_bytes(dev, manifest, stages, true) else {
+            std.r#test.fail_msg("NrSession.open_bytes(71) failed"); return
+        }
+        defer s71.destroy()
+        assert s71.block_count() == 71u32
+        assert s71.topology().block_count == 71u32
+
+        let .Ok(geom) = try NrGeometry.from_valid(33u32, 33u32) else {
+            std.r#test.fail_msg("from_valid(33, 33)"); return
+        }
+        let feats = make_f32_filled(geom.full_rows().to_u64() * 16u64, 0.0625f32)
+        let .Ok(ex) = try s71.run_features(geom, feats, .Exact, true) else {
+            std.r#test.fail_msg("71-block Exact run failed"); return
+        }
+        assert ex.boundaries.len() == 75u64
+        assert all_finite_f32(ex.head)
+
+        if s71.has_precision(.Fast) {
+            let .Ok(b512) = try s71.bench(512u32, 512u32, .Fast, 1u64, 3u64) else {
+                std.r#test.fail_msg("71-block bench Fast 512x512 failed"); return
+            }
+            assert b512.block_count == 71u32 && b512.dispatches > 0u32 && b512.weight_bytes > 0u64
+            let _ = dbg("nr 71-block 512x512 [fast]: dispatches=${b512.dispatches} min_ms=${fmt_f64_6(b512.min_ms)} med_ms=${fmt_f64_6(b512.median_ms)}")
+        } else {
+            let prec: NrPrecision = if s71.has_precision(.Int8) { .Int8 } else { .Exact }
+            let .Ok(br) = try s71.bench(33u32, 33u32, prec, 0u64, 1u64) else {
+                std.r#test.fail_msg("71-block bench ${prec.as_str()} failed"); return
+            }
+            assert br.block_count == 71u32 && br.dispatches > 0u32 && br.weight_bytes > 0u64
+            let _ = dbg("nr 71-block 320x320 [${prec.as_str()}]: dispatches=${br.dispatches} min_ms=${fmt_f64_6(br.min_ms)}")
+        }
+        s71.destroy()
+        assert s71.is_destroyed()
+    }
+}
+
+priv fn check_quant_gemm_case(
+    dev: metal_core.device.Device,
+    ks: NrKernels,
+    mut runner: GpuRunner,
+    mut rng: TestRng,
+    rows: u32,
+    k: u32,
+    n: u32,
+    outlier: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if !ks.has_int8() && !nr_kernels_has_raw_mxint8(ks) {
+        return
+    }
+    let r64 = rows.to_u64()
+    let k64 = k.to_u64()
+    let n64 = n.to_u64()
+    let a_e4: Vec<u8> = Vec.with_capacity(r64 * k64)
+    for _ in 0u64..(r64 * k64) { a_e4.push(rng.small_e4()) }
+    if outlier {
+        for r in 0u64..r64 { a_e4[r * k64 + 7u64] = 0x58u8 } // 16.0
+    }
+    let b_e4: Vec<u8> = Vec.with_capacity(n64 * k64)
+    for _ in 0u64..(n64 * k64) { b_e4.push(rng.small_e4()) }
+    let a_f16: Vec<u16> = Vec.with_capacity(r64 * k64)
+    for i in 0u64..(r64 * k64) { a_f16.push(f16_bits(e4m3_to_f32_zero_nan(a_e4[i]))) }
+    let res_f16: Vec<u16> = Vec.with_capacity(r64 * n64)
+    for _ in 0u64..(r64 * n64) { res_f16.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+    let aux_f16 = make_u16_filled(n64, 0x3800u16)
+
+    let ref_out = make_f32_filled(r64 * n64, 0.0f32)
+    for r in 0u64..r64 {
+        for c in 0u64..n64 {
+            let init = round_f16(f16_to_f32(res_f16[r * n64 + c]) * 0.5f32)
+            let v = ref_gemm_fp8_element(a_e4[r * k64..(r + 1u64) * k64], b_e4[c * k64..(c + 1u64) * k64], k64, 0u64, init)
+            ref_out[r * n64 + c] = mp_cubic_silu(v)
+        }
+    }
+
+    let (tidx, bm, bn) = select_mpp_tile(rows, n)
+    let ba_f16 = make_shared_bytes(dev, u16_slice_to_bytes(a_f16), "q_af16")?
+    defer retire_resident(dev, ba_f16.handle())
+    let bres = make_shared_bytes(dev, u16_slice_to_bytes(res_f16), "q_res")?
+    defer retire_resident(dev, bres.handle())
+    let baux = make_shared_bytes(dev, u16_slice_to_bytes(aux_f16), "q_aux")?
+    defer retire_resident(dev, baux.handle())
+
+    let i8_rmse_opt: Option<f64> = .None
+    if ks.has_int8() {
+        let bq = zero_vec(n64 * k64)
+        let bs = zero_vec(n64 * 4u64)
+        quantize_e4m3_to_i8_per_row(b_e4, n64, k64, mut bq, mut bs)
+        let bbq = make_shared_bytes(dev, bq, "i8_bq")?
+        defer retire_resident(dev, bbq.handle())
+        let bbs = make_shared_bytes(dev, bs, "i8_bs")?
+        defer retire_resident(dev, bbs.handle())
+        let baq = alloc_shared_buf(dev, r64 * k64, "i8_aq")?
+        defer retire_resident(dev, baq.handle())
+        let bas = alloc_shared_buf(dev, r64 * 4u64, "i8_as")?
+        defer retire_resident(dev, bas.handle())
+        let bout = alloc_shared_buf(dev, r64 * n64 * 2u64, "i8_out")?
+        defer retire_resident(dev, bout.handle())
+        let qp = NrQuantParams {
+            in_va: ba_f16.gpu_address(), out_va: baq.gpu_address(), scale_va: bas.gpu_address()
+            rows: rows, k: k, in_stride: k, out_stride: k, batches: 1u32
+        }
+        if k <= 512u32 {
+            runner.run_single(ks.pso(.QuantI8Sg)?, qp.to_bytes(), div_ceil_u32(rows, 4u32), 1u32, 1u32, 128u32, 1u32, 1u32)?
+        } else {
+            runner.run_single(ks.pso(.QuantI8Tg)?, qp.to_bytes(), rows, 1u32, 1u32, 128u32, 1u32, 1u32)?
+        }
+        let gp = NrGemmI8Params {
+            a_va: baq.gpu_address(), a_s_va: bas.gpu_address(), b_va: bbq.gpu_address(), b_s_va: bbs.gpu_address()
+            out_va: bout.gpu_address(), res_va: bres.gpu_address(), aux_va: baux.gpu_address()
+            rows: rows, k: k, n: n, input_stride: k, output_stride: n, batches: 1u32
+            flags: F_RESIDUAL | F_SCALE_RESIDUAL | F_SILU
+        }
+        runner.run_single(ks.pso(.GemmI8(tidx))?, gp.to_bytes(), div_ceil_u32(n, bn), div_ceil_u32(rows, bm), 1u32, 128u32, 1u32, 1u32)?
+        let got = bytes_to_u16_vec(read_shared_bytes(bout, r64 * n64 * 2u64, "i8_out")?)
+        let sum_sq: f64 = 0.0
+        for i in 0u64..ref_out.len() {
+            let gv = f16_to_f32(got[i])
+            if !std.f32.is_finite(gv) { fail .Metal { message: "int8 gemm non-finite at $i" } }
+            let d = (gv - ref_out[i]).to_f64()
+            sum_sq += d * d
+        }
+        let rmse = std.f64.sqrt(sum_sq / ref_out.len().to_f64())
+        i8_rmse_opt = .Some(rmse)
+        let lim: f64 = if outlier { 1.0 } else { 0.08 }
+        if rmse >= lim {
+            fail .Metal { message: "int8 gemm (${rows}x${k}x${n} outlier=$outlier) rmse=${fmt_f64_6(rmse)}" }
+        }
+    }
+
+    if nr_kernels_has_raw_mxint8(ks) {
+        let bq = zero_vec(n64 * k64)
+        let bs = zero_vec(n64 * (k64 / 32u64))
+        quantize_e4m3_to_mxi8_block32(b_e4, n64, k64, mut bq, mut bs)
+        let bbq = make_shared_bytes(dev, bq, "mx_bq")?
+        defer retire_resident(dev, bbq.handle())
+        let bbs = make_shared_bytes(dev, bs, "mx_bs")?
+        defer retire_resident(dev, bbs.handle())
+        let baq = alloc_shared_buf(dev, r64 * k64, "mx_aq")?
+        defer retire_resident(dev, baq.handle())
+        let bas = alloc_shared_buf(dev, r64 * (k64 / 32u64), "mx_as")?
+        defer retire_resident(dev, bas.handle())
+        let bout = alloc_shared_buf(dev, r64 * n64 * 2u64, "mx_out")?
+        defer retire_resident(dev, bout.handle())
+        let qp = NrQuantParams {
+            in_va: ba_f16.gpu_address(), out_va: baq.gpu_address(), scale_va: bas.gpu_address()
+            rows: rows, k: k, in_stride: k, out_stride: k, batches: 1u32
+        }
+        runner.run_single(ks.pso(.QuantMxI8)?, qp.to_bytes(), div_ceil_u32(rows * (k / 32u32), 4u32), 1u32, 1u32, 128u32, 1u32, 1u32)?
+        let gp = NrGemmI8Params {
+            a_va: baq.gpu_address(), a_s_va: bas.gpu_address(), b_va: bbq.gpu_address(), b_s_va: bbs.gpu_address()
+            out_va: bout.gpu_address(), res_va: bres.gpu_address(), aux_va: baux.gpu_address()
+            rows: rows, k: k, n: n, input_stride: k, output_stride: n, batches: 1u32
+            flags: F_RESIDUAL | F_SCALE_RESIDUAL | F_SILU
+        }
+        runner.run_single(ks.pso(.GemmMxI8(tidx))?, gp.to_bytes(), div_ceil_u32(n, bn), div_ceil_u32(rows, bm), 1u32, 128u32, 1u32, 1u32)?
+        let got = bytes_to_u16_vec(read_shared_bytes(bout, r64 * n64 * 2u64, "mx_out")?)
+        let sum_sq: f64 = 0.0
+        for i in 0u64..ref_out.len() {
+            let gv = f16_to_f32(got[i])
+            if !std.f32.is_finite(gv) { fail .Metal { message: "mxint8 gemm non-finite at $i" } }
+            let d = (gv - ref_out[i]).to_f64()
+            sum_sq += d * d
+        }
+        let rmse = std.f64.sqrt(sum_sq / ref_out.len().to_f64())
+        let lim: f64 = if outlier { 0.30 } else { 0.02 }
+        if rmse >= lim {
+            fail .Metal { message: "mxint8 gemm (${rows}x${k}x${n} outlier=$outlier) rmse=${fmt_f64_6(rmse)}" }
+        }
+        if outlier {
+            if i8_rmse_opt is .Some(i8_r) {
+                if rmse >= i8_r * 0.45 {
+                    fail .Metal { message: "expected mxint8 (${fmt_f64_6(rmse)}) < 0.45 * int8 (${fmt_f64_6(i8_r)})" }
+                }
+            }
+        }
+    }
+}
+
+test "nr int8 mxint8 and fused kernels match reference" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let .Ok(dev) = try require_dev() else { std.r#test.fail_msg("no Metal 4 device"); return }
+        let .Ok(ks) = try NrKernels.compile(dev) else { std.r#test.fail_msg("compile failed"); return }
+        defer ks.destroy(dev)
+        let .Ok(runner) = try GpuRunner.new(dev) else { std.r#test.fail_msg("runner failed"); return }
+        defer runner.destroy()
+
+        // Always assert baseline 13 PSOs compiled; optional tiers check static TG memory <= 16 KiB.
+        assert ks.compiled_pso_count() >= 13u32
+        if nr_kernels_has_raw_fast(ks) {
+            let f_ids: [PsoId; 5] = [.FastFusedBlock32, .FastFusedMlpExpert, .FastFusedMlpS512, .FastFusedNormWinAttn, .FastGlobAttn]
+            for i in 0u64..5u64 {
+                let .Ok(pso) = try ks.pso(f_ids[i]) else { std.r#test.fail_msg("fast pso"); return }
+                assert pso.static_threadgroup_memory_length() <= 16_384u64
+            }
+        }
+        if ks.has_int8() {
+            let i_ids: [PsoId; 3] = [.FusedBlock32I8, .FusedMlpExpertI8, .FusedNormWinAttnI8]
+            for i in 0u64..3u64 {
+                let .Ok(pso) = try ks.pso(i_ids[i]) else { std.r#test.fail_msg("int8 pso"); return }
+                assert pso.static_threadgroup_memory_length() <= 16_384u64
+            }
+        }
+
+        let rng = TestRng { state: 0x55AA_1357u32 }
+        assert (try check_quant_gemm_case(dev, ks, mut runner, mut rng, 96u32, 64u32, 32u32, false)).is_ok()
+        assert (try check_quant_gemm_case(dev, ks, mut runner, mut rng, 96u32, 128u32, 64u32, false)).is_ok()
+        assert (try check_quant_gemm_case(dev, ks, mut runner, mut rng, 128u32, 1024u32, 128u32, false)).is_ok()
+        assert (try check_quant_gemm_case(dev, ks, mut runner, mut rng, 128u32, 1024u32, 128u32, true)).is_ok()
+
+        // Fused norm + window attention (fast & int8) vs exact (norm + attend).
+        if nr_kernels_has_raw_fast(ks) || ks.has_int8() {
+            let w = 12u32
+            let h = 12u32
+            let heads = 2u32
+            let ch = heads * 32u32
+            let qkv_n = (w * h * ch * 3u32).to_u64()
+            let qkv_f16: Vec<u16> = Vec.with_capacity(qkv_n)
+            for _ in 0u64..qkv_n { qkv_f16.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+            let scales = make_f32_filled(heads.to_u64(), 1.5f32)
+            let pr_n = (heads * 64u32 * 64u32).to_u64()
+            let prior: Vec<u16> = Vec.with_capacity(pr_n)
+            for _ in 0u64..pr_n { prior.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+            prior[5u64] = 0xFC00u16
+
+            let .Ok(bq) = try make_shared_bytes(dev, u16_slice_to_bytes(qkv_f16), "fw_qkv") else { std.r#test.fail_msg("fw_qkv"); return }
+            defer retire_resident(dev, bq.handle())
+            let .Ok(bs) = try make_shared_bytes(dev, f32_slice_to_le_bytes(scales), "fw_sc") else { std.r#test.fail_msg("fw_sc"); return }
+            defer retire_resident(dev, bs.handle())
+            let .Ok(bp) = try make_shared_bytes(dev, u16_slice_to_bytes(prior), "fw_pr") else { std.r#test.fail_msg("fw_pr"); return }
+            defer retire_resident(dev, bp.handle())
+            let .Ok(bnorm) = try alloc_shared_buf(dev, qkv_n, "fw_norm") else { std.r#test.fail_msg("fw_norm"); return }
+            defer retire_resident(dev, bnorm.handle())
+            let o_n = (w * h * ch).to_u64()
+            let .Ok(bo_ex) = try alloc_shared_buf(dev, o_n, "fw_ex") else { std.r#test.fail_msg("fw_ex"); return }
+            defer retire_resident(dev, bo_ex.handle())
+
+            let np = NrNormParams { qkv_va: bq.gpu_address(), scale_va: bs.gpu_address(), out_va: bnorm.gpu_address(), tokens: w * h, padded_tokens: w * h, heads: heads, channels: ch }
+            let .Ok(p_wn) = try ks.pso(.WindowNorm) else { std.r#test.fail_msg("wn"); return }
+            assert (try runner.run_single(p_wn, np.to_bytes(), div_ceil_u32(w * h * heads, 256u32), 1u32, 1u32, 256u32, 1u32, 1u32)).is_ok()
+            let wx = div_ceil_u32(w + 4u32, 8u32)
+            let wy = div_ceil_u32(h + 4u32, 8u32)
+            let wp = NrWinAttnParams { qkv_va: bnorm.gpu_address(), prior_va: bp.gpu_address(), out_va: bo_ex.gpu_address(), width: w, height: h, channels: ch, heads: heads, shift_x: 4u32, shift_y: 4u32, windows_x: wx, window_count: wx * wy }
+            let .Ok(p_wa) = try ks.pso(.ExactWinAttn) else { std.r#test.fail_msg("wa"); return }
+            assert (try runner.run_single(p_wa, wp.to_bytes(), heads, wx * wy, 1u32, 128u32, 1u32, 1u32)).is_ok()
+            let .Ok(ref_raw) = try read_shared_bytes(bo_ex, o_n, "fw_ex") else { std.r#test.fail_msg("read fw_ex"); return }
+
+            if nr_kernels_has_raw_fast(ks) {
+                let .Ok(bo) = try alloc_shared_buf(dev, o_n, "fw_fa") else { std.r#test.fail_msg("fw_fa"); return }
+                defer retire_resident(dev, bo.handle())
+                let fp = NrFusedWinAttnParams { qkv_va: bq.gpu_address(), scale_va: bs.gpu_address(), prior_va: bp.gpu_address(), out_va: bo.gpu_address(), width: w, height: h, channels: ch, heads: heads, shift_x: 4u32, shift_y: 4u32, windows_x: wx, window_count: wx * wy }
+                let .Ok(pso) = try ks.pso(.FastFusedNormWinAttn) else { std.r#test.fail_msg("pso fnw"); return }
+                assert (try runner.run_single(pso, fp.to_bytes(), heads, wx * wy, 1u32, 128u32, 1u32, 1u32)).is_ok()
+                let .Ok(got) = try read_shared_bytes(bo, o_n, "fw_fa") else { std.r#test.fail_msg("read fw_fa"); return }
+                let ssq: f64 = 0.0
+                for i in 0u64..o_n {
+                    let d = (e4m3_to_f32_zero_nan(got[i]) - e4m3_to_f32_zero_nan(ref_raw[i])).to_f64()
+                    ssq += d * d
+                }
+                assert std.f64.sqrt(ssq / o_n.to_f64()) < 0.03
+            }
+            if ks.has_int8() {
+                let .Ok(bo) = try alloc_shared_buf(dev, o_n * 2u64, "fw_i8") else { std.r#test.fail_msg("fw_i8"); return }
+                defer retire_resident(dev, bo.handle())
+                let fp = NrFusedWinAttnParams { qkv_va: bq.gpu_address(), scale_va: bs.gpu_address(), prior_va: bp.gpu_address(), out_va: bo.gpu_address(), width: w, height: h, channels: ch, heads: heads, shift_x: 4u32, shift_y: 4u32, windows_x: wx, window_count: wx * wy }
+                let .Ok(pso) = try ks.pso(.FusedNormWinAttnI8) else { std.r#test.fail_msg("pso fnwi8"); return }
+                assert (try runner.run_single(pso, fp.to_bytes(), heads, wx * wy, 1u32, 128u32, 1u32, 1u32)).is_ok()
+                let .Ok(raw_g) = try read_shared_bytes(bo, o_n * 2u64, "fw_i8") else { std.r#test.fail_msg("read fw_i8"); return }
+                let got = bytes_to_u16_vec(raw_g)
+                let ssq: f64 = 0.0
+                for i in 0u64..o_n {
+                    let d = (f16_to_f32(got[i]) - e4m3_to_f32_zero_nan(ref_raw[i])).to_f64()
+                    ssq += d * d
+                }
+                assert std.f64.sqrt(ssq / o_n.to_f64()) < 0.03
+            }
+        }
+
+        // Fused global ViT attention (int8) vs exact.
+        if ks.has_int8() {
+            let toks = 75u32
+            let pad = 128u32
+            let gh = 2u32
+            let gc = gh * 32u32
+            let qn = (toks * gc * 3u32).to_u64()
+            let gqkv: Vec<u16> = Vec.with_capacity(qn)
+            for _ in 0u64..qn { gqkv.push(f16_bits(e4m3_to_f32_zero_nan(rng.small_e4()))) }
+            let gsc = make_f32_filled(gh.to_u64(), 1.0f32)
+            let .Ok(bgq) = try make_shared_bytes(dev, u16_slice_to_bytes(gqkv), "fg_qkv") else { std.r#test.fail_msg("fg_qkv"); return }
+            defer retire_resident(dev, bgq.handle())
+            let .Ok(bgs) = try make_shared_bytes(dev, f32_slice_to_le_bytes(gsc), "fg_sc") else { std.r#test.fail_msg("fg_sc"); return }
+            defer retire_resident(dev, bgs.handle())
+            let .Ok(bgn) = try alloc_shared_buf(dev, (pad * gc * 3u32).to_u64(), "fg_n") else { std.r#test.fail_msg("fg_n"); return }
+            defer retire_resident(dev, bgn.handle())
+            let on = (toks * gc).to_u64()
+            let .Ok(bge) = try alloc_shared_buf(dev, on, "fg_ex") else { std.r#test.fail_msg("fg_ex"); return }
+            defer retire_resident(dev, bge.handle())
+            let .Ok(bgi) = try alloc_shared_buf(dev, on * 2u64, "fg_i8") else { std.r#test.fail_msg("fg_i8"); return }
+            defer retire_resident(dev, bgi.handle())
+            let np = NrNormParams { qkv_va: bgq.gpu_address(), scale_va: bgs.gpu_address(), out_va: bgn.gpu_address(), tokens: toks, padded_tokens: pad, heads: gh, channels: gc }
+            let .Ok(p_gn) = try ks.pso(.GlobalNorm) else { std.r#test.fail_msg("gn"); return }
+            assert (try runner.run_single(p_gn, np.to_bytes(), div_ceil_u32(pad * gh, 256u32), 1u32, 1u32, 256u32, 1u32, 1u32)).is_ok()
+            let gp = NrGlobAttnParams { qkv_va: bgn.gpu_address(), out_va: bge.gpu_address(), tokens: toks, padded_tokens: pad, heads: gh, channels: gc }
+            let .Ok(p_ga) = try ks.pso(.ExactGlobAttn) else { std.r#test.fail_msg("ga"); return }
+            assert (try runner.run_single(p_ga, gp.to_bytes(), gh, div_ceil_u32(toks, 16u32), 1u32, 128u32, 1u32, 1u32)).is_ok()
+            let fp = NrFusedWinAttnParams { qkv_va: bgq.gpu_address(), scale_va: bgs.gpu_address(), out_va: bgi.gpu_address(), width: toks, height: pad, channels: gc, heads: gh }
+            let .Ok(p_fgi) = try ks.pso(.FusedGlobAttnI8) else { std.r#test.fail_msg("fgi"); return }
+            assert (try runner.run_single(p_fgi, fp.to_bytes(), gh, div_ceil_u32(toks, 32u32), 1u32, 128u32, 1u32, 1u32)).is_ok()
+            let .Ok(re_raw) = try read_shared_bytes(bge, on, "fg_ex") else { std.r#test.fail_msg("read fg_ex"); return }
+            let .Ok(gi_raw) = try read_shared_bytes(bgi, on * 2u64, "fg_i8") else { std.r#test.fail_msg("read fg_i8"); return }
+            let gi = bytes_to_u16_vec(gi_raw)
+            let ssq: f64 = 0.0
+            for i in 0u64..on {
+                let d = (f16_to_f32(gi[i]) - e4m3_to_f32_zero_nan(re_raw[i])).to_f64()
+                ssq += d * d
+            }
+            assert std.f64.sqrt(ssq / on.to_f64()) < 0.03
+        }
+
+        // Fused MLPs (expert fast/int8 and s512 fast) vs exact 2-step GEMM.
+        if nr_kernels_has_raw_fast(ks) || ks.has_int8() {
+            let rows = 80u32
+            let ch = 64u32
+            let e = 2u32
+            let r64 = rows.to_u64()
+            let c64 = ch.to_u64()
+            let e64 = e.to_u64()
+            let x: Vec<u8> = Vec.with_capacity(r64 * c64)
+            for _ in 0u64..(r64 * c64) { x.push(rng.small_e4()) }
+            let w1: Vec<u8> = Vec.with_capacity(e64 * 128u64 * c64)
+            for _ in 0u64..(e64 * 128u64 * c64) { w1.push(rng.small_e4()) }
+            let w2: Vec<u8> = Vec.with_capacity(e64 * 32u64 * 128u64)
+            for _ in 0u64..(e64 * 32u64 * 128u64) { w2.push(rng.small_e4()) }
+            let .Ok(bx) = try make_shared_bytes(dev, x, "fm_x") else { std.r#test.fail_msg("fm_x"); return }
+            defer retire_resident(dev, bx.handle())
+            let .Ok(bw1) = try make_shared_bytes(dev, w1, "fm_w1") else { std.r#test.fail_msg("fm_w1"); return }
+            defer retire_resident(dev, bw1.handle())
+            let .Ok(bw2) = try make_shared_bytes(dev, w2, "fm_w2") else { std.r#test.fail_msg("fm_w2"); return }
+            defer retire_resident(dev, bw2.handle())
+            let .Ok(bmid) = try alloc_shared_buf(dev, r64 * e64 * 128u64, "fm_mid") else { std.r#test.fail_msg("fm_mid"); return }
+            defer retire_resident(dev, bmid.handle())
+            let .Ok(bex) = try alloc_shared_buf(dev, r64 * c64, "fm_ex") else { std.r#test.fail_msg("fm_ex"); return }
+            defer retire_resident(dev, bex.handle())
+            let p1 = NrGemmFp8Params { a_va: bx.gpu_address(), b_va: bw1.gpu_address(), out_e4_va: bmid.gpu_address(), rows: rows, k: ch, n: 128u32, input_stride: ch, output_stride: e * 128u32, batches: e, flags: F_SILU | F_QUANTIZE | F_BROADCAST_INPUT }
+            let p2 = NrGemmFp8Params { a_va: bmid.gpu_address(), b_va: bw2.gpu_address(), out_e4_va: bex.gpu_address(), rows: rows, k: 128u32, n: 32u32, input_stride: e * 128u32, output_stride: ch, batches: e, flags: F_QUANTIZE }
+            let .Ok(p_g8) = try ks.pso(.ExactGemmFp8) else { std.r#test.fail_msg("g8"); return }
+            assert (try runner.run_single(p_g8, p1.to_bytes(), e * 8u32, div_ceil_u32(rows, 16u32), 1u32, 16u32, 16u32, 1u32)).is_ok()
+            assert (try runner.run_single(p_g8, p2.to_bytes(), e * 2u32, div_ceil_u32(rows, 16u32), 1u32, 16u32, 16u32, 1u32)).is_ok()
+            let .Ok(re_raw) = try read_shared_bytes(bex, r64 * c64, "fm_ex") else { std.r#test.fail_msg("read fm_ex"); return }
+
+            if nr_kernels_has_raw_fast(ks) {
+                let .Ok(bfa) = try alloc_shared_buf(dev, r64 * c64, "fm_fa") else { std.r#test.fail_msg("fm_fa"); return }
+                defer retire_resident(dev, bfa.handle())
+                let mp = NrFusedMlpParams { in_va: bx.gpu_address(), w1_va: bw1.gpu_address(), w2_va: bw2.gpu_address(), out_va: bfa.gpu_address(), rows: rows, k: ch, hidden: 128u32, n: 32u32, input_stride: ch, output_stride: ch, batches: e }
+                let .Ok(p_fme) = try ks.pso(.FastFusedMlpExpert) else { std.r#test.fail_msg("fme"); return }
+                assert (try runner.run_single(p_fme, mp.to_bytes(), e, div_ceil_u32(rows, 64u32), 1u32, 128u32, 1u32, 1u32)).is_ok()
+                let .Ok(gf) = try read_shared_bytes(bfa, r64 * c64, "fm_fa") else { std.r#test.fail_msg("read fm_fa"); return }
+                let ssq: f64 = 0.0
+                for i in 0u64..(r64 * c64) {
+                    let d = (e4m3_to_f32_zero_nan(gf[i]) - e4m3_to_f32_zero_nan(re_raw[i])).to_f64()
+                    ssq += d * d
+                }
+                assert std.f64.sqrt(ssq / (r64 * c64).to_f64()) < 0.15
+            }
+
+            if ks.has_int8() {
+                let xf16: Vec<u16> = Vec.with_capacity(x.len())
+                for i in 0u64..x.len() { xf16.push(f16_bits(e4m3_to_f32_zero_nan(x[i]))) }
+                let w1q = zero_vec(w1.len())
+                let w1s = zero_vec(e64 * 128u64 * 4u64)
+                let w2q = zero_vec(w2.len())
+                let w2s = zero_vec(e64 * 32u64 * 4u64)
+                quantize_e4m3_to_i8_per_row(w1, e64 * 128u64, c64, mut w1q, mut w1s)
+                quantize_e4m3_to_i8_per_row(w2, e64 * 32u64, 128u64, mut w2q, mut w2s)
+                let .Ok(bxf) = try make_shared_bytes(dev, u16_slice_to_bytes(xf16), "fmi_xf") else { std.r#test.fail_msg("fmi_xf"); return }
+                defer retire_resident(dev, bxf.handle())
+                let .Ok(bxq) = try alloc_shared_buf(dev, x.len(), "fmi_xq") else { std.r#test.fail_msg("fmi_xq"); return }
+                defer retire_resident(dev, bxq.handle())
+                let .Ok(bxs) = try alloc_shared_buf(dev, r64 * 4u64, "fmi_xs") else { std.r#test.fail_msg("fmi_xs"); return }
+                defer retire_resident(dev, bxs.handle())
+                let .Ok(bw1q) = try make_shared_bytes(dev, w1q, "fmi_w1q") else { std.r#test.fail_msg("fmi_w1q"); return }
+                defer retire_resident(dev, bw1q.handle())
+                let .Ok(bw1s) = try make_shared_bytes(dev, w1s, "fmi_w1s") else { std.r#test.fail_msg("fmi_w1s"); return }
+                defer retire_resident(dev, bw1s.handle())
+                let .Ok(bw2q) = try make_shared_bytes(dev, w2q, "fmi_w2q") else { std.r#test.fail_msg("fmi_w2q"); return }
+                defer retire_resident(dev, bw2q.handle())
+                let .Ok(bw2s) = try make_shared_bytes(dev, w2s, "fmi_w2s") else { std.r#test.fail_msg("fmi_w2s"); return }
+                defer retire_resident(dev, bw2s.handle())
+                let .Ok(bi8) = try alloc_shared_buf(dev, r64 * c64 * 2u64, "fmi_o") else { std.r#test.fail_msg("fmi_o"); return }
+                defer retire_resident(dev, bi8.handle())
+                let qp = NrQuantParams { in_va: bxf.gpu_address(), out_va: bxq.gpu_address(), scale_va: bxs.gpu_address(), rows: rows, k: ch, in_stride: ch, out_stride: ch, batches: 1u32 }
+                let .Ok(p_qsg) = try ks.pso(.QuantI8Sg) else { std.r#test.fail_msg("qsg"); return }
+                assert (try runner.run_single(p_qsg, qp.to_bytes(), div_ceil_u32(rows, 4u32), 1u32, 1u32, 128u32, 1u32, 1u32)).is_ok()
+                let mpi = NrFusedMlpParams { in_va: bxq.gpu_address(), in_s_va: bxs.gpu_address(), w1_va: bw1q.gpu_address(), w2_va: bw2q.gpu_address(), w1_s_va: bw1s.gpu_address(), w2_s_va: bw2s.gpu_address(), out_va: bi8.gpu_address(), rows: rows, k: ch, hidden: 128u32, n: 32u32, input_stride: ch, output_stride: ch, batches: e }
+                let .Ok(p_fmei) = try ks.pso(.FusedMlpExpertI8) else { std.r#test.fail_msg("fmei"); return }
+                assert (try runner.run_single(p_fmei, mpi.to_bytes(), e, div_ceil_u32(rows, 64u32), 1u32, 128u32, 1u32, 1u32)).is_ok()
+                let .Ok(gi_raw) = try read_shared_bytes(bi8, r64 * c64 * 2u64, "fmi_o") else { std.r#test.fail_msg("read fmi_o"); return }
+                let gi = bytes_to_u16_vec(gi_raw)
+                let hid: [f32; 128] = [0.0f32; 128]
+                let ssq_fp32: f64 = 0.0
+                let ssq_ex: f64 = 0.0
+                for r in 0u64..r64 {
+                    for b in 0u64..e64 {
+                        for m in 0u64..128u64 {
+                            let acc = 0.0f32
+                            for kk in 0u64..c64 {
+                                acc += e4m3_to_f32_zero_nan(x[r * c64 + kk]) * e4m3_to_f32_zero_nan(w1[(b * 128u64 + m) * c64 + kk])
+                            }
+                            hid[m] = mp_cubic_silu(round_f16(acc))
+                        }
+                        for c in 0u64..32u64 {
+                            let acc = 0.0f32
+                            for m in 0u64..128u64 {
+                                acc += hid[m] * e4m3_to_f32_zero_nan(w2[(b * 32u64 + c) * 128u64 + m])
+                            }
+                            let idx = r * c64 + b * 32u64 + c
+                            let dg = (f16_to_f32(gi[idx]) - acc).to_f64()
+                            let de = (e4m3_to_f32_zero_nan(re_raw[idx]) - acc).to_f64()
+                            ssq_fp32 += dg * dg
+                            ssq_ex += de * de
+                        }
+                    }
+                }
+                let denom = (r64 * c64).to_f64()
+                let rmse_fp32 = std.f64.sqrt(ssq_fp32 / denom)
+                let ex_vs_fp32 = std.f64.sqrt(ssq_ex / denom)
+                assert rmse_fp32 < 0.15 && rmse_fp32 < ex_vs_fp32
+            }
+        }
+
+        if nr_kernels_has_raw_fast(ks) {
+            let rows = 80u32
+            let e = 8u32
+            let r64 = rows.to_u64()
+            let e64 = e.to_u64()
+            let x: Vec<u8> = Vec.with_capacity(r64 * 512u64)
+            for _ in 0u64..(r64 * 512u64) { x.push(rng.small_e4()) }
+            let w1: Vec<u8> = Vec.with_capacity(e64 * 256u64 * 64u64)
+            for _ in 0u64..(e64 * 256u64 * 64u64) { w1.push(rng.small_e4()) }
+            let w2: Vec<u8> = Vec.with_capacity(e64 * 64u64 * 256u64)
+            for _ in 0u64..(e64 * 64u64 * 256u64) { w2.push(rng.small_e4()) }
+            let .Ok(bx) = try make_shared_bytes(dev, x, "fs_x") else { std.r#test.fail_msg("fs_x"); return }
+            defer retire_resident(dev, bx.handle())
+            let .Ok(bw1) = try make_shared_bytes(dev, w1, "fs_w1") else { std.r#test.fail_msg("fs_w1"); return }
+            defer retire_resident(dev, bw1.handle())
+            let .Ok(bw2) = try make_shared_bytes(dev, w2, "fs_w2") else { std.r#test.fail_msg("fs_w2"); return }
+            defer retire_resident(dev, bw2.handle())
+            let .Ok(bmid) = try alloc_shared_buf(dev, r64 * 2048u64, "fs_mid") else { std.r#test.fail_msg("fs_mid"); return }
+            defer retire_resident(dev, bmid.handle())
+            let .Ok(bex) = try alloc_shared_buf(dev, r64 * 512u64, "fs_ex") else { std.r#test.fail_msg("fs_ex"); return }
+            defer retire_resident(dev, bex.handle())
+            let .Ok(bfa) = try alloc_shared_buf(dev, r64 * 512u64, "fs_fa") else { std.r#test.fail_msg("fs_fa"); return }
+            defer retire_resident(dev, bfa.handle())
+            let p1 = NrGemmFp8Params { a_va: bx.gpu_address(), b_va: bw1.gpu_address(), out_e4_va: bmid.gpu_address(), rows: rows, k: 64u32, n: 256u32, input_stride: 512u32, output_stride: 2048u32, batches: e, flags: F_SILU | F_QUANTIZE }
+            let p2 = NrGemmFp8Params { a_va: bmid.gpu_address(), b_va: bw2.gpu_address(), out_e4_va: bex.gpu_address(), rows: rows, k: 256u32, n: 64u32, input_stride: 2048u32, output_stride: 512u32, batches: e, flags: F_QUANTIZE }
+            let .Ok(p_g8) = try ks.pso(.ExactGemmFp8) else { std.r#test.fail_msg("g8"); return }
+            assert (try runner.run_single(p_g8, p1.to_bytes(), e * 16u32, div_ceil_u32(rows, 16u32), 1u32, 16u32, 16u32, 1u32)).is_ok()
+            assert (try runner.run_single(p_g8, p2.to_bytes(), e * 4u32, div_ceil_u32(rows, 16u32), 1u32, 16u32, 16u32, 1u32)).is_ok()
+            let mp = NrFusedMlpParams { in_va: bx.gpu_address(), w1_va: bw1.gpu_address(), w2_va: bw2.gpu_address(), out_va: bfa.gpu_address(), rows: rows, k: 64u32, hidden: 256u32, n: 64u32, input_stride: 512u32, output_stride: 512u32, batches: e }
+            let .Ok(p_fms) = try ks.pso(.FastFusedMlpS512) else { std.r#test.fail_msg("fms"); return }
+            assert (try runner.run_single(p_fms, mp.to_bytes(), e, div_ceil_u32(rows, 64u32), 1u32, 128u32, 1u32, 1u32)).is_ok()
+            let .Ok(re_raw) = try read_shared_bytes(bex, r64 * 512u64, "fs_ex") else { std.r#test.fail_msg("read fs_ex"); return }
+            let .Ok(gf) = try read_shared_bytes(bfa, r64 * 512u64, "fs_fa") else { std.r#test.fail_msg("read fs_fa"); return }
+            let ssq: f64 = 0.0
+            for i in 0u64..(r64 * 512u64) {
+                let d = (e4m3_to_f32_zero_nan(gf[i]) - e4m3_to_f32_zero_nan(re_raw[i])).to_f64()
+                ssq += d * d
+            }
+            assert std.f64.sqrt(ssq / (r64 * 512u64).to_f64()) < 0.25
+        }
+    }
+}

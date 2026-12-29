@@ -1,0 +1,650 @@
+// SPDX-License-Identifier: MIT
+/// Explicit little-endian byte serializers for all 14 OpenDLSS-NR Metal 4
+/// constant-buffer parameter structs (13 production + 24 B `NrSelftestParams`),
+/// plus kernel flag bitmasks and exact byte-size constants.
+///
+/// Matches `nr_common.metal` field-for-field with zero raw struct casts,
+/// zero `Ptr.read`/`MutPtr.write`, and zero `@derive(Copy)` on structs `> 64 B`.
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/graph.rs`.
+namespace opendlss_nr_metal
+
+/// Constant-buffer upload alignment/stride in bytes for `ParamSlab`.
+pub const PARAM_STRIDE: u64 = 256u64
+
+/// GEMM epilogue and layout flags (matching `NR_F_*` in `nr_common.metal`).
+pub const F_RESIDUAL: u32 = 1u32
+pub const F_SCALE_RESIDUAL: u32 = 2u32
+pub const F_SILU: u32 = 8u32
+pub const F_QUANTIZE: u32 = 16u32
+pub const F_DUAL: u32 = 32u32
+pub const F_RESIDUAL_E4: u32 = 64u32
+pub const F_BROADCAST_INPUT: u32 = 128u32
+pub const F_OUT_F32: u32 = 256u32
+
+/// Fused C=32 Swin block flags (matching `NR_FB_*` in `nr_common.metal`).
+pub const FB_SKIP_F16: u32 = 1u32
+pub const FB_OUT_E4: u32 = 2u32
+pub const FB_OUT_F16: u32 = 4u32
+
+/// Frame preprocess/composite flags (matching `NR_FRAME_*` in `nr_common.metal`).
+pub const FRAME_HISTORY_VALID: u32 = 1u32 << 0u32
+pub const FRAME_HAS_MOTION: u32 = 1u32 << 1u32
+pub const FRAME_HAS_EXPOSURE: u32 = 1u32 << 2u32
+pub const FRAME_FLOAT_HDR: u32 = 1u32 << 3u32
+pub const FRAME_LINEAR_LDR: u32 = 1u32 << 4u32
+
+/// Exact serialized byte sizes matching `std::mem::size_of` asserts in `graph.rs`.
+pub const NR_GEMM_FP8_PARAMS_BYTES: u64 = 88u64
+pub const NR_GEMM_F16_PARAMS_BYTES: u64 = 56u64
+pub const NR_OPS_PARAMS_BYTES: u64 = 96u64
+pub const NR_NORM_PARAMS_BYTES: u64 = 40u64
+pub const NR_WIN_ATTN_PARAMS_BYTES: u64 = 56u64
+pub const NR_GLOB_ATTN_PARAMS_BYTES: u64 = 40u64
+pub const NR_PREPROCESS_PROXY_PARAMS_BYTES: u64 = 64u64
+pub const NR_FRAME_PARAMS_BYTES: u64 = 120u64
+pub const NR_FUSED_WIN_ATTN_PARAMS_BYTES: u64 = 64u64
+pub const NR_FUSED_MLP_PARAMS_BYTES: u64 = 88u64
+pub const NR_FUSED_BLOCK32_PARAMS_BYTES: u64 = 160u64
+pub const NR_QUANT_PARAMS_BYTES: u64 = 48u64
+pub const NR_GEMM_I8_PARAMS_BYTES: u64 = 88u64
+pub const NR_SELFTEST_PARAMS_BYTES: u64 = 24u64
+
+/// 1. `NrGemmFp8Params` (88 bytes; omits `@derive(Copy)`).
+pub struct NrGemmFp8Params {
+    pub a_va: u64 = 0u64
+    pub b_va: u64 = 0u64
+    pub out_f16_va: u64 = 0u64
+    pub out_e4_va: u64 = 0u64
+    pub res_va: u64 = 0u64
+    pub aux_va: u64 = 0u64
+    pub rows: u32 = 0u32
+    pub k: u32 = 0u32
+    pub n: u32 = 0u32
+    pub input_stride: u32 = 0u32
+    pub output_stride: u32 = 0u32
+    pub batches: u32 = 0u32
+    pub partition: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub pad0: u32 = 0u32
+    pub pad1: u32 = 0u32
+}
+
+/// Append `p` (88 bytes, little-endian) to `out`.
+pub fn NrGemmFp8Params.append_le(p: NrGemmFp8Params, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.a_va)
+    out.push_u64_le(p.b_va)
+    out.push_u64_le(p.out_f16_va)
+    out.push_u64_le(p.out_e4_va)
+    out.push_u64_le(p.res_va)
+    out.push_u64_le(p.aux_va)
+    out.push_u32_le(p.rows)
+    out.push_u32_le(p.k)
+    out.push_u32_le(p.n)
+    out.push_u32_le(p.input_stride)
+    out.push_u32_le(p.output_stride)
+    out.push_u32_le(p.batches)
+    out.push_u32_le(p.partition)
+    out.push_u32_le(p.flags)
+    out.push_u32_le(p.pad0)
+    out.push_u32_le(p.pad1)
+}
+
+/// Serialize `p` to an exact 88-byte little-endian `Vec<u8>`.
+pub fn NrGemmFp8Params.to_bytes(p: NrGemmFp8Params) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_GEMM_FP8_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 2. `NrGemmF16Params` (56 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct NrGemmF16Params {
+    pub a_va: u64 = 0u64
+    pub b_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub out_e4_va: u64 = 0u64
+    pub rows: u32 = 0u32
+    pub k: u32 = 0u32
+    pub n: u32 = 0u32
+    pub padded_n: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Append `p` (56 bytes, little-endian) to `out`.
+pub fn NrGemmF16Params.append_le(p: NrGemmF16Params, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.a_va)
+    out.push_u64_le(p.b_va)
+    out.push_u64_le(p.out_va)
+    out.push_u64_le(p.out_e4_va)
+    out.push_u32_le(p.rows)
+    out.push_u32_le(p.k)
+    out.push_u32_le(p.n)
+    out.push_u32_le(p.padded_n)
+    out.push_u32_le(p.flags)
+    out.push_u32_le(p.pad0)
+}
+
+/// Serialize `p` to an exact 56-byte little-endian `Vec<u8>`.
+pub fn NrGemmF16Params.to_bytes(p: NrGemmF16Params) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_GEMM_F16_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 3. `NrOpsParams` (96 bytes; omits `@derive(Copy)`).
+pub struct NrOpsParams {
+    pub in32_va: u64 = 0u64
+    pub in16_va: u64 = 0u64
+    pub in8_va: u64 = 0u64
+    pub skip8_va: u64 = 0u64
+    pub aux_a_va: u64 = 0u64
+    pub aux_b_va: u64 = 0u64
+    pub out8_va: u64 = 0u64
+    pub out16_va: u64 = 0u64
+    pub count: u32 = 0u32
+    pub channels: u32 = 0u32
+    pub in_w: u32 = 0u32
+    pub in_h: u32 = 0u32
+    pub out_w: u32 = 0u32
+    pub out_h: u32 = 0u32
+    pub dual: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Append `p` (96 bytes, little-endian) to `out`.
+pub fn NrOpsParams.append_le(p: NrOpsParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.in32_va)
+    out.push_u64_le(p.in16_va)
+    out.push_u64_le(p.in8_va)
+    out.push_u64_le(p.skip8_va)
+    out.push_u64_le(p.aux_a_va)
+    out.push_u64_le(p.aux_b_va)
+    out.push_u64_le(p.out8_va)
+    out.push_u64_le(p.out16_va)
+    out.push_u32_le(p.count)
+    out.push_u32_le(p.channels)
+    out.push_u32_le(p.in_w)
+    out.push_u32_le(p.in_h)
+    out.push_u32_le(p.out_w)
+    out.push_u32_le(p.out_h)
+    out.push_u32_le(p.dual)
+    out.push_u32_le(p.pad0)
+}
+
+/// Serialize `p` to an exact 96-byte little-endian `Vec<u8>`.
+pub fn NrOpsParams.to_bytes(p: NrOpsParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_OPS_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 4. `NrNormParams` (40 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct NrNormParams {
+    pub qkv_va: u64 = 0u64
+    pub scale_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub tokens: u32 = 0u32
+    pub padded_tokens: u32 = 0u32
+    pub heads: u32 = 0u32
+    pub channels: u32 = 0u32
+}
+
+/// Append `p` (40 bytes, little-endian) to `out`.
+pub fn NrNormParams.append_le(p: NrNormParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.qkv_va)
+    out.push_u64_le(p.scale_va)
+    out.push_u64_le(p.out_va)
+    out.push_u32_le(p.tokens)
+    out.push_u32_le(p.padded_tokens)
+    out.push_u32_le(p.heads)
+    out.push_u32_le(p.channels)
+}
+
+/// Serialize `p` to an exact 40-byte little-endian `Vec<u8>`.
+pub fn NrNormParams.to_bytes(p: NrNormParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_NORM_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 5. `NrWinAttnParams` (56 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct NrWinAttnParams {
+    pub qkv_va: u64 = 0u64
+    pub prior_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub channels: u32 = 0u32
+    pub heads: u32 = 0u32
+    pub shift_x: u32 = 0u32
+    pub shift_y: u32 = 0u32
+    pub windows_x: u32 = 0u32
+    pub window_count: u32 = 0u32
+}
+
+/// Append `p` (56 bytes, little-endian) to `out`.
+pub fn NrWinAttnParams.append_le(p: NrWinAttnParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.qkv_va)
+    out.push_u64_le(p.prior_va)
+    out.push_u64_le(p.out_va)
+    out.push_u32_le(p.width)
+    out.push_u32_le(p.height)
+    out.push_u32_le(p.channels)
+    out.push_u32_le(p.heads)
+    out.push_u32_le(p.shift_x)
+    out.push_u32_le(p.shift_y)
+    out.push_u32_le(p.windows_x)
+    out.push_u32_le(p.window_count)
+}
+
+/// Serialize `p` to an exact 56-byte little-endian `Vec<u8>`.
+pub fn NrWinAttnParams.to_bytes(p: NrWinAttnParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_WIN_ATTN_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 6. `NrGlobAttnParams` (40 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct NrGlobAttnParams {
+    pub qkv_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub tokens: u32 = 0u32
+    pub padded_tokens: u32 = 0u32
+    pub heads: u32 = 0u32
+    pub channels: u32 = 0u32
+    pub pad0: u32 = 0u32
+    pub pad1: u32 = 0u32
+}
+
+/// Append `p` (40 bytes, little-endian) to `out`.
+pub fn NrGlobAttnParams.append_le(p: NrGlobAttnParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.qkv_va)
+    out.push_u64_le(p.out_va)
+    out.push_u32_le(p.tokens)
+    out.push_u32_le(p.padded_tokens)
+    out.push_u32_le(p.heads)
+    out.push_u32_le(p.channels)
+    out.push_u32_le(p.pad0)
+    out.push_u32_le(p.pad1)
+}
+
+/// Serialize `p` to an exact 40-byte little-endian `Vec<u8>`.
+pub fn NrGlobAttnParams.to_bytes(p: NrGlobAttnParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_GLOB_ATTN_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 7. `NrPreprocessProxyParams` (64 bytes, `Copy`).
+@derive(Copy)
+pub struct NrPreprocessProxyParams {
+    pub proxy_va: u64 = 0u64
+    pub features_va: u64 = 0u64
+    pub full_w: u32 = 0u32
+    pub full_h: u32 = 0u32
+    pub valid_w: u32 = 0u32
+    pub valid_h: u32 = 0u32
+    pub src_w: u32 = 0u32
+    pub src_h: u32 = 0u32
+    pub seed: u32 = 0u32
+    pub auto_mask: f32 = 0.0f32
+    pub local_tone: f32 = 0.0f32
+    pub local_structure: f32 = 0.0f32
+    pub skin_structure: f32 = 0.0f32
+    pub style: f32 = 0.0f32
+}
+
+/// Append `p` (64 bytes, little-endian) to `out`.
+pub fn NrPreprocessProxyParams.append_le(p: NrPreprocessProxyParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.proxy_va)
+    out.push_u64_le(p.features_va)
+    out.push_u32_le(p.full_w)
+    out.push_u32_le(p.full_h)
+    out.push_u32_le(p.valid_w)
+    out.push_u32_le(p.valid_h)
+    out.push_u32_le(p.src_w)
+    out.push_u32_le(p.src_h)
+    out.push_u32_le(p.seed)
+    port_bytes.append_f32_le(mut out, p.auto_mask)
+    port_bytes.append_f32_le(mut out, p.local_tone)
+    port_bytes.append_f32_le(mut out, p.local_structure)
+    port_bytes.append_f32_le(mut out, p.skin_structure)
+    port_bytes.append_f32_le(mut out, p.style)
+}
+
+/// Serialize `p` to an exact 64-byte little-endian `Vec<u8>`.
+pub fn NrPreprocessProxyParams.to_bytes(p: NrPreprocessProxyParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_PREPROCESS_PROXY_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 8. `NrFrameParams` (120 bytes; omits `@derive(Copy)`).
+pub struct NrFrameParams {
+    pub buf_va: u64 = 0u64
+    pub full_w: u32 = 0u32
+    pub full_h: u32 = 0u32
+    pub valid_w: u32 = 0u32
+    pub valid_h: u32 = 0u32
+    pub src_origin_x: u32 = 0u32
+    pub src_origin_y: u32 = 0u32
+    pub mv_origin_x: u32 = 0u32
+    pub mv_origin_y: u32 = 0u32
+    pub mv_max_x: u32 = 0u32
+    pub mv_max_y: u32 = 0u32
+    pub out_origin_x: u32 = 0u32
+    pub out_origin_y: u32 = 0u32
+    pub mv_uv_scale_x: f32 = 0.0f32
+    pub mv_uv_scale_y: f32 = 0.0f32
+    pub mv_jitter_x: f32 = 0.0f32
+    pub mv_jitter_y: f32 = 0.0f32
+    pub auto_mask: f32 = 0.0f32
+    pub paper_white: f32 = 0.0f32
+    pub color_strength: f32 = 0.0f32
+    pub intensity: f32 = 0.0f32
+    pub local_tone: f32 = 0.0f32
+    pub local_structure: f32 = 0.0f32
+    pub skin_structure: f32 = 0.0f32
+    pub style: f32 = 0.0f32
+    pub blend_scale: f32 = 0.0f32
+    pub seed: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Append `p` (120 bytes, little-endian) to `out`.
+pub fn NrFrameParams.append_le(p: NrFrameParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.buf_va)
+    out.push_u32_le(p.full_w)
+    out.push_u32_le(p.full_h)
+    out.push_u32_le(p.valid_w)
+    out.push_u32_le(p.valid_h)
+    out.push_u32_le(p.src_origin_x)
+    out.push_u32_le(p.src_origin_y)
+    out.push_u32_le(p.mv_origin_x)
+    out.push_u32_le(p.mv_origin_y)
+    out.push_u32_le(p.mv_max_x)
+    out.push_u32_le(p.mv_max_y)
+    out.push_u32_le(p.out_origin_x)
+    out.push_u32_le(p.out_origin_y)
+    port_bytes.append_f32_le(mut out, p.mv_uv_scale_x)
+    port_bytes.append_f32_le(mut out, p.mv_uv_scale_y)
+    port_bytes.append_f32_le(mut out, p.mv_jitter_x)
+    port_bytes.append_f32_le(mut out, p.mv_jitter_y)
+    port_bytes.append_f32_le(mut out, p.auto_mask)
+    port_bytes.append_f32_le(mut out, p.paper_white)
+    port_bytes.append_f32_le(mut out, p.color_strength)
+    port_bytes.append_f32_le(mut out, p.intensity)
+    port_bytes.append_f32_le(mut out, p.local_tone)
+    port_bytes.append_f32_le(mut out, p.local_structure)
+    port_bytes.append_f32_le(mut out, p.skin_structure)
+    port_bytes.append_f32_le(mut out, p.style)
+    port_bytes.append_f32_le(mut out, p.blend_scale)
+    out.push_u32_le(p.seed)
+    out.push_u32_le(p.flags)
+    out.push_u32_le(p.pad0)
+}
+
+/// Serialize `p` to an exact 120-byte little-endian `Vec<u8>`.
+pub fn NrFrameParams.to_bytes(p: NrFrameParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_FRAME_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 9. `NrFusedWinAttnParams` (64 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct NrFusedWinAttnParams {
+    pub qkv_va: u64 = 0u64
+    pub scale_va: u64 = 0u64
+    pub prior_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub channels: u32 = 0u32
+    pub heads: u32 = 0u32
+    pub shift_x: u32 = 0u32
+    pub shift_y: u32 = 0u32
+    pub windows_x: u32 = 0u32
+    pub window_count: u32 = 0u32
+}
+
+/// Append `p` (64 bytes, little-endian) to `out`.
+pub fn NrFusedWinAttnParams.append_le(p: NrFusedWinAttnParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.qkv_va)
+    out.push_u64_le(p.scale_va)
+    out.push_u64_le(p.prior_va)
+    out.push_u64_le(p.out_va)
+    out.push_u32_le(p.width)
+    out.push_u32_le(p.height)
+    out.push_u32_le(p.channels)
+    out.push_u32_le(p.heads)
+    out.push_u32_le(p.shift_x)
+    out.push_u32_le(p.shift_y)
+    out.push_u32_le(p.windows_x)
+    out.push_u32_le(p.window_count)
+}
+
+/// Serialize `p` to an exact 64-byte little-endian `Vec<u8>`.
+pub fn NrFusedWinAttnParams.to_bytes(p: NrFusedWinAttnParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_FUSED_WIN_ATTN_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 10. `NrFusedMlpParams` (88 bytes; omits `@derive(Copy)`).
+pub struct NrFusedMlpParams {
+    pub in_va: u64 = 0u64
+    pub in_s_va: u64 = 0u64
+    pub w1_va: u64 = 0u64
+    pub w2_va: u64 = 0u64
+    pub w1_s_va: u64 = 0u64
+    pub w2_s_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub rows: u32 = 0u32
+    pub k: u32 = 0u32
+    pub hidden: u32 = 0u32
+    pub n: u32 = 0u32
+    pub input_stride: u32 = 0u32
+    pub output_stride: u32 = 0u32
+    pub batches: u32 = 0u32
+    pub flags: u32 = 0u32
+}
+
+/// Append `p` (88 bytes, little-endian) to `out`.
+pub fn NrFusedMlpParams.append_le(p: NrFusedMlpParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.in_va)
+    out.push_u64_le(p.in_s_va)
+    out.push_u64_le(p.w1_va)
+    out.push_u64_le(p.w2_va)
+    out.push_u64_le(p.w1_s_va)
+    out.push_u64_le(p.w2_s_va)
+    out.push_u64_le(p.out_va)
+    out.push_u32_le(p.rows)
+    out.push_u32_le(p.k)
+    out.push_u32_le(p.hidden)
+    out.push_u32_le(p.n)
+    out.push_u32_le(p.input_stride)
+    out.push_u32_le(p.output_stride)
+    out.push_u32_le(p.batches)
+    out.push_u32_le(p.flags)
+}
+
+/// Serialize `p` to an exact 88-byte little-endian `Vec<u8>`.
+pub fn NrFusedMlpParams.to_bytes(p: NrFusedMlpParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_FUSED_MLP_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 11. `NrFusedBlock32Params` (160 bytes; omits `@derive(Copy)`).
+pub struct NrFusedBlock32Params {
+    pub in_va: u64 = 0u64
+    pub skip_va: u64 = 0u64
+    pub w1_va: u64 = 0u64
+    pub w2_va: u64 = 0u64
+    pub qkv_va: u64 = 0u64
+    pub proj_va: u64 = 0u64
+    pub w1_s_va: u64 = 0u64
+    pub w2_s_va: u64 = 0u64
+    pub qkv_s_va: u64 = 0u64
+    pub proj_s_va: u64 = 0u64
+    pub ffn_skip_va: u64 = 0u64
+    pub attn_skip_va: u64 = 0u64
+    pub attn_scale_va: u64 = 0u64
+    pub prior_va: u64 = 0u64
+    pub out_e4_va: u64 = 0u64
+    pub out_f16_va: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub shift_x: u32 = 0u32
+    pub shift_y: u32 = 0u32
+    pub windows_x: u32 = 0u32
+    pub window_count: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Append `p` (160 bytes, little-endian) to `out`.
+pub fn NrFusedBlock32Params.append_le(p: NrFusedBlock32Params, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.in_va)
+    out.push_u64_le(p.skip_va)
+    out.push_u64_le(p.w1_va)
+    out.push_u64_le(p.w2_va)
+    out.push_u64_le(p.qkv_va)
+    out.push_u64_le(p.proj_va)
+    out.push_u64_le(p.w1_s_va)
+    out.push_u64_le(p.w2_s_va)
+    out.push_u64_le(p.qkv_s_va)
+    out.push_u64_le(p.proj_s_va)
+    out.push_u64_le(p.ffn_skip_va)
+    out.push_u64_le(p.attn_skip_va)
+    out.push_u64_le(p.attn_scale_va)
+    out.push_u64_le(p.prior_va)
+    out.push_u64_le(p.out_e4_va)
+    out.push_u64_le(p.out_f16_va)
+    out.push_u32_le(p.width)
+    out.push_u32_le(p.height)
+    out.push_u32_le(p.shift_x)
+    out.push_u32_le(p.shift_y)
+    out.push_u32_le(p.windows_x)
+    out.push_u32_le(p.window_count)
+    out.push_u32_le(p.flags)
+    out.push_u32_le(p.pad0)
+}
+
+/// Serialize `p` to an exact 160-byte little-endian `Vec<u8>`.
+pub fn NrFusedBlock32Params.to_bytes(p: NrFusedBlock32Params) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_FUSED_BLOCK32_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 12. `NrQuantParams` (48 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct NrQuantParams {
+    pub in_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub scale_va: u64 = 0u64
+    pub rows: u32 = 0u32
+    pub k: u32 = 0u32
+    pub in_stride: u32 = 0u32
+    pub out_stride: u32 = 0u32
+    pub batches: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Append `p` (48 bytes, little-endian) to `out`.
+pub fn NrQuantParams.append_le(p: NrQuantParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.in_va)
+    out.push_u64_le(p.out_va)
+    out.push_u64_le(p.scale_va)
+    out.push_u32_le(p.rows)
+    out.push_u32_le(p.k)
+    out.push_u32_le(p.in_stride)
+    out.push_u32_le(p.out_stride)
+    out.push_u32_le(p.batches)
+    out.push_u32_le(p.pad0)
+}
+
+/// Serialize `p` to an exact 48-byte little-endian `Vec<u8>`.
+pub fn NrQuantParams.to_bytes(p: NrQuantParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_QUANT_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 13. `NrGemmI8Params` (88 bytes; omits `@derive(Copy)`).
+pub struct NrGemmI8Params {
+    pub a_va: u64 = 0u64
+    pub a_s_va: u64 = 0u64
+    pub b_va: u64 = 0u64
+    pub b_s_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub res_va: u64 = 0u64
+    pub aux_va: u64 = 0u64
+    pub rows: u32 = 0u32
+    pub k: u32 = 0u32
+    pub n: u32 = 0u32
+    pub input_stride: u32 = 0u32
+    pub output_stride: u32 = 0u32
+    pub batches: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Append `p` (88 bytes, little-endian) to `out`.
+pub fn NrGemmI8Params.append_le(p: NrGemmI8Params, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.a_va)
+    out.push_u64_le(p.a_s_va)
+    out.push_u64_le(p.b_va)
+    out.push_u64_le(p.b_s_va)
+    out.push_u64_le(p.out_va)
+    out.push_u64_le(p.res_va)
+    out.push_u64_le(p.aux_va)
+    out.push_u32_le(p.rows)
+    out.push_u32_le(p.k)
+    out.push_u32_le(p.n)
+    out.push_u32_le(p.input_stride)
+    out.push_u32_le(p.output_stride)
+    out.push_u32_le(p.batches)
+    out.push_u32_le(p.flags)
+    out.push_u32_le(p.pad0)
+}
+
+/// Serialize `p` to an exact 88-byte little-endian `Vec<u8>`.
+pub fn NrGemmI8Params.to_bytes(p: NrGemmI8Params) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_GEMM_I8_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 14. `NrSelftestParams` (24 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct NrSelftestParams {
+    pub in_va: u64 = 0u64
+    pub out_va: u64 = 0u64
+    pub count: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Append `p` (24 bytes, little-endian) to `out`.
+pub fn NrSelftestParams.append_le(p: NrSelftestParams, mut out: std.bytes.Bytes) {
+    out.push_u64_le(p.in_va)
+    out.push_u64_le(p.out_va)
+    out.push_u32_le(p.count)
+    out.push_u32_le(p.pad0)
+}
+
+/// Serialize `p` to an exact 24-byte little-endian `Vec<u8>`.
+pub fn NrSelftestParams.to_bytes(p: NrSelftestParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(NR_SELFTEST_PARAMS_BYTES)
+    p.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}

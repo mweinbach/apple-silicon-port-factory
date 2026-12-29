@@ -20,7 +20,29 @@
 ///   via `Buffer.write`, lazy `ensure_int8`/`ensure_mxint8`, idempotent
 ///   `.destroy(dev)`), and deterministic synthetic 31/71-block builder.
 /// - `nr_shaders_{common,ops,exact,fast,int8}.blood`: verbatim clean-room MSL.
+/// - `nr_params.blood`: explicit little-endian byte serializers for all 14
+///   `Nr*Params` structs (13 production + 24 B `NrSelftestParams`), plus flag
+///   constants and exact byte-size constants matching `nr_common.metal`.
+/// - `nr_graph.blood`: `PsoId`, 50-PSO 5-tier `NrKernels`, lifetime-aliased
+///   `ActivationPool`, 256 B-aligned `ParamSlab`, `GraphPlan`, boundary capture
+///   buffers, 71/31-block `record_network`, and `encode_plan`.
+/// - `nr_engine.blood`: `NrPrecision`, `NrStyle`, `NrConfig`, `FrameHookInput`,
+///   `NrBenchResult`, `NrRunOutput`, and caller-owned `NrEngine`
+///   (`MAX_CONTEXTS = 16` LRU, ping-pong `RGBA16Float` history textures,
+///   `encode_frame`, `evict_context`, idempotent `.destroy(dev)`).
+/// - `nr_session.blood`: synchronous `caps: []` `NrSession` runner
+///   (`open_bytes`, `preprocess_proxy`, `run_features`, `bench`,
+///   `compare_vs_exact`, `verify_fixture`) using `MTL4CommitFeedback` GPU
+///   timestamps (zero `.Fs`, `.Env`, or `.Clock`).
 namespace opendlss_nr_metal
+
+/// Service bundle combining `port_metal4.Metal4Ffi`, `port_guest_mem.GuestMemSys`
+/// (required by `metal_core.device.Device`), and `dlss45_metal.Dlss45Sha256Ffi`.
+pub bundle NrSys = {
+    port_metal4.Metal4Ffi,
+    port_guest_mem.GuestMemSys,
+    dlss45_metal.Dlss45Sha256Ffi,
+}
 
 /// Package ABI version for `opendlss_nr_metal`.
 pub const ABI_VERSION: u32 = 1u32
@@ -114,6 +136,11 @@ priv fn err_from_metal(ctx: str, e: port_metal4.MetalError) -> NrError {
     .Metal { message: "nr: $ctx: $detail" }
 }
 
+/// Convert a `metal_core.CoreError` into `NrError`.
+priv fn err_from_core(ctx: str, e: metal_core.CoreError) -> NrError {
+    .Metal { message: "nr: $ctx: ${e.message()}" }
+}
+
 /// Remove `h` from `dev`'s residency set and release it if non-null.
 priv fn retire_resident(
     dev: metal_core.device.Device,
@@ -123,6 +150,151 @@ priv fn retire_resident(
         dev.remove_resident(h)
         port_metal4.release(h)
     }
+}
+
+/// Remove and release every non-null handle in `handles`.
+priv fn retire_resident_list(
+    dev: metal_core.device.Device,
+    handles: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..handles.len() {
+        retire_resident(dev, handles[i])
+    }
+}
+
+/// Release every non-null handle in `handles` (for non-resident Metal objects).
+priv fn release_list(handles: [port_metal4.MtlHandle]) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..handles.len() {
+        if !handles[i].is_null() {
+            port_metal4.release(handles[i])
+        }
+    }
+}
+
+/// Allocate a device-resident private untracked `Buffer` of at least 256 bytes.
+priv fn alloc_private_buf(
+    dev: metal_core.device.Device,
+    len: u64,
+    label: str,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let want = std.num.max(len, 256u64)
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new(dev.dev, want, opts, label)? } catch {
+        e => fail err_from_metal("allocate $want B private buffer $label", e)
+    }
+    dev.add_resident(buf.handle())
+    buf
+}
+
+/// Allocate a device-resident shared untracked `Buffer` of `max(len, 16)` bytes.
+priv fn alloc_shared_buf(
+    dev: metal_core.device.Device,
+    len: u64,
+    label: str,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let want = std.num.max(len, 16u64)
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new(dev.dev, want, opts, label)? } catch {
+        e => fail err_from_metal("allocate $want B shared buffer $label", e)
+    }
+    dev.add_resident(buf.handle())
+    buf
+}
+
+/// Allocate a device-resident 2D untracked texture.
+priv fn alloc_tex2d(
+    dev: metal_core.device.Device,
+    w: u32,
+    h: u32,
+    fmt: u32,
+    storage: u32,
+    usage: u32,
+    label: str,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let desc = port_metal4.TextureDesc {
+        texture_type: port_metal4.TEXTURE_TYPE_2D
+        pixel_format: fmt
+        width: std.num.max(w, 1u32)
+        height: std.num.max(h, 1u32)
+        depth: 1u32
+        mipmap_level_count: 1u32
+        sample_count: 1u32
+        array_length: 1u32
+        storage_mode: storage
+        usage: usage
+        hazard_tracking_mode: port_metal4.HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+        has_swizzle: 0u32
+    }
+    let tex = try { port_metal4.Texture.new(dev.dev, desc, label)? } catch {
+        e => fail err_from_metal("allocate ${w}x${h} fmt=$fmt texture $label", e)
+    }
+    dev.add_resident(tex.handle())
+    tex
+}
+
+/// Create a Metal 4 argument table sized for OpenDLSS-NR kernels
+/// (`buffer(0)`, `texture(0..=5)`, `0` samplers; the sole sampler is `constexpr`).
+pub fn new_nr_table(
+    dev: port_metal4.Device,
+    label: str,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { NrError } {
+    let flags = port_metal4.ArgumentTableFlags {
+        init_bindings: true
+        support_attr_strides: false
+    }
+    try { port_metal4.ArgumentTable.new_v2(dev, 1u32, 6u32, 0u32, flags, label)? } catch {
+        e => fail err_from_metal("newArgumentTable", e)
+    }
+}
+
+/// Insert an intra-encoder `STAGE_DISPATCH -> STAGE_DISPATCH` device barrier.
+priv fn dispatch_barrier(enc: port_metal4.ComputeEncoder) needs { port_metal4.Metal4Ffi } {
+    port_metal4.encoder_barrier_after_encoder_stages(
+        enc.handle(),
+        port_metal4.STAGE_DISPATCH,
+        port_metal4.STAGE_DISPATCH,
+        port_metal4.VISIBILITY_DEVICE,
+    )
+}
+
+/// Commit `cb` synchronously on `queue` via `MTL4CommitFeedback` and return
+/// GPU elapsed time in milliseconds (`gpu_end_time - gpu_start_time`).
+priv fn submit_cb_and_wait_ms(
+    dev: metal_core.device.Device,
+    queue: port_metal4.CommandQueue,
+    cb: port_metal4.CommandBuffer,
+) -> f64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let done_sem = try { port_metal4.Semaphore.create(0i64)? } catch {
+        e => fail err_from_metal("create semaphore", e)
+    }
+    defer done_sem.release()
+    let fb = try { port_metal4.CommitFeedback.new()? } catch {
+        e => fail err_from_metal("create commit feedback", e)
+    }
+    defer port_metal4.release(fb.handle())
+    let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+    let commit_res: Result<(), port_metal4.MetalError> = dev.with_committed_residency() {
+        try { queue.commit_with_feedback(cbs, port_metal4.AtomicSlot.null(), done_sem, fb)? }
+    }
+    if commit_res is .Err(e) {
+        fail err_from_metal("commit command buffer", e)
+    }
+    match (try done_sem.wait_ns(std.u64.MAX)) {
+        .Ok(.Signaled) => {}
+        .Ok(.TimedOut) => fail .Metal { message: "nr: GPU execution timed out" }
+        .Err(e) => fail err_from_metal("wait GPU semaphore", e)
+    }
+    if (try fb.read()) is .Ok(.Some(info)) {
+        if info.has_error {
+            let msg = if info.error.is_empty() { "MTL4 command buffer execution failed" } else { info.error.clone() }
+            fail .Metal { message: "nr: $msg" }
+        }
+        if info.gpu_end_time >= info.gpu_start_time {
+            return (info.gpu_end_time - info.gpu_start_time) * 1000.0
+        }
+    }
+    0.0
 }
 
 /// Overflow-free unsigned 32-bit ceiling division (`b` must be non-zero).
@@ -186,4 +358,55 @@ priv fn fmt_hex_u8(b: u8) -> str {
     let out: str = ""
     std.text.push_hex_u64(mut out, b.to_u64(), 2u64)
     out
+}
+
+/// Convert `raw` to trimmed ASCII lowercase (non-ASCII bytes preserved).
+priv fn trim_ascii_lower(raw: str) -> str {
+    let t = raw.trim()
+    let n = t.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let c = t.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@overflow(wrap)
+priv fn wrapping_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+@overflow(wrap)
+priv fn wrapping_inc_u64(v: u64) -> u64 {
+    v + 1u64
+}
+
+/// Serialize a slice of `f32` values as little-endian bytes.
+priv fn f32_slice_to_le_bytes(data: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 4u64)
+    for i in 0u64..data.len() {
+        out.push_u32_le(std.f32.to_bits(data[i]))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Duplicate a non-`Copy` `NrTopology` value.
+priv fn clone_topology(tp: NrTopology) -> NrTopology {
+    NrTopology {
+        block_count: tp.block_count
+        enc32_last: tp.enc32_last
+        enc_first: tp.enc_first
+        enc_last: tp.enc_last
+        enc512_first: tp.enc512_first
+        enc512_last: tp.enc512_last
+        vit_first: tp.vit_first
+        vit_last: tp.vit_last
+        dec512_transition: tp.dec512_transition
+        dec512_first: tp.dec512_first
+        dec512_last: tp.dec512_last
+        dec_first: tp.dec_first
+        dec_last: tp.dec_last
+        post: tp.post
+    }
 }

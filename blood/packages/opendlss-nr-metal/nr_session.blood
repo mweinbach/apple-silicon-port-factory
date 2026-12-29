@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: MIT
+/// Standalone synchronous, bytes-based, `caps: []` Metal 4 runner (`NrSession`)
+/// for offline OpenDLSS-NR benchmarking (`bench`), proxy preprocessing
+/// (`preprocess_proxy`), full feature execution (`run_features`),
+/// candidate-vs-`Exact` comparison (`compare_vs_exact`), and strict fixture
+/// parity verification (`verify_fixture`).
+///
+/// Mirrors `dlss45_metal.Session`: caller supplies `metal_core.device.Device`
+/// plus already-read `manifest.json` / stage / fixture bytes (zero `.Fs`,
+/// zero `.Env`, zero globals) and timings come from `MTL4CommitFeedback`
+/// (`gpu_end_time - gpu_start_time`, zero `.Clock`).
+///
+/// Ported from `maanHimself/OpenDLSS-NR` (MIT License) via
+/// `archive/legacy-rust:crates/d3d12-metal/src/metal/nr/mod.rs`.
+namespace opendlss_nr_metal
+
+/// Standalone synchronous Metal 4 OpenDLSS-NR session (used by `d3d12-replay`
+/// and GPU tests). Does not own `dev`; call `session.destroy()` when done (idempotent).
+pub struct NrSession {
+    pub model: NrModel
+    pub dev: metal_core.device.Device
+    pub queue: port_metal4.CommandQueue
+    pub alloc: port_metal4.CommandAllocator
+    pub cb: port_metal4.CommandBuffer
+    pub table: port_metal4.ArgumentTable
+    pub ring: metal_core.upload.PooledUploadRing
+    priv kernels: Option<NrKernels>
+    priv destroyed: bool
+}
+
+/// Open a synchronous `NrSession` on `dev` from caller-supplied `manifest_json`
+/// and `stages` bytes (`NrNamedBytes.name` must equal `NrStageSpec.file`, e.g.
+/// `"stage0.bin"`). Compiles all available precision tiers; unlike
+/// `NrEngine.from_bytes`, this does not fail when optional `Fast`/`Int8`/`MxInt8`
+/// tiers are unavailable (`Exact` is always compiled).
+pub fn NrSession.open_bytes(
+    dev: metal_core.device.Device,
+    manifest_json: str,
+    stages: [NrNamedBytes],
+    verify_hashes: bool,
+) -> NrSession needs { NrSys } fails { NrError } {
+    let ks = NrKernels.compile(dev)?
+    let model = match (try NrModel.load_bytes(dev, manifest_json, stages, verify_hashes)) {
+        .Ok(m) => m
+        .Err(e) => {
+            ks.destroy(dev)
+            fail e
+        }
+    }
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(4u64)
+    let res = try {
+        let queue = try { port_metal4.CommandQueue.new_labeled(dev.dev, "port_nr_session")? } catch {
+            e => fail err_from_metal("create compute queue", e)
+        }
+        created.push(queue.handle())
+        dev.attach_residency(queue)
+        let alloc = try { port_metal4.CommandAllocator.new(dev.dev)? } catch {
+            e => fail err_from_metal("create command allocator", e)
+        }
+        created.push(alloc.handle())
+        let cb = try { port_metal4.CommandBuffer.new(dev.dev)? } catch {
+            e => fail err_from_metal("create command buffer", e)
+        }
+        created.push(cb.handle())
+        let table = new_nr_table(dev.dev, "port_nr_session")?
+        created.push(table.handle())
+        (queue, alloc, cb, table)
+    }
+    let (queue, alloc, cb, table) = match res {
+        .Ok(q) => q
+        .Err(e) => {
+            release_list(created)
+            model.destroy(dev)
+            ks.destroy(dev)
+            fail e
+        }
+    }
+    NrSession {
+        model: move model
+        dev: dev.clone()
+        queue: queue
+        alloc: alloc
+        cb: cb
+        table: table
+        ring: metal_core.upload.PooledUploadRing.new(dev)
+        kernels: .Some(move ks)
+        destroyed: false
+    }
+}
+
+/// Idempotently destroy `s`, its loaded model, compiled kernels, upload ring,
+/// and Metal command objects (leaving `s.dev` alive for the caller).
+pub fn NrSession.destroy(
+    mut s: NrSession,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if s.destroyed {
+        return
+    }
+    s.destroyed = true
+    s.model.destroy(s.dev)
+    if std.mem.take(mut s.kernels) is .Some(ks) {
+        let mut_ks = move ks
+        mut_ks.destroy(s.dev)
+    }
+    s.ring.recycle()
+    port_metal4.release(s.table.handle())
+    port_metal4.release(s.cb.handle())
+    port_metal4.release(s.alloc.handle())
+    port_metal4.release(s.queue.handle())
+    s.table = port_metal4.ArgumentTable.null()
+    s.cb = port_metal4.CommandBuffer.null()
+    s.alloc = port_metal4.CommandAllocator.null()
+    s.queue = port_metal4.CommandQueue.null()
+    s.dev.commit_residency()
+}
+
+/// Return true after `NrSession.destroy()` has been called.
+pub fn NrSession.is_destroyed(s: NrSession) -> bool {
+    s.destroyed
+}
+
+/// Return a cloned handle to the `metal_core.device.Device` bound to `s`.
+pub fn NrSession.device(s: NrSession) -> metal_core.device.Device {
+    s.dev.clone()
+}
+
+/// Return a copy of the loaded model's `NrTopology`.
+pub fn NrSession.topology(s: NrSession) -> NrTopology {
+    clone_topology(s.model.topology)
+}
+
+/// Return the loaded model's block count (`71` or `31`).
+pub fn NrSession.block_count(s: NrSession) -> u32 {
+    s.model.topology.block_count
+}
+
+/// Return all precision tiers supported by `s` (empty after `destroy`).
+pub fn NrSession.available_precisions(s: NrSession) -> Vec<NrPrecision> {
+    if s.destroyed {
+        return []
+    }
+    match s.kernels {
+        .Some(ks) => ks.available_precisions()
+        .None => []
+    }
+}
+
+/// Return true if `s` supports `p` (and has not been destroyed).
+pub fn NrSession.has_precision(s: NrSession, p: NrPrecision) -> bool {
+    if s.destroyed {
+        return false
+    }
+    match s.kernels {
+        .Some(ks) => (try ks.check_precision(p)).is_ok()
+        .None => false
+    }
+}
+
+/// Verify `s` is live and `p` is supported, failing with `NrError.Destroyed`
+/// or `NrError.UnsupportedPrecision` otherwise.
+pub fn NrSession.check_precision(s: NrSession, p: NrPrecision) fails { NrError } {
+    if s.destroyed {
+        fail .Destroyed { message: "nr: session has been destroyed" }
+    }
+    let .Some(ks) = s.kernels else {
+        fail .Destroyed { message: "nr: session has been destroyed" }
+    }
+    ks.check_precision(p)?
+}
+
+/// Preprocess a raw RGBA32F proxy image (`src_w * src_h * 4` floats) into the
+/// padded `full_rows * 16` `f32` network input feature tensor.
+pub fn NrSession.preprocess_proxy(
+    mut s: NrSession,
+    geom: NrGeometry,
+    proxy_f32: [f32],
+    src_w: u32,
+    src_h: u32,
+    cond: Conditioning,
+) -> Vec<f32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    if s.destroyed || s.kernels.is_none() {
+        fail .Destroyed { message: "nr: session has been destroyed" }
+    }
+    let want_proxy = checked_mul(checked_mul(src_w.to_u64(), src_h.to_u64(), "proxy pixels")?, 4u64, "proxy floats")?
+    if proxy_f32.len() != want_proxy {
+        fail .InvalidArgument {
+            message: "nr: proxy_f32 len ${proxy_f32.len()} != expected $want_proxy (${src_w}x${src_h}x4)"
+        }
+    }
+    let proxy_bytes = f32_slice_to_le_bytes(proxy_f32)
+    let feat_elems = checked_mul(geom.full_rows().to_u64(), 16u64, "feature floats")?
+    let feat_bytes = checked_mul(feat_elems, 4u64, "feature bytes")?
+
+    let proxy_buf = alloc_shared_buf(s.dev, proxy_bytes.len(), "nr_proxy")?
+    defer retire_resident(s.dev, proxy_buf.handle())
+    write_buf(proxy_buf, 0u64, proxy_bytes, "nr_proxy")?
+
+    let feat_buf = alloc_shared_buf(s.dev, feat_bytes, "nr_features")?
+    defer retire_resident(s.dev, feat_buf.handle())
+
+    let params = NrPreprocessProxyParams {
+        proxy_va: proxy_buf.gpu_address()
+        features_va: feat_buf.gpu_address()
+        full_w: geom.full_width
+        full_h: geom.full_height
+        valid_w: geom.valid_width
+        valid_h: geom.valid_height
+        src_w: src_w
+        src_h: src_h
+        seed: cond.seed
+        auto_mask: if cond.auto_mask { 1.0f32 } else { 0.0f32 }
+        local_tone: cond.local_tone
+        local_structure: cond.local_structure
+        skin_structure: cond.skin_structure
+        style: cond.style
+    }
+    let p_bytes = params.to_bytes()
+    s.ring.reset_sync()
+    let pva = try { s.ring.alloc_addr(s.dev, p_bytes, PARAM_STRIDE)? } catch {
+        e => fail err_from_core("upload preprocess_proxy params", e)
+    }
+
+    let .Some(ks) = s.kernels else {
+        fail .Destroyed { message: "nr: session has been destroyed" }
+    }
+    s.alloc.reset()
+    s.cb.begin(s.alloc)
+    let enc = try { s.cb.compute_encoder()? } catch {
+        e => {
+            s.cb.end()
+            fail err_from_metal("computeCommandEncoder", e)
+        }
+    }
+    s.table.set_address(pva, 0u32)
+    enc.set_arg_table(s.table)
+    enc.set_pso(ks.ops.preprocess_proxy)
+    enc.dispatch_threadgroups(
+        div_ceil_u32(geom.full_width, 8u32),
+        div_ceil_u32(geom.full_height, 8u32),
+        1u32,
+        8u32,
+        8u32,
+        1u32,
+    )
+    enc.end()
+    port_metal4.release(enc.handle())
+    s.cb.end()
+    let _ = submit_cb_and_wait_ms(s.dev, s.queue, s.cb)?
+
+    let raw = zero_vec(feat_bytes)
+    try { feat_buf.read(0u64, mut raw)? } catch {
+        e => fail err_from_metal("readback nr_features", e)
+    }
+    bytes_to_f32_vec(raw)
+}
+
+/// Execute the full network synchronously on `features_f32` (`full_rows * 16`
+/// floats) at `precision`, optionally capturing all reference boundaries.
+pub fn NrSession.run_features(
+    mut s: NrSession,
+    geom: NrGeometry,
+    features_f32: [f32],
+    precision: NrPrecision,
+    capture_boundaries: bool,
+) -> NrRunOutput needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    s.check_precision(precision)?
+    let full_rows = geom.full_rows().to_u64()
+    let want = checked_mul(full_rows, 16u64, "features len")?
+    if features_f32.len() != want {
+        fail .InvalidArgument {
+            message: "nr: features len ${features_f32.len()} != expected $want"
+        }
+    }
+    let alloc_rows = align_rows(geom.full_rows()).to_u64()
+    let feat_total_bytes = checked_mul(alloc_rows, 64u64, "features buffer bytes")?
+    let head_total_bytes = checked_mul(alloc_rows, 16u64, "head buffer bytes")?
+    let feat_buf = alloc_shared_buf(s.dev, feat_total_bytes, "nr_in_features")?
+    defer retire_resident(s.dev, feat_buf.handle())
+    let head_buf = alloc_shared_buf(s.dev, head_total_bytes, "nr_out_head")?
+    defer retire_resident(s.dev, head_buf.handle())
+
+    let feat_bytes = f32_slice_to_le_bytes(features_f32)
+    write_buf(feat_buf, 0u64, feat_bytes, "nr_in_features")?
+    if feat_total_bytes > feat_bytes.len() {
+        write_buf_zeros(feat_buf, feat_bytes.len(), feat_total_bytes - feat_bytes.len())?
+    }
+
+    let pool = ActivationPool.new()
+    defer pool.destroy(s.dev)
+    let plan = record_network(
+        s.dev,
+        mut s.model,
+        geom,
+        precision,
+        mut pool,
+        feat_buf.gpu_address(),
+        head_buf.gpu_address(),
+        capture_boundaries,
+    )?
+    defer plan.destroy(s.dev)
+
+    s.ring.reset_sync()
+    let slab_va = try { s.ring.alloc_addr(s.dev, plan.slab.buf, PARAM_STRIDE)? } catch {
+        e => fail err_from_core("upload graph param slab", e)
+    }
+    let .Some(ks) = s.kernels else {
+        fail .Destroyed { message: "nr: session has been destroyed" }
+    }
+    s.alloc.reset()
+    s.cb.begin(s.alloc)
+    let enc = try { s.cb.compute_encoder()? } catch {
+        e => {
+            s.cb.end()
+            fail err_from_metal("computeCommandEncoder", e)
+        }
+    }
+    enc.set_arg_table(s.table)
+    let enc_res = try encode_plan(enc, s.table, ks, pool, plan, slab_va)
+    enc.end()
+    port_metal4.release(enc.handle())
+    s.cb.end()
+    if enc_res is .Err(e) {
+        fail e
+    }
+    let elapsed_ms = submit_cb_and_wait_ms(s.dev, s.queue, s.cb)?
+
+    let head_bytes = checked_mul(full_rows, 16u64, "head bytes")?
+    let raw_head = zero_vec(head_bytes)
+    try { head_buf.read(0u64, mut raw_head)? } catch {
+        e => fail err_from_metal("readback nr_out_head", e)
+    }
+    let head = bytes_to_f32_vec(raw_head)
+
+    let boundaries: Map<str, Vec<u8>> = Map.new()
+    for i in 0u64..plan.captures.len() {
+        let data = plan.captures[i].read_bytes()?
+        boundaries.insert(plan.captures[i].name.clone(), move data)
+    }
+
+    NrRunOutput {
+        head: move head
+        boundaries: move boundaries
+        dispatches: plan.dispatches
+        elapsed_ms: elapsed_ms
+        pool_bytes: pool.total_allocated_bytes()
+        peak_live_bytes: pool.peak_live_bytes()
+    }
+}
+
+/// Benchmark `warmup` unmeasured iterations followed by `max(iters, 1)`
+/// measured iterations at `(width, height)` and `precision`, returning GPU
+/// execution timings from `MTL4CommitFeedback`.
+pub fn NrSession.bench(
+    mut s: NrSession,
+    width: u32,
+    height: u32,
+    precision: NrPrecision,
+    warmup: u64,
+    iters: u64,
+) -> NrBenchResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    s.check_precision(precision)?
+    let geom = NrGeometry.from_valid(width, height)?
+    let alloc_rows = align_rows(geom.full_rows()).to_u64()
+    let feat_total_bytes = checked_mul(alloc_rows, 64u64, "bench features bytes")?
+    let head_total_bytes = checked_mul(alloc_rows, 16u64, "bench head bytes")?
+    let feat_buf = alloc_shared_buf(s.dev, feat_total_bytes, "nr_bench_in")?
+    defer retire_resident(s.dev, feat_buf.handle())
+    let head_buf = alloc_shared_buf(s.dev, head_total_bytes, "nr_bench_out")?
+    defer retire_resident(s.dev, head_buf.handle())
+    write_buf_zeros(feat_buf, 0u64, feat_total_bytes)?
+
+    let pool = ActivationPool.new()
+    defer pool.destroy(s.dev)
+    let plan = record_network(
+        s.dev,
+        mut s.model,
+        geom,
+        precision,
+        mut pool,
+        feat_buf.gpu_address(),
+        head_buf.gpu_address(),
+        false,
+    )?
+    defer plan.destroy(s.dev)
+
+    let .Some(ks) = s.kernels else {
+        fail .Destroyed { message: "nr: session has been destroyed" }
+    }
+    let n_iters = std.num.max(iters, 1u64)
+    let times: Vec<f64> = Vec.with_capacity(n_iters)
+    for step in 0u64..(warmup + n_iters) {
+        s.ring.reset_sync()
+        let slab_va = try { s.ring.alloc_addr(s.dev, plan.slab.buf, PARAM_STRIDE)? } catch {
+            e => fail err_from_core("upload bench param slab", e)
+        }
+        s.alloc.reset()
+        s.cb.begin(s.alloc)
+        let enc = try { s.cb.compute_encoder()? } catch {
+            e => {
+                s.cb.end()
+                fail err_from_metal("computeCommandEncoder", e)
+            }
+        }
+        enc.set_arg_table(s.table)
+        let enc_res = try encode_plan(enc, s.table, ks, pool, plan, slab_va)
+        enc.end()
+        port_metal4.release(enc.handle())
+        s.cb.end()
+        if enc_res is .Err(e) {
+            fail e
+        }
+        let elapsed_ms = submit_cb_and_wait_ms(s.dev, s.queue, s.cb)?
+        if step >= warmup {
+            times.push(elapsed_ms)
+        }
+    }
+    times.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..times.len() {
+        sum += times[i]
+    }
+    let weight_bytes: u64 = match precision {
+        .Int8 => s.model.total_gpu_bytes + s.model.int8_total_gpu_bytes()
+        .MxInt8 => s.model.total_gpu_bytes + s.model.mxint8_total_gpu_bytes()
+        .Fast | .Exact => s.model.total_gpu_bytes
+    }
+    NrBenchResult {
+        block_count: s.model.topology.block_count
+        precision: precision
+        geometry: geom
+        dispatches: plan.dispatches
+        weight_bytes: weight_bytes
+        pool_bytes: pool.total_allocated_bytes()
+        peak_live_bytes: pool.peak_live_bytes()
+        min_ms: times[0u64]
+        median_ms: times[times.len() / 2u64]
+        mean_ms: sum / times.len().to_f64()
+    }
+}
+
+/// Compare candidate `precision` against `NrPrecision.Exact` on `features_f32`.
+pub fn NrSession.compare_vs_exact(
+    mut s: NrSession,
+    geom: NrGeometry,
+    features_f32: [f32],
+    precision: NrPrecision,
+) -> NrCompareReport needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    let cand = s.run_features(geom, features_f32, precision, false)?
+    let exact = s.run_features(geom, features_f32, .Exact, false)?
+    summarize_head_diff(cand.head, exact.head, cand.elapsed_ms, exact.elapsed_ms)
+}
+
+priv fn heads_bit_equal(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pad_right_16(name: str) -> str {
+    if name.len() >= 16u64 {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_str(name)
+    for _ in name.len()..16u64 {
+        out.push_byte(' ')
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn lookup_fixture_file(index: Map<str, u64>, name: str, label: str) -> u64 fails { NrError } {
+    let .Some(i) = index.lookup(name) else {
+        fail .InvalidFixture { message: "nr: missing fixture file $name ($label)" }
+    }
+    i
+}
+
+/// Verify a validated `NrFixturePlan` against caller-supplied `files`
+/// (`NrNamedBytes.name` matching the relative `"file"` entries from the
+/// fixture manifest) at `precision` over `max(repeats, 1)` runs.
+pub fn NrSession.verify_fixture(
+    mut s: NrSession,
+    plan: NrFixturePlan,
+    files: [NrNamedBytes],
+    precision: NrPrecision,
+    repeats: u64,
+) -> NrParityReport needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { NrError } {
+    s.check_precision(precision)?
+    let block_count = s.model.topology.block_count
+    let geom = NrGeometry.from_valid(plan.valid_width, plan.valid_height)?
+    if geom.full_width != plan.full_width || geom.full_height != plan.full_height {
+        fail .InvalidFixture {
+            message: "fixture fullDimensions ${plan.full_width}x${plan.full_height} disagree with runtime ${geom.full_width}x${geom.full_height}"
+        }
+    }
+    let file_idx: Map<str, u64> = Map.new()
+    for i in 0u64..files.len() {
+        file_idx.insert(files[i].name.clone(), i)
+    }
+
+    let (features, input_f32_for_output): (Vec<f32>, Vec<f32>) = if plan.proxy is .Some(ps) {
+        let fi = lookup_fixture_file(file_idx, ps.file, "proxy")?
+        let proxy_f32 = bytes_to_f32_vec(files[fi].data)
+        let feat = s.preprocess_proxy(geom, proxy_f32, ps.width, ps.height, ps.conditioning)?
+        (move feat, move proxy_f32)
+    } else if plan.features is .Some(ff) {
+        let fi = lookup_fixture_file(file_idx, ff, "inputFeatures")?
+        let feat = bytes_to_f32_vec(files[fi].data)
+        let copy_f32 = bytes_to_f32_vec(files[fi].data)
+        (move feat, move copy_f32)
+    } else {
+        fail .InvalidFixture { message: "nr: fixture plan missing both proxy and inputFeatures" }
+    }
+
+    let n_rep = std.num.max(repeats, 1u64)
+    let first = s.run_features(geom, features, precision, false)?
+    let min_ms = first.elapsed_ms
+    let repeatable = true
+    for _ in 1u64..n_rep {
+        let next = s.run_features(geom, features, precision, false)?
+        if next.elapsed_ms < min_ms {
+            min_ms = next.elapsed_ms
+        }
+        if !heads_bit_equal(next.head, first.head) {
+            repeatable = false
+        }
+    }
+
+    let failures: u64 = if repeatable { 0u64 } else { 1u64 }
+    let bit_exact: u64 = 0u64
+    let tolerated: u64 = 0u64
+    let lines: Vec<str> = []
+    let inst_matches = true
+
+    if plan.check_boundaries {
+        let inst = s.run_features(geom, features, precision, true)?
+        inst_matches = heads_bit_equal(inst.head, first.head)
+        if !inst_matches {
+            failures += 1u64
+            lines.push("instrumented vs production head: DIFFERENT")
+        }
+        for i in 0u64..plan.boundaries.len() {
+            let bref = plan.boundaries[i]
+            let fi = lookup_fixture_file(file_idx, bref.file, bref.name)?
+            let expected = files[fi].data
+            let tag = pad_right_16(bref.name)
+            match inst.boundaries.get_view(bref.name) {
+                .None => {
+                    failures += 1u64
+                    lines.push("$tag NOT CAPTURED")
+                }
+                .Some(actual) => {
+                    if actual.len() != expected.len() {
+                        failures += 1u64
+                        lines.push("$tag SHAPE mismatch: got ${actual.len()}, expected ${expected.len()}")
+                    } else {
+                        let t = compare_e4(actual.view_of(), expected)
+                        match t.verdict() {
+                            .BitExact => bit_exact += 1u64
+                            .WithinTolerance => tolerated += 1u64
+                            .SignedZeroOnly | .Mismatch => failures += 1u64
+                        }
+                        lines.push("$tag ${bref.width}x${bref.height}x${bref.channels} ${t.describe()}")
+                    }
+                }
+            }
+        }
+    }
+
+    if plan.head_file is .Some(hf) {
+        let fi = lookup_fixture_file(file_idx, hf, "referenceHead")?
+        let exp = bytes_to_f32_vec(files[fi].data)
+        let t = compare_f32_bits(first.head, exp)
+        match t.verdict() {
+            .BitExact => bit_exact += 1u64
+            .WithinTolerance => tolerated += 1u64
+            .SignedZeroOnly | .Mismatch => failures += 1u64
+        }
+        lines.push("head vs reference: ${t.describe()}")
+    }
+
+    if plan.output_file is .Some(of) {
+        let fi = lookup_fixture_file(file_idx, of, "nativeOutput")?
+        let t = compare_output(plan, first.head, input_f32_for_output, files[fi].data)
+        match t.verdict() {
+            .BitExact => bit_exact += 1u64
+            .WithinTolerance => tolerated += 1u64
+            .SignedZeroOnly | .Mismatch => failures += 1u64
+        }
+        lines.push("composed output: ${t.describe()}")
+    }
+
+    NrParityReport {
+        block_count: block_count
+        geometry: geom
+        dispatches: first.dispatches
+        min_ms: min_ms
+        repeatable: repeatable
+        instrumented_matches_production: inst_matches
+        nan_weights_replaced: s.model.nan_weights_replaced
+        bit_exact: bit_exact
+        tolerated: tolerated
+        failures: failures
+        lines: move lines
+    }
+}
