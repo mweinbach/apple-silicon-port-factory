@@ -7,8 +7,10 @@
 ///   `DEFAULT` heaps, contiguous or `ARRAY_OF_POINTERS`, plus postbuild info),
 /// - `CopyRaytracingAccelerationStructure` and
 ///   `EmitRaytracingAccelerationStructurePostbuildInfo`,
-/// - `DispatchRays` (104-byte `D3D12_DISPATCH_RAYS_DESC` parsing, SBT VA
-///   relocation, TLAS lookup, and `RtFaultTracker` execution-time fault checks).
+/// - `DispatchRays` and `ExecuteIndirect(DispatchRays)` (104-byte
+///   `D3D12_DISPATCH_RAYS_DESC` parsing, SBT/root-arg VA relocation, TLAS
+///   lookup, and `RtFaultTracker` execution-time fault checks; non-CPU-accessible
+///   indirect argument/count buffers fail honestly with `.Unsupported`).
 namespace d3d12_replay
 
 priv const RT_RELOC_SLOTS_PER_CHUNK: u32 = 4096u32
@@ -1085,6 +1087,42 @@ priv fn resolve_tlas_va_for_dispatch_rays(
     0u64
 }
 
+priv fn dxr_require_active_pipeline(
+    b: MetalBackend,
+    list: u64,
+    op: str,
+) -> u64 fails { BackendError } {
+    if b.list_unsupported_state_object.contains(list) {
+        fail .Unsupported { reason: "$op bound DXR state object is unsupported or legacy header-only metadata" }
+    }
+    let .Some(so_rec) = b.list_active_state_object.lookup(list) else {
+        fail .Failed { message: "$op: no DXR state object bound on command list ${fmt_hex(list)}" }
+    }
+    let .Some(so_view) = b.state_objects.get_view(so_rec) else {
+        fail .Failed { message: "$op: bound DXR state object ${fmt_hex(so_rec)} is no longer live" }
+    }
+    if so_view.object_type() != d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE {
+        fail .Failed { message: "$op: bound state object ${fmt_hex(so_rec)} is not a raytracing pipeline" }
+    }
+    if !so_view.has_compiled_pipeline() {
+        let msg = so_view.compile_error() ?? "active state object has no compiled Metal 4 raytracing pipeline"
+        fail .Unsupported { reason: "$op: $msg" }
+    }
+    so_rec
+}
+
+priv fn dxr_relocate_u64_va(
+    b: MetalBackend,
+    mut buf: Vec<u8>,
+    off: u64,
+    ctx: str,
+) fails { BackendError } {
+    let rec_va = mb_u64(buf.view_of(), off, ctx)?
+    let live_va = mb_translate_va(b, rec_va)?
+    let s = buf.items.slice_mut(off, off + 8u64)
+    std.bytes.store_u64_le_slice(mut s, 0u64, live_va)
+}
+
 priv fn dxr_handle_dispatch_rays(
     mut b: MetalBackend,
     list: u64,
@@ -1094,22 +1132,7 @@ priv fn dxr_handle_dispatch_rays(
     desc: [u8],
 ) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
     let cl = mb_get_list_id(b, list)?
-    if b.list_unsupported_state_object.contains(list) {
-        fail .Unsupported { reason: "DispatchRays bound DXR state object is unsupported or legacy header-only metadata" }
-    }
-    let .Some(so_rec) = b.list_active_state_object.lookup(list) else {
-        fail .Failed { message: "DispatchRays: no DXR state object bound on command list ${fmt_hex(list)}" }
-    }
-    let .Some(so_view) = b.state_objects.get_view(so_rec) else {
-        fail .Failed { message: "DispatchRays: bound DXR state object ${fmt_hex(so_rec)} is no longer live" }
-    }
-    if so_view.object_type() != d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE {
-        fail .Failed { message: "DispatchRays: bound state object ${fmt_hex(so_rec)} is not a raytracing pipeline" }
-    }
-    if !so_view.has_compiled_pipeline() {
-        let msg = so_view.compile_error() ?? "active state object has no compiled Metal 4 raytracing pipeline"
-        fail .Unsupported { reason: "DispatchRays: $msg" }
-    }
+    let so_rec = dxr_require_active_pipeline(b, list, "DispatchRays")?
     if desc.len() != DISPATCH_RAYS_DESC_SIZE {
         fail .Failed { message: "DispatchRays: ${desc.len()}-byte desc (expected $DISPATCH_RAYS_DESC_SIZE)" }
     }
@@ -1168,6 +1191,149 @@ priv fn dxr_handle_dispatch_rays(
         bump_list_u32(mut b.list_dispatches, list, 1u32)
         if b.marker_pass_open {
             b.pass_timing.record_dispatches(1u32)
+        }
+    }
+    .Done
+}
+
+priv fn dxr_handle_execute_indirect_dispatch_rays(
+    mut b: MetalBackend,
+    list: u64,
+    cl: d3d12_cmdlist.CmdListId,
+    signature: u64,
+    sig: d3d12_extras.CommandSignature,
+    max_count: u32,
+    args_rid: d3d12_resources.ResourceId,
+    args_offset: u64,
+    count_opt: Option<d3d12_extras.IndirectCountBuffer>,
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let so_rec = dxr_require_active_pipeline(b, list, "ExecuteIndirect(DispatchRays)")?
+    dxr_require_raytracing(b, "ExecuteIndirect(DispatchRays)")?
+    if (args_offset % d3d12_extras.INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .Failed {
+            message: "ExecuteIndirect(DispatchRays) argument buffer offset ($args_offset) must be 4-byte aligned"
+        }
+    }
+    let (arg_width, arg_cpu, arg_is_buf) = try {
+        let r = b.dev.get_resource(args_rid)?
+        (r.desc().width, r.is_cpu_accessible(), r.mtl_buffer().is_some())
+    } catch { e => fail map_res_err(e) }
+    if !arg_is_buf {
+        fail .Failed { message: "ExecuteIndirect(DispatchRays) argument buffer must be a buffer" }
+    }
+    if args_offset > arg_width {
+        fail .Failed { message: "ExecuteIndirect(DispatchRays) argument buffer range out of bounds" }
+    }
+    let eff_count = max_count
+    if count_opt is .Some(cb) {
+        if (cb.byte_offset % d3d12_extras.INDIRECT_ARG_ALIGNMENT) != 0u64 {
+            fail .Failed { message: "ExecuteIndirect(DispatchRays) count buffer offset must be 4-byte aligned" }
+        }
+        let (cw, ccpu, c_is_buf) = try {
+            let r = b.dev.get_resource(cb.resource)?
+            (r.desc().width, r.is_cpu_accessible(), r.mtl_buffer().is_some())
+        } catch { e => fail map_res_err(e) }
+        if !c_is_buf || cb.byte_offset > cw || cw - cb.byte_offset < 4u64 {
+            fail .Failed { message: "ExecuteIndirect(DispatchRays) count buffer range invalid" }
+        }
+        if max_count > 0u32 {
+            if !ccpu {
+                fail .Unsupported {
+                    reason: "ExecuteIndirect(DispatchRays) with non-CPU-accessible count buffer is unsupported"
+                }
+            }
+            let cb_bytes: [u8; 4] = [0u8; 4]
+            try { b.dev.read_buffer(cb.resource, cb.byte_offset, mut cb_bytes)? } catch { e => fail map_res_err(e) }
+            eff_count = std.num.min(std.bytes.load_u32_le(cb_bytes, 0u64), max_count)
+        }
+    }
+    let stride = sig.byte_stride.to_u64()
+    let total = try { port_bytes.checked_mul_u64(eff_count.to_u64(), stride)? } catch {
+        e => fail map_bytes_err(e, "ExecuteIndirect(DispatchRays) span")
+    }
+    if total > arg_width - args_offset {
+        fail .Failed { message: "ExecuteIndirect(DispatchRays) argument buffer range out of bounds" }
+    }
+    let staged_opt: Option<d3d12_resources.ResourceId> = if eff_count > 0u32 {
+        if !arg_cpu {
+            fail .Unsupported {
+                reason: "ExecuteIndirect(DispatchRays) signature ${fmt_hex(signature)} requires a CPU-accessible argument buffer"
+            }
+        }
+        let staged = Vec.with_capacity_u8(total)
+        staged.resize_u8(total, 0u8)
+        try { b.dev.read_buffer(args_rid, args_offset, mut staged)? } catch { e => fail map_res_err(e) }
+        for c in 0u64..eff_count.to_u64() {
+            let base = c * stride
+            for ai in 0u64..sig.arguments.len() {
+                let a = sig.arguments[ai]
+                let off = base + a.byte_offset.to_u64()
+                if indirect_arg_has_va(a.kind) {
+                    dxr_relocate_u64_va(b, mut staged, off, "ExecuteIndirect(DispatchRays)")?
+                } else if a.kind == .DispatchRays {
+                    dxr_relocate_u64_va(b, mut staged, off, "DispatchRaysDesc.ray_generation")?
+                    dxr_relocate_u64_va(b, mut staged, off + 16u64, "DispatchRaysDesc.miss_shader_table")?
+                    dxr_relocate_u64_va(b, mut staged, off + 40u64, "DispatchRaysDesc.hit_group_table")?
+                    dxr_relocate_u64_va(b, mut staged, off + 64u64, "DispatchRaysDesc.callable_shader_table")?
+                }
+            }
+        }
+        let srid = try {
+            b.dev.create_committed_resource(
+                d3d12_resources.heap_props_upload(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.buffer_desc(total, 0u32),
+                d3d12_resources.STATE_GENERIC_READ,
+                .None,
+                "replay-indirect-dr-args",
+            )?
+        } catch { e => fail map_res_err(e) }
+        if (try b.dev.write_buffer(srid, 0u64, staged.view_of())) is .Err(e) {
+            let _ = (try b.dev.destroy_resource(srid)).is_ok()
+            fail map_res_err(e)
+        }
+        .Some(srid)
+    } else {
+        .None
+    }
+    let (exec_rid, exec_off) = match staged_opt {
+        .Some(srid) => (srid, 0u64)
+        .None => (args_rid, args_offset)
+    }
+    let tlas_va = if eff_count > 0u32 {
+        resolve_tlas_va_for_dispatch_rays(b.dev, b.psos, b.rt, cl, b.rt_accels)
+    } else {
+        0u64
+    }
+    let prev_slot = b.list_rt_fault_slots.lookup(list) ?? d3d12_extras.RtFaultSlot.null()
+    let .Some(so) = b.state_objects.remove(so_rec) else {
+        if staged_opt is .Some(srid) { let _ = (try b.dev.destroy_resource(srid)).is_ok() }
+        fail .Failed {
+            message: "ExecuteIndirect(DispatchRays): bound DXR state object ${fmt_hex(so_rec)} is no longer live"
+        }
+    }
+    let res = try d3d12_extras.execute_indirect_dispatch_rays_tracked(
+        mut b.rt, b.dev, b.psos, cl, sig, eff_count, exec_rid, exec_off,
+        .None, so, b.rt_accels, tlas_va, mut b.rt_faults, prev_slot,
+    )
+    b.state_objects.insert(so_rec, move so)
+    // `execute_indirect_dispatch_rays_tracked` consumes `staged_rid` on CPU during recording.
+    if staged_opt is .Some(srid) {
+        let _ = (try b.dev.destroy_resource(srid)).is_ok()
+    }
+    let rep = match res {
+        .Ok((r, next_slot)) => {
+            if !next_slot.is_null() && next_slot != prev_slot {
+                b.list_rt_fault_slots.insert(list, next_slot)
+            }
+            r
+        }
+        .Err(e) => fail map_extras_err(e)
+    }
+    if b.pass_timing.is_enabled() && rep.commands_executed > 0u32 {
+        bump_list_u32(mut b.list_dispatches, list, rep.commands_executed)
+        if b.marker_pass_open {
+            b.pass_timing.record_dispatches(rep.commands_executed)
         }
     }
     .Done

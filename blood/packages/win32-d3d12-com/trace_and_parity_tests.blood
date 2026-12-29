@@ -1132,3 +1132,333 @@ test "live metal4 execute indirect dispatch rays com hook" {
         assert st.rt_faults.active_count() == 0u64
     }
 }
+
+test "trace state object and add_to_state_object emit desc ops 115 and 116" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let .Some(page) = alloc_rw_chunk(16384u64) else { assert false; return }
+        defer free_arena_chunk(page)
+        let base = page.base
+        let rsp = base + 0x3800u64
+        let iid_va = base + 0x10u64
+        let out_va = base + 0x20u64
+
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let dev = create_test_device(mut st, base, rsp)
+        st.enable_trace_sink()
+
+        let global_rs = create_test_empty_root_sig(mut st, dev, base + 0x100u64, rsp)
+        let local_rs_a = glue_create_root_sig(mut st, dev, base + 0x400u64, iid_va, out_va, rsp, dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+            static_samplers: []
+            parameters: [dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Constants { shader_register: 0u32, register_space: 1u32, num_32bit_values: 1u32 }
+            }]
+        })
+        let local_rs_b = glue_create_root_sig(mut st, dev, base + 0x700u64, iid_va, out_va, rsp, dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+            static_samplers: []
+            parameters: [dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Constants { shader_register: 1u32, register_space: 1u32, num_32bit_values: 2u32 }
+            }]
+        })
+        assert global_rs != local_rs_a && local_rs_a != local_rs_b && global_rs != local_rs_b
+        assert iid_id3d12_state_object().write_guest(iid_va)
+
+        // UTF-16LE strings and distinct dummy bytecodes.
+        let sc = base + 0x1000u64
+        let coll_fn_w = sc
+        sc = write_guest_wstr_test(sc, "CollFn")
+        let coll_orig_w = sc
+        sc = write_guest_wstr_test(sc, "CollOrig")
+        let pipe_coll_w = sc
+        sc = write_guest_wstr_test(sc, "PipeColl")
+        let rg_w = sc
+        sc = write_guest_wstr_test(sc, "RayGen")
+        let ms_w = sc
+        sc = write_guest_wstr_test(sc, "Miss")
+        let ch_w = sc
+        sc = write_guest_wstr_test(sc, "ClosestHit")
+        let ah_w = sc
+        sc = write_guest_wstr_test(sc, "AnyHit")
+        let is_w = sc
+        sc = write_guest_wstr_test(sc, "Intersect")
+        let hg0_w = sc
+        sc = write_guest_wstr_test(sc, "HG0")
+        let dxil_sub_w = sc
+        sc = write_guest_wstr_test(sc, "DxilLocalRs")
+        let ms2_w = sc
+        sc = write_guest_wstr_test(sc, "Miss2")
+        let hg1_w = sc
+        let _ = write_guest_wstr_test(sc, "HG1")
+
+        let bc_coll_va = base + 0x1400u64
+        let bc_coll: [u8; 8] = [0x44u8, 0x58u8, 0x42u8, 0x43u8, 1u8, 2u8, 3u8, 4u8]
+        assert write_guest_bytes(bc_coll_va, bc_coll)
+        let bc_pipe_va = base + 0x1410u64
+        let bc_pipe: [u8; 8] = [0x44u8, 0x58u8, 0x42u8, 0x43u8, 5u8, 6u8, 7u8, 8u8]
+        assert write_guest_bytes(bc_pipe_va, bc_pipe)
+        let bc_add_va = base + 0x1420u64
+        let bc_add: [u8; 8] = [0x44u8, 0x58u8, 0x42u8, 0x43u8, 9u8, 10u8, 11u8, 12u8]
+        assert write_guest_bytes(bc_add_va, bc_add)
+
+        // 1. Empty COLLECTION (0 subobjects) still emits a non-empty encoded v1 payload.
+        let empty_desc = base + 0x1500u64
+        let _ = zero_guest_range(empty_desc, 24u64)
+        let _ = write_guest_u32(empty_desc, d3d12_extras.STATE_OBJECT_TYPE_COLLECTION)
+        assert call_vtbl(mut st, dev, 62, empty_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let empty_so = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert empty_so != 0u64
+
+        // Probe (pp_va == 0 -> S_FALSE) and invalid desc (desc_va == 0 -> E_INVALIDARG) emit nothing.
+        assert call_vtbl(mut st, dev, 62, empty_desc, iid_va, 0u64, rsp) == S_FALSE.to_u64()
+        assert call_vtbl(mut st, dev, 62, 0u64, iid_va, out_va, rsp) == E_INVALIDARG.to_u64()
+
+        // 2. COLLECTION with CONFIG, NODE_MASK, LOCAL_ROOT_SIGNATURE, DXIL_LIBRARY, and type-7 assoc.
+        let coll_cfg = base + 0x1520u64
+        let _ = write_guest_u32(coll_cfg, 1u32)
+        let coll_nm = base + 0x1528u64
+        let _ = write_guest_u32(coll_nm, 1u32)
+        let coll_lrs = base + 0x1530u64
+        let _ = write_guest_u64(coll_lrs, local_rs_a)
+        let coll_exp = base + 0x1540u64
+        let _ = zero_guest_range(coll_exp, 24u64)
+        let _ = write_guest_u64(coll_exp, coll_fn_w)
+        let _ = write_guest_u64(coll_exp + 8u64, coll_orig_w)
+        let coll_lib = base + 0x1560u64
+        let _ = write_guest_u64(coll_lib, bc_coll_va)
+        let _ = write_guest_u64(coll_lib + 8u64, 8u64)
+        let _ = write_guest_u32(coll_lib + 16u64, 1u32)
+        let _ = write_guest_u64(coll_lib + 24u64, coll_exp)
+        let coll_assoc_exps = base + 0x1580u64
+        let _ = write_guest_u64(coll_assoc_exps, coll_fn_w)
+        let coll_subs = base + 0x1600u64
+        let _ = zero_guest_range(coll_subs, 5u64 * 16u64)
+        let _ = write_guest_u32(coll_subs + 0u64, 0u32)
+        let _ = write_guest_u64(coll_subs + 8u64, coll_cfg)
+        let _ = write_guest_u32(coll_subs + 16u64, 3u32)
+        let _ = write_guest_u64(coll_subs + 24u64, coll_nm)
+        let _ = write_guest_u32(coll_subs + 32u64, 2u32)
+        let _ = write_guest_u64(coll_subs + 40u64, coll_lrs)
+        let _ = write_guest_u32(coll_subs + 48u64, 5u32)
+        let _ = write_guest_u64(coll_subs + 56u64, coll_lib)
+        let coll_assoc = base + 0x1590u64
+        let _ = write_guest_u64(coll_assoc, coll_subs + 32u64) // subobject index 2
+        let _ = write_guest_u32(coll_assoc + 8u64, 1u32)
+        let _ = write_guest_u64(coll_assoc + 16u64, coll_assoc_exps)
+        let _ = write_guest_u32(coll_subs + 64u64, 7u32)
+        let _ = write_guest_u64(coll_subs + 72u64, coll_assoc)
+        let coll_desc = base + 0x1680u64
+        let _ = zero_guest_range(coll_desc, 24u64)
+        let _ = write_guest_u32(coll_desc, d3d12_extras.STATE_OBJECT_TYPE_COLLECTION)
+        let _ = write_guest_u32(coll_desc + 4u64, 5u32)
+        let _ = write_guest_u64(coll_desc + 8u64, coll_subs)
+        assert call_vtbl(mut st, dev, 62, coll_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let coll_so = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert coll_so != 0u64
+
+        // 3. RAYTRACING_PIPELINE referencing coll_so + global_rs + local_rs_b + type-8 assoc + CONFIG1.
+        let pipe_cfg = base + 0x1700u64
+        let _ = write_guest_u32(pipe_cfg, d3d12_extras.STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS)
+        let pipe_grs = base + 0x1708u64
+        let _ = write_guest_u64(pipe_grs, global_rs)
+        let pipe_lrs = base + 0x1710u64
+        let _ = write_guest_u64(pipe_lrs, local_rs_b)
+        let ec_exp = base + 0x1720u64
+        let _ = zero_guest_range(ec_exp, 24u64)
+        let _ = write_guest_u64(ec_exp, pipe_coll_w)
+        let _ = write_guest_u64(ec_exp + 8u64, coll_fn_w)
+        let ec_desc = base + 0x1740u64
+        let _ = write_guest_u64(ec_desc, coll_so)
+        let _ = write_guest_u32(ec_desc + 8u64, 1u32)
+        let _ = write_guest_u64(ec_desc + 16u64, ec_exp)
+        let pipe_exps = base + 0x1760u64
+        let _ = zero_guest_range(pipe_exps, 5u64 * 24u64)
+        let _ = write_guest_u64(pipe_exps + 0u64, rg_w)
+        let _ = write_guest_u64(pipe_exps + 24u64, ms_w)
+        let _ = write_guest_u64(pipe_exps + 48u64, ch_w)
+        let _ = write_guest_u64(pipe_exps + 72u64, ah_w)
+        let _ = write_guest_u64(pipe_exps + 96u64, is_w)
+        let pipe_lib = base + 0x1800u64
+        let _ = write_guest_u64(pipe_lib, bc_pipe_va)
+        let _ = write_guest_u64(pipe_lib + 8u64, 8u64)
+        let _ = write_guest_u32(pipe_lib + 16u64, 5u32)
+        let _ = write_guest_u64(pipe_lib + 24u64, pipe_exps)
+        let hg0 = base + 0x1820u64
+        let _ = write_guest_u64(hg0 + 0u64, hg0_w)
+        let _ = write_guest_u32(hg0 + 8u64, 1u32)
+        let _ = write_guest_u64(hg0 + 16u64, ah_w)
+        let _ = write_guest_u64(hg0 + 24u64, ch_w)
+        let _ = write_guest_u64(hg0 + 32u64, is_w)
+        let pipe_sc = base + 0x1850u64
+        let _ = write_guest_u32(pipe_sc, 32u32)
+        let _ = write_guest_u32(pipe_sc + 4u64, 16u32)
+        let pipe_pc1 = base + 0x1860u64
+        let _ = write_guest_u32(pipe_pc1, 2u32)
+        let _ = write_guest_u32(pipe_pc1 + 4u64, 0x100u32)
+        let pipe_assoc_exps = base + 0x1870u64
+        let _ = write_guest_u64(pipe_assoc_exps, rg_w)
+        let _ = write_guest_u64(pipe_assoc_exps + 8u64, ms_w)
+        let pipe_assoc = base + 0x1880u64
+        let _ = write_guest_u64(pipe_assoc, dxil_sub_w)
+        let _ = write_guest_u32(pipe_assoc + 8u64, 2u32)
+        let _ = write_guest_u64(pipe_assoc + 16u64, pipe_assoc_exps)
+        let pipe_subs = base + 0x1900u64
+        let _ = zero_guest_range(pipe_subs, 9u64 * 16u64)
+        let _ = write_guest_u32(pipe_subs + 0u64, 0u32)
+        let _ = write_guest_u64(pipe_subs + 8u64, pipe_cfg)
+        let _ = write_guest_u32(pipe_subs + 16u64, 1u32)
+        let _ = write_guest_u64(pipe_subs + 24u64, pipe_grs)
+        let _ = write_guest_u32(pipe_subs + 32u64, 2u32)
+        let _ = write_guest_u64(pipe_subs + 40u64, pipe_lrs)
+        let _ = write_guest_u32(pipe_subs + 48u64, 6u32)
+        let _ = write_guest_u64(pipe_subs + 56u64, ec_desc)
+        let _ = write_guest_u32(pipe_subs + 64u64, 5u32)
+        let _ = write_guest_u64(pipe_subs + 72u64, pipe_lib)
+        let _ = write_guest_u32(pipe_subs + 80u64, 11u32)
+        let _ = write_guest_u64(pipe_subs + 88u64, hg0)
+        let _ = write_guest_u32(pipe_subs + 96u64, 9u32)
+        let _ = write_guest_u64(pipe_subs + 104u64, pipe_sc)
+        let _ = write_guest_u32(pipe_subs + 112u64, 12u32)
+        let _ = write_guest_u64(pipe_subs + 120u64, pipe_pc1)
+        let _ = write_guest_u32(pipe_subs + 128u64, 8u32)
+        let _ = write_guest_u64(pipe_subs + 136u64, pipe_assoc)
+        let pipe_desc = base + 0x1A00u64
+        let _ = zero_guest_range(pipe_desc, 24u64)
+        let _ = write_guest_u32(pipe_desc, d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE)
+        let _ = write_guest_u32(pipe_desc + 4u64, 9u32)
+        let _ = write_guest_u64(pipe_desc + 8u64, pipe_subs)
+        assert call_vtbl(mut st, dev, 62, pipe_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let pipe_so = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert pipe_so != 0u64
+
+        // 4. AddToStateObject onto pipe_so referencing local_rs_a + library + hit group.
+        let add_exp = base + 0x1A20u64
+        let _ = zero_guest_range(add_exp, 24u64)
+        let _ = write_guest_u64(add_exp, ms2_w)
+        let add_lib = base + 0x1A40u64
+        let _ = write_guest_u64(add_lib, bc_add_va)
+        let _ = write_guest_u64(add_lib + 8u64, 8u64)
+        let _ = write_guest_u32(add_lib + 16u64, 1u32)
+        let _ = write_guest_u64(add_lib + 24u64, add_exp)
+        let hg1 = base + 0x1A60u64
+        let _ = zero_guest_range(hg1, 40u64)
+        let _ = write_guest_u64(hg1, hg1_w)
+        let _ = write_guest_u64(hg1 + 24u64, ch_w)
+        let add_subs = base + 0x1B00u64
+        let _ = zero_guest_range(add_subs, 3u64 * 16u64)
+        let _ = write_guest_u32(add_subs + 0u64, 2u32)
+        let _ = write_guest_u64(add_subs + 8u64, coll_lrs)
+        let _ = write_guest_u32(add_subs + 16u64, 5u32)
+        let _ = write_guest_u64(add_subs + 24u64, add_lib)
+        let _ = write_guest_u32(add_subs + 32u64, 11u32)
+        let _ = write_guest_u64(add_subs + 40u64, hg1)
+        let add_desc = base + 0x1B40u64
+        let _ = zero_guest_range(add_desc, 24u64)
+        let _ = write_guest_u32(add_desc, d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE)
+        let _ = write_guest_u32(add_desc + 4u64, 3u32)
+        let _ = write_guest_u64(add_desc + 8u64, add_subs)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 66, add_desc, pipe_so, iid_va, rsp) == S_OK.to_u64()
+        let add_so = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert add_so != 0u64
+
+        // Missing captured desc encodes honestly as empty payload.
+        assert encode_trace_state_object_desc(mut st, .None).is_empty()
+
+        let bytes = st.drain_trace_bytes()
+        assert st.trace_error_count() == 0u64
+        let r = trace_format.Reader.new(bytes.view_of())?
+        let create_count: u64 = 0u64
+        let add_count: u64 = 0u64
+        while r.next()? is .Some(rec) {
+            let op = rec.call.op()
+            match rec.call {
+                .CreateStateObject { .. } | .AddToStateObject { .. } => assert false
+                .CreateStateObjectDesc {
+                    device, state_object, state_object_type, num_subobjects, num_hit_groups, desc, ..
+                } => {
+                    assert op == 115u16
+                    assert device == dev
+                    assert !desc.is_empty()
+                    let td = trace_format.decode_state_object_desc(desc)?
+                    if create_count == 0u64 {
+                        assert state_object == empty_so
+                        assert state_object_type == d3d12_extras.STATE_OBJECT_TYPE_COLLECTION
+                        assert num_subobjects == 0u32 && num_hit_groups == 0u32
+                        assert td == trace_format.StateObjectDesc {}
+                    } else if create_count == 1u64 {
+                        assert state_object == coll_so
+                        assert num_subobjects == 5u32
+                        assert td.state_object_flags == 1u32 && td.node_mask == 1u32
+                        assert td.global_root_signature == 0u64
+                        assert td.local_root_sigs.len() == 1u64
+                        assert td.local_root_sigs[0].subobject_index == 2u32
+                        assert td.local_root_sigs[0].root_signature == local_rs_a
+                        assert td.local_root_sigs[0].blob.is_empty()
+                        assert td.libraries.len() == 1u64 && std.bytes.eq(td.libraries[0].bytecode.view_of(), bc_coll)
+                        assert td.libraries[0].exports.len() == 1u64
+                        assert td.libraries[0].exports[0].name == "CollFn"
+                        assert td.libraries[0].exports[0].export_to_rename == "CollOrig"
+                        assert td.associations.len() == 1u64
+                        assert td.associations[0].target == .SubobjectIndex(2u32)
+                        assert td.associations[0].exports == ["CollFn"]
+                    } else if create_count == 2u64 {
+                        assert state_object == pipe_so
+                        assert state_object_type == d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+                        assert num_subobjects == 9u32 && num_hit_groups == 1u32
+                        assert td.state_object_flags == d3d12_extras.STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS
+                        assert td.global_root_signature == global_rs && td.global_root_signature_blob.is_empty()
+                        // Merged collection subobjects must NOT be duplicated into pipe's own desc.
+                        assert td.local_root_sigs.len() == 1u64
+                        assert td.local_root_sigs[0].subobject_index == 2u32
+                        assert td.local_root_sigs[0].root_signature == local_rs_b
+                        assert td.existing_collections.len() == 1u64
+                        assert td.existing_collections[0].collection == coll_so
+                        assert td.existing_collections[0].exports.len() == 1u64
+                        assert td.existing_collections[0].exports[0].name == "PipeColl"
+                        assert td.existing_collections[0].exports[0].export_to_rename == "CollFn"
+                        assert td.libraries.len() == 1u64 && std.bytes.eq(td.libraries[0].bytecode.view_of(), bc_pipe)
+                        assert td.hit_groups.len() == 1u64
+                        assert td.hit_groups[0].export_name == "HG0" && td.hit_groups[0].hit_group_type == 1u32
+                        assert td.hit_groups[0].any_hit == "AnyHit" && td.hit_groups[0].closest_hit == "ClosestHit"
+                        assert td.hit_groups[0].intersection == "Intersect"
+                        assert td.shader_config == .Some(trace_format.StateObjectShaderConfig {
+                            max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 16u32,
+                        })
+                        assert td.pipeline_config == .Some(trace_format.StateObjectPipelineConfig {
+                            max_trace_recursion_depth: 2u32, flags: 0x100u32,
+                        })
+                        assert td.associations.len() == 1u64
+                        assert td.associations[0].target == .DxilSubobjectName("DxilLocalRs")
+                        assert td.associations[0].exports == ["RayGen", "Miss"]
+                    }
+                    create_count += 1u64
+                }
+                .AddToStateObjectDesc {
+                    device, state_object, base: base_id, state_object_type, num_subobjects, num_hit_groups, desc, ..
+                } => {
+                    assert op == 116u16
+                    assert device == dev && state_object == add_so && base_id == pipe_so
+                    assert state_object_type == d3d12_extras.STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+                    assert num_subobjects == 3u32 && num_hit_groups == 1u32
+                    let td = trace_format.decode_state_object_desc(desc)?
+                    assert td.local_root_sigs.len() == 1u64
+                    assert td.local_root_sigs[0].subobject_index == 0u32
+                    assert td.local_root_sigs[0].root_signature == local_rs_a
+                    assert td.libraries.len() == 1u64 && std.bytes.eq(td.libraries[0].bytecode.view_of(), bc_add)
+                    assert td.hit_groups.len() == 1u64 && td.hit_groups[0].export_name == "HG1"
+                    add_count += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert !r.truncated()
+        assert create_count == 3u64 && add_count == 1u64
+        st.disable_trace()
+    }
+}

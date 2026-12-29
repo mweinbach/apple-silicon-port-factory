@@ -331,10 +331,16 @@ priv fn lookup_root_sig_desc_from_state(
     }
 }
 
+priv struct ParsedStateObjectDesc {
+    desc: d3d12_extras.StateObjectDesc
+    num_subobjects: u32
+    trace_desc: Option<trace_format.StateObjectDesc>
+}
+
 priv fn parse_state_object_desc(
     mut st: D3d12ComState,
     desc_va: u64,
-) -> Result<d3d12_extras.StateObjectDesc, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<ParsedStateObjectDesc, u32> needs { port_guest_mem.GuestMemSys } {
     if desc_va == 0 || !guest_range_ok(desc_va, STATE_OBJECT_DESC_SIZE) {
         return .Err(E_INVALIDARG)
     }
@@ -349,6 +355,8 @@ priv fn parse_state_object_desc(
     }
     let subs_end = subs_va + num_sub * STATE_SUBOBJECT_SIZE
     let out = d3d12_extras.StateObjectDesc { object_type: obj_type }
+    let capture_trace = st.trace_enabled
+    let trace_desc = trace_format.StateObjectDesc {}
 
     // Pass 1: parse value subobjects, libraries, hit groups, and existing collections.
     for i in 0u64..num_sub {
@@ -362,7 +370,9 @@ priv fn parse_state_object_desc(
             // STATE_OBJECT_CONFIG
             0 => {
                 if !guest_range_ok(pdesc, 4) { return .Err(E_INVALIDARG) }
-                out.state_object_flags |= port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                let flags = port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                out.state_object_flags |= flags
+                if capture_trace { trace_desc.state_object_flags |= flags }
             }
             // GLOBAL_ROOT_SIGNATURE
             1 => {
@@ -375,6 +385,7 @@ priv fn parse_state_object_desc(
                     }
                     out.has_global_root_sig = true
                     out.global_root_sig = .Some(move rs_desc)
+                    if capture_trace { trace_desc.global_root_signature = rs_va }
                 }
             }
             // LOCAL_ROOT_SIGNATURE
@@ -390,12 +401,20 @@ priv fn parse_state_object_desc(
                         subobject_index: i.to_u32()
                         root_signature: move rs_desc
                     })
+                    if capture_trace {
+                        trace_desc.local_root_sigs.push(trace_format.StateObjectLocalRootSig {
+                            subobject_index: i.to_u32()
+                            root_signature: rs_va
+                        })
+                    }
                 }
             }
             // NODE_MASK
             3 => {
                 if !guest_range_ok(pdesc, 4) { return .Err(E_INVALIDARG) }
-                out.node_mask = port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                let mask = port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                out.node_mask = mask
+                if capture_trace { trace_desc.node_mask = mask }
             }
             // DXIL_LIBRARY
             5 => {
@@ -409,6 +428,12 @@ priv fn parse_state_object_desc(
                 }
                 let .Some(bc) = read_guest_bytes(bc_ptr, bc_len) else { return .Err(E_INVALIDARG) }
                 let .Some(exports) = read_guest_exports(num_exp, exp_va) else { return .Err(E_INVALIDARG) }
+                if capture_trace {
+                    trace_desc.libraries.push(trace_format.StateObjectLibrary {
+                        bytecode: bc.clone()
+                        exports: to_trace_state_exports(exports.view_of())
+                    })
+                }
                 out.libraries.push(d3d12_extras.DxilLibrarySubobject {
                     bytecode: move bc
                     exports: move exports
@@ -420,7 +445,7 @@ priv fn parse_state_object_desc(
                 let coll_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
                 let num_exp = port_guest_mem.GuestMemSys.rd_u32(pdesc + 8)
                 let exp_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 16)
-                let .Some(_exports) = read_guest_exports(num_exp, exp_va) else { return .Err(E_INVALIDARG) }
+                let .Some(exports) = read_guest_exports(num_exp, exp_va) else { return .Err(E_INVALIDARG) }
                 let .Some(ch) = st.resolve_handle(coll_va) else { return .Err(E_INVALIDARG) }
                 let .Some(centry) = com_take_entry(mut st, ch) else { return .Err(E_INVALIDARG) }
                 let mres: Result<(), u32> = match centry.payload {
@@ -432,24 +457,45 @@ priv fn parse_state_object_desc(
                 }
                 com_put_entry(mut st, ch, move centry)
                 if mres is .Err(hr) { return .Err(hr) }
+                if capture_trace {
+                    trace_desc.existing_collections.push(trace_format.StateObjectCollection {
+                        collection: coll_va
+                        exports: to_trace_state_exports(exports.view_of())
+                    })
+                }
             }
             // SUBOBJECT_TO_EXPORTS_ASSOCIATION (validated in pass 2)
             7 | 8 => {}
             // RAYTRACING_SHADER_CONFIG
             9 => {
                 if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
+                let max_payload = port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                let max_attr = port_guest_mem.GuestMemSys.rd_u32(pdesc + 4)
                 out.shader_config = .Some(d3d12_extras.ShaderConfigSubobject {
-                    max_payload_size_in_bytes: port_guest_mem.GuestMemSys.rd_u32(pdesc)
-                    max_attribute_size_in_bytes: port_guest_mem.GuestMemSys.rd_u32(pdesc + 4)
+                    max_payload_size_in_bytes: max_payload
+                    max_attribute_size_in_bytes: max_attr
                 })
+                if capture_trace {
+                    trace_desc.shader_config = .Some(trace_format.StateObjectShaderConfig {
+                        max_payload_size_in_bytes: max_payload
+                        max_attribute_size_in_bytes: max_attr
+                    })
+                }
             }
             // RAYTRACING_PIPELINE_CONFIG
             10 => {
                 if !guest_range_ok(pdesc, 4) { return .Err(E_INVALIDARG) }
+                let depth = port_guest_mem.GuestMemSys.rd_u32(pdesc)
                 out.pipeline_config = .Some(d3d12_extras.PipelineConfigSubobject {
-                    max_trace_recursion_depth: port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                    max_trace_recursion_depth: depth
                     flags: 0u32
                 })
+                if capture_trace {
+                    trace_desc.pipeline_config = .Some(trace_format.StateObjectPipelineConfig {
+                        max_trace_recursion_depth: depth
+                        flags: 0u32
+                    })
+                }
             }
             // HIT_GROUP
             11 => {
@@ -464,6 +510,15 @@ priv fn parse_state_object_desc(
                 let .Some(any_hit) = read_guest_wstr_opt(ah_va) else { return .Err(E_INVALIDARG) }
                 let .Some(closest_hit) = read_guest_wstr_opt(ch_va) else { return .Err(E_INVALIDARG) }
                 let .Some(intersection) = read_guest_wstr_opt(is_va) else { return .Err(E_INVALIDARG) }
+                if capture_trace {
+                    trace_desc.hit_groups.push(trace_format.StateObjectHitGroup {
+                        export_name: export_name.clone()
+                        hit_group_type: hg_type
+                        any_hit: any_hit.clone()
+                        closest_hit: closest_hit.clone()
+                        intersection: intersection.clone()
+                    })
+                }
                 out.hit_groups.push(d3d12_extras.HitGroupSubobject {
                     export_name
                     hit_group_type: hg_type
@@ -475,10 +530,18 @@ priv fn parse_state_object_desc(
             // RAYTRACING_PIPELINE_CONFIG1
             12 => {
                 if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
+                let depth = port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                let flags = port_guest_mem.GuestMemSys.rd_u32(pdesc + 4)
                 out.pipeline_config = .Some(d3d12_extras.PipelineConfigSubobject {
-                    max_trace_recursion_depth: port_guest_mem.GuestMemSys.rd_u32(pdesc)
-                    flags: port_guest_mem.GuestMemSys.rd_u32(pdesc + 4)
+                    max_trace_recursion_depth: depth
+                    flags
                 })
+                if capture_trace {
+                    trace_desc.pipeline_config = .Some(trace_format.StateObjectPipelineConfig {
+                        max_trace_recursion_depth: depth
+                        flags
+                    })
+                }
             }
             _ => return .Err(E_NOTIMPL)
         }
@@ -516,13 +579,36 @@ priv fn parse_state_object_desc(
                 let .Some(exp_name) = read_guest_wstr_opt(s_va) else { return .Err(E_INVALIDARG) }
                 exports.push(exp_name)
             }
+            if capture_trace {
+                let trace_target: trace_format.StateObjectAssociationTarget = match assoc_target {
+                    .SubobjectIndex(idx) => .SubobjectIndex(idx)
+                    .DxilSubobjectName(name) => .DxilSubobjectName(name.clone())
+                }
+                let trace_exports: Vec<str> = Vec.with_capacity(exports.len())
+                for ei in 0u64..exports.len() {
+                    trace_exports.push(exports[ei].clone())
+                }
+                trace_desc.associations.push(trace_format.StateObjectAssociation {
+                    target: move trace_target
+                    exports: move trace_exports
+                })
+            }
             out.associations.push(d3d12_extras.SubobjectAssociation {
                 target: move assoc_target
                 exports: move exports
             })
         }
     }
-    .Ok(move out)
+    let trace_opt: Option<trace_format.StateObjectDesc> = if capture_trace {
+        .Some(move trace_desc)
+    } else {
+        .None
+    }
+    .Ok(ParsedStateObjectDesc {
+        desc: move out
+        num_subobjects: num_sub.to_u32()
+        trace_desc: move trace_opt
+    })
 }
 
 priv fn materialize_shader_identifiers(
@@ -618,12 +704,12 @@ pub fn device_create_state_object(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_va)
     let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
-    let desc = match parse_state_object_desc(mut st, desc_va) {
-        .Ok(d) => move d
+    let parsed = match parse_state_object_desc(mut st, desc_va) {
+        .Ok(p) => move p
         .Err(hr) => return hr
     }
     let .Some(so_res) = with_backend_mut(mut st.backend, { mut be =>
-        let so_res = try d3d12_extras.create_state_object_live(be.dev, desc)
+        let so_res = try d3d12_extras.create_state_object_live(be.dev, parsed.desc)
         so_res
     }) else { return DXGI_ERROR_DEVICE_REMOVED }
     let so = match move so_res {
@@ -633,29 +719,25 @@ pub fn device_create_state_object(
             return e.to_hresult()
         }
     }
-    let (obj_type, num_subobjects, num_hit_groups, num_exports) = if st.trace_enabled {
-        (
-            port_guest_mem.GuestMemSys.rd_u32(desc_va),
-            port_guest_mem.GuestMemSys.rd_u32(desc_va + 4u64),
-            desc.hit_groups.len().to_u32(),
-            so.export_count().to_u32(),
-        )
+    let (num_hit_groups, num_exports) = if st.trace_enabled {
+        (parsed.desc.hit_groups.len().to_u32(), so.export_count().to_u32())
     } else {
-        (0u32, 0u32, 0u32, 0u32)
+        (0u32, 0u32)
     }
     let hr = finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
         if obj != 0u64 {
-            let dev = trace_device_va(st, this_va)
-            trace_emit_call(mut st, .CreateStateObject {
-                device: dev
-                state_object: obj
-                state_object_type: obj_type
-                num_subobjects
-                num_exports
-                num_hit_groups
-            })
+            trace_emit_create_state_object(
+                mut st,
+                this_va,
+                obj,
+                parsed.desc.object_type,
+                parsed.num_subobjects,
+                num_exports,
+                num_hit_groups,
+                parsed.trace_desc,
+            )
         }
     }
     hr
@@ -673,15 +755,15 @@ pub fn device_add_to_state_object(
     zero_out_ptr(pp_va)
     let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
     let .Some(bh) = st.resolve_handle(base_va) else { return E_INVALIDARG }
-    let additions = match parse_state_object_desc(mut st, addition_va) {
-        .Ok(d) => move d
+    let parsed = match parse_state_object_desc(mut st, addition_va) {
+        .Ok(p) => move p
         .Err(hr) => return hr
     }
     if st.backend.is_empty() { return DXGI_ERROR_DEVICE_REMOVED }
     let .Some(bentry) = com_take_entry(mut st, bh) else { return E_INVALIDARG }
     let .Some(built): Option<Result<d3d12_extras.StateObject, (u32, str)>> = with_backend_mut(mut st.backend, { mut be =>
         match bentry.payload {
-            .StateObject(sd) => match (try d3d12_extras.add_to_state_object_live(be.dev, sd.so, additions)) {
+            .StateObject(sd) => match (try d3d12_extras.add_to_state_object_live(be.dev, sd.so, parsed.desc)) {
                 .Ok(s) => Result.Ok(move s)
                 .Err(e) => Result.Err((e.to_hresult(), e.message()))
             }
@@ -699,30 +781,26 @@ pub fn device_add_to_state_object(
             return hr
         }
     }
-    let (obj_type, num_subobjects, num_hit_groups, num_exports) = if st.trace_enabled {
-        (
-            port_guest_mem.GuestMemSys.rd_u32(addition_va),
-            port_guest_mem.GuestMemSys.rd_u32(addition_va + 4u64),
-            additions.hit_groups.len().to_u32(),
-            so.export_count().to_u32(),
-        )
+    let (num_hit_groups, num_exports) = if st.trace_enabled {
+        (parsed.desc.hit_groups.len().to_u32(), so.export_count().to_u32())
     } else {
-        (0u32, 0u32, 0u32, 0u32)
+        (0u32, 0u32)
     }
     let hr = finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
         if obj != 0u64 {
-            let dev = trace_device_va(st, this_va)
-            trace_emit_call(mut st, .AddToStateObject {
-                device: dev
-                state_object: obj
-                base: base_va
-                state_object_type: obj_type
-                num_subobjects
-                num_exports
-                num_hit_groups
-            })
+            trace_emit_add_to_state_object(
+                mut st,
+                this_va,
+                obj,
+                base_va,
+                parsed.desc.object_type,
+                parsed.num_subobjects,
+                num_exports,
+                num_hit_groups,
+                parsed.trace_desc,
+            )
         }
     }
     hr

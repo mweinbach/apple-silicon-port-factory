@@ -822,8 +822,91 @@ priv fn trace_emit_marker(
 }
 
 // ---------------------------------------------------------------------------
-// DXR acceleration-structure & DispatchRays helpers
+// DXR state-object, acceleration-structure & DispatchRays helpers
 // ---------------------------------------------------------------------------
+
+priv fn to_trace_state_exports(
+    exports: [d3d12_extras.ExportDesc],
+) -> Vec<trace_format.StateObjectExport> {
+    if exports.is_empty() {
+        return []
+    }
+    let out: Vec<trace_format.StateObjectExport> = Vec.with_capacity(exports.len())
+    for i in 0u64..exports.len() {
+        let e = exports[i]
+        out.push(trace_format.StateObjectExport {
+            name: e.name.clone()
+            export_to_rename: e.export_to_rename.clone()
+            flags: e.flags
+        })
+    }
+    out
+}
+
+priv fn encode_trace_state_object_desc(
+    mut st: D3d12ComState,
+    desc_opt: Option<trace_format.StateObjectDesc>,
+) -> Vec<u8> {
+    let .Some(td) = desc_opt else { return [] }
+    match (try trace_format.encode_state_object_desc(td)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if take_trace(mut st) is .Some(rec) {
+                note_trace_err(mut rec, e.message())
+                put_trace(mut st, move rec)
+            }
+            []
+        }
+    }
+}
+
+priv fn trace_emit_create_state_object(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    state_object: u64,
+    state_object_type: u32,
+    num_subobjects: u32,
+    num_exports: u32,
+    num_hit_groups: u32,
+    desc_opt: Option<trace_format.StateObjectDesc>,
+) needs { port_guest_mem.GuestMemSys } {
+    let encoded = encode_trace_state_object_desc(mut st, desc_opt)
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateStateObjectDesc {
+        device: dev
+        state_object
+        state_object_type
+        num_subobjects
+        num_exports
+        num_hit_groups
+        desc: encoded.view_of()
+    })
+}
+
+priv fn trace_emit_add_to_state_object(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    state_object: u64,
+    base: u64,
+    state_object_type: u32,
+    num_subobjects: u32,
+    num_exports: u32,
+    num_hit_groups: u32,
+    desc_opt: Option<trace_format.StateObjectDesc>,
+) needs { port_guest_mem.GuestMemSys } {
+    let encoded = encode_trace_state_object_desc(mut st, desc_opt)
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .AddToStateObjectDesc {
+        device: dev
+        state_object
+        base
+        state_object_type
+        num_subobjects
+        num_exports
+        num_hit_groups
+        desc: encoded.view_of()
+    })
+}
 
 priv fn trace_emit_build_rt_as(
     mut st: D3d12ComState,
