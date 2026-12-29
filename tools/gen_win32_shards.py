@@ -121,6 +121,7 @@ def render_package_blood(shard: dict) -> str:
         f'    ffi: Ffi {{ symbols: ["{pfx}_*"] }}',
         "    deps: [",
         '        Dep { name: "win32_abi_core" }',
+        '        Dep { name: "port_bytes" }',
         '        Dep { name: "port_guest_mem", allow_ffi: true }',
         '        Dep { name: "win32_rt_base", allow_ffi: true }',
         '        Dep { name: "port_wave_abi", allow_ffi: true }',
