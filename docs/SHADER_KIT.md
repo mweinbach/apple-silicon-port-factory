@@ -1,6 +1,6 @@
 # Port Factory shader kit
 
-> **Archived (`legacy-rust`):** The standalone Rust shader-kit bundle, `scripts/build_shader_kit.sh`, and the `9` Rust-only offline shader-kit/launcher tools (`vulkan-program`, `vulkan-store`, `native-coverage`, `standalone-coverage`, `vulkan-coverage`, `portable_selection`, `shader_inputs`, `dxil-metald`, `port-game-launcher`) were retired and are archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). See [`docs/SHADERS.md`](SHADERS.md) and [`docs/OPS_DB.md`](OPS_DB.md) for the active Blood `0.0.25` shader pipeline and Runtime SDK.
+> **Archived (`legacy-rust`):** The standalone Rust shader-kit bundle, `scripts/build_shader_kit.sh`, and the `9` Rust-only offline shader-kit/launcher tools (`vulkan-program`, `vulkan-store`, `native-coverage`, `standalone-coverage`, `vulkan-coverage`, `portable_selection`, `shader_inputs`, `dxil-metald`, `port-game-launcher`) were retired and are archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). See [`docs/SHADERS.md`](SHADERS.md) and [`docs/OPS_DB.md`](OPS_DB.md) for the active Blood `0.0.26` shader pipeline and Runtime SDK.
 
 Use this guide to build a shader from its original program, find an expensive pass,
 measure a change and ship the chosen implementation. The compiler and cache live

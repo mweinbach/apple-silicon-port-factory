@@ -1,7 +1,7 @@
 # Documentation Index (`docs/`)
 
 Index of all 45 top-level documentation files in `docs/`, grouped by subsystem. The sole active
-runtime is the **Blood `0.0.25`** workspace under `blood/` (`317` packages); the legacy Rust
+runtime is the **Blood `0.0.26`** workspace under `blood/` (`317` packages); the legacy Rust
 workspace (`crates/`) is archived on the deletion-protected `legacy-rust` branch
 (`archive/legacy-rust` tag). Documents marked *(archived)* carry an archive banner pointing to
 `legacy-rust`. For historical design memos and experiment notes, see
@@ -90,6 +90,6 @@ workspace (`crates/`) is archived on the deletion-protected `legacy-rust` branch
 ## Related Guides Outside `docs/`
 
 - [README.md](../README.md) · [AGENTS.md](../AGENTS.md) · [CONTRIBUTING.md](../CONTRIBUTING.md)
-- [blood/README.md](../blood/README.md) — Blood `0.0.25` workspace layout, `BLOOD_DB` rules, and conventions
+- [blood/README.md](../blood/README.md) — Blood `0.0.26` workspace layout, `BLOOD_DB` rules, and conventions
 - [tools/README.md](../tools/README.md) — universal factory, generators, guest corpus, and profiling scripts
 - [ios/PortHost/README.md](../ios/PortHost/README.md) — iOS/iPadOS reference host and static `.aot.o` packaging

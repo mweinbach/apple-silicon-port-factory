@@ -8,7 +8,7 @@ yielding the combined workspace SPDX expression `(MIT OR Apache-2.0) AND LGPL-2.
 This file documents embedded/ported third-party code, third-party data, and optional external
 tool integrations.
 
-> **Path note (Rust → Blood cutover):** The active runtime lives in Blood `0.0.25` packages under
+> **Path note (Rust → Blood cutover):** The active runtime lives in Blood `0.0.26` packages under
 > `blood/packages/`. Historical `crates/` provenance paths below refer to the archived legacy Rust
 > workspace preserved on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag),
 > alongside the corresponding active Blood ports under `blood/packages/`.
@@ -259,10 +259,10 @@ to relink it. For Rust/Cargo builds, install the Rust targets and Apple tools
 described in docs/RELEASE.md, edit the library sources, then run
 `scripts/build_runtime_sdk.sh --with-ios NewRuntime` to rebuild the runner and
 generate the linkable objects in `NewRuntime/lib/{macos,ios}/libport_loader.a`.
-For Blood workspace builds, install the matching Blood toolchain (`blood 0.0.21`)
+For Blood workspace builds, install the matching Blood toolchain (`blood 0.0.26`)
 and Apple Clang, edit `blood/packages/win32-*/` or `blood/packages/port-manifest/`,
 then rebuild and relink from `blood/` with
-`blood build port_runner.main --release --opt 3 --lto thin` (and similarly
+`blood build port_runner_cli.main --release --opt 3 --lto thin` (and similarly
 `port_factory.main`). Rebuild your own app using the new SDK or binaries and
 your own signing identity. Game content and proprietary tools are separate.
 Redistributors must provide matching source and relinking materials alongside

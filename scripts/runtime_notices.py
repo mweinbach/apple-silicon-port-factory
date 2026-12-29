@@ -1,4 +1,4 @@
-"""Append Blood 0.0.25 toolchain and workspace package notices without host paths."""
+"""Append Blood 0.0.26 toolchain and workspace package notices without host paths."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def _detect_blood_version() -> str:
             return first
     except (OSError, subprocess.SubprocessError):
         pass
-    return "blood 0.0.25"
+    return "blood 0.0.26"
 
 
 def _scan_blood_packages(packages_root: Path) -> tuple[int, int, int, dict[str, list[str]]]:
@@ -70,7 +70,7 @@ def _scan_blood_packages(packages_root: Path) -> tuple[int, int, int, dict[str, 
 
 
 def append_notices(output: Path, targets: list[str]) -> None:
-    """Append the Blood 0.0.25 and ``blood/packages/`` notice summary to ``output``."""
+    """Append the Blood 0.0.26 and ``blood/packages/`` notice summary to ``output``."""
     repo_root = Path(__file__).resolve().parent.parent
     packages_root = repo_root / "blood" / "packages"
     toolchain = _detect_blood_version()
@@ -78,7 +78,7 @@ def append_notices(output: Path, targets: list[str]) -> None:
     target_list = ", ".join(targets) if targets else "macos"
 
     with Path(output).open("a", encoding="utf-8") as stream:
-        print("\n## Blood 0.0.25 toolchain and workspace package notices", file=stream)
+        print("\n## Blood 0.0.26 toolchain and workspace package notices", file=stream)
         print("", file=stream)
         print(f"- Toolchain: `{toolchain}` (https://github.com/anomalyco/blood)", file=stream)
         print(f"- Targets: {target_list}", file=stream)

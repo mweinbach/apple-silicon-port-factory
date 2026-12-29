@@ -11,8 +11,8 @@ Application signature, a notarized and stapled DMG, and the matching source.
 ## Build and sign
 
 Use a clean, tagged checkout on an arm64 Mac with **`>= 64 GiB` RAM**, macOS 27, Xcode 27
-(including Metal tools and the iPhoneOS SDK), Swift 6, Python 3, and **Blood `0.0.25`**
-(`blood-0.0.25-macos-arm64.tar.gz`). Leave optional vgmstream inputs out of release checkouts.
+(including Metal tools and the iPhoneOS SDK), Swift 6, Python 3, and **Blood `0.0.26`**
+(`blood-0.0.26-macos-arm64.tar.gz`). Leave optional vgmstream inputs out of release checkouts.
 The developer tools build the SDK (staging Blood's `3` binaries `bin/port-runner`,
 `bin/port-factory`, `bin/d3d12-replay`, plus `lib/ios/libport_ios_host_ios.a` and
 `lib/ios/libaspf_cryptokit.a` when iOS is included — the `9` Rust-only shader-kit/launcher tools
@@ -70,9 +70,9 @@ omits the v. Tags require all credentials. A manual run with notarize disabled
 always creates a draft. The draft input also allows holding a notarized release.
 Prerelease versions are flagged. Protect the tag namespace and limit access to
 release secrets. Because building `port-runner` (`50.71 GiB` RSS) and `libport_ios_host_ios.a`
-(`60.40 GiB` RSS) exceeds standard GitHub-hosted `macos-26` (`7 GiB` RAM), `.github/workflows/release.yml`
+(`60.40 GiB` RSS, measured on `blood 0.0.25`) exceeds standard GitHub-hosted `macos-26` (`7 GiB` RAM), `.github/workflows/release.yml`
 targets a high-RAM self-hosted Apple Silicon runner (`[self-hosted, macOS, ARM64]`, `>= 64 GiB`).
-Confirm availability of `blood 0.0.25`, Xcode 27, and Metal tools before publication.
+Confirm availability of `blood 0.0.26`, Xcode 27, and Metal tools before publication.
 
 | GitHub secret | Value |
 | --- | --- |
@@ -108,7 +108,7 @@ redistributing modified builds.
 
 Check LICENSE-LGPL-2.1, LICENSE-MIT, LICENSE-APACHE and THIRD_PARTY_NOTICES.md in
 Runtime/licenses, Contents/Resources/Licenses in ASPF and macOS game apps, and
-Licenses in iOS apps. SDK builds generate notices covering the Blood `0.0.25` toolchain and
+Licenses in iOS apps. SDK builds generate notices covering the Blood `0.0.26` toolchain and
 `blood/packages/` `LGPL-2.1` / `THIRD_PARTY_NOTICES.md` entries via `scripts/runtime_notices.py`. Keep
 store tools, Apple Metal Shader Converter, signing credentials and games out of
 the release. Local game packaging does not grant redistribution rights.

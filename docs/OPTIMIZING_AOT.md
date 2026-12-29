@@ -1,6 +1,6 @@
 # Optimizing x86-64 translation on Apple Silicon
 
-> **Blood `0.0.25` note:** The active optimizing AOT translator lives in `blood/packages/x86-*` (build `port-runner` with `scripts/build_port_runner.sh`). Historical `crates/` links and `cargo` commands below refer to the archived `legacy-rust` branch; use `tools/opsdb.sh` for `steam-convert`, `bundle-verify`, `ios-bundle`, and `ios-verify`.
+> **Blood `0.0.26` note:** The active optimizing AOT translator lives in `blood/packages/x86-*` (build `port-runner` with `scripts/build_port_runner.sh`). Historical `crates/` links and `cargo` commands below refer to the archived `legacy-rust` branch; use `tools/opsdb.sh` for `steam-convert`, `bundle-verify`, `ios-bundle`, and `ios-verify`.
 
 Rust decodes the guest program and emits native AArch64. This compiler works on groups of
 decoded x86 instructions before emission, then arranges the generated blocks for direct

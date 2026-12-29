@@ -1,6 +1,6 @@
 # Portable Vulkan pipeline groups
 
-> **Archived (`legacy-rust`):** The Rust-only `vulkan-store` offline binary was retired and is archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). The active Blood `0.0.25` Vulkan stack lives under `blood/packages/vulkan-*` and `win32-vulkan*`.
+> **Archived (`legacy-rust`):** The Rust-only `vulkan-store` offline binary was retired and is archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). The active Blood `0.0.26` Vulkan stack lives under `blood/packages/vulkan-*` and `win32-vulkan*`.
 
 The Windows bridge can record the inputs to its direct Metal compiler, build
 libraries ahead of time and require those exact groups at playback. MoltenVK

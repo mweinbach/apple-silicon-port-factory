@@ -72,7 +72,7 @@ under `blood/packages/`:
 | **Networking & Crypto** | `win32-ws2`, `win32-net`, `win32-bcrypt*`, `win32-crypt32*`, `win32-crypt-extra`, `win32-wintrust-ext`, `win32-winhttp-ext`, `win32-wininet-ext` | POSIX Winsock2, Apple `CryptoKit` (`blood/native/cryptokit/`), `CommonCrypto`, `Security.framework`, and `Network.framework` (never unaudited `std.crypto`/`pkg/tls`!) |
 | **Input & Platform** | `win32-input`, `win32-dinput`, `win32-setupapi*`, `win32-steam`, `win32-eos`, `win32-pspc` | `GameController` + CoreHaptics, DirectInput 8, live `GameInput`, DualSense `IOHIDManager` + USB container pairing, Steam / EOS / PSPC SDK shims |
 
-## 4. Blood `0.0.25` Hygiene
+## 4. Blood `0.0.26` Hygiene
 - Run `blood --db <isolated> lint` (separate DB from `blood test`) with `0` warnings on touched files.
 - Keep `blood/packages/win32-*/` free of Metal/`port-metal4`/`objc2`, unique in top-byte handle
   tags, and annotated with `LGPL-2.1-or-later` headers when ported from Wine (`scripts/audit_repo_hygiene.sh`).

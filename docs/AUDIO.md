@@ -1,6 +1,6 @@
 # Audio: WASAPI on CoreAudio & Native Wwise 2022.1 (`win32-audio`, `wwise-*`)
 
-Audio is split into two cleanly separated layers in the Blood `0.0.25` workspace (legacy Rust
+Audio is split into two cleanly separated layers in the Blood `0.0.26` workspace (legacy Rust
 `crates/` paths from earlier phases are archived on `legacy-rust`):
 
 1. **Universal Windows audio (`blood/packages/win32-audio`, `win32-xaudio2`, `win32-fmod-openal-ext`, `win32-dsound`, `win32-bink2`)** — A

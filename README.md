@@ -34,7 +34,7 @@ issues, and proposed optimizations, each tied to the code it would touch.
 ## Architecture
 
 This is a single, self-contained monorepo (zero git submodules; `db/` catalogs are plain text).
-The sole active runtime is the **Blood `0.0.25`** workspace under [`blood/`](blood/README.md)
+The sole active runtime is the **Blood `0.0.26`** workspace under [`blood/`](blood/README.md)
 (**`317`** packages in [`blood/workspace.blood`](blood/workspace.blood), kept in place under
 `blood/`). The legacy Rust workspace (`crates/`, `games/alan-wake-2/crates/`, and Rust-only tools)
 is archived on the deletion-protected `legacy-rust` branch and the `archive/legacy-rust` tag.
@@ -113,13 +113,13 @@ and **Marvel's Spider-Man 2**, plus a starter template at
    # Optional: check out the archived Rust workspace for historical reference
    git show legacy-rust:README.md
    ```
-2. **Install `blood 0.0.25` and the Metal Toolchain in Xcode Components**, then check the build
-   host. `blood 0.0.25` binaries are published at
-   [anomalyco/blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-   (`blood-0.0.25-macos-arm64.tar.gz`). Building the full `port-runner` or iOS staticlib requires a
-   high-RAM Apple Silicon Mac (`>= 64 GiB` recommended; `blood check` peaks near `18.6 GiB` RSS,
-   `port-runner` near `50.7 GiB`, iOS staticlib near `60.4 GiB`, while `port-factory` peaks near
-   `5.5 GiB`).
+2. **Install `blood 0.0.26` and the Metal Toolchain in Xcode Components**, then check the build
+   host. `blood 0.0.26` binaries are published at
+   [anomalyco/blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+   (`blood-0.0.26-macos-arm64.tar.gz`). Building the full `port-runner` or iOS staticlib requires a
+   high-RAM Apple Silicon Mac (`>= 64 GiB` recommended; measured on `blood 0.0.25`, `blood check`
+   peaks near `18.6 GiB` RSS, `port-runner` near `50.7 GiB`, iOS staticlib near `60.4 GiB`, while
+   `port-factory` peaks near `5.5 GiB`).
 
    ASPF defaults to `PORT_SHADER_COMPILER=native`. Neither macOS nor iOS requires
    an Apple Metal Shader Converter (MSC) download. Use `msc` or `prefer-native`
@@ -297,7 +297,7 @@ We want this framework to be easy to expand — adding support for a new game us
 - **Project board:** [current work, known issues and proposed optimizations](https://mweinbach.craft.me/aspc-whats-next)
 - **Full docs index:** [docs/README.md](docs/README.md)
 - **Contributing & agent guide:** [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
-- **Blood workspace (`0.0.25`, sole runtime):** [blood/README.md](blood/README.md) · [blood/workspace.blood](blood/workspace.blood)
+- **Blood workspace (`0.0.26`, sole runtime):** [blood/README.md](blood/README.md) · [blood/workspace.blood](blood/workspace.blood)
 - **Direction & planning:** [End Goal](docs/END_GOAL.md) · [What's Needed](docs/WHATS_NEEDED.md) · [What's Next](docs/WHATS_NEXT.md) · [ToDos](docs/TODOS.md)
 - **Current status & roadmap:** [docs/STATUS.md](docs/STATUS.md) · [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Graphics & shaders:** [docs/D3D12.md](docs/D3D12.md) · [docs/SHADERS.md](docs/SHADERS.md)

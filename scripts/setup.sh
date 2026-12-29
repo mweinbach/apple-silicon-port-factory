@@ -7,9 +7,9 @@ ok()   { print -P "%F{green}✓%f $*"; }
 warn() { print -P "%F{yellow}!%f $*"; }
 fail() { print -P "%F{red}✗%f $*"; }
 
-# 1. Blood 0.0.25 toolchain (https://github.com/anomalyco/blood)
+# 1. Blood 0.0.26 toolchain (https://github.com/anomalyco/blood)
 BLOOD="${BLOOD:-blood}"
-EXPECTED_BLOOD="0.0.25"
+EXPECTED_BLOOD="0.0.26"
 if command -v "$BLOOD" >/dev/null 2>&1; then
   BLOOD_VER="$("$BLOOD" --version 2>/dev/null | head -n 1)"
   if [[ "$(printf '%s' "$BLOOD_VER" | awk '{print $2}')" == "$EXPECTED_BLOOD" ]]; then

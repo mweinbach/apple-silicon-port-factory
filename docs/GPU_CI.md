@@ -2,10 +2,11 @@
 
 GitHub-hosted macOS runners (`macos-26` in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml),
 **`7 GiB` RAM**) have no physical Apple Silicon GPU, no CoreAudio output hardware, and insufficient
-RAM for full `blood 0.0.25` builds. Hosted `ci.yml` therefore runs hygiene/Python/generator checks
+RAM for full `blood 0.0.26` builds. Hosted `ci.yml` therefore runs hygiene/Python/generator checks
 on `ubuntu-latest` plus `swift test --package-path macos/ASPF` and `port-factory` (`5.47 GiB` peak
 RSS) + `doctor` on `macos-26`. Full `blood check` (`18.58 GiB` RSS), `port-runner` (`50.71 GiB`
-RSS), `port-runner -k --release` tests (`20.2–75.1 GiB` RSS), and iOS staticlibs (`60.40 GiB` RSS)
+RSS), `port-runner -k --release` tests (`20.2–75.1 GiB` RSS), and iOS staticlibs (`60.40 GiB` RSS;
+RSS figures measured on `blood 0.0.25`)
 — alongside Metal 4 rendering, offline shader compilation, WASAPI→CoreAudio, live Windows x86-64
 graphics guests, `d3d12-replay`, and benchmarks — run on a dedicated high-RAM (`>= 64 GiB`)
 self-hosted Apple Silicon workflow: [`.github/workflows/gpu-e2e.yml`](../.github/workflows/gpu-e2e.yml).
@@ -88,9 +89,9 @@ Install the following on the self-hosted Apple Silicon runner:
 
 | Dependency | Purpose | Install / Location |
 |---|---|---|
-| **macOS 26+ / 27+ (Apple Silicon, `>= 64 GiB` RAM)** | Physical Metal 4 GPU + CoreAudio HAL + headroom for `blood 0.0.25` `port-runner` (`50.71 GiB`) & iOS staticlib (`60.40 GiB`) builds | Hardware requirement |
+| **macOS 26+ / 27+ (Apple Silicon, `>= 64 GiB` RAM)** | Physical Metal 4 GPU + CoreAudio HAL + headroom for `port-runner` (`50.71 GiB`) & iOS staticlib (`60.40 GiB`) builds (measured on `blood 0.0.25`) | Hardware requirement |
 | **Xcode + Metal Toolchain + iPhoneOS SDK** | Compiles MSL → `.metallib` offline (`xcrun -sdk macosx metal`) and iOS staticlibs | `xcode-select --install` + `xcodebuild -downloadComponent MetalToolchain` |
-| **Blood `0.0.25`** | Builds and tests the 317-package `blood/` workspace | `blood-0.0.25-macos-arm64.tar.gz` (from `anomalyco/blood` `v0.0.25`) |
+| **Blood `0.0.26`** | Builds and tests the 317-package `blood/` workspace | `blood-0.0.26-macos-arm64.tar.gz` (from `anomalyco/blood` `v0.0.26`) |
 | **Zig 0.16.0** | Cross-compiles Windows x86-64 test guests (`tools/blood_guest_corpus.py`, `bench`) | On `PATH` or set `ZIG=/path/to/zig` |
 | **MoltenVK (`libMoltenVK.dylib`)** *(optional)* | Optional MoltenVK driver for `PORT_VULKAN_BACKEND=moltenvk` tests | `brew install molten-vk` or `tools/moltenvk/build.sh` (override `PORT_VULKAN_DYLIB`) |
 | **Metal Shader Converter 4.x** *(optional reference)* | Only for explicit `msc` / `prefer-native` comparisons | `~/.local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib` (or `METAL_IRCONVERTER_DYLIB`) |
@@ -101,7 +102,7 @@ Install the following on the self-hosted Apple Silicon runner:
 
 ## 4. Suites Executed by `gpu-e2e.yml`
 
-Every `blood 0.0.25` step uses its own **isolated `BLOOD_DB`** under `$RUNNER_TEMP` (never reusing
+Every `blood 0.0.26` step uses its own **isolated `BLOOD_DB`** under `$RUNNER_TEMP` (never reusing
 a DB across worktrees, across `blood lint` and `blood test`, or across `--release` and
 `--release --opt s --lto off`), and passes strictly **one `packages/<name>`** per `blood test` call:
 

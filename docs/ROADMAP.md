@@ -36,7 +36,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 - **Sole active runtime (`blood/`, `317` packages):** Rewrote the universal runtime, `port-runner`,
   `port-runner-cli`, `port-ios-host`, `port-factory`, `d3d12-replay`, `x86-*`, `win32-*` (`19`
   Stage-3 `staticlib` domain shards), `d3d12-*`, `vulkan-*`, `dxil-*` / `native-*`, `cubin-metal`,
-  `dlss45-metal`, and `wwise-*` in Blood `0.0.25`.
+  `dlss45-metal`, and `wwise-*` in Blood `0.0.25` (now targeting Blood `0.0.26`).
 - **Legacy Rust archive:** Preserved the final intact Rust workspace, `aw2-game`/`aw2-data`,
   Rust-only shader-kit tools, and large Alan Wake 2 Git LFS tables on the deletion-protected
   `legacy-rust` branch and `archive/legacy-rust` tag. Relocated shader fixtures to

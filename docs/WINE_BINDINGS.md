@@ -1,6 +1,6 @@
 # Wine 12 binding coverage
 
-> **Blood `0.0.25` note:** Active Wine-derived Win32 packages live under `blood/packages/win32-*/` (plus the 6 allowlisted `blood/packages/port-manifest/` files), and the guest corpus was relocated to `tests/guest-corpus/` (run via `tools/blood_guest_corpus.py`). Historical `crates/` links and the 2026-12 Rust verification steps below refer to the archived `legacy-rust` branch; `db/win32_apis.tsv` is the canonical catalog validated by `tools/opsdb.sh doctor --repo .`.
+> **Blood `0.0.26` note:** Active Wine-derived Win32 packages live under `blood/packages/win32-*/` (plus the 6 allowlisted `blood/packages/port-manifest/` files), and the guest corpus was relocated to `tests/guest-corpus/` (run via `tools/blood_guest_corpus.py`). Historical `crates/` links and the 2026-12 Rust verification steps below refer to the archived `legacy-rust` branch; `db/win32_apis.tsv` is the canonical catalog validated by `tools/opsdb.sh doctor --repo .`.
 
 The previous pass used [Wine 11.23](https://github.com/wine-mirror/wine/tree/wine-11.23).
 This refresh uses [12.0-rc2](https://github.com/wine-mirror/wine/tree/wine-12.0-rc2)

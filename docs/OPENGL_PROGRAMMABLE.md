@@ -1,6 +1,6 @@
 # Programmable OpenGL through WGL
 
-> **Blood `0.0.25` note:** Active programmable OpenGL support lives in `blood/packages/opengl-metal/` and `blood/packages/win32-opengl32/`, and the guest fixture was relocated to `tests/guest-corpus/opengl/guest.c` (run via `tools/blood_guest_corpus.py`). Historical `crates/` links and `cargo` commands below refer to the archived `legacy-rust` branch.
+> **Blood `0.0.26` note:** Active programmable OpenGL support lives in `blood/packages/opengl-metal/` and `blood/packages/win32-opengl32/`, and the guest fixture was relocated to `tests/guest-corpus/opengl/guest.c` (run via `tools/blood_guest_corpus.py`). Historical `crates/` links and `cargo` commands below refer to the archived `legacy-rust` branch.
 
 Set `PORT_GL_PROGRAMMABLE=1` **before creating a context** to try a checked
 subset of vertex, fragment and compute GLSL on Metal 4. With the variable

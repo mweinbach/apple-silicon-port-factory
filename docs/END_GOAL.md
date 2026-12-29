@@ -56,7 +56,7 @@ Silicon hardware:
      window resize, keyboard/mouse/raw FPS look, XInput + CoreHaptics rumble, DualSense HID, and
      glitch-free CoreAudio WASAPI across device switches.
 5. **Clean, repeatable developer loop:**
-   - Universal Blood `0.0.25` builds (`scripts/build_port_runner.sh`) stay completely decoupled
+   - Universal Blood `0.0.26` builds (`scripts/build_port_runner.sh`) stay completely decoupled
      from game-specific code; hosted hygiene/Swift/`port-factory` CI and high-RAM self-hosted GPU
      suites stay green on `main`.
 6. **Alan Wake 2 playable slice finished (`games/alan-wake-2/`):**

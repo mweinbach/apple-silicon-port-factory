@@ -37,7 +37,7 @@ deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.)*
 
 ### Register loop verification
 
-On an Apple Silicon Mac with Rosetta, Xcode, `blood 0.0.25`, and Zig, run the check from the
+On an Apple Silicon Mac with Rosetta, Xcode, `blood 0.0.26`, and Zig, run the check from the
 project root (pass `--runner` if your `port-runner` binary is at a custom path).
 
 ```sh

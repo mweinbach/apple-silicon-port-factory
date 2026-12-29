@@ -7,7 +7,7 @@ iOS) via Metal 4, MetalFX, and native ARM64 translation.
 Please read [AGENTS.md](AGENTS.md) and [blood/README.md](blood/README.md) alongside this guide
 for detailed package boundaries, build commands, and repo conventions.
 
-The sole active runtime is the **Blood `0.0.25`** workspace under `blood/` (`317` packages). The
+The sole active runtime is the **Blood `0.0.26`** workspace under `blood/` (`317` packages). The
 legacy Rust workspace (`crates/` and `games/alan-wake-2/crates/`) is archived on the
 deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.
 

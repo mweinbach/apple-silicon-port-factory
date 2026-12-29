@@ -13,11 +13,11 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 
 ### Required for the universal factory
 - **Apple Silicon Mac** running macOS with **Metal 4** support and Xcode Command Line Tools.
-  *(Full `port-runner` and iOS staticlib builds under `blood 0.0.25` peak at `50.71 GiB` and
+  *(Full `port-runner` and iOS staticlib builds measured under `blood 0.0.25` peak at `50.71 GiB` and
   `60.40 GiB` RSS respectively, and `blood check` peaks at `18.58 GiB`, so `>= 64 GiB` RAM is
   recommended for full local builds; `port-factory` peaks at `5.47 GiB`.)*
-- **Blood `0.0.25` toolchain** (`blood-0.0.25-macos-arm64.tar.gz` from
-  [anomalyco/blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)).
+- **Blood `0.0.26` toolchain** (`blood-0.0.26-macos-arm64.tar.gz` from
+  [anomalyco/blood v0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)).
 - Install Xcode’s **Metal Toolchain** for [native compilation](SHADERS.md) and run
   `./scripts/setup.sh`. macOS and iOS builds default to `PORT_SHADER_COMPILER=native`.
   Only explicit `msc` or `prefer-native` comparisons need Apple Metal Shader Converter.

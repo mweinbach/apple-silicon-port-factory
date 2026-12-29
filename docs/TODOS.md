@@ -421,7 +421,7 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 ---
 
-## Blood `0.0.25` Workspace (`blood/` â€” sole active runtime)
+## Blood `0.0.26` Workspace (`blood/` â€” sole active runtime)
 
 - [x] Embed `port-dll-tables` (`7,916` versioned forwards + `4,585` Wine 12 rows via
       `tools/gen_blood_dll_tables.py`), add clean-room `win32-wldap32` and `win32-steam` (`123`
@@ -689,8 +689,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       `libport_ios_host_ios.a` are globalized to `T` via `llvm-objcopy --globalize-symbol` +
       `ranlib`, and all `k2-objects/` files remain `< 128 MiB` (max `77.98 MiB`
       `scan-table.v19.release`).
-- [ ] Track/resolve remaining upstream `blood 0.0.25` compiler limits (`anomalyco/blood` source not
-      in workspace): workspace-wide `blood test --list` hang, multi-package `blood test` cohort
+- [ ] Track/resolve remaining upstream `blood 0.0.26` compiler limits (`anomalyco/blood` source not
+      in workspace; `Ffi.ios` remains absent in `0.0.26`, other caveats/metrics below measured on
+      `0.0.25` pending re-check): workspace-wide `blood test --list` hang, multi-package `blood test` cohort
       `memo.a` bloat, mixed-profile `BLOOD_DB` stall (never mix `--release` and `--release --opt s
       --lto off` in one DB), empty-DB or post-`blood lint` / post-workspace-check `blood test`
       catalog refusal (prime a separate test DB via single-package `blood check packages/<pkg>`),
@@ -767,7 +768,7 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       `34` verified non-gap artifacts -> `10,991/10,991` real methods, `10/19` shards strict
       `100.0%`]. `needs_guest_io` is likewise **closed** across all sharded leaves in Wave 29:
       **`9/146 -> 146/146` (`100.0%`)** [`e6a3134ee`, `192e89893`, `a984c7ddd`, `8bffc67af`].
-      Upstream `blood 0.0.25` limits, the `2` intentional `.dxil` negative controls, and physical
+      Upstream `blood 0.0.26` limits, the `2` intentional `.dxil` negative controls, and physical
       iPhone launch are tracked above.)*
 - [x] Minor / pre-existing Wave 27 follow-ups (all `5` closed in Wave 28; `live-ctl` input events
       also wired in `df6b68b4f`/`1a57147a2`): (1) `zero_scn389` `L509`/`L519` flake fixed in

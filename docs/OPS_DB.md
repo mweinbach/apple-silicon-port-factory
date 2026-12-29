@@ -216,7 +216,7 @@ shaders and AOT caches from app containers. Keep captures needed for future buil
 
 ### Runtime SDK
 
-Build the developer distribution with **Blood `0.0.25`** (high-RAM Apple Silicon Mac, `>= 64 GiB`),
+Build the developer distribution with **Blood `0.0.26`** (high-RAM Apple Silicon Mac, `>= 64 GiB`),
 Python 3, Xcode, and its Metal toolchain. `scripts/build_runtime_sdk.sh` stages Blood's `3`
 binaries (`bin/port-runner`, `bin/port-factory`, `bin/d3d12-replay`, `24` required entries total —
 the `9` Rust-only shader-kit/launcher tools and `libport_loader.a` are retired to `legacy-rust`).

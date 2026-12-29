@@ -48,10 +48,10 @@ Reference UIKit / `CAMetalLayer` wrapper that embeds the universal Blood Apple r
 
 ## Building `libport_ios_host_ios.a` and `libaspf_cryptokit.a`
 
-*(The legacy Rust `libport_loader.a` staticlib is archived on `legacy-rust`. Because `blood 0.0.25`
+*(The legacy Rust `libport_loader.a` staticlib is archived on `legacy-rust`. Because `blood 0.0.26`
 lacks `Ffi.ios` and rejects `frameworks`/`libs` in `staticlib` `Link` blocks, use
 `scripts/build_ios_staticlibs.sh`, which stages an APFS-CoW shadow workspace and emits
-`ios_link_flags.txt`. Peak RSS is `~60.4 GiB`, so build on a high-RAM Apple Silicon Mac.)*
+`ios_link_flags.txt`. Peak RSS is `~60.4 GiB` (measured on `blood 0.0.25`), so build on a high-RAM Apple Silicon Mac.)*
 
 ```sh
 # iOS device (ARM64) — outputs out/ios-staticlibs/libport_ios_host_ios.a + libaspf_cryptokit.a
@@ -170,7 +170,7 @@ interruptions and resumption on the target device before relying on them.
   `port-ios-host`) cross-compiles to `ios-arm64` via `scripts/build_ios_staticlibs.sh` with zero
   `MAP_JIT` crashes, cache-only precompiled shaders, UIKit surface/touch/pasteboard, RemoteIO
   audio, and GameController+CoreHaptics support. *(Note: `port-ios-host` stays strictly
-  `.Process`-free; see `blood/README.md` for `blood 0.0.25` staticlib caveats such as `--lto off`
+  `.Process`-free; see `blood/README.md` for `blood 0.0.26` staticlib caveats such as `--lto off`
   and `llvm-objcopy --globalize-symbol` for static AOT registration symbols.)*
 - **Milestone #2 (Complete)**: Offline `.aot` -> ARM64 Mach-O `.o` static compiler
   (`port-runner --emit-static-o`, `tools/opsdb.sh aot-static-obj`, alias `aot-to-o`) plus

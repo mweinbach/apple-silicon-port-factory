@@ -3,7 +3,7 @@
 This is an honest snapshot of what works today, what is tested on real Apple Silicon hardware, and
 what still has gaps.
 
-> **Blood `0.0.25` cutover:** The sole active runtime is the **Blood `0.0.25`** workspace under
+> **Blood cutover:** The sole active runtime is the **Blood `0.0.26`** workspace under
 > `blood/` (**`317`** packages, kept in place). The legacy Rust workspace (`crates/`,
 > `games/alan-wake-2/crates/`, Rust-only tools, and the large Alan Wake 2 Git LFS analysis tables)
 > is archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
@@ -135,14 +135,14 @@ under [Baseline test health](#3-baseline-test-health).
 | **Audio (`win32-rt/src/audio`, `wwise-audio`)** | Working | Shared-mode WASAPI render + capture (`eCapture`/`eAll` + `IAudioCaptureClient`) on CoreAudio (48 kHz float32, device hotplug/invalidation, Mach RT scheduling, `mmdevapi` `ActivateAudioInterfaceAsync` + `IAudioSessionManager`/`IAudioSessionManager2`/`IAudioSessionControl2`/`ISimpleAudioVolume` + `avrt`, DualSense `PKEY_Device_ContainerId` pairing, deadlock-free parallel tests). `wwise-audio` is decoupled via `AudioDataSource` (`northlight` feature optional), implements Wwise 2022.1 `.bnk`/`.wem` parsing, Vorbis decoding, 3D spatialization, music engine, 21 source/effect DSP plugins, exact `CAkBus::IsMixingBus` pass-through bus folding (resolving bus `1134869537`), continuous fade-in→fade-out handoff, and a real partitioned overlap-add FFT convolver decoding Wwise `00 04 02 00` BFloat16 & `00 04 00 00` Float32 Convolution Reverb IRs (**88/88** lib + **4/4** integration tests). | Real-world virtual-voice threshold edge cases and live multi-game Wwise bank coverage remain ongoing validation targets. |
 | **Factory CLI (`port-factory`)** | Working | `tools/opsdb.sh` (`port-factory`, `91` canonical commands) provides ops DB query/sync, Win32 DB audit, `doctor` (works cleanly with or without `crates/`), `compatibility.tsv`, PE scanner, `aot-prewarm`, anti-cheat/.NET/shader/app audits, VFS resolver, native ARM64 `DepotDownloader` management (`steam-setup`, `steam-scan`, `steam-download` with `--qr`/`--validate`, one-command `steam-port`), [native SwiftUI ASPF.app](OPS_DB.md#aspf-for-macos) via `launcher-app` and a development-only loopback UI via `launcher`, macOS 27+ `.app` bundler (`steam-convert`: release `port-runner` + curated `games/<id>/game.toml` + prewarmed `AotCache` + dependency-checked `Contents/Frameworks/` dylibs + portable Tier-1 `ShaderCache` excluding host `*.mtl4a`; keeps `Contents/Resources/` strictly read-only via `*_FALLBACK*` while routing mutable caches and saves to per-app containers), and `bundles` / `bundle-verify` / `bundle-export` with local signing and deployment checks. | `dxil-metald` and `port-game-launcher` are retired. `win32-sync`, `stub-sync`, `scaffold-op`, and `scaffold-dll` return honest errors when archived `crates/` is absent. `db/isa_coverage.tsv` exhaustive `iced_x86` regeneration is frozen from `legacy-rust`. |
 
-### Blood `0.0.25` workspace (`blood/` — sole active runtime)
+### Blood `0.0.26` workspace (`blood/` — sole active runtime)
 
-The Blood `0.0.25` workspace (`blood 0.0.25 (store vintage #e480e909)`) is the **sole active
+The Blood `0.0.26` workspace (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) is the **sole active
 runtime** under [`blood/`](../blood/README.md)
 ([`blood/workspace.blood`](../blood/workspace.blood); `games/`, `tests/`, `tools/moltenvk/`,
 `macos/ASPF`, and `ios/PortHost` remain outside Blood; `crates/` is archived on `legacy-rust`).
 
-- **Workspace (Wave 29: full quiet-machine verification at `8bffc67af` [`#2137`, `29` commits ahead
+- **Workspace (Wave 29, `blood 0.0.25`: full quiet-machine verification at `8bffc67af` [`#2137`, `29` commits ahead
   of Wave 28 closeout `a19b82050`; `2,793` files, `+89,143 / -48,353`] + polish commits `b6d2d3825`
   and `14c35655a` [`#2143`, `11` files `+195 / -161`; `31` commits ahead of `a19b82050`; `2,793`
   files, `+89,200 / -48,376` (`2,643` modified, `150` added) across `173` `blood/packages/*`

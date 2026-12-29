@@ -1,6 +1,6 @@
 # Running x86-64 loops without a JIT
 
-> **Blood `0.0.25` note:** The active interpreter loop optimizer lives in `blood/packages/x86-interp/` and `x86-exec/` (including `AF` auxiliary-carry tracking at `OFF_AF = 0x29E`). Historical `crates/` links, `cargo` commands, and `tools/perf/bench_pe_loops.py` below refer to the archived `legacy-rust` branch.
+> **Blood `0.0.26` note:** The active interpreter loop optimizer lives in `blood/packages/x86-interp/` and `x86-exec/` (including `AF` auxiliary-carry tracking at `OFF_AF = 0x29E`). Historical `crates/` links, `cargo` commands, and `tools/perf/bench_pe_loops.py` below refer to the archived `legacy-rust` branch.
 
 On Apple Silicon, the interpreter can recognize a loop once and run several iterations
 in code already linked into the application. This avoids dispatching every x86 instruction.

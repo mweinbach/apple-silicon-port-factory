@@ -3,7 +3,7 @@
 # Build iOS ARM64 static libraries (`lib<pfx>.a`) for Blood Win32 shards, compile
 # minimal C stubs for omitted shards, and (with `--core`) stage an APFS-CoW
 # shadow copy of `blood/` with `libs`/`frameworks`/`lib_dirs`/`ld_flags` stripped
-# so `blood 0.0.25 --emit staticlib --target ios-arm64` can emit `lib<pkg>_ios.a`
+# so `blood 0.0.26 --emit staticlib --target ios-arm64` can emit `lib<pkg>_ios.a`
 # plus `ios_link_flags.txt` until Blood adds `Ffi.ios`.
 #
 # Written to run cleanly under bash 3.2+ and zsh (`set -euo pipefail`, no `path`

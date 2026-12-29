@@ -22,7 +22,7 @@ OpenAL 1.1, Bink Audio, and Wwise 2022.1 modules plus all debug environment knob
 3. **Never call guest code from AppKit/UIKit delegates.** Queue events onto the owning Win32
    thread's message queue (integrated with the kernel wait lock for `MsgWaitForMultipleObjects[Ex]`).
 4. **Cross-platform & headless guards:** Keep AppKit/IOKit and UIKit counterparts separated in
-   package-local `native/` shims (remember Blood `0.0.25` has no `Ffi.ios`; `scripts/build_ios_staticlibs.sh`
+   package-local `native/` shims (remember Blood `0.0.26` has no `Ffi.ios`; `scripts/build_ios_staticlibs.sh`
    strips macOS frameworks for `ios-arm64`). Keep `PORT_HEADLESS=1` working cleanly (synthetic
    1920×1080 display, zero `NSApplication` — required for CI and unit tests).
 

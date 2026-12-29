@@ -4,11 +4,11 @@ This repo (**Apple Silicon Port Factory**) is an **experimental** native Apple S
 (`aarch64-apple-darwin` / `aarch64-apple-ios`) porting runtime and research toolkit for running
 **legitimate Windows x86-64 games that you already legally own**. It loads user-supplied Windows
 `.exe` and `.dll` files, translates x86-64 machine code into ARM64, handles Win32/CRT/COM calls in
-**Blood `0.0.25`** (plus small package-local C/ObjC/ARM64-ASM shims), converts shaders to Metal,
+**Blood `0.0.26`** (plus small package-local C/ObjC/ARM64-ASM shims), converts shaders to Metal,
 and renders on Metal 4 with **no Wine, CrossOver, or D3DMetal at runtime**.
 
 It started as an Alan Wake 2 port and grew into a general-purpose, single-repo runtime (zero git
-submodules; `db/` catalogs are plain text). **Blood `0.0.25` under `blood/` (`317` packages, kept
+submodules; `db/` catalogs are plain text). **Blood `0.0.26` under `blood/` (`317` packages, kept
 in place under `blood/`) is the sole active runtime.** The legacy Rust workspace (`crates/`,
 `games/alan-wake-2/crates/`, Rust-only tooling, and the large Alan Wake 2 Git LFS analysis tables)
 is archived on the deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.
@@ -92,7 +92,7 @@ Read these before changing code. Every rule here comes from something that actua
 5. **Assume all guest memory is unaligned.**
    x86-64 doesn't care if a `u64` sits at a 4-byte offset or a `u16` sits at an odd address. Always
    read and write guest memory through unaligned-safe helpers (`port-guest-mem` / `port-bytes`, or
-   `memcpy` in C shims). Note: in Blood `0.0.25`, `@repr(C, nopad)` asserts zero padding and does
+   `memcpy` in C shims). Note: in Blood `0.0.26`, `@repr(C, nopad)` asserts zero padding and does
    **not** pack fields.
 
 6. **Never stub out shipping decompressors or swap game shaders.**
@@ -141,15 +141,15 @@ Use this lookup table before you create or edit a file:
 
 ---
 
-## Blood `0.0.25` build, run, and test commands
+## Blood `0.0.26` build, run, and test commands
 
-The Blood `0.0.25` workspace lives under `blood/` (`317` packages; see
+The Blood `0.0.26` workspace lives under `blood/` (`317` packages; see
 [`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood)).
 Run `blood` commands **from `blood/`** (never inside `blood/packages/<name>`). Run `blood guide`
 for syntax and laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all
 topics.
 
-**Critical `BLOOD_DB` isolation rules (`blood 0.0.25`):**
+**Critical `BLOOD_DB` isolation rules (`blood 0.0.26`):**
 - Always pass a dedicated `--db <isolated>` (or `BLOOD_DB`) per checkout/worker and per build
   profile. **Never reuse a `BLOOD_DB` across worktrees** or run concurrent `blood` invocations
   against the same store (aborts with exit `2`).
@@ -161,6 +161,7 @@ topics.
 - Never commit `.blood/` stores or `blood/packages/port-runner/prebuilt/` archives.
 
 ```sh
+# Approximate peak RSS figures below were measured on Blood 0.0.25.
 # Build & run the universal macOS runner (stages 19 Win32 domain shards + CryptoKit; ~50.7 GiB peak RSS)
 scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 ./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch --prewarm-aot
@@ -219,7 +220,7 @@ Key host paths and env vars:
   `blood lint`, never mix `--release` and `--release --opt s --lto off` in one DB, and pass only
   one `packages/<name>` per `blood test` call.
 - **Do not run `blood` inside `blood/packages/<name>`.**
-  When `BLOOD_DB` is unset, `blood 0.0.25` writes `.blood/` into CWD instead of `blood/.blood/`.
+  When `BLOOD_DB` is unset, `blood 0.0.26` writes `.blood/` into CWD instead of `blood/.blood/`.
 - **Do not edit `blood/packages/port-runner/prebuilt/` or rename cache hash domain tags.**
   The 19 shard archives under `prebuilt/` are gitignored build outputs from
   `scripts/build_port_runner.sh`. Keep `"dxil-metal/compile/v1"`,
@@ -303,7 +304,7 @@ Before you finish a change or commit:
    and `scripts/build_port_runner.sh` for cross-cutting edits.
    Hosted GitHub `macos-26` CI (`7 GiB` RAM) runs hygiene, Python/generator checks, `swift test`,
    and `port-factory` (`5.47 GiB` RSS); full `blood check` (`18.58 GiB`), `port-runner`
-   (`50.71 GiB`), and iOS staticlibs (`60.40 GiB`) run on high-RAM self-hosted Apple Silicon runners
+   (`50.71 GiB`), and iOS staticlibs (`60.40 GiB`; RSS measured on Blood `0.0.25`) run on high-RAM self-hosted Apple Silicon runners
    (`>= 64 GiB`) or locally.
 3. **Zero warnings in code you touched** — Fix unused helpers, dead code, and compiler/lint warnings
    before committing.
@@ -322,7 +323,7 @@ next task, and update `docs/TODOS.md` / `docs/STATUS.md` when you finish a track
 |---|---|
 | `README.md` | High-level project overview and quick start |
 | [`docs/README.md`](docs/README.md) | Full index of top-level guides in `docs/` grouped by subsystem |
-| [`blood/README.md`](blood/README.md) | Blood `0.0.25` workspace layout, `BLOOD_DB` store workflow, FFI, and manifest rules |
+| [`blood/README.md`](blood/README.md) | Blood `0.0.26` workspace layout, `BLOOD_DB` store workflow, FFI, and manifest rules |
 | `docs/END_GOAL.md` | What "done" looks like, finish-line criteria, and explicit non-goals |
 | `docs/WHATS_NEEDED.md` | Host machine prerequisites plus remaining engineering gaps |
 | `docs/WHATS_NEXT.md` | Ordered immediate execution plan from right now forward |

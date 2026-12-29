@@ -1,6 +1,6 @@
 # Packaging direct Vulkan for Apple silicon macOS
 
-> **Blood `0.0.25` note:** MoltenVK build/patch scripts were relocated from `legacy-rust`
+> **Blood `0.0.26` note:** MoltenVK build/patch scripts were relocated from `legacy-rust`
 > (`crates/dxil-metal/tools/moltenvk/`) to `tools/moltenvk/`. The standalone Rust `vulkan-store` binary was retired to `legacy-rust`; historical `crates/` links and `cargo` commands below refer to `legacy-rust`.
 
 Use this profile when you have a Windows x64 application, its captured Vulkan

@@ -1,13 +1,13 @@
-# Apple Silicon Port Factory — Blood Workspace (`0.0.25`)
+# Apple Silicon Port Factory — Blood Workspace (`0.0.26`)
 
 The **sole active runtime** for Apple Silicon Port Factory lives here in `blood/` via
 `blood/workspace.blood` (`members: ["packages/*"]`, `317` packages; the legacy Rust `crates/`
 workspace, `games/alan-wake-2/crates/`, and Rust-only tools are archived on the deletion-protected
-`legacy-rust` branch and `archive/legacy-rust` tag). Target toolchain: **`blood 0.0.25`**
-(`blood 0.0.25 (store vintage #e480e909)`), with Clang 16+ on macOS arm64 (default codegen
-targets `apple-m1`, macOS 15.0 deployment target). Because `0.0.25` uses a new store vintage
-(`#e480e909`), build a fresh store via `BLOOD_DB` / `--db` rather than reusing an older
-historical `0.0.23` (`#ce5d0f30`), `0.0.21` (`#84dcf744`), or `0.0.20` (`#c0ae8ad1`) store,
+`legacy-rust` branch and `archive/legacy-rust` tag). Target toolchain: **`blood 0.0.26`**
+(`blood 0.0.26 (#26b18274, store vintage #33f2e756)`), with Clang 16+ on macOS arm64 (default codegen
+targets `apple-m1`, macOS 15.0 deployment target). Because `0.0.26` uses a new store vintage
+(`#33f2e756`), build a fresh store via `BLOOD_DB` / `--db` rather than reusing an older
+historical `0.0.25` (`#e480e909`), `0.0.23` (`#ce5d0f30`), `0.0.21` (`#84dcf744`), or `0.0.20` (`#c0ae8ad1`) store,
 **never reuse a `BLOOD_DB` across worktrees or run `blood test` in the same DB after
 `blood lint`**, and **never mix `--release` and `--release --opt s --lto off` in the same
 `BLOOD_DB`** (see [§5 Workflow & Store Rules](#5-workflow--store-rules)).
@@ -23,7 +23,7 @@ blood/
     cryptokit/             # public Apple CryptoKit/Security @_cdecl bridge (libaspf_cryptokit.a)
   packages/
     <name>/                # 317 universal Blood library or app packages
-      native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.25 rejects `../`)
+      native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.26 rejects `../`)
     port-runner/
       prebuilt/            # gitignored Stage 3 shards (`libw*.a`; 19) + `libaspf_cryptokit.a`
 ```
@@ -121,7 +121,7 @@ honor `--db` and `$BLOOD_DB`. `port-factory` and `d3d12-replay` build directly f
 afterward):
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.26:$PATH"
 export BLOOD_DB=/tmp/aspf-blood-db   # distinct store per checkout/worker & build profile; never share concurrently
 
 # From repo root: builds the 19 domain staticlib shards (default --shard-opt s, --shard-jobs 4
@@ -187,7 +187,7 @@ libraries/frameworks (`0` non-Apple `otool -L` entries):
 
 ### Stage 3 domain-grouped `staticlib` shards & `WaveHost` ABI v2
 
-To stay comfortably below Blood `0.0.25`'s **`128 MiB` `MAX_OBJECT`** store cap and **`16 MiB`
+To stay comfortably below Blood `0.0.26`'s **`128 MiB` `MAX_OBJECT`** store cap and **`16 MiB`
 `b2.core.blob.v1`** file limit — and to allow compile-time per-game AoT pruning — the `146`
 `staticlib`-safe Wave W2–W5 leaf packages are partitioned into **19 domain-grouped staticlib
 shards** (`blood/packages/win32-shard-*`), replacing the former 4-shard wave layout. The layout is
@@ -398,7 +398,7 @@ Build a self-contained macOS `.app` bundle using `port-factory bundle-app` (or `
 - **Deterministic PE bases:** `port-mapper` hints each module's preferred base and, when occupied
   (e.g. inside the dyld shared cache), probes a deterministic FNV-1a-seeded slot in
   `[0x90_0000_0000, 0xF0_0000_0000)` so offline AOT keys match across every run.
-- **Static AOT packaging (`0.0.25` limitation):** `blood 0.0.25` still lacks an `Ffi.ios` field,
+- **Static AOT packaging (`0.0.26` limitation):** `blood 0.0.26` still lacks an `Ffi.ios` field,
   rejects `--emit staticlib` on packages with active `-l`/`-framework` link flags, and restricts
   `ld_flags` (all native `c_sources` have been moved under `common:`, leaving `0` `macos:`-only
   `c_sources`). On macOS, `--static-aot` emits v7 `StaticAotModuleDesc` objects (`136` bytes,
@@ -631,7 +631,7 @@ Run all workspace commands **from `blood/`** (the directory containing `workspac
 
 ```sh
 cd blood
-export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.26:$PATH"
 # Use separate isolated BLOOD_DB directories for check, lint, test, and release builds!
 blood --db /tmp/aspf-check-db check --all-errors
 blood --db /tmp/aspf-lint-db lint
@@ -644,7 +644,7 @@ blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 
 ```
 
 - **Never run `blood check`, `blood test`, or `blood load` inside a member directory**
-  (`blood/packages/<name>`). Blood `0.0.25` writes `.blood/store-main/` into the current working
+  (`blood/packages/<name>`). Blood `0.0.26` writes `.blood/store-main/` into the current working
   directory when `BLOOD_DB` is unset instead of ascending to `blood/.blood/`, leaving a stray
   `<member>/.blood/` and causing cold recompiles. Scope a single package from `blood/` by path
   (`blood test packages/port-bytes`) or unique name (`blood test port_bytes` — prefer the path if
@@ -660,7 +660,7 @@ blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 
   `scripts/build_port_runner.sh` (which verifies the store's recorded checkout root and uses
   APFS-CoW clones for `--shard-jobs`) and `scripts/build_ios_staticlibs.sh` (which isolates an
   APFS-CoW shadow DB for `--core`) honor `BLOOD_DB` / `--db`. (`BLOOD_NO_VERDICT_CACHE=1` bypasses
-  the verdict cache; `BLOOD_DAEMON=1` serializes calls via a `slots=1` resident daemon if desired.)
+  the verdict cache; `blood daemon` was retired in `0.0.26`.)
 - **One `packages/<name>` per `blood test` invocation:** workspace-wide `blood test --list` still
   hangs in `0.0.25`, and passing multiple packages to one `blood test` invocation triggers `memo.a`
   cohort bloat. Loop sequentially with one `packages/<name>` argument per call.
@@ -701,7 +701,7 @@ blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 
   `*_tests.blood` files.
 - **External `pkg/*` packages are not bundled offline.** `std-store` contains only `std`, `bind`,
   `cli`, and `ws` (offline signature indexes live under `~/.blood/default/share/skill/{std,pkg}.sig`).
-  `blood pkg add <name>` fetches lazily from `anomalyco/blood` tag `v0.0.25` into
+  `blood pkg add <name>` fetches lazily from `anomalyco/blood` tag `v0.0.26` into
   `$XDG_CACHE_HOME/blood/pkgs` (default `~/.cache/blood/pkgs`). Note `core` is reserved
   (`blood_core` is the package name). Reuse `std.hash.{fnv1a, xxh64, crc32c}` and
   `std.compress.{deflate, gzip, zstd}` instead of rewriting them.
@@ -774,7 +774,8 @@ Even for a **local workspace member**, any package that calls into an FFI member
 dependency's `extern service` or build an executable — **while it remains a workspace root**).
 
 - **Non-root FFI-consuming workspace members:** once **any** other workspace member lists `P` in
-  `deps`, Blood `0.0.25` stops treating `P` as a root; if `P`'s tests `provide` a dependency's
+  `deps`, Blood `0.0.26` stops treating `P` as a root (and rejects `entry:` root layer wiring on
+  non-root dependency packages); if `P`'s tests `provide` a dependency's
   `extern service` (e.g. `port_guest_mem.GuestMemSys`), `P` must also declare
   `ffi: Ffi { symbols: [] }` (keeps `caps: []`, zero C symbols, zero `libs`/`frameworks`,
   `--emit staticlib`-safe; `test_caps: [.Ffi]` is invalid) **and** be reachable from a workspace
@@ -791,19 +792,19 @@ dependency's `extern service` or build an executable — **while it remains a wo
 
 ```blood
 Package {
-    name: "port-runner"
+    name: "port_runner_cli"
     version: "0.2.0"
-    entry: "port_runner.main"
+    entry: "port_runner_cli.main"
     deps: [
         Dep { name: "port_bytes" }
-        Dep { name: "x86_exec", allow_ffi: true }
+        Dep { name: "x86_jit_exec", allow_ffi: true }
     ]
 }
 ```
 
 ---
 
-## 7. Verified Blood `0.0.25` Systems & FFI Rules
+## 7. Verified Blood `0.0.26` Systems & FFI Rules
 
 1. **Unaligned `Ptr` UB hazard:** `std.ffi.Ptr.read<T>` and `std.ffi.MutPtr.write<T>` emit
    **naturally aligned** LLVM loads/stores (`align 2`, `align 4`, `align 8`), even though ARM64
@@ -871,14 +872,14 @@ Package {
      `libs`), `-framework` (use `frameworks`), `-ObjC`, `-Wl,-dead_strip`,
      `-Wl,-undefined,dynamic_lookup`, `-Wl,-exported_symbols_list,...`.
 
-7. **Security rule (TLS & cryptography):** Blood `0.0.25` warns that `pkg/tls`, `std.crypto`,
+7. **Security rule (TLS & cryptography):** Blood `0.0.26` warns that `pkg/tls`, `std.crypto`,
    BLAKE3 in `std.hash`, and `pkg/{bls,jwt,kzg,merkle,secp256k1}` are **unaudited — never use them
    for Schannel, certificate validation, or any production cryptography**. Back crypto/hashing/TLS
    with Apple `libSystem` (`CommonCrypto`, `arc4random_buf`), public Apple `CryptoKit` (via
    `blood/native/cryptokit/`), and `Security.framework` / `Network.framework`.
 
 8. **Missing language features & companion shims (`blood/packages/<name>/native/`):**
-   Blood `0.0.25` does **not** have inline `asm!`, `extern "win64"`, `@repr(C, packed)`
+   Blood `0.0.26` does **not** have inline `asm!`, `extern "win64"`, `@repr(C, packed)`
    (`@repr(C, nopad)` only asserts zero padding during lowering and does **not** pack), `offset_of`,
    `u128`/`i128` primitives (use `pkg/uint` or `std.u64.Wide`), `Atomic.fetch_xor` (use a CAS loop
    or `port_guest_mem`), mutable `static`/`global`/`thread_local`, `const Atomic`, or detached OS
@@ -1100,14 +1101,14 @@ as `THREAD_HANDLE_TAG`):
 
 ## 9. Known Caveats & Honest Notes
 
-### Explicit hard limits & `blood 0.0.25` caveats
+### Explicit hard limits & `blood 0.0.26` caveats
 
-1. **`ios-arm64` on `blood 0.0.25`:** `0.0.25` still lacks `Ffi.ios`, rejects `--emit staticlib` on
+1. **`ios-arm64` on `blood 0.0.26`:** `0.0.26` still lacks `Ffi.ios`, rejects `--emit staticlib` on
    packages with active `-l`/`-framework`/`lib_dirs`/`ld_flags`, and restricts `ld_flags` — so
    direct `--emit staticlib` fails on `port-runner` / `port-ios-host`; use
    `scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host`. In addition, `--lto thin` on
    `ios-arm64` still crashes `prelink` (`LLVM ERROR: Cannot select: v16i8 = AArch64ISD::PMULL` on
-   `std.hash.crc32_from`). Native `--emit staticlib` still localizes `_port_static_aot_register_desc`
+   `std.hash.crc32_from`, observed on `0.0.25`). Native `--emit staticlib` still localizes `_port_static_aot_register_desc`
    / `_port_static_aot_host_xfer` to `t`, which `scripts/build_ios_staticlibs.sh` resolves via
    `llvm-objcopy --globalize-symbol` + `ranlib` (`99dbec9cf`) until upstream adds native export. On
    macOS, static AOT continues to use signed `Contents/Frameworks/libaot_*.dylib`.
@@ -1176,7 +1177,10 @@ as `THREAD_HANDLE_TAG`):
 
 ### Language & implementation notes
 
-- **Blood `0.0.25` notes:**
+- **Blood `0.0.26` notes:**
+  - Store vintage is `#33f2e756`; `blood daemon` was retired and foreign `--db` paths exit `2`.
+    Non-root workspace dependencies cannot declare a standalone `entry:` (macOS CLI entry is
+    `port_runner_cli.main`).
   - `blood build --symbols` emits DWARF v4 plus `.dSYM` bundles (verified clean with
     `dwarfdump --verify`).
   - `std.Box<T>` exposes `view_of` and `view_of_mut` for in-place mutation (`slot` is `priv`).
@@ -1190,7 +1194,7 @@ as `THREAD_HANDLE_TAG`):
     Stage 3 `staticlib` domain sharding (`19` shards, `4.55–8.90 MiB` each). All `466` clean-build
     `k2-objects/` stay `< 128 MiB` (max `109.97 MiB` / `115,316,893` B at `14c35655a` / `110.06 MiB`
     at `8bffc67af`), while `4` non-`k2-objects` store blobs exceed `128 MiB` (max `2.56 GiB` at
-    `8bffc67af`). Release `port-runner` peaks at `50.71 GiB` RSS at `14c35655a` (`61.14 GiB` at
+    `8bffc67af`). On `0.0.25`, release `port-runner` peaked at `50.71 GiB` RSS at `14c35655a` (`61.14 GiB` at
     `8bffc67af`; `libport_ios_host_ios.a` `60.40 GiB`); single-test `-k --release` runs of
     `packages/port-runner` peaked at `20.22–48.54 GiB` RSS at `1a57147a2` (5-test `subpage`
     `75.06 GiB` RSS at `8bffc67af`). The `0.0.23` `RunnerBaseLayers` `685` `dispatch` cap is fixed

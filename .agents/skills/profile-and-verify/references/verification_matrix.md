@@ -7,7 +7,7 @@ Run all `blood` commands **from `blood/`** with **isolated `BLOOD_DB` directorie
 `--release` and `--release --opt s --lto off` in one DB; pass strictly **one `packages/<name>`**
 per `blood test` call).
 
-*Memory reference (`blood 0.0.25`):* `port-factory` (`5.47 GiB` RSS) and `d3d12-replay` (`5.09 GiB`)
+*Memory reference (measured on `blood 0.0.25`):* `port-factory` (`5.47 GiB` RSS) and `d3d12-replay` (`5.09 GiB`)
 fit on hosted `macos-26` (`7 GiB` RAM); `blood check` (`18.58 GiB`), `port-runner` (`50.71 GiB`),
 `port-runner -k --release` tests (`20.2–75.1 GiB`), and `libport_ios_host_ios.a` (`60.40 GiB`)
 require a high-RAM Apple Silicon runner (`>= 64 GiB`).

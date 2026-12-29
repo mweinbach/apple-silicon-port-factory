@@ -6,7 +6,7 @@
 #   - third_party/              (optional Wwise Vorbis codebooks, DirectX/middleware refs)
 #   - .agents/mcp_config.json   (local machine MCP config, if present)
 #
-# IMPORTANT — Blood 0.0.25 store isolation:
+# IMPORTANT — Blood 0.0.26 store isolation:
 #   NEVER share a `BLOOD_DB` (`.blood/`) directory across worktrees, and NEVER reuse a
 #   `BLOOD_DB` store for `blood test` after running `blood lint`. Always pass an isolated
 #   `--db <dir>` (e.g. under `$TMPDIR` or `/private/tmp`) per worktree and per profile.
@@ -124,7 +124,7 @@ cmd_setup() {
     if command -v "$blood_bin" >/dev/null 2>&1; then
         ok "Blood toolchain: $("$blood_bin" --version 2>/dev/null | head -n 1)"
     else
-        warn "blood not found on PATH (install blood 0.0.25 from https://github.com/anomalyco/blood/releases/tag/v0.0.25)"
+        warn "blood not found on PATH (install blood 0.0.26 from https://github.com/anomalyco/blood/releases/tag/v0.0.26)"
     fi
 
     local msc=""

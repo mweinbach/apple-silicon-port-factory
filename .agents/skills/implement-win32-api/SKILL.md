@@ -37,7 +37,7 @@ COM, and the catalog of already-implemented native middleware runtimes), read
      and some WinMD/MF interfaces sort alphabetically!).
    - Exact Win64 types: `BOOL = i32`, `DWORD = u32`, `LONG = i32`, `WCHAR = u16`, `HANDLE = u64`.
      Always access guest memory through unaligned-safe helpers (`port-guest-mem` / `port-bytes`).
-     In Blood `0.0.25`, `@repr(C, nopad)` asserts zero padding and does **not** pack.
+     In Blood `0.0.26`, `@repr(C, nopad)` asserts zero padding and does **not** pack.
    - **Mixed int/float ABI on ARM64:** In Win64 ABI, argument slot `k` (`0..3`) maps positionally to
      `(rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3)`; wire mixed int+float signatures via `port-wave-abi`
      / `win32-abi-core` / package-local `native/` trampolines so float args land in the right slot.

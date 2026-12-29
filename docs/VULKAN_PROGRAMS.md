@@ -1,6 +1,6 @@
 # Build a Metal program from SPIR-V
 
-> **Archived (`legacy-rust`):** The Rust-only `vulkan-program` offline binary was retired and is archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). The active Blood `0.0.25` Vulkan stack lives under `blood/packages/vulkan-*` and `win32-vulkan*`.
+> **Archived (`legacy-rust`):** The Rust-only `vulkan-program` offline binary was retired and is archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). The active Blood `0.0.26` Vulkan stack lives under `blood/packages/vulkan-*` and `win32-vulkan*`.
 
 Use `vulkan-program` when your application can supply Metal resources and encode
 the operations described by the compiler. An entry may produce several Metal

@@ -6,7 +6,7 @@ description: Profile boot latency, CPU/AOT/interpreter hotspots, hitches/stalls,
 # Profile Performance & Run Pre-PR Verification
 
 See [verification_matrix.md](./references/verification_matrix.md) for the complete per-subsystem Blood
-`0.0.25` test commands (with isolated `BLOOD_DB` rules and CI RAM limits) and full profiler env-var
+`0.0.26` test commands (with isolated `BLOOD_DB` rules and CI RAM limits) and full profiler env-var
 reference.
 
 ## 1. Profiling Toolkit (Pick the Right Profiler)

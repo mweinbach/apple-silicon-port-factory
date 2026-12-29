@@ -25,7 +25,7 @@ fi
 
 BLOOD="${BLOOD:-blood}"
 if ! command -v "$BLOOD" >/dev/null 2>&1; then
-    echo "error: '$BLOOD' not found on PATH; install blood 0.0.25 or set PORT_FACTORY=/path/to/port-factory" >&2
+    echo "error: '$BLOOD' not found on PATH; install blood 0.0.26 or set PORT_FACTORY=/path/to/port-factory" >&2
     exit 1
 fi
 

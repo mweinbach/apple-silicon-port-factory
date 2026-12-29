@@ -1,5 +1,5 @@
 #!/bin/sh
-# Developer build only. Stages the Blood 0.0.25 Runtime SDK directory without
+# Developer build only. Stages the Blood 0.0.26 Runtime SDK directory without
 # shipping build scripts or Blood compiler stores.
 #
 # Optional prebuilt overrides (each must point to an executable arm64 binary):
@@ -62,7 +62,7 @@ stage=$(mktemp -d "$(dirname "$dest")/.runtime.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 CDPATH='' cd "$(dirname "$0")/.."
-# blood 0.0.25 compiles package c_sources strictly from package.blood c_flags
+# blood 0.0.26 compiles package c_sources strictly from package.blood c_flags
 # (ignoring CFLAGS/env), so embedded markers always carry blood-<CLI_VERSION>.
 # Unset PORT_SHADER_BUILD so sdk-info and sdk-verify stay aligned with them.
 unset PORT_RUNTIME_SDK BLOOD_DB PORT_SHADER_BUILD
@@ -82,7 +82,7 @@ copy_prebuilt() {
 
 require_blood() {
     if ! command -v "$BLOOD" >/dev/null 2>&1; then
-        echo "error: '$BLOOD' not found on PATH; install blood 0.0.25 or pass PORT_RUNNER/PORT_FACTORY/D3D12_REPLAY" >&2
+        echo "error: '$BLOOD' not found on PATH; install blood 0.0.26 or pass PORT_RUNNER/PORT_FACTORY/D3D12_REPLAY" >&2
         exit 1
     fi
 }

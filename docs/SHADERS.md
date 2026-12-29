@@ -1,6 +1,6 @@
 # Shader Pipeline (`blood/packages/dxil-*`, `native-*`, `shader-*`) & Metal 4 PSO Cache
 
-The Blood `0.0.25` shader packages (`llvm-bitcode`, `dxil-*`, `dxbc-core`, `hlsl-dxbc`,
+The Blood `0.0.26` shader packages (`llvm-bitcode`, `dxil-*`, `dxbc-core`, `hlsl-dxbc`,
 `native-dxil`, `native-dxbc`, `native-sm13`, `spirv-decode`, `spirv-msl`, `shader-*`, and
 `pso-manifest`) translate Windows GPU shaders into Apple Metal `.metallib` libraries and cache
 compiled Metal 4 pipeline archives (`MTL4Archive`) on disk. All packages are 100% game-agnostic
