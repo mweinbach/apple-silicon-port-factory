@@ -8,7 +8,7 @@ This repo (**Apple Silicon Port Factory**) is an **experimental** native Apple S
 and renders on Metal 4 with **no Wine, CrossOver, or D3DMetal at runtime**.
 
 It started as an Alan Wake 2 port and grew into a general-purpose, single-repo runtime (zero git
-submodules; `db/` catalogs are plain text). **Blood `0.0.26` under `blood/` (`317` packages, kept
+submodules; `db/` catalogs are plain text). **Blood `0.0.26` under `blood/` (`318` packages, kept
 in place under `blood/`) is the sole active runtime.** The legacy Rust workspace (`crates/`,
 `games/alan-wake-2/crates/`, Rust-only tooling, and the large Alan Wake 2 Git LFS analysis tables)
 is archived on the deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.
@@ -41,26 +41,34 @@ When you run `port-runner` on a Windows `.exe`, five layers do the work:
    directly on macOS/iOS primitives: Mach/POSIX threads and waits, AppKit/UIKit windows and HID/
    GameController input, CoreAudio for WASAPI, Apple `CryptoKit` (`blood/native/cryptokit/`) /
    `Security.framework` / `CommonCrypto` for crypto and TLS, a `~/Translator` virtual `C:\`
-   filesystem, plus Direct3D 12, Direct3D 11, Direct3D 10/9, OpenGL, and Vulkan entry points.
+   filesystem (non-volatile `HKCU` keys persist to `<drive_c>/user.reg` atomically with no-follow
+   checks, flushed on `RegFlushKey`/`NtFlushKey` and clean exit), plus Direct3D 12, Direct3D 11,
+   Direct3D 10/9, OpenGL, and Vulkan entry points.
 4. **Shaders (`blood/packages/dxil-*`, `dxbc-core`, `hlsl-dxbc`, `llvm-bitcode`, `native-{dxil,dxbc,sm13}`, `spirv-{decode,msl}`, `shader-*`, `pso-manifest`)** —
    Defaults to `PORT_SHADER_COMPILER=native` for macOS and iOS builds. `native-dxil`, `native-dxbc`,
    and `native-sm13` lower supported Direct3D shaders in-process; `spirv-decode` / `spirv-msl`
    handle SPIR-V. Libraries build with Xcode's `metal` and `metallib` tools. Keep unsupported inputs
    visible and preserve the producer in sealed caches (do **not** rename `KeyHasher` cache domain
    tags containing legacy crate names in `shader-types` or `pso-manifest`).
-5. **GPU execution (`blood/packages/metal-core`, `port-metal4`, `d3d12-*`, `vulkan-*`, `opengl-metal`, `sm13-metal`, `cubin-metal`, `dlss45-metal`)** —
+5. **GPU execution (`blood/packages/metal-core`, `port-metal4`, `d3d12-*`, `vulkan-*`, `opengl-metal`, `sm13-metal`, `cubin-metal`, `dlss45-metal`, `opendlss-nr-metal`)** —
    Drives Metal 4 directly: command queues/lists, residency sets, descriptor tables, mesh shaders,
    geometry shader emulation, inline ray query and DXR 1.0/1.1 `CreateStateObject` /
    `AddToStateObject` / `SetPipelineState1` / `DispatchRays` (wired via `d3d12-extras` →
    `d3d12-cmdlist` → `win32-d3d12-com`, gated behind `PORT_DXR=1` in `CheckFeatureSupport`;
-   `ExecuteIndirect(DispatchRays)` CPU-expands CPU-accessible arg/count buffers and returns
-   `E_NOTIMPL` on `DEFAULT` buffers because Metal 4 lacks a native indirect `dispatchRays`/ICB
-   selector; offline `d3d12-replay` DXR replays `trace-format` ops `115`/`116`, AS builds, and
-   direct/indirect `DispatchRays`, keeping legacy header-only ops `18`/`19`, SBT local-root
-   `.Descriptor`/`.DescriptorTable`, and `EXISTING_COLLECTION` non-empty `pExports` filter/rename
-   honestly `.Unsupported`), GPU indirect
-   command buffers, `MTL4FXSpatialScaler` / `MTL4FXTemporalScaler` MetalFX upscaling, and
-   PTX-to-MSL `cubin-metal` / `dlss45-metal`.
+   `ExecuteIndirect(DispatchRays)` executes on GPU from `DEFAULT`-heap arg/count buffers via
+   `pf_rt_prepare_indirect` + `dispatch_threads_indirect`, keeping the CPU-expanded path for
+   CPU-accessible buffers, bounded to `max_command_count <= 4096` and `va_ranges <= 65_536`, with
+   non-DXIL-linked state objects returning `E_NOTIMPL` and pool overflow latching
+   `RT_FAULT_INDIRECT_SBT_OVERFLOW`; both live D3D12 [`win32-d3d12-com` + `d3d12-extras`] and
+   offline `d3d12-replay` honor `EXISTING_COLLECTION` non-empty `pExports` filter/rename; offline
+   `d3d12-replay` DXR replays `trace-format` ops `115`/`116`, AS builds, direct/indirect
+   `DispatchRays` including `DEFAULT`-heap arg/count buffers, and SBT local-root
+   `.Descriptor`/`.DescriptorTable` relocation via `pf_replay_reloc_sbt`, keeping legacy
+   header-only ops `18`/`19` and `DEFAULT` arg + local-root `.Descriptor`/`.DescriptorTable`
+   honestly `.Unsupported`), GPU indirect command buffers, `MTL4FXSpatialScaler` /
+   `MTL4FXTemporalScaler` MetalFX upscaling, PTX-to-MSL `cubin-metal` / `dlss45-metal`, and
+   isolated `opendlss-nr-metal` (linked only by `d3d12-replay`, keeping `port-runner` and
+   `port-ios-host` untouched).
 
 Per-game overrides sit on top of this stack via declarative `games/<id>/game.toml` manifests
 (see `games/overwatch/game.toml`, `games/alan-wake-2/game.toml`, `games/spider-man-2/game.toml`).
@@ -130,7 +138,7 @@ Use this lookup table before you create or edit a file:
 | Windowing, AppKit/UIKit, mouse/keyboard/raw input, XInput, DualSense HID | `blood/packages/win32-window/`, `win32-user32-*`, `win32-win32u-*`, `win32-input/`, `win32-dinput/`, `win32-setupapi*`, `win32-imm32-ext/`, `win32-msctf-ext/` |
 | WASAPI / CoreAudio / XAudio2 / FMOD / DirectSound / Bink2 | `blood/packages/win32-audio/`, `win32-xaudio2/`, `win32-fmod-openal-ext/`, `win32-dsound/`, `win32-bink2/`, `win32-winmm*` |
 | Shared Metal 4 device, residency set, lifecycle, `SharedEvent`, PSO cache | `blood/packages/port-metal4/`, `blood/packages/metal-core/` |
-| Direct3D 12 COM shim vs Metal 4 implementation | COM vtables in `blood/packages/win32-d3d12-com/`, `win32-dxgi/`; Metal 4 + MetalFX in `blood/packages/d3d12-{types,resources,pipeline,cmdlist,extras}/`, `cubin-metal/`, `dlss45-metal/` |
+| Direct3D 12 COM shim vs Metal 4 implementation | COM vtables in `blood/packages/win32-d3d12-com/`, `win32-dxgi/`; Metal 4 + MetalFX in `blood/packages/d3d12-{types,resources,pipeline,cmdlist,extras}/`, `cubin-metal/`, `dlss45-metal/` *(isolated `opendlss-nr-metal/` is linked only by `d3d12-replay`, leaving `port-runner` / `port-ios-host` untouched)* |
 | Direct3D 10/11 runtimes & shader compiler DLL | `blood/packages/win32-d3d10/`, `win32-d3d11/`, `win32-d3dcompiler/`, `win32-d3dx*` (backed by `d3d12-*` + `shader-hub`) |
 | Direct3D 8/9 SM 1–3 & desktop OpenGL backends | `blood/packages/sm13-metal/`, `win32-d3d9/`, `opengl-metal/`, `win32-opengl32/` (backed by `metal-core` + `native-sm13`) |
 | Vulkan runtime & `VK_KHR_win32_surface` bridge | Native Metal 4 runtime in `blood/packages/vulkan-{types,resources,pipeline,ext,shader-hub}/`; Win64 bridge in `blood/packages/win32-vulkan*`, `win32-winevulkan/`; MoltenVK scripts in `tools/moltenvk/` |
@@ -142,7 +150,7 @@ Use this lookup table before you create or edit a file:
 | Manifests, API sets, forwarders, runtime knobs | `blood/packages/port-manifest/`, `blood/data/{versioned_forwards.tsv,win32_shards.json}` |
 | Universal runner (`port-runner`), macOS CLI, diagnostics, iOS host library | `blood/packages/port-runner/`, `port-runner-cli/`, `port-loader-diag/`, `port-ios-host/` |
 | Factory CLI, Ops/Win32 catalogs, doctor, PE scanner, `aot-prewarm`, bundlers | `blood/packages/port-factory/`, `factory-{catalogs,doctor,bundle,ios-sign,json,report,store}/` (`tools/opsdb.sh`) |
-| Offline D3D12 trace inspector & Metal 4 replay | `blood/packages/d3d12-replay/`, `blood/packages/trace-format/` |
+| Offline D3D12 trace inspector & Metal 4 replay | `blood/packages/d3d12-replay/`, `blood/packages/trace-format/`, `blood/packages/opendlss-nr-metal/` *(isolated; linked by `d3d12-replay` for `--nr-*`)* |
 | Apple CryptoKit bridge & Swift UI / iOS hosts | `blood/native/cryptokit/`, `macos/ASPF/`, `ios/PortHost/` |
 | Shader fixtures & Windows guest C/C++ corpus | `tests/fixtures/`, `tests/guest-corpus/` (driven by `tools/blood_guest_corpus.py`) |
 | Adding a new game target | `games/<id>/game.toml` (declarative; see `games/_template/game.toml`) |
@@ -151,7 +159,7 @@ Use this lookup table before you create or edit a file:
 
 ## Blood `0.0.26` build, run, and test commands
 
-The Blood `0.0.26` workspace lives under `blood/` (`317` packages; see
+The Blood `0.0.26` workspace lives under `blood/` (`318` packages; see
 [`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood)).
 Run `blood` commands **from `blood/`** (never inside `blood/packages/<name>`). Run `blood guide`
 for syntax and laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all
@@ -166,7 +174,8 @@ topics.
   in `0.0.25`).
 - Run strictly **one `packages/<name>` per `blood test` invocation** when executing tests
   (multi-package cohorts cause `memo.a` bloat). Workspace-wide `blood test --list` is plan-only in
-  `0.0.26` and finishes cleanly in `~1.6s` (`1.64s`, `4,300` tests, `537 MiB` RSS; no longer hangs).
+  `0.0.26` and finishes cleanly in `~1.6s` (`4,401` tests; `1.64s` / `537 MiB` RSS measured on
+  `9f83b6527`; no longer hangs).
 - Never commit `.blood/` stores or `blood/packages/port-runner/prebuilt/` archives.
 
 ```sh

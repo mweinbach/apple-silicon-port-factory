@@ -39,7 +39,7 @@ Fetched via `./scripts/third_party.sh` (plain `git clone --depth 1`, no git subm
 | `faudio` | `FNA-XNA/FAudio` | Reference for XAudio2 semantics (today `xaudio2_9redist.dll` runs on our CoreAudio WASAPI shim). |
 | `vgmstream` | `vgmstream/vgmstream` | Wwise `.wem` Vorbis codebook tables and decoder reference (`blood/packages/wwise-vorbis/`). |
 | `wwiser` | `bnnm/wwiser` | Wwise 2022.1 (v145) `.bnk` HIRC layout reference for `blood/packages/wwise-*`. |
-| `opendlss-nr` | `maanHimself/OpenDLSS-NR` (MIT) | Reference implementation and parity specifications (archived `legacy-rust:crates/d3d12-metal/src/metal/nr/`; deferred in Blood except `5` numeric helpers; `--nr-*` exit `2` in `d3d12-replay`). |
+| `opendlss-nr` | `maanHimself/OpenDLSS-NR` (MIT) | Reference implementation and parity specifications ported to the isolated `blood/packages/opendlss-nr-metal/` package (`caps: []`, MIT-attributed; linked only by `d3d12-replay` for live `--nr-bench`, `--nr-parity`, and `--nr-compare`, keeping `port-runner` and `port-ios-host` untouched). |
 | `DirectStorage` / `NVIDIA/libdeflate` | `microsoft/DirectStorage` (Apache-2.0) · `NVIDIA/libdeflate` (MIT / Apache-2.0, Eric Biggers & NVIDIA) | Microsoft GDeflate v1 specification, 32-way interleaved Deflate64 bitstream layout, and 2-level Huffman decode-table algorithm referenced by `blood/packages/win32-gpu-vendor/`. |
 
 ### Wine reference and export audit

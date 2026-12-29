@@ -1,7 +1,7 @@
 # Apple Silicon Port Factory — Blood Workspace (`0.0.26`)
 
 The **sole active runtime** for Apple Silicon Port Factory lives here in `blood/` via
-`blood/workspace.blood` (`members: ["packages/*"]`, `317` packages; the legacy Rust `crates/`
+`blood/workspace.blood` (`members: ["packages/*"]`, `318` packages; the legacy Rust `crates/`
 workspace, `games/alan-wake-2/crates/`, and Rust-only tools are archived on the deletion-protected
 `legacy-rust` branch and `archive/legacy-rust` tag). Target toolchain: **`blood 0.0.26`**
 (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`), with Clang 16+ on macOS arm64 (default codegen
@@ -22,7 +22,7 @@ blood/
   native/
     cryptokit/             # public Apple CryptoKit/Security @_cdecl bridge (libaspf_cryptokit.a)
   packages/
-    <name>/                # 317 universal Blood library or app packages
+    <name>/                # 318 universal Blood library or app packages
       native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.26 rejects `../`)
     port-runner/
       prebuilt/            # gitignored Stage 3 shards (`libw*.a`; 19) + `libaspf_cryptokit.a`
@@ -37,7 +37,8 @@ blood/
 `port-factory` `3.93 GiB` (`16.15s`, `13.02 MiB`), `d3d12-replay` `3.22 GiB` (`10.48s`,
 `6.13 MiB`), `port-runner` (`19/19`) `46.76 GiB` (`219.79s`, `134.09 MiB`),
 `libport_ios_host_ios.a` `46.80 GiB` (`120.22s`, `116.72 MiB`), and plan-only workspace-wide
-`blood test --list` finishes in `1.64s` (`4,300` tests, `537 MiB` RSS). See the
+`blood test --list` finishes in `1.64s` (`4,300` tests, `537 MiB` RSS; `318` packages /
+`4,401` tests at Wave 36 `aa3119c38`). See the
 [Blood `0.0.26` build & RSS table](#blood-0026-measured-build--rss-baseline-9f83b6527-apple-silicon)
 below.
 
@@ -56,7 +57,7 @@ likewise labeled.
 
 | Metric | Value |
 |---|---|
-| Packages (`blood/packages/*`) | **`317`** (`313` libraries + `4` standalone executables; unchanged in Wave 29; `232` `win32-*` = `2` shared base + `65` direct non-base leaf + `146` sharded W2–W5 leaf via `19` Stage 3 `staticlib` domain shards `win32-shard-*`, plus `port-wave-abi`, `hlsl-dxbc`, `port-ios-host`, and `port-runner-cli`) |
+| Packages (`blood/packages/*`) | **`317`** (`313` libraries + `4` standalone executables; unchanged in Wave 29; **`318`** [`314` libraries + `4` executables] in Wave 36 adding isolated `opendlss-nr-metal`; `232` `win32-*` = `2` shared base + `65` direct non-base leaf + `146` sharded W2–W5 leaf via `19` Stage 3 `staticlib` domain shards `win32-shard-*`, plus `port-wave-abi`, `hlsl-dxbc`, `port-ios-host`, and `port-runner-cli`) |
 | `.blood` files (incl. `package.blood`) | **`5,834`** files (`3,913,129` LOC) |
 | Native companion files (`.c`/`.h`/`.m`/`.S`) | **`93`** files (`80,762` LOC) in `blood/packages/` *(plus `blood/native/cryptokit/`: `3` files, `2,101` LOC; `+2` adding `port-runner/native/winusb_iokit.{h,c}`)* |
 | Grand total (`blood/packages/` `.blood` + native) | **`5,927`** files (`3,993,891` LOC) *(plus `blood/packages/win32-icu-b/NOTICE.txt` and `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
@@ -80,7 +81,7 @@ likewise labeled.
 
 ---
 
-## 2. Package Directory Index (`317` Packages)
+## 2. Package Directory Index (`318` Packages)
 
 Library packages use `snake_case` `name` in `package.blood` matching their `namespace` (e.g.
 `port-bytes` → `port_bytes`); standalone apps use `kebab-case` (except `port_runner_cli`, which
@@ -94,7 +95,7 @@ matches its entry namespace `port_runner_cli.main`).
 | CPU, x86-64 translation & execution | 17 | `a64-encode`, `x86-aot-cache`, `x86-audit`, `x86-avx`, `x86-avx512`, `x86-cpu`, `x86-decode-ext`, `x86-decode-mini`, `x86-eh`, `x86-exec`, `x86-interp`, `x86-ir`, `x86-jit`, `x86-jit-exec`, `x86-jit-ext`, `x86-verify`, `x86-x87-sse` |
 | Factory & packaging libraries | 7 | `factory-bundle`, `factory-catalogs`, `factory-doctor`, `factory-ios-sign`, `factory-json`, `factory-report`, `factory-store` |
 | Shaders & shader caching | 21 | `cubin-metal` *(pure-Blood CUDA fatbin v1 parser [incl. `std.compress.zstd`] & PTX-to-MSL 4.0 translator; `caps: []`)*, `dxbc-core`, `dxil-bind`, `dxil-emit`, `dxil-opt`, `dxil-parse`, `dxil-ray`, `dxil-stages`, `dxil-wave`, `hlsl-dxbc` *(pure-Blood SM 4/5 HLSL compiler & linker)*, `llvm-bitcode`, `native-dxbc`, `native-dxil`, `native-sm13`, `pso-manifest`, `shader-cache`, `shader-hub`, `shader-tools`, `shader-types`, `spirv-decode`, `spirv-msl` |
-| Metal 4 & GPU API backends | 15 | `d3d12-cmdlist`, `d3d12-extras`, `d3d12-pipeline`, `d3d12-resources`, `d3d12-types`, `dlss45-metal` *(native Metal 4 DLSS 4.5 rrlite M/L backend; `caps: []`, `CommonCrypto` `CC_SHA256`, zero embedded weights)*, `metal-core`, `opengl-metal`, `port-metal4`, `sm13-metal`, `vulkan-ext`, `vulkan-pipeline`, `vulkan-resources`, `vulkan-shader-hub`, `vulkan-types` |
+| Metal 4 & GPU API backends | 16 | `d3d12-cmdlist`, `d3d12-extras`, `d3d12-pipeline`, `d3d12-resources`, `d3d12-types`, `dlss45-metal` *(native Metal 4 DLSS 4.5 rrlite M/L backend; `caps: []`, `CommonCrypto` `CC_SHA256`, zero embedded weights)*, `metal-core`, `opendlss-nr-metal` *(isolated MIT-attributed `maanHimself/OpenDLSS-NR` native Metal 4 backend; `caps: []`, linked only by `d3d12-replay`, zero embedded weights)*, `opengl-metal`, `port-metal4`, `sm13-metal`, `vulkan-ext`, `vulkan-pipeline`, `vulkan-resources`, `vulkan-shader-hub`, `vulkan-types` |
 | Audio & video codecs | 6 | `bink2-codec`, `bink2-vt`, `wwise-dsp`, `wwise-engine`, `wwise-format`, `wwise-vorbis` |
 | Win32 shared base | 2 | `win32-abi-core`, `win32-rt-base` |
 | Win32 core (direct in `port-runner`) | 8 | `win32-com-shell`, `win32-crt`, `win32-kernel32`, `win32-ntdll`, `win32-registry`, `win32-user-gdi-advapi`, `win32-winmm`, `win32-ws2` |
@@ -207,7 +208,7 @@ Measured on `blood 0.0.26 (#26b18274, store vintage #33f2e756)` with separate is
 |---|---|
 | `port-runner` (`port_runner_cli.main` → `port-runner 0.2.0`) | Wires all **211** non-base leaf `win32-*` packages (`65` direct incl. `win32-pspc` + `146` via the `19` Stage 3 `staticlib` domain shards `win32-shard-*`, `0` omitted; `619` literal / `613` canonical `BUILTIN_DLL_NAMES`, **`61,776 / 61,776`** `real`+`partial` across `625` DB DLLs, `4,402 / 4,402` named-`impl` fixed ordinals, **`ord_distinct_va == 0u64`**, plus embedded `port-dll-tables`). Core `port-runner` stays strictly `.Process`-free (matching `port-ios-host` for iOS sandbox safety); on macOS, `port-runner-cli` wraps it to carry `.Process` for the non-blocking async Tier-1 `.metallib` worker pool (`PORT_SHADER_CACHE_JOBS`, `PORT_SHADER_CACHE_ASYNC_FLUSH_MS`, `PORT_SHADER_CACHE_SYNC`) and async Windows PE `CreateProcess{A,W}` (`0x0908`, `e21d4d7bc`, 32-bit exit codes via `async_proc.blood` + `native/cli_proc.c`). Includes `WaveHost` ABI v2 (`184/184` frozen ops + `12` additive ops incl. `libicucore`, `libsqlite3`, CoreText, and GDI+/DWrite), x86 `AF` (`OFF_AF = 0x29E`), `GuestIo` 4 KiB subpage-safe I/O, `x86-jit-exec` 4 KiB `SubpageCodeFetch` fallback for mixed `PROT_NONE` pages (`a0fc9aa48`/`3582b5acf`/`e445c1938`), suspended thread context / `HandleKind.Process` wait / `PORT_SHADER_BUILD`, `942/942` `Arm64` ISA coverage, **`39`** inline ARM64 `APFT` fast thunks, hot/cold split v9 `.aot` cache, signed `Contents/Frameworks/libaot_*.dylib` v7 static descriptors with `.Mapped` FNV-1a prewarm and improved jump-table discovery (`b36e4c4b0`), `hlsl-dxbc` SM 4/5 HLSL compilation/linking, D3D10/10.1 COM runtime, stream-output GS, SM 4/5 + DXIL SM 6.x GS and HS/DS emulation, Wave64-on-SIMD32 lowering (`dxil-wave`), `PORT_DXR` + `VK_KHR_ray_query`, `validate_inactive_dsv`, MoltenVK bridge (incl. whole-program shader-store capture/direct-msl/cache-only and sealed shader-kit `signed_playback`), `d3d11_frame.png` / `vk_frame.png` readback, `win32-pspc` (`17` hooks), `W3b` (`0x3D..0x42`) behavioral parity, `nw_protocol_tls` TLS 1.0–1.3 / Schannel / Authenticode (`05f716c32`) + `win32-crypt32` `CryptDecodeObjectEx(0x48)` `CNG_RSA_PUBLIC_KEY_BLOB` (`73e43787b`), `dlss45-metal` + `cubin_rt`/`dlss45_rt` + real-DLL NGX host (`--dlss*` / `PORT_DLSS*`), opt-in macOS-only `ffmpeg_opt_bridge` (`PORT_FFMPEG_LIB_DIR`, strict `"LGPL version 2.1 or later"`) & `dotnet_opt_bridge` (`PORT_HOSTFXR_PATH`/`PORT_MONO_PATH`), live RT-safe CoreAudio capture, live `ISteam*` bridging, `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, and macOS `.app` + flat iOS `.app` bundle auto-discovery with container isolation under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`. |
 | `port-factory 0.1.0 (blood)` | **`91`** ported canonical commands, **`0`** partial-mode commands, and **`0`** unimplemented commands (`737ff5398` ported `aot`, `aot-crate`, `scaffold-op`, and `scaffold-dll`); `SDK_REQUIRED_FILES` is `33` (matching Rust `33`). Includes full `ios-bundle` (`.app`/`.ipa` build, sign, and verify, plus `--plan`), `store` (Steam/Epic), `boot-triage` (offline `--log-file` and live headless), `cubin-audit` (fatbin v1 inspection incl. pure-Blood `std.compress.zstd` + PTX-to-MSL 4.0 translation incl. legacy PTX `3.7.x` & native `texture2d<ulong>` `sured.p.{min,max}.2d.b64.zero` via `cubin-metal`; raw SASS-only ELF cubins declined honestly), `precompile-shaders` (with `allow_linked_or_library` routing for linked legacy DXBC GS/HS/DS, pre-tessellation VS, and SM 6.6 `lib_6_*` DXIL libraries via `shader-hub`, `ded5f9b04`), `launcher` (loopback-only read-only status UI), `launcher-app` (`ASPF.app` via `scripts/build_aspf_app.sh`), `prune-plan` (`skipped_symlinks` aligned with `tools/plan_game_shards.py`), `bundle-plan`, `bundle-app` (with `--prune-dlls[=domain|exact]`, `Contents/Resources/Licenses/`, `--aot-dir`, `--precompiled-shaders`, symlink pruning, APFS CoW `cp -cR`, and `--static-aot`), `steam-convert <src> --format app`, `pc-map`, GPU/shader/frame audits, `bench`, `bundle-verify`, `ios-verify`, and `doctor --repo .` (**`11 ok, 0 failed/drifted, 0 skipped`** at `8bffc67af`). |
-| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | Tier-2 live Metal 4 replay (streaming `Writer`, `mmap` trace, RGB8 golden compat, explicit nil-fragment mesh PSO validation), `--shaders`, `--golden`, `--dlss45-{inspect,bench,compare}`, `--ngx-audit`, and `--dlssg-audit` (`1771cb3f6`; OpenDLSS-NR excluded except `5` numeric helpers, `--nr-*` stay exit-`2`; Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
+| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | Tier-2 live Metal 4 replay (streaming `Writer`, `mmap` trace, RGB8 golden compat, explicit nil-fragment mesh PSO validation, DXR ops `115`/`116`, `DEFAULT`-heap indirect `DispatchRays`, `EXISTING_COLLECTION` `pExports` filter/rename, and SBT local-root `.Descriptor`/`.DescriptorTable` relocation), `--shaders`, `--golden`, `--dispatch`, `--measure-dispatch`, `--dlss45-{inspect,bench,compare}`, `--ngx-audit`, `--dlssg-audit`, and `--nr-{bench,parity,compare}` (via isolated `opendlss-nr-metal`; all `5/5` formerly deferred specialist flags are live in Wave 36 `982791ccd` / `aa3119c38`, with `--root-msc`/`--linear-msc` and guarded `PFCDSP` replay honestly unsupported; Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
 
 ### Stage 3 domain-grouped `staticlib` shards & `WaveHost` ABI v2
 
@@ -584,9 +585,11 @@ Overwatch runs, and explicit per-commit baselines.
   `13` **`1,566/1,566`**; `--nax both`: **`2,240/2,240`** & **`3,132/3,132`**, `zstd=24/48`).
   Declines raw SASS-only ELF cubins (`0` on disk) honestly with structured `CubinError` values.
 - **`dlss45-metal` & ML compute bridges:** clean-room `MIT OR Apache-2.0` native Metal 4 DLSS 4.5
-  (rrlite preset M/L) backend (`190efa8f2`, `317`th package, `caps: []` with `CommonCrypto`
-  `CC_SHA256`, zero embedded weights; OpenDLSS-NR excluded except `5` numeric helpers in
-  `numeric.blood`, `--nr-*` stay exit-`2` in `d3d12-replay`), paired with **`port-metal4` v5**
+  (rrlite preset M/L) backend (`190efa8f2`, `caps: []` with `CommonCrypto` `CC_SHA256`, zero
+  embedded weights), alongside isolated **`opendlss-nr-metal`** (`dd262af9a` / `a4fa67ef1`, `318`th
+  package, `caps: []`, MIT-attributed `maanHimself/OpenDLSS-NR`, linked only by `d3d12-replay` for
+  live `--nr-{bench,parity,compare}` while keeping `port-runner` and `port-ios-host` untouched;
+  live `PORT_NR=1` hook intentionally not wired), paired with **`port-metal4` v5**
   `MTLTensor`/`MTL4MachineLearning*` (`ab2130afd`), **`metal-core`** `ml_tensor.blood`
   (`ResidentTensor`/`MlGraphPipeline`), **`d3d12-cmdlist`** `ml_ext.blood` (`124a2e446`), and
   **`d3d12-extras`** `cubin_rt.blood` (`d5f6cf3c0`) & `dlss45_rt.blood` (`83fdab7ce`).
@@ -690,8 +693,9 @@ blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 
   APFS-CoW shadow DB for `--core`) honor `BLOOD_DB` / `--db`. (`BLOOD_NO_VERDICT_CACHE=1` bypasses
   the verdict cache; `blood daemon` was retired in `0.0.26`.)
 - **One `packages/<name>` per `blood test` invocation:** in `blood 0.0.26`, workspace-wide
-  `blood test --list` is plan-only and finishes cleanly in **`1.64s`** (`4,300` tests, `537 MiB`
-  RSS; it no longer hangs). For test execution, still loop sequentially with one `packages/<name>`
+  `blood test --list` is plan-only and finishes cleanly in **`~1.6s`** (`4,401` tests at
+  `aa3119c38`; `1.64s` / `537 MiB` RSS measured on `9f83b6527`; it no longer hangs). For test
+  execution, still loop sequentially with one `packages/<name>`
   argument per call because passing multiple packages to one `blood test` invocation triggers
   `memo.a` cohort bloat.
 - **Staging `port-runner` shards & CryptoKit:** `blood check packages/port-runner` works without
@@ -1204,12 +1208,20 @@ as `THREAD_HANDLE_TAG`):
    `lib_6_6` stub `"empty DXIL library (0 functions, no RDAT function table)"`). Live DXR 1.0/1.1
    `CreateStateObject`/`AddToStateObject`/`SetPipelineState1`/`DispatchRays` is wired via
    `d3d12-extras` -> `d3d12-cmdlist` -> `win32-d3d12-com` (gated behind `PORT_DXR=1` in
-   `CheckFeatureSupport`; `shader-hub` precompile stays offline translation/compile only, and
-   `ExecuteIndirect(DispatchRays)` and `d3d12-replay` DXR remain unimplemented). Pure
-   zero-FFI `cubin-metal` (`v22`) now translates **`1,120/1,120`** (`9` listed) and
-   **`1,566/1,566`** (`13` distinct), while raw SASS-only ELF `cubin` payloads (`0` on disk across
-   all `13` distinct DLLs) remain declined; OpenDLSS-NR is excluded except `5` numeric helpers
-   (`--nr-*` stay exit-`2` in `d3d12-replay`, along with `--dispatch` and `--measure-dispatch`).
+   `CheckFeatureSupport`; `shader-hub` precompile stays offline translation/compile only; in Wave
+   36, `ExecuteIndirect(DispatchRays)` executes on GPU from `DEFAULT`-heap buffers via
+   `pf_rt_prepare_indirect` + `dispatch_threads_indirect` [bounded `max_command_count <= 4096`,
+   `va_ranges <= 65_536`, non-DXIL-linked state object → `E_NOTIMPL`,
+   `RT_FAULT_INDIRECT_SBT_OVERFLOW` on pool overflow], and `d3d12-replay` supports DXR ops
+   `115`/`116`, `DEFAULT`-heap indirect args/counts, `EXISTING_COLLECTION` `pExports`
+   filter/rename, and SBT local-root `.Descriptor`/`.DescriptorTable` relocation, keeping legacy
+   ops `18`/`19` and `DEFAULT` arg + local-root `.Descriptor`/`.DescriptorTable` honestly
+   `.Unsupported`). Pure zero-FFI `cubin-metal` (`v22`) now translates **`1,120/1,120`** (`9`
+   listed) and **`1,566/1,566`** (`13` distinct), while raw SASS-only ELF `cubin` payloads (`0` on
+   disk across all `13` distinct DLLs) remain declined; OpenDLSS-NR is now ported as isolated
+   `opendlss-nr-metal` (linked only by `d3d12-replay` for live `--nr-{bench,parity,compare}`, with
+   `--dispatch` and `--measure-dispatch` also live in `d3d12-replay`, and `--root-msc`/
+   `--linear-msc`, guarded `PFCDSP` replay, and the optional live `PORT_NR=1` hook unwired).
    `games/alan-wake-2/crates/aw2-game` is archived on `legacy-rust`.
 
 ### Language & implementation notes
@@ -1225,7 +1237,8 @@ as `THREAD_HANDLE_TAG`):
     explicit local copy (`let x = x`) for `Copy` payloads or take ownership via `std.mem.take` for
     affine payloads, then write back to the owner.
   - Workspace-wide `blood test --list` is now plan-only in `0.0.26` and finishes cleanly in
-    **`1.64s`** (`4,300` tests, `537 MiB` RSS; no longer hangs). For test execution, multi-package
+    **`~1.6s`** (`4,401` tests at `aa3119c38`; `1.64s` / `537 MiB` RSS measured on `9f83b6527`; no
+    longer hangs). For test execution, multi-package
     `blood test` cohorts cause `memo.a` bloat, and mixing `--release` and
     `--release --opt s --lto off` in one `BLOOD_DB` (or reusing a DB after `blood lint`) stalls
     (observed on `0.0.25`); run strictly one `packages/<name>` per invocation with profile-isolated
@@ -1299,7 +1312,8 @@ terms):
 - **Clean-room `MIT OR Apache-2.0` core packages:** all non-`win32` Blood packages outside the 6
   `port-manifest` files below (plus `blood/native/cryptokit/`) remain strictly clean-room
   `MIT OR Apache-2.0` (including the `MIT OR Apache-2.0` `lewton` 0.10.2 Vorbis port under
-  `blood/packages/wwise-vorbis/lewton/`).
+  `blood/packages/wwise-vorbis/lewton/`), plus the MIT-licensed `maanHimself/OpenDLSS-NR` port
+  under `blood/packages/opendlss-nr-metal/`.
 - **Wine-derived `LGPL-2.1-or-later` ports (`blood/packages/win32-*/`):** `LGPL-2.1-or-later`
   ports derived from Wine (or ReactOS/other `LGPL-2.1-or-later` references archived in
   `legacy-rust:crates/win32-rt/`)
@@ -1320,7 +1334,8 @@ terms):
   links statically into **`port-runner`** (built via `port_runner_cli.main`; `port-runner-cli`
   and `win32-pspc` sources are `MIT OR Apache-2.0`) and **`port-factory`**, so those executables
   follow the repository's combined `(MIT OR Apache-2.0) AND LGPL-2.1-or-later` license.
-  `d3d12-replay` does not depend on `port-manifest` or `win32-*/` and remains `MIT OR Apache-2.0`.
+  `d3d12-replay` does not depend on `port-manifest` or `win32-*/` and links MIT-licensed
+  `opendlss-nr-metal` with zero LGPL dependencies.
 - **`db/wine12_exports.tsv`:** pure tabular `(module, symbol, ordinal, route, target)` metadata
   (`4,558` rows, parsed by `port-manifest/wine.blood` and embedded into `port-dll-tables` alongside
   `blood/data/versioned_forwards.tsv` via `tools/gen_blood_dll_tables.py`), not Wine source code.

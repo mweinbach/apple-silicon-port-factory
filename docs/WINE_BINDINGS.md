@@ -22,7 +22,7 @@ ordinal. The priority row is a subset of the first two rows.
 
 | Original gap set | Provider or forward (route) | Wine stub exception | Feature-gated (`wine-extensions`) | Still absent |
 |---|---:|---:|---:|---:|
-| 11,213 public names | 10,333 | 865 | 15 | 0 |
+| 11,213 public names | 10,372 | 826 | 15 | 0 |
 | 827 anonymous slots | 727 | 100 | 0 | 0 |
 | 263 priority nonstub ordinals (subset of above) | 263 | 0 | 0 | 0 |
 
@@ -33,7 +33,9 @@ Across all 71,805 public names, 15 do not resolve by default. No slot is vacant 
 
 **A route establishes linkage only.** A provider may accept a subset of requests or
 report an absent service. Of the 7,935 Wine stub declarations in the original gap set,
-6,970 route to providers or forwards. The remaining 965 invoke
+7,009 route to providers or forwards (including 39 Track-1 named entries replaced in `871084704`:
+11 `bluetoothapis.dll`, 12 `slc.dll`, and 16 `sppc.dll`). The remaining 926 (826 named + 100
+anonymous across 86 DLLs, matching `db/win32_apis.tsv`) invoke
 [the exception handler](../crates/win32-rt/src/wine_unavailable.rs).
 Each thunk records a failing hit and raises noncontinuable `EXCEPTION_WINE_STUB`
 (`0x80000100`). An illegal continuation raises `STATUS_NONCONTINUABLE_EXCEPTION`
@@ -46,8 +48,8 @@ names. The feature supplies neither a Wine server nor a host descriptor bridge.
 
 ### Replacing exception paths
 
-Of the 4,554 previously exception-backed keys, 3,589 across 122 DLLs now reach a
-provider. They include 3,121 public names and 468 anonymous ordinals.
+Of the 4,554 previously exception-backed keys, 3,589 across 122 DLLs reached a
+provider in this pass (plus 39 Track-1 named entries in `871084704`, leaving 926). They include 3,121 public names and 468 anonymous ordinals.
 The catalog classifies 3,320 as `partial` and 269 as `real`.
 Multiple DLL versions can share one implementation. Check the
 [provider limits](../crates/win32-rt/src/provider_limits.tsv) for restrictions.
