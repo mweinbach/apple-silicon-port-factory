@@ -32,12 +32,15 @@ CORE_PKG="port-runner"
 CORE_PREFIX=""
 STRIP_ONLY=0
 NO_STUBS=0
+REBUILD_SHARDS=0
+SHARD_JOBS=4
 DB_DIR=""
 
 SHADOW_TMP=""
 STUB_TMP=""
 PLAN_TMP=""
 CK_TMP=""
+SHARD_TMP=""
 
 cleanup() {
     if [ -n "$SHADOW_TMP" ] && [ -d "$SHADOW_TMP" ]; then
@@ -51,6 +54,9 @@ cleanup() {
     fi
     if [ -n "$CK_TMP" ] && [ -d "$CK_TMP" ]; then
         rm -rf "$CK_TMP" || true
+    fi
+    if [ -n "$SHARD_TMP" ] && [ -d "$SHARD_TMP" ]; then
+        rm -rf "$SHARD_TMP" || true
     fi
 }
 trap cleanup EXIT INT TERM
@@ -87,10 +93,16 @@ Options:
   --sdk <name>            Xcode SDK for C stubs (default: iphoneos, or
                           iphonesimulator when --target contains `sim`).
   --no-stubs              Do not emit stub `.a` archives for omitted shards.
-  --core                  Stage an APFS-CoW shadow copy of `blood/` (excluding
-                          `.blood`), strip `libs`/`frameworks`/`lib_dirs`/
-                          `ld_flags` from `package.blood`, build `--core-pkg`
-                          to `lib<name>_ios.a`, and emit `ios_link_flags.txt`.
+  --shard-jobs <N>        Parallel workers for iOS shard/stub builds using
+                          isolated CoW `--db` clones (default: 4).
+  --rebuild-shards        Force rebuilding shards, stubs, and CryptoKit
+                          (ignore `.stamp` cache files).
+  --core                  Stage an APFS-CoW shadow copy of `--core-pkg`'s
+                          transitive package closure under `blood/` (excluding
+                          `.blood` and `prebuilt`), strip `libs`/`frameworks`/
+                          `lib_dirs`/`ld_flags` from `package.blood`, build
+                          `--core-pkg` to `lib<name>_ios.a`, and emit
+                          `ios_link_flags.txt`.
   --core-pkg <pkg>        Package directory under `blood/packages/` for `--core`
                           (default: port-runner). Implies `--core`.
   --core-prefix <pfx>     Override `--rt-prefix` for `--core-pkg`.
@@ -258,6 +270,19 @@ while [ $# -gt 0 ]; do
             NO_STUBS=1
             shift
             ;;
+        --rebuild-shards)
+            REBUILD_SHARDS=1
+            shift
+            ;;
+        --shard-jobs)
+            [ $# -ge 2 ] || { echo "error: --shard-jobs requires a value" >&2; exit 2; }
+            SHARD_JOBS="$2"
+            shift 2
+            ;;
+        --shard-jobs=*)
+            SHARD_JOBS="${1#--shard-jobs=}"
+            shift
+            ;;
         --core)
             BUILD_CORE=1
             shift
@@ -327,6 +352,72 @@ if [ -n "$SHARD_SET" ] && [ "$SHARD_SET" != "domain19" ]; then
     echo "error: invalid --shard-set '$SHARD_SET' (expected domain19; legacy wave4 shards were removed)" >&2
     exit 2
 fi
+
+if ! printf '%s' "$SHARD_JOBS" | grep -qE '^[1-9][0-9]*$'; then
+    echo "error: --shard-jobs must be a positive integer (got '$SHARD_JOBS')" >&2
+    exit 2
+fi
+
+host_cpu_count() {
+    local n=""
+    if command -v sysctl >/dev/null 2>&1; then
+        n="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+    fi
+    if [ -z "$n" ] && command -v nproc >/dev/null 2>&1; then
+        n="$(nproc 2>/dev/null || true)"
+    fi
+    if [ -z "$n" ] && command -v getconf >/dev/null 2>&1; then
+        n="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+    fi
+    if ! printf '%s' "$n" | grep -qE '^[1-9][0-9]*$'; then
+        n=4
+    fi
+    printf '%s\n' "$n"
+}
+
+maybe_raise_blood_cache_cap() {
+    if [ -n "${BLOOD_CACHE_MAX_GB:-}" ]; then
+        return 0
+    fi
+    local cache_probe="${XDG_CACHE_HOME:-${HOME:-/tmp}}"
+    while [ ! -d "$cache_probe" ] && [ "$cache_probe" != "/" ]; do
+        cache_probe="$(dirname "$cache_probe")"
+    done
+    local avail_kb=""
+    avail_kb="$(df -Pk "$cache_probe" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    if printf '%s' "$avail_kb" | grep -qE '^[0-9]+$' && [ "$avail_kb" -ge 67108864 ]; then
+        export BLOOD_CACHE_MAX_GB=32
+    fi
+}
+
+write_stamp() {
+    local out_file="$1"
+    local stamp="$2"
+    local stamp_file
+    stamp_file="$(dirname "$out_file")/.$(basename "$out_file").stamp"
+    local tmp_stamp="${stamp_file}.tmp.$$.${BASHPID:-0}"
+    printf '%s\n' "$stamp" > "$tmp_stamp"
+    mv -f "$tmp_stamp" "$stamp_file"
+}
+
+pop_queue_item() {
+    local qfile="$1"
+    local lockdir="$2"
+    local outvar="$3"
+    local item=""
+    while ! mkdir "$lockdir" 2>/dev/null; do
+        sleep 0.02
+    done
+    if [ -s "$qfile" ]; then
+        IFS= read -r item < "$qfile" || item=""
+        tail -n +2 "$qfile" > "${qfile}.next"
+        mv -f "${qfile}.next" "$qfile"
+    fi
+    rmdir "$lockdir" 2>/dev/null || true
+    eval "${outvar}=\"\$item\""
+}
+
+maybe_raise_blood_cache_cap
 
 if [ -z "$SDK_NAME" ]; then
     case "$TARGET_TRIPLE" in
@@ -515,25 +606,117 @@ EOF
     if [ "$SDK_NAME" = "iphonesimulator" ]; then
         min_flag="-mios-simulator-version-min=${MINOS}"
     fi
-    local pfx stub_o out_a bytes
+    local clang_ver
+    clang_ver="$(xcrun --sdk "$SDK_NAME" clang --version 2>/dev/null | head -n 1 || true)"
+    local pfx_list_file="$STUB_TMP/stub_pfxs.txt"
+    : > "$pfx_list_file"
+    local pfx
     for pfx in "${STUB_PFXS[@]}"; do
-        stub_o="$STUB_TMP/stub_${pfx}.o"
-        out_a="$OUT_DIR/lib${pfx}.a"
+        printf '%s\n' "$pfx" >> "$pfx_list_file"
+    done
+    local stub_plan_file="$STUB_TMP/stub_plan.txt"
+    local stub_cached=0
+    local stub_dirty=0
+    python3 -B - "$OUT_DIR" "$stub_c" "$SDK_NAME" "$MINOS" "$clang_ver" "$REBUILD_SHARDS" "$pfx_list_file" "$stub_plan_file" <<'PY'
+import hashlib, os, sys
+out_dir, stub_c, sdk, minos, clang_ver, rebuild_s, pfx_file, plan_file = sys.argv[1:9]
+rebuild = rebuild_s == "1"
+stub_bytes = open(stub_c, "rb").read()
+dirty = []
+cached = 0
+for pfx in open(pfx_file, encoding="utf-8").read().splitlines():
+    if not pfx:
+        continue
+    h = hashlib.sha256()
+    h.update(b"ios-stub-v1\0")
+    for s in (sdk, minos, clang_ver, pfx):
+        h.update(s.encode("utf-8", "replace") + b"\0")
+    h.update(stub_bytes)
+    stamp = h.hexdigest()
+    out_a = os.path.join(out_dir, f"lib{pfx}.a")
+    sf = os.path.join(out_dir, f".lib{pfx}.a.stamp")
+    cur = ""
+    try:
+        cur = open(sf, encoding="utf-8").read().strip()
+    except OSError:
+        pass
+    if not rebuild and os.path.isfile(out_a) and os.path.getsize(out_a) > 0 and cur == stamp:
+        cached += 1
+    else:
+        dirty.append(f"{pfx}:{stamp}")
+with open(plan_file, "w", encoding="utf-8") as fh:
+    for row in dirty:
+        fh.write(row + "\n")
+PY
+    stub_dirty="$(wc -l < "$stub_plan_file" | tr -d '[:space:]')"
+    stub_cached=$(( ${#STUB_PFXS[@]} - stub_dirty ))
+    echo "[build_ios_staticlibs] stubs (${SDK_NAME} minos ${MINOS}): build=${stub_dirty}, cached=${stub_cached}, jobs=${SHARD_JOBS}" >&2
+    if [ "$stub_dirty" -eq 0 ]; then
+        return 0
+    fi
+    build_one_ios_stub() {
+        local item="$1"
+        local spfx="${item%%:*}"
+        local sstamp="${item#*:}"
+        local stub_o="$STUB_TMP/stub_${spfx}.o"
+        local tmp_a="$STUB_TMP/lib${spfx}.a.tmp"
+        local out_a="$OUT_DIR/lib${spfx}.a"
         xcrun --sdk "$SDK_NAME" clang -arch arm64 "$min_flag" \
             -O2 -std=c11 -Wall -Wextra -Werror \
-            -DPFX="$pfx" -c "$stub_c" -o "$stub_o"
-        rm -f "$out_a"
-        xcrun ar rcs "$out_a" "$stub_o"
+            -DPFX="$spfx" -c "$stub_c" -o "$stub_o"
+        rm -f "$tmp_a"
+        xcrun ar rcs "$tmp_a" "$stub_o"
+        rm -f "$stub_o"
+        mv -f "$tmp_a" "$out_a"
+        write_stamp "$out_a" "$sstamp"
+        local bytes
         bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
-        echo "[build_ios_staticlibs] stub  lib${pfx}.a (${bytes} bytes, ${SDK_NAME} minos ${MINOS})" >&2
-    done
+        echo "[build_ios_staticlibs] stub  lib${spfx}.a (${bytes} bytes, ${SDK_NAME} minos ${MINOS})" >&2
+    }
+    if [ "$SHARD_JOBS" -gt 1 ] && [ "$stub_dirty" -gt 1 ]; then
+        local qlock="$STUB_TMP/stub.lock"
+        local n_workers="$SHARD_JOBS"
+        if [ "$n_workers" -gt "$stub_dirty" ]; then
+            n_workers="$stub_dirty"
+        fi
+        local pids=()
+        local w=0
+        while [ "$w" -lt "$n_workers" ]; do
+            (
+                while true; do
+                    item=""
+                    pop_queue_item "$stub_plan_file" "$qlock" item
+                    [ -n "$item" ] || break
+                    build_one_ios_stub "$item"
+                done
+            ) &
+            pids+=("$!")
+            w=$((w + 1))
+        done
+        local sfail=0 pid
+        for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+                sfail=1
+            fi
+        done
+        if [ "$sfail" -ne 0 ]; then
+            echo "error: one or more iOS stub shard builds failed" >&2
+            exit 1
+        fi
+    else
+        local item
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            build_one_ios_stub "$item"
+        done < "$stub_plan_file"
+    fi
 }
 
 build_real_shards() {
     if [ "${#BUILD_SPECS[@]}" -eq 0 ]; then
         return 0
     fi
-    local spec pkg pfx out_a bytes
+    local spec pkg pfx
     for spec in "${BUILD_SPECS[@]}"; do
         pkg="${spec%%:*}"
         if [ ! -f "$BLOOD_DIR/packages/${pkg}/package.blood" ]; then
@@ -542,36 +725,237 @@ build_real_shards() {
         fi
     done
 
-    local global_flags=()
-    if [ -n "$DB_DIR" ]; then
-        global_flags+=(--db "$DB_DIR")
+    local tmp_root="${TMPDIR:-/tmp}"
+    tmp_root="${tmp_root%/}"
+    SHARD_TMP="$(mktemp -d "${tmp_root}/aspf-ios-shards.XXXXXX")"
+    local spec_file="$SHARD_TMP/specs.txt"
+    local queue_file="$SHARD_TMP/queue.txt"
+    : > "$spec_file"
+    for spec in "${BUILD_SPECS[@]}"; do
+        printf '%s\n' "$spec" >> "$spec_file"
+    done
+    local blood_ver
+    blood_ver="$("$BLOOD" --version 2>/dev/null | head -n 1 || true)"
+    python3 -B - "$BLOOD_DIR" "$OUT_DIR" "$blood_ver" "$TARGET_TRIPLE" "$PROFILE" "$OPT_LEVEL" "$LTO_MODE" "$REBUILD_SHARDS" "$spec_file" "$queue_file" <<'PY'
+import glob, hashlib, os, re, sys
+
+blood_dir, out_dir, blood_ver, target, profile, opt, lto, rebuild_s, spec_file, q_file = sys.argv[1:11]
+rebuild = rebuild_s == "1"
+ws_file = os.path.join(blood_dir, "workspace.blood")
+ws_bytes = open(ws_file, "rb").read() if os.path.isfile(ws_file) else b""
+dep_re = re.compile(r'Dep\s*\{\s*name:\s*"([^"]+)"')
+name_re = re.compile(r'^\s*name:\s*"([^"]+)"', re.M)
+
+pkgs = {}
+dir_to_name = {}
+for mf in sorted(glob.glob(os.path.join(blood_dir, "packages", "*", "package.blood"))):
+    pdir = os.path.basename(os.path.dirname(mf))
+    raw = open(mf, encoding="utf-8", errors="replace").read()
+    no_c = "\n".join(l for l in raw.splitlines() if not l.lstrip().startswith("//"))
+    nm = name_re.search(no_c)
+    if not nm:
+        continue
+    pname = nm.group(1)
+    pkgs[pname] = (pdir, dep_re.findall(no_c))
+    dir_to_name[pdir] = pname
+
+pkg_hash_cache = {}
+def hash_pkg(pdir):
+    if pdir in pkg_hash_cache:
+        return pkg_hash_cache[pdir]
+    h = hashlib.sha256()
+    total = 0
+    rdir = os.path.join(blood_dir, "packages", pdir)
+    for cur, dirs, files in os.walk(rdir):
+        dirs[:] = sorted(d for d in dirs if d not in (".blood", "prebuilt"))
+        for fn in sorted(files):
+            fp = os.path.join(cur, fn)
+            if not os.path.isfile(fp):
+                continue
+            rel = os.path.relpath(fp, rdir).replace("\\", "/")
+            h.update(rel.encode("utf-8", "replace") + b"\0")
+            try:
+                with open(fp, "rb") as fh:
+                    while True:
+                        chunk = fh.read(1 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        total += len(chunk)
+            except OSError:
+                h.update(b"<unreadable>")
+            h.update(b"\0")
+    res = (h.hexdigest(), total)
+    pkg_hash_cache[pdir] = res
+    return res
+
+dirty = []
+for line in open(spec_file, encoding="utf-8").read().splitlines():
+    if not line:
+        continue
+    pkg_dir, pfx = line.split(":", 1)
+    rname = dir_to_name.get(pkg_dir, pkg_dir.replace("-", "_"))
+    seen = set()
+    stack = [rname] if rname in pkgs else []
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur not in pkgs:
+            continue
+        seen.add(cur)
+        stack.extend(pkgs[cur][1])
+    cdirs = sorted({pkgs[n][0] for n in seen} | {pkg_dir})
+    h = hashlib.sha256()
+    h.update(b"ios-shard-v1\0")
+    for s in (blood_ver, target, profile, opt, lto, pkg_dir, pfx):
+        h.update(s.encode("utf-8", "replace") + b"\0")
+    h.update(ws_bytes + b"\0")
+    sz_sum = 0
+    for cd in cdirs:
+        if not os.path.isdir(os.path.join(blood_dir, "packages", cd)):
+            continue
+        dig, sz = hash_pkg(cd)
+        h.update(f"{cd}:{dig}\0".encode("utf-8"))
+        sz_sum += sz
+    stamp = h.hexdigest()
+    out_a = os.path.join(out_dir, f"lib{pfx}.a")
+    sf = os.path.join(out_dir, f".lib{pfx}.a.stamp")
+    cur_stamp = ""
+    try:
+        cur_stamp = open(sf, encoding="utf-8").read().strip()
+    except OSError:
+        pass
+    if not rebuild and os.path.isfile(out_a) and os.path.getsize(out_a) > 0 and cur_stamp == stamp:
+        continue
+    dirty.append((sz_sum, pkg_dir, pfx, stamp))
+
+dirty.sort(key=lambda item: (-item[0], item[1]))
+with open(q_file, "w", encoding="utf-8") as fh:
+    for _, pkg_dir, pfx, stamp in dirty:
+        fh.write(f"{pkg_dir}:{pfx}:{stamp}\n")
+PY
+
+    local dirty_count cached_count
+    dirty_count="$(wc -l < "$queue_file" | tr -d '[:space:]')"
+    cached_count=$(( ${#BUILD_SPECS[@]} - dirty_count ))
+    echo "[build_ios_staticlibs] shards (${TARGET_TRIPLE}, ${PROFILE#--}${OPT_LEVEL:+, opt=$OPT_LEVEL}${LTO_MODE:+, lto=$LTO_MODE}): build=${dirty_count}, cached=${cached_count}, jobs=${SHARD_JOBS} -> ${OUT_DIR}" >&2
+    if [ "$dirty_count" -eq 0 ]; then
+        return 0
     fi
+
+    build_one_ios_shard() {
+        local db_override="$1"
+        local jobs_override="$2"
+        local item="$3"
+        local spkg="${item%%:*}"
+        local srest="${item#*:}"
+        local spfx="${srest%%:*}"
+        local sstamp="${srest#*:}"
+        local out_a="$OUT_DIR/lib${spfx}.a"
+        local tmp_a="$SHARD_TMP/lib${spfx}.a.tmp"
+        local eff_db="$DB_DIR"
+        if [ -n "$db_override" ]; then
+            eff_db="$db_override"
+        fi
+        local cmd=("$BLOOD")
+        if [ -n "$eff_db" ]; then
+            cmd+=(--db "$eff_db")
+        fi
+        cmd+=(build "packages/${spkg}" --emit staticlib --rt-prefix "$spfx" --target "$TARGET_TRIPLE" "$PROFILE")
+        if [ -n "$OPT_LEVEL" ]; then
+            cmd+=(--opt "$OPT_LEVEL")
+        fi
+        # Forward `--lto` (e.g. `--lto off` to stay safe against `crc32` `PMULL`
+        # lowering on `ios-arm64`, or `thin`/`full` when explicitly requested).
+        if [ -n "$LTO_MODE" ]; then
+            cmd+=(--lto "$LTO_MODE")
+        fi
+        cmd+=(-o "$tmp_a")
+        rm -f "$tmp_a"
+        echo "[build_ios_staticlibs] build ${spkg} (${spfx}, ${TARGET_TRIPLE}, ${PROFILE#--}${OPT_LEVEL:+, opt=$OPT_LEVEL}${LTO_MODE:+, lto=$LTO_MODE}) -> lib${spfx}.a" >&2
+        if [ -n "$eff_db" ] && [ -n "$jobs_override" ]; then
+            BLOOD_DB="$eff_db" BLOOD_JOBS="$jobs_override" "${cmd[@]}"
+        elif [ -n "$eff_db" ]; then
+            BLOOD_DB="$eff_db" "${cmd[@]}"
+        elif [ -n "$jobs_override" ]; then
+            BLOOD_JOBS="$jobs_override" "${cmd[@]}"
+        else
+            "${cmd[@]}"
+        fi
+        mv -f "$tmp_a" "$out_a"
+        write_stamp "$out_a" "$sstamp"
+        local bytes
+        bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
+        echo "[build_ios_staticlibs] built lib${spfx}.a (${bytes} bytes)" >&2
+    }
 
     (
         cd "$BLOOD_DIR"
-        for spec in "${BUILD_SPECS[@]}"; do
-            pkg="${spec%%:*}"
-            pfx="${spec#*:}"
-            out_a="$OUT_DIR/lib${pfx}.a"
-            cmd=("$BLOOD")
-            if [ "${#global_flags[@]}" -gt 0 ]; then
-                cmd+=("${global_flags[@]}")
+        if [ "$SHARD_JOBS" -gt 1 ] && [ "$dirty_count" -gt 1 ]; then
+            local base_db="$DB_DIR"
+            if [ -z "$base_db" ]; then
+                base_db="$SHARD_TMP/base-db"
             fi
-            cmd+=(build "packages/${pkg}" --emit staticlib --rt-prefix "$pfx" --target "$TARGET_TRIPLE" "$PROFILE")
-            if [ -n "$OPT_LEVEL" ]; then
-                cmd+=(--opt "$OPT_LEVEL")
+            local warm_pkgs=() item
+            while IFS= read -r item; do
+                [ -n "$item" ] || continue
+                warm_pkgs+=("packages/${item%%:*}")
+            done < "$queue_file"
+            echo "[build_ios_staticlibs] warming Blood store before ${SHARD_JOBS}-way parallel iOS shard builds (${dirty_count} shard(s))" >&2
+            BLOOD_DB="$base_db" "$BLOOD" --db "$base_db" check "${warm_pkgs[@]}"
+
+            local n_workers="$SHARD_JOBS"
+            if [ "$n_workers" -gt "$dirty_count" ]; then
+                n_workers="$dirty_count"
             fi
-            # Forward `--lto` (e.g. `--lto off` to stay safe against `crc32` `PMULL`
-            # lowering on `ios-arm64`, or `thin`/`full` when explicitly requested).
-            if [ -n "$LTO_MODE" ]; then
-                cmd+=(--lto "$LTO_MODE")
+            local worker_blood_jobs=""
+            if [ -z "${BLOOD_JOBS:-}" ]; then
+                local ncpu
+                ncpu="$(host_cpu_count)"
+                worker_blood_jobs=$(( (ncpu + n_workers - 1) / n_workers ))
+                if [ "$worker_blood_jobs" -lt 1 ]; then
+                    worker_blood_jobs=1
+                fi
             fi
-            cmd+=(-o "$out_a")
-            echo "[build_ios_staticlibs] build ${pkg} (${pfx}, ${TARGET_TRIPLE}, ${PROFILE#--}${OPT_LEVEL:+, opt=$OPT_LEVEL}${LTO_MODE:+, lto=$LTO_MODE}) -> lib${pfx}.a" >&2
-            "${cmd[@]}"
-            bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
-            echo "[build_ios_staticlibs] built lib${pfx}.a (${bytes} bytes)" >&2
-        done
+
+            local qlock="$SHARD_TMP/queue.lock"
+            local pids=() wlogs=()
+            local w=0
+            while [ "$w" -lt "$n_workers" ]; do
+                local wdb="$SHARD_TMP/db_${w}"
+                clone_tree_entry "$base_db" "$wdb"
+                local wlog="$SHARD_TMP/worker_${w}.log"
+                wlogs+=("$wlog")
+                (
+                    while true; do
+                        qitem=""
+                        pop_queue_item "$queue_file" "$qlock" qitem
+                        [ -n "$qitem" ] || break
+                        build_one_ios_shard "$wdb" "$worker_blood_jobs" "$qitem"
+                    done
+                ) > "$wlog" 2>&1 &
+                pids+=("$!")
+                w=$((w + 1))
+            done
+            local fail_flag=0 pid
+            for pid in "${pids[@]}"; do
+                if ! wait "$pid"; then
+                    fail_flag=1
+                fi
+            done
+            for wlog in "${wlogs[@]}"; do
+                cat "$wlog" >&2
+            done
+            if [ "$fail_flag" -ne 0 ]; then
+                echo "error: one or more parallel iOS shard builds failed" >&2
+                exit 1
+            fi
+        else
+            local item
+            while IFS= read -r item; do
+                [ -n "$item" ] || continue
+                build_one_ios_shard "" "" "$item"
+            done < "$queue_file"
+        fi
     )
 }
 
@@ -662,6 +1046,49 @@ PY
     local shadow_blood="$SHADOW_TMP/blood"
     mkdir -p "$shadow_blood/packages"
 
+    local closure_file="$SHADOW_TMP/closure_pkgs.txt"
+    python3 -B - "$BLOOD_DIR" "$CORE_PKG" "$closure_file" <<'PY'
+import glob, os, re, sys
+
+blood_dir, core_pkg, out_file = sys.argv[1:4]
+dep_re = re.compile(r'Dep\s*\{\s*name:\s*"([^"]+)"')
+name_re = re.compile(r'^\s*name:\s*"([^"]+)"', re.M)
+pkgs = {}
+dir_to_name = {}
+for mf in sorted(glob.glob(os.path.join(blood_dir, "packages", "*", "package.blood"))):
+    pdir = os.path.basename(os.path.dirname(mf))
+    raw = open(mf, encoding="utf-8", errors="replace").read()
+    no_c = "\n".join(l for l in raw.splitlines() if not l.lstrip().startswith("//"))
+    nm = name_re.search(no_c)
+    if not nm:
+        continue
+    pname = nm.group(1)
+    pkgs[pname] = (pdir, dep_re.findall(no_c))
+    dir_to_name[pdir] = pname
+
+root_name = dir_to_name.get(core_pkg, core_pkg)
+if root_name not in pkgs:
+    sys.stderr.write(f"error: could not parse package metadata for {core_pkg}\n")
+    sys.exit(1)
+
+seen = set()
+stack = [root_name]
+while stack:
+    cur = stack.pop()
+    if cur in seen or cur not in pkgs:
+        continue
+    seen.add(cur)
+    stack.extend(pkgs[cur][1])
+
+dirs = sorted({pkgs[n][0] for n in seen})
+with open(out_file, "w", encoding="utf-8") as fh:
+    for d in dirs:
+        fh.write(d + "\n")
+sys.stderr.write(
+    f"[build_ios_staticlibs] pruned shadow workspace to {len(dirs)} / {len(pkgs)} package(s) for {core_pkg}\n"
+)
+PY
+
     echo "[build_ios_staticlibs] staging APFS-CoW shadow workspace in ${shadow_blood} (excluding .blood)" >&2
     local entry_name pkg_name
     while IFS= read -r entry_name; do
@@ -678,7 +1105,6 @@ EOF
             ""|"."|".."|".blood") continue ;;
         esac
         if [ ! -d "$BLOOD_DIR/packages/$pkg_name" ]; then
-            clone_tree_entry "$BLOOD_DIR/packages/$pkg_name" "$shadow_blood/packages/$pkg_name"
             continue
         fi
         if [ "$pkg_name" != "port-runner" ] && [ ! -e "$BLOOD_DIR/packages/$pkg_name/.blood" ]; then
@@ -698,9 +1124,7 @@ EOF
         done <<EOF_SUB
 $(ls -A "$BLOOD_DIR/packages/$pkg_name")
 EOF_SUB
-    done <<EOF_PKG
-$(ls -A "$BLOOD_DIR/packages")
-EOF_PKG
+    done < "$closure_file"
 
     local flags_out="$OUT_DIR/ios_link_flags.txt"
     python3 - "$shadow_blood" "$CORE_PKG" "$flags_out" <<'PY'
@@ -1078,12 +1502,33 @@ build_cryptokit_staticlib() {
     CK_TMP="$(mktemp -d "${tmp_root}/aspf-ios-ck.XXXXXX")"
     local obj="$CK_TMP/aspf_cryptokit.o"
     local out_a="$OUT_DIR/libaspf_cryptokit.a"
+    local stamp_file="$OUT_DIR/.libaspf_cryptokit.a.stamp"
     local triple="arm64-apple-ios${MINOS}"
     if [ "$SDK_NAME" = "iphonesimulator" ]; then
         triple="arm64-apple-ios${MINOS}-simulator"
     fi
-    local sdk_path
+    local sdk_path swiftc_ver ck_stamp
     sdk_path="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
+    swiftc_ver="$(xcrun swiftc --version 2>/dev/null | head -n 1 || true)"
+    ck_stamp="$(python3 -B - "$triple" "$sdk_path" "$swiftc_ver" "$ck_dir/aspf_cryptokit.swift" "$ck_dir/aspf_tls13.swift" <<'PY'
+import hashlib, os, sys
+h = hashlib.sha256()
+h.update(b"cryptokit-ios-v1\0")
+for s in sys.argv[1:4]:
+    h.update(s.encode("utf-8", "replace") + b"\0")
+for fp in sys.argv[4:]:
+    h.update(os.path.basename(fp).encode("utf-8", "replace") + b"\0")
+    with open(fp, "rb") as fh:
+        h.update(fh.read())
+    h.update(b"\0")
+print(h.hexdigest())
+PY
+)"
+    if [ "$REBUILD_SHARDS" -eq 0 ] && [ -s "$out_a" ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "$ck_stamp" ]; then
+        rm -f "$OUT_DIR/libaspf_cryptokit.dylib"
+        echo "[build_ios_staticlibs] cached libaspf_cryptokit.a (${triple})" >&2
+        return 0
+    fi
     xcrun swiftc -parse-as-library -whole-module-optimization -O \
         -module-name AspfCryptoKit \
         -target "$triple" -sdk "$sdk_path" \
@@ -1091,6 +1536,7 @@ build_cryptokit_staticlib() {
         -emit-object -o "$obj"
     rm -f "$out_a" "$OUT_DIR/libaspf_cryptokit.dylib"
     xcrun ar rcs "$out_a" "$obj"
+    write_stamp "$out_a" "$ck_stamp"
     local bytes
     bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
     echo "[build_ios_staticlibs] built libaspf_cryptokit.a (${bytes} bytes, ${triple})" >&2
