@@ -108,6 +108,26 @@ priv fn bridge_ntdll_c(
     }
 }
 
+priv fn try_bridge_unleased_ntdll_d(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
+} {
+    // DLL loading and failure callbacks may re-enter the same export.
+    // This stateless call owns only its per-invocation guest scratch space.
+    if win32_ntdll_d.is_delay_resolver_va(req.va) {
+        let args = win32_ntdll_d.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+        let target = provide { WaveNtdllDHost(sh.share()) } {
+            win32_ntdll_d.resolve_delay_call(args)
+        }
+        return .Some(port_wave_abi.WaveCallReply.continue_rax(target))
+    }
+    .None
+}
+
 priv fn bridge_ntdll_d(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_ntdll_d.NtdllDState,

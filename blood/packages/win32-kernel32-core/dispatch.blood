@@ -6,7 +6,7 @@
 // Copyright 1993-2026 the Wine project authors and Port Factory contributors.
 // See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
 
-/// Synthetic export registry (`65` concrete `.FnPtr` + `20` `.Forward` = `85`
+/// Synthetic export registry (`66` concrete `.FnPtr` + `19` `.Forward` = `85`
 /// missing `kernel32.dll` `real`+`partial` exports) and Win64 `HostCall`
 /// dispatcher for `win32_kernel32_core` (Wave W2 slot `0x20`).
 ///
@@ -16,7 +16,7 @@
 namespace win32_kernel32_core
 
 /// ASCII-sorted concrete `.FnPtr` export names (`0..EXPORT_COUNT`).
-pub const EXPORT_NAMES: [str; 65] = [
+pub const EXPORT_NAMES: [str; 66] = [
     "BackupRead",
     "BackupSeek",
     "BackupWrite",
@@ -29,6 +29,7 @@ pub const EXPORT_NAMES: [str; 65] = [
     "CreateMailslotA",
     "CreateMailslotW",
     "CreateSocketHandle",
+    "DelayLoadFailureHook",
     "DeleteSynchronizationBarrier",
     "DosDateTimeToFileTime",
     "EnterSynchronizationBarrier",
@@ -86,8 +87,7 @@ pub const EXPORT_NAMES: [str; 65] = [
 
 /// ASCII-sorted `.Forward` aliases installed on `kernel32.dll` (`0..FORWARD_COUNT`).
 /// Matches `crates/win32-rt/src/kernel32/mod.rs` (`15`) and `time.rs` (`5`).
-pub const FORWARD_SPECS: [ForwardSpec; 20] = [
-    ForwardSpec { name: "DelayLoadFailureHook", target_dll: "shlwapi.dll", target_name: "DelayLoadFailureHook" },
+pub const FORWARD_SPECS: [ForwardSpec; 19] = [
     ForwardSpec { name: "LoadAppInitDlls", target_dll: "kernelbase.dll", target_name: "LoadAppInitDlls" },
     ForwardSpec { name: "OpenThreadToken", target_dll: "advapi32.dll", target_name: "OpenThreadToken" },
     ForwardSpec { name: "ResolveDelayLoadedAPI", target_dll: "ntdll.dll", target_name: "LdrResolveDelayLoadedAPI" },
@@ -109,13 +109,13 @@ pub const FORWARD_SPECS: [ForwardSpec; 20] = [
     ForwardSpec { name: "timeGetTime", target_dll: "winmm.dll", target_name: "timeGetTime" },
 ]
 
-/// Return the exact case-sensitive `kernel32.dll` export name for dense ID `0..65`.
+/// Return the exact case-sensitive `kernel32.dll` export name for dense ID `0..66`.
 pub fn export_name_by_id(id: u64) -> Option<str> {
     if id >= EXPORT_COUNT { return .None }
     .Some(EXPORT_NAMES[id].clone())
 }
 
-/// Look up the dense concrete export ID (`0..65`) for an exact case-sensitive symbol name.
+/// Look up the dense concrete export ID (`0..66`) for an exact case-sensitive symbol name.
 pub fn export_id_by_name(name: str) -> Option<u64> {
     for i in 0u64..EXPORT_COUNT {
         if EXPORT_NAMES[i] == name { return .Some(i) }
@@ -123,7 +123,7 @@ pub fn export_id_by_name(name: str) -> Option<u64> {
     .None
 }
 
-/// Return the default synthetic dispatch VA for dense ID `0..65`.
+/// Return the default synthetic dispatch VA for dense ID `0..66`.
 pub fn export_va_by_id(id: u64) -> Option<u64> {
     if id >= EXPORT_COUNT { return .None }
     .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
@@ -139,7 +139,7 @@ pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
     .Some(id)
 }
 
-/// Return `true` iff `va` maps to one of the 65 default dispatch tokens.
+/// Return `true` iff `va` maps to one of the 66 default dispatch tokens.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
@@ -159,8 +159,8 @@ priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, name: str) -> bool 
     !(res.target is .WineStub { .. })
 }
 
-/// Validate `(base_va, stride)` and register all `65` concrete `.FnPtr` exports
-/// plus `20` `.Forward` aliases on `kernel32.dll`, preserving any existing
+/// Validate `(base_va, stride)` and register all `66` concrete `.FnPtr` exports
+/// plus `19` `.Forward` aliases on `kernel32.dll`, preserving any existing
 /// direct concrete registration (or non-stub forward for forwarded names).
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
@@ -202,13 +202,13 @@ pub fn register_exports_at(
     stats
 }
 
-/// Register all `65` `.FnPtr` exports and `20` `.Forward` aliases on
+/// Register all `66` `.FnPtr` exports and `19` `.Forward` aliases on
 /// `kernel32.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
     (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
 }
 
-/// Dispatch dense export ID `0..65` using `Kernel32CoreHost` and `win32_rt_base.GuestIo`.
+/// Dispatch dense export ID `0..66` using `Kernel32CoreHost` and `win32_rt_base.GuestIo`.
 /// Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
 pub fn dispatch_by_id_with_host_io(
     mut state: Kernel32CoreState,
@@ -229,82 +229,83 @@ pub fn dispatch_by_id_with_host_io(
         9u64 => .Some(op_create_mailslot_a(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9))
         10u64 => .Some(op_create_mailslot_w(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9))
         11u64 => .Some(op_create_socket_handle(mut state))
-        12u64 => .Some(bool_to_rax(op_delete_synchronization_barrier(a.rcx)))
-        13u64 => .Some(bool_to_rax(op_dos_date_time_to_file_time(low_u16(a.rcx), low_u16(a.rdx), a.r8)))
-        14u64 => .Some(bool_to_rax(op_enter_synchronization_barrier(a.rcx, low_u32(a.rdx))))
-        15u64 => .Some(bool_to_rax(op_file_time_to_dos_date_time(a.rcx, a.rdx, a.r8)))
-        16u64 => .Some(bool_to_rax(op_file_time_to_local_file_time(a.rcx, a.rdx)))
-        17u64 => .Some(bool_to_rax(op_get_daylight_flag()))
-        18u64 => .Some(op_get_dynamic_tz_effective_years(a.rcx, a.rdx, a.r8).to_u64())
-        19u64 => .Some(op_get_handle_context(state, a.rcx).to_u64())
-        20u64 => .Some(bool_to_rax(op_get_mailslot_info(state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
-        21u64 => .Some(bool_to_rax(op_get_system_registry_quota(a.rcx, a.rdx)))
-        22u64 => .Some(bool_to_rax(op_get_system_time_adjustment(a.rcx, a.rdx, a.r8)))
-        23u64 => .Some(op_get_time_format_a(low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), low_i32(a.arg(5u64))).cast_unsigned().to_u64())
-        24u64 => .Some(bool_to_rax(op_get_tz_info_for_year(low_u16(a.rcx), a.rdx, a.r8)))
-        25u64 => .Some(0u64) // GlobalCompact: inert on Win32, preserves LastError
-        26u64 => .Some(bool_to_rax(op_heap_extend(a.rcx, low_u32(a.rdx), a.r8, a.r9)))
-        27u64 => .Some(bool_to_rax(op_heap_usage(mut state, a.rcx, low_u32(a.rdx), low_i32(a.r8), low_i32(a.r9), a.arg(4u64))))
-        28u64 => .Some(bool_to_rax(op_initialize_synchronization_barrier(a.rcx, low_i32(a.rdx), low_i32(a.r8))))
-        29u64 => .Some(op_interlocked_push_list_slist(a.rcx, a.rdx, a.r8, low_u32(a.r9)))
+        12u64 => .Some(op_delay_load_failure_hook(a.rcx, a.rdx))
+        13u64 => .Some(bool_to_rax(op_delete_synchronization_barrier(a.rcx)))
+        14u64 => .Some(bool_to_rax(op_dos_date_time_to_file_time(low_u16(a.rcx), low_u16(a.rdx), a.r8)))
+        15u64 => .Some(bool_to_rax(op_enter_synchronization_barrier(a.rcx, low_u32(a.rdx))))
+        16u64 => .Some(bool_to_rax(op_file_time_to_dos_date_time(a.rcx, a.rdx, a.r8)))
+        17u64 => .Some(bool_to_rax(op_file_time_to_local_file_time(a.rcx, a.rdx)))
+        18u64 => .Some(bool_to_rax(op_get_daylight_flag()))
+        19u64 => .Some(op_get_dynamic_tz_effective_years(a.rcx, a.rdx, a.r8).to_u64())
+        20u64 => .Some(op_get_handle_context(state, a.rcx).to_u64())
+        21u64 => .Some(bool_to_rax(op_get_mailslot_info(state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        22u64 => .Some(bool_to_rax(op_get_system_registry_quota(a.rcx, a.rdx)))
+        23u64 => .Some(bool_to_rax(op_get_system_time_adjustment(a.rcx, a.rdx, a.r8)))
+        24u64 => .Some(op_get_time_format_a(low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), low_i32(a.arg(5u64))).cast_unsigned().to_u64())
+        25u64 => .Some(bool_to_rax(op_get_tz_info_for_year(low_u16(a.rcx), a.rdx, a.r8)))
+        26u64 => .Some(0u64) // GlobalCompact: inert on Win32, preserves LastError
+        27u64 => .Some(bool_to_rax(op_heap_extend(a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        28u64 => .Some(bool_to_rax(op_heap_usage(mut state, a.rcx, low_u32(a.rdx), low_i32(a.r8), low_i32(a.r9), a.arg(4u64))))
+        29u64 => .Some(bool_to_rax(op_initialize_synchronization_barrier(a.rcx, low_i32(a.rdx), low_i32(a.r8))))
         30u64 => .Some(op_interlocked_push_list_slist(a.rcx, a.rdx, a.r8, low_u32(a.r9)))
-        31u64 => .Some(bool_to_rax(op_is_enclave_type_supported(low_u32(a.rcx))))
-        32u64 => .Some(0u64) // LocalCompact: inert on Win32, preserves LastError
-        33u64 => .Some(bool_to_rax(op_local_file_time_to_file_time(a.rcx, a.rdx)))
-        34u64 => .Some(0u64) // LocalShrink: inert on Win32, preserves LastError
-        35u64 => {
+        31u64 => .Some(op_interlocked_push_list_slist(a.rcx, a.rdx, a.r8, low_u32(a.r9)))
+        32u64 => .Some(bool_to_rax(op_is_enclave_type_supported(low_u32(a.rcx))))
+        33u64 => .Some(0u64) // LocalCompact: inert on Win32, preserves LastError
+        34u64 => .Some(bool_to_rax(op_local_file_time_to_file_time(a.rcx, a.rdx)))
+        35u64 => .Some(0u64) // LocalShrink: inert on Win32, preserves LastError
+        36u64 => {
             op_make_critical_section_global(mut state, a.rcx)
             .Some(0u64)
         }
-        36u64 => .Some(bool_to_rax(op_open_profile_user_mapping(mut state)))
-        37u64 => .Some(bool_to_rax(op_query_idle_processor_cycle_time_ex(0u16, a.rcx, a.rdx)))
-        38u64 => .Some(bool_to_rax(op_query_idle_processor_cycle_time_ex(low_u16(a.rcx), a.rdx, a.r8)))
-        39u64 => {
-            op_query_interrupt_time(a.rcx)
-            .Some(0u64)
-        }
+        37u64 => .Some(bool_to_rax(op_open_profile_user_mapping(mut state)))
+        38u64 => .Some(bool_to_rax(op_query_idle_processor_cycle_time_ex(0u16, a.rcx, a.rdx)))
+        39u64 => .Some(bool_to_rax(op_query_idle_processor_cycle_time_ex(low_u16(a.rcx), a.rdx, a.r8)))
         40u64 => {
             op_query_interrupt_time(a.rcx)
             .Some(0u64)
         }
-        41u64 => .Some(bool_to_rax(op_query_process_cycle_time(a.rcx, a.rdx)))
-        42u64 => .Some(bool_to_rax(op_query_unbiased_interrupt_time(a.rcx)))
-        43u64 => {
+        41u64 => {
+            op_query_interrupt_time(a.rcx)
+            .Some(0u64)
+        }
+        42u64 => .Some(bool_to_rax(op_query_process_cycle_time(a.rcx, a.rdx)))
+        43u64 => .Some(bool_to_rax(op_query_unbiased_interrupt_time(a.rcx)))
+        44u64 => {
             op_query_unbiased_interrupt_time_precise(a.rcx)
             .Some(0u64)
         }
-        44u64 => .Some(bool_to_rax(op_scatter_gather_request(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true)))
-        45u64 => .Some(op_register_service_process(low_u32(a.rcx), low_u32(a.rdx)).to_u64())
-        46u64 => {
+        45u64 => .Some(bool_to_rax(op_scatter_gather_request(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true)))
+        46u64 => .Some(op_register_service_process(low_u32(a.rcx), low_u32(a.rdx)).to_u64())
+        47u64 => {
             op_reinitialize_critical_section(a.rcx)
             .Some(0u64)
         }
-        47u64 => .Some(op_rtl_install_function_table_callback(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64)).to_u64())
-        48u64 => .Some(Kernel32CoreHost.get_acp().to_u64()) // SetCPGlobal
-        49u64 => .Some(bool_to_rax(op_set_cached_signing_level(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
-        50u64 => .Some(bool_to_rax(op_set_file_valid_data(a.rcx, a.rdx.cast_signed())))
-        51u64 => .Some(bool_to_rax(op_set_handle_context(mut state, a.rcx, low_u32(a.rdx))))
-        52u64 => .Some(bool_to_rax(op_set_wall_time(mut state, a.rcx, true)))
-        53u64 => .Some(bool_to_rax(op_set_mailslot_info(mut state, a.rcx, low_u32(a.rdx))))
-        54u64 => .Some(bool_to_rax(op_set_wall_time(mut state, a.rcx, false)))
-        55u64 => .Some(bool_to_rax(op_set_system_time_adjustment(low_u32(a.rcx), low_i32(a.rdx))))
-        56u64 => .Some(op_set_termsrv_app_install_mode(low_i32(a.rcx)).to_u64())
-        57u64 => .Some(bool_to_rax(op_set_time_zone_information(a.rcx)))
-        58u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, false, false)))
-        59u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, false, true)))
-        60u64 => .Some(0u64) // TermsrvAppInstallMode: single-user guest
-        61u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, true, false)))
-        62u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, true, true)))
-        63u64 => {
+        48u64 => .Some(op_rtl_install_function_table_callback(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64)).to_u64())
+        49u64 => .Some(Kernel32CoreHost.get_acp().to_u64()) // SetCPGlobal
+        50u64 => .Some(bool_to_rax(op_set_cached_signing_level(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        51u64 => .Some(bool_to_rax(op_set_file_valid_data(a.rcx, a.rdx.cast_signed())))
+        52u64 => .Some(bool_to_rax(op_set_handle_context(mut state, a.rcx, low_u32(a.rdx))))
+        53u64 => .Some(bool_to_rax(op_set_wall_time(mut state, a.rcx, true)))
+        54u64 => .Some(bool_to_rax(op_set_mailslot_info(mut state, a.rcx, low_u32(a.rdx))))
+        55u64 => .Some(bool_to_rax(op_set_wall_time(mut state, a.rcx, false)))
+        56u64 => .Some(bool_to_rax(op_set_system_time_adjustment(low_u32(a.rcx), low_i32(a.rdx))))
+        57u64 => .Some(op_set_termsrv_app_install_mode(low_i32(a.rcx)).to_u64())
+        58u64 => .Some(bool_to_rax(op_set_time_zone_information(a.rcx)))
+        59u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, false, false)))
+        60u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, false, true)))
+        61u64 => .Some(0u64) // TermsrvAppInstallMode: single-user guest
+        62u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, true, false)))
+        63u64 => .Some(bool_to_rax(op_convert_zone_time(a.rcx, a.rdx, a.r8, true, true)))
+        64u64 => {
             op_uninitialize_critical_section(mut state, a.rcx)
             .Some(0u64)
         }
-        64u64 => .Some(bool_to_rax(op_scatter_gather_request(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false)))
+        65u64 => .Some(bool_to_rax(op_scatter_gather_request(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false)))
         _ => .None
     }
 }
 
-/// Dispatch dense export ID `0..65` using the active `Kernel32CoreHost` and
+/// Dispatch dense export ID `0..66` using the active `Kernel32CoreHost` and
 /// `win32_rt_base.GuestIo.Direct`.
 /// Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
 pub fn dispatch_by_id_with_host(

@@ -317,6 +317,7 @@ priv layer MockHost: Kernel32CoreHost {
         .None
     }
     fn on_invalidate_tz_cache() {}
+    fn lookup_delay_contract(_contract: str, symbol: u64) -> u64 { symbol }
     fn query_process_times(handle: u64) -> Result<(u64, u64, u64, u64), i32> {
         if handle == MOCK_PROC_HANDLE { .Ok((10u64, 0u64, 300u64, 700u64)) } else { .Err(STATUS_INVALID_HANDLE) }
     }
@@ -333,9 +334,9 @@ test "export catalog bounds sorting uniqueness and registration" {
     assert abi_version() == 1u32
     assert DISPATCH_BASE == 0xFFFF_4000_2000_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 65u64
-    assert FORWARD_COUNT == 20u64
-    assert DISPATCH_END == 0xFFFF_4000_2000_0410u64
+    assert EXPORT_COUNT == 66u64
+    assert FORWARD_COUNT == 19u64
+    assert DISPATCH_END == 0xFFFF_4000_2000_0420u64
     assert DISPATCH_END <= DISPATCH_LIMIT
     assert DATA_EXPORT_COUNT == 0u64
     assert ORDINAL_COUNT == 0u64
@@ -343,7 +344,7 @@ test "export catalog bounds sorting uniqueness and registration" {
     let st = new()
     assert data_exports(st).is_empty()
 
-    // Strict ASCII ordering and uniqueness across all 65 concrete and 20 forward entries.
+    // Strict ASCII ordering and uniqueness across all 66 concrete and 19 forward entries.
     let all_names: Set<str> = Set.new()
     for i in 0u64..EXPORT_COUNT {
         let name = EXPORT_NAMES[i]
@@ -380,8 +381,8 @@ test "export catalog bounds sorting uniqueness and registration" {
     reg.register_export("ntdll.dll", .Name("LdrResolveDelayLoadedAPI"), .FnPtr(0x9999u64))
     reg.register_export("version.dll", .Name("VerLanguageNameW"), .FnPtr(0xAAAAu64))
     let stats = register_exports(mut reg)
-    assert stats.fn_added == 64u64
-    assert stats.fwd_added == 20u64
+    assert stats.fn_added == 65u64
+    assert stats.fwd_added == 19u64
     assert stats.skipped_existing == 1u64
     // Does not double-register onto kernelbase.dll.
     assert !reg.contains_direct("kernelbase.dll", .Name("BackupRead"))
@@ -395,7 +396,11 @@ test "export catalog bounds sorting uniqueness and registration" {
     let r_stt = reg.resolve_detailed("kernel32.dll", .Name("SetThreadToken"))?
     assert r_stt.target == .FnPtr(0x6677u64)
     let r_dl = reg.resolve_detailed("kernel32.dll", .Name("DelayLoadFailureHook"))?
-    assert r_dl.target == .FnPtr(0x7777u64)
+    let .Some(hook_id) = export_id_by_name("DelayLoadFailureHook") else { assert false; return }
+    assert r_dl.target == .FnPtr(DISPATCH_BASE + hook_id * DISPATCH_STRIDE)
+    assert r_dl.hops == 0u64
+    let shell = reg.resolve_detailed("shlwapi.dll", .Name("DelayLoadFailureHook"))?
+    assert shell.target == .FnPtr(0x7777u64)
     let r_la = reg.resolve_detailed("kernel32.dll", .Name("LoadAppInitDlls"))?
     assert r_la.target == .FnPtr(0x8888u64)
     let r_rd = reg.resolve_detailed("kernel32.dll", .Name("ResolveDelayLoadedAPI"))?
@@ -954,6 +959,36 @@ test "time dos timezone dynamic dst cycles and GetTimeFormatA" {
             assert emitted >= 7u64
 
             st.destroy_with_host()
+        }
+    }
+}
+
+test "kernel32 delay hook delegates only API sets and keeps name and ordinal pointers intact" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = t_get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let dll = page + 11u64
+        let name = page + 129u64
+        provide { MockHost, win32_rt_base.GuestIo.Direct } {
+            t_write_ascii_z(name, "SomeExport")
+            t_write_ascii_z(dll, "api-ms-test\\ordinary.dll")
+            assert op_delay_load_failure_hook(dll, name) == 0u64
+            t_write_ascii_z(dll, "ordinary.dll")
+            assert op_delay_load_failure_hook(dll, name) == 0u64
+            t_write_ascii_z(dll, "API-MS-WIN-Core-Test-l1-1-0.DLL")
+            assert op_delay_load_failure_hook(dll, name) == name
+            assert op_delay_load_failure_hook(dll, 0u64) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            t_write_ascii_z(dll, "ext-ms-win-test-l1-1-0")
+            assert op_delay_load_failure_hook(dll, 27u64) == 27u64
+            assert op_delay_load_failure_hook(0u64, 27u64) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert op_delay_load_failure_hook(0x100u64, name) == 0u64
         }
     }
 }

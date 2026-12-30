@@ -77,6 +77,26 @@ are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_cove
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
 
+### PE32+ delay imports
+
+`ResolveDelayLoadedAPI` and `LdrResolveDelayLoadedAPI` resolve one x64 import
+at a time. The resolver validates the relative descriptor and the selected
+thunk against the image extent. It reads the name or ordinal at the same
+offset in the name table and publishes the module handle and resolved address
+through the guest memory layer. Both tables can contain unaligned slots.
+
+On a lookup failure the DLL hook receives a 72-byte Win64 `DELAYLOAD_INFO`.
+If no DLL hook was supplied, the system hook receives the DLL and the name
+or ordinal. A hook can resolve another import before it returns. A replacement
+is returned directly, leaving the failed entry available for a later retry.
+Kernel32 and KernelBase use the existing API-set mappings for the system hook.
+The SHLWAPI export keeps its separate exception behavior.
+
+Run the `delay_import` and `delay_import_edges` OS guests for name and ordinal
+lookup, malformed images, one-time module lookup and nested callbacks. These checks cover
+the explicit PE32+ helper calls. Bound-import optimization and bulk unloading
+of delay imports are outside this work.
+
 ### Registration-free WinRT activation
 
 An explicit `CreateActCtxA/W` file manifest can bind WinRT runtime classes to

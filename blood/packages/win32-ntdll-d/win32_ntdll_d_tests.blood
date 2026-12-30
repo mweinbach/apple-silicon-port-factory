@@ -314,6 +314,70 @@ test "register exports covers all 239 canonical and 80 Zw aliases" {
     assert(xmm_seen == 11u64)
 }
 
+test "delay import checks PE32+ image bounds, unaligned slots and NT failure memory" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = NtdllDState.new()
+        defer st.destroy()
+        let base = st.alloc_local(4096u64, true)
+        assert base != 0u64
+        let prev = get_last_error()
+        defer set_last_error(prev)
+        let .Some(id) = export_id_by_name("LdrResolveDelayLoadedAPI") else { assert false; return }
+        let .Some(va) = dispatch_token(id) else { assert false; return }
+        assert is_delay_resolver_va(va)
+        assert !is_delay_resolver_va(va + DISPATCH_STRIDE)
+        let desc = base + 511u64
+        let slot = base + 579u64
+        let thunk = slot + 8u64
+        let int_addr = base + 661u64
+        provide { MockNtdllDHost } {
+            assert ldr_resolve_delay_loaded_api( base, 0u64, 0u64, 0u64, thunk, 0u32) == 0u64
+            assert get_last_error() == 87u32
+            assert ldr_resolve_delay_loaded_api( base, desc, 0u64, 0u64, thunk, 0u32) == 0u64
+            assert get_last_error() == 193u32
+            port_guest_mem.GuestMemSys.wr_u16(base, 0x5A4Du16)
+            port_guest_mem.GuestMemSys.wr_u32(base + 60u64, 128u32)
+            let nt = base + 128u64
+            port_guest_mem.GuestMemSys.wr_u32(nt, 0x00004550u32)
+            port_guest_mem.GuestMemSys.wr_u16(nt + 20u64, 240u16)
+            port_guest_mem.GuestMemSys.wr_u16(nt + 24u64, 0x020Bu16)
+            port_guest_mem.GuestMemSys.wr_u32(nt + 80u64, 2048u32)
+            port_guest_mem.GuestMemSys.wr_u32(nt + 132u64, 16u32)
+            port_guest_mem.GuestMemSys.wr_u32(desc, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(desc + 4u64, 800u32)
+            port_guest_mem.GuestMemSys.wr_u32(desc + 8u64, 579u32)
+            port_guest_mem.GuestMemSys.wr_u32(desc + 12u64, 587u32)
+            port_guest_mem.GuestMemSys.wr_u32(desc + 16u64, 661u32)
+            test_write_ascii_z(base + 800u64, "test.dll")
+            test_write_ascii_z(base + 902u64, "Unknown")
+            port_guest_mem.GuestMemSys.wr_u64(int_addr, 900u64)
+            let img = GuestImage { base, size: 2048u64 }
+            let .Some(imp) = delay_decode(img, desc, thunk) else { assert false; return }
+            assert imp.by_name && imp.api_va == base + 902u64 && imp.slot == slot
+            assert delay_decode(img, desc - 513u64, thunk).is_none()
+            assert delay_decode(img, base + 2020u64, thunk).is_none()
+            assert delay_decode(img, desc, thunk - 1u64).is_none()
+            assert delay_decode(img, desc, thunk + 1u64).is_none()
+            assert delay_decode(img, desc, base + 2046u64).is_none()
+            assert delay_decode(img, desc, 0xFFFF_FFFF_FFFF_FFFEu64).is_none()
+            assert ldr_resolve_delay_loaded_api( base, desc, 0u64, 0u64, thunk, 0u32) == 0u64
+            assert get_last_error() == 126u32
+            assert port_guest_mem.GuestMemSys.rd_u64(slot) == 0u64
+            port_guest_mem.GuestMemSys.wr_u64(int_addr, 0x8000_0000_0000_000Cu64)
+            let .Some(ord) = delay_decode(img, desc, thunk) else { assert false; return }
+            assert !ord.by_name && ord.api_va == 12u64
+            port_guest_mem.GuestMemSys.wr_u64(int_addr, 0x8000_0000_0001_000Cu64)
+            assert delay_decode(img, desc, thunk).is_none()
+            port_guest_mem.GuestMemSys.wr_u64(int_addr, 2045u64)
+            port_guest_mem.GuestMemSys.wr_u16(base + 2047u64, 120u16)
+            assert delay_decode(img, desc, thunk).is_none()
+            assert ldr_resolve_delay_loaded_api( base, desc, 0u64, 0u64, thunk, 0u32) == 0u64
+            assert get_last_error() == 193u32
+            assert port_guest_mem.GuestMemSys.rd_u64(thunk) == 0u64
+        }
+    }
+}
+
 test "pure bitmap integer alpc and prefix modules on unaligned memory" {
   provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = NtdllDState.new()

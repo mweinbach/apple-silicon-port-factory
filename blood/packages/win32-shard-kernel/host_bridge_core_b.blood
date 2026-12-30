@@ -343,6 +343,18 @@ priv layer WaveKernel32CoreHost(
         }
     }
 
+    fn lookup_delay_contract(contract: str, symbol: u64) -> u64 {
+        // Consult the process mapping, including API-set policy. A failure
+        // callback must never load a new DLL just to look for an export.
+        let .Some(sc) = wb_alloc_scratch(contract.len() + 1u64) else { return 0u64 }
+        defer wb_free_scratch(sc)
+        if wb_stage_cstr_z(sc.0, sc.1, contract).is_none() { return 0u64 }
+        let module_args: [u64; 1] = [sc.0]
+        let module = wb_call_fwd_u64(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 3u64, module_args) ?? 0u64
+        if module == 0u64 { return 0u64 }
+        let args: [u64; 2] = [module, symbol]
+        wb_call_fwd_u64(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, args) ?? 0u64
+    }
     fn query_process_times(handle: u64) -> Result<(u64, u64, u64, u64), i32> {
         let .Some(sc) = wb_alloc_scratch(64u64) else { return .Err(WB_STATUS_NO_MEMORY) }
         defer wb_free_scratch(sc)

@@ -307,6 +307,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
       The `inherited_pipe` guest checks the selected process and pipe handles,
       a full 32-bit exit code and a request/reply after launcher shutdown.
+- [x] **Resolve PE32+ delay imports by name or ordinal.** Run `delay_import`
+      and `delay_import_edges` for unaligned IATs, failure records, nested
+      callbacks and system API-set lookups. See [delay imports](STATUS.md#pe32-delay-imports).
 - [x] **Activate manifest-declared WinRT classes in guest DLLs.** Run
       `activation` for class lookup, guest callbacks and reference counts.
       Run `activation_context` for section 12, nested lookup, apartment checks

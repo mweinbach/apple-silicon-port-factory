@@ -7,6 +7,7 @@
 /// PE32+ delay-load import resolution (`LdrResolveDelayLoadedAPI`).
 namespace win32_ntdll_d
 
+priv const DELAY_ORDINAL_BIT: u64 = 0x8000_0000_0000_0000u64
 priv const DELAY_INFO_SIZE: u64 = 72u64
 
 @derive(Eq, Show)
@@ -24,44 +25,40 @@ priv fn delay_read_name(
     rva: u64,
 ) -> Option<(u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let .Some(p) = gi_range(img, rva, 1u64) else { return .None }
-    let rem = img.size - rva
-    let lim = if rem < 65535u64 { rem } else { 65535u64 }
-    let .Some(bytes) = nul_terminated_bytes(p, 1u64, lim) else { return .None }
-    if bytes.len() == 0u64 { return .None }
+    // Do not scan into a neighboring mapping for a terminator. The reader
+    // probes each page, including a name starting just past a two-byte hint.
+    let cap = std.num.min(img.size - rva, DEFAULT_MAX_STR_LEN)
+    let .Ok(bytes) = read_terminated_u8(p, cap) else { return .None }
+    if bytes.is_empty() { return .None }
     .Some((p, move bytes))
 }
 
 priv fn delay_decode(
-    img: GuestImage,
-    desc: u64,
-    thunk: u64,
+    img: GuestImage, desc: u64, thunk: u64,
 ) -> Option<DelayImport> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
-    if img.base == 0u64 || desc == 0u64 || thunk == 0u64 || !guest_readable(desc, 32u64) {
-        return .None
-    }
-    let attrs = (win32_rt_base.rd_u32_io(desc) ?? 0u32)
-    let name = (win32_rt_base.rd_u32_io(desc + 4u64) ?? 0u32).to_u64()
-    let handle = (win32_rt_base.rd_u32_io(desc + 8u64) ?? 0u32).to_u64()
-    let iat = (win32_rt_base.rd_u32_io(desc + 12u64) ?? 0u32).to_u64()
-    let int_rva = (win32_rt_base.rd_u32_io(desc + 16u64) ?? 0u32).to_u64()
-    if attrs != 1u32 || name == 0u64 || handle == 0u64 || iat == 0u64 || int_rva == 0u64 {
-        return .None
-    }
-    let .Some(start) = gi_range(img, iat, 8u64) else { return .None }
-    let .Some(ofs) = checked_sub64(thunk, start) else { return .None }
-    if (ofs % 8u64) != 0u64 { return .None }
-    let .Some(iat_ofs) = checked_add64(iat, ofs) else { return .None }
-    let .Some(iat_va) = gi_range(img, iat_ofs, 8u64) else { return .None }
-    if iat_va != thunk || !guest_writable(thunk, 8u64) { return .None }
-    let .Some(int_ofs) = checked_add64(int_rva, ofs) else { return .None }
-    let .Some(entry) = gi_range(img, int_ofs, 8u64) else { return .None }
-    let .Some(slot) = gi_range(img, handle, 8u64) else { return .None }
-    if !guest_readable(entry, 8u64) || !guest_readable(slot, 8u64) || abs_diff64(slot, thunk) < 8u64 {
-        return .None
-    }
-    let id = (win32_rt_base.rd_u64_io(entry) ?? 0u64)
-    let .Some(dll_pair) = delay_read_name(img, name) else { return .None }
-    if (id >> 63u64) != 0u64 {
+    let .Some(desc_rva) = checked_sub64(desc, img.base) else { return .None }
+    let .Some(_) = gi_range(img, desc_rva, 32u64) else { return .None }
+    let .Some(raw) = safe_read_vec(desc, 32u64) else { return .None }
+    let fields = raw.view_of()
+    if le_u32(fields, 0u64) != 1u32 { return .None }
+    let dll = le_u32(fields, 4u64).to_u64()
+    let module = le_u32(fields, 8u64).to_u64()
+    let iat = le_u32(fields, 12u64).to_u64()
+    let names = le_u32(fields, 16u64).to_u64()
+    if dll == 0u64 || module == 0u64 || iat == 0u64 || names == 0u64 { return .None }
+
+    // The entry index is relative to the table. The table itself need not
+    // be naturally aligned. Validate both complete, non-overlapping words.
+    let .Some(slot) = gi_range(img, module, 8u64) else { return .None }
+    let .Some(first) = gi_range(img, iat, 8u64) else { return .None }
+    let .Some(delta) = checked_sub64(thunk, first) else { return .None }
+    if delta % 8u64 != 0u64 || abs_diff64(slot, thunk) < 8u64 { return .None }
+    let .Some(_) = gi_range(img, iat + delta, 8u64) else { return .None }
+    let .Some(src) = gi_range(img, names + delta, 8u64) else { return .None }
+    let .Some(id) = checked_rd_u64(src) else { return .None }
+    let .Some(dll_pair) = delay_read_name(img, dll) else { return .None }
+    if (id & DELAY_ORDINAL_BIT) != 0u64 {
+        if (id & 0x7FFF_FFFF_FFFF_0000u64) != 0u64 { return .None }
         return .Some(DelayImport {
             slot
             dll_va: dll_pair.0
@@ -72,6 +69,8 @@ priv fn delay_decode(
         })
     }
     if id == 0u64 || id > 0xFFFF_FFFFu64 { return .None }
+    let .Some(hint) = gi_range(img, id, 2u64) else { return .None }
+    if !guest_readable(hint, 2u64) { return .None }
     let .Some(api_pair) = delay_read_name(img, id + 2u64) else { return .None }
     .Some(DelayImport {
         slot
@@ -84,31 +83,55 @@ priv fn delay_decode(
 }
 
 priv fn delay_load(imp: DelayImport) -> HandleStatus needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
-    let cached = (win32_rt_base.rd_u64_io(imp.slot) ?? 0u64)
-    if cached != 0u64 { return .Ok { handle: cached, status: STATUS_SUCCESS } }
-    if !guest_writable(imp.slot, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
-    let module: u64 = match NtdllDHost.loader_load_dll_ascii(imp.dll_bytes.view_of()) {
-        .Ok { handle, status } => {
-            if status != STATUS_SUCCESS { return .Err(status) }
-            handle
-        }
-        .Err(s) => return .Err(s)
-    }
-    if !guest_writable(imp.slot, 8u64) {
-        let _ = NtdllDHost.loader_unload_dll(module)
+    if !guest_readable(imp.slot, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Ok(cached) = try port_guest_mem.try_atomic_load_u64(imp.slot, .Acquire) else {
         return .Err(STATUS_ACCESS_VIOLATION)
     }
-    let cached2 = (win32_rt_base.rd_u64_io(imp.slot) ?? 0u64)
-    if cached2 == 0u64 {
-        let _ = win32_rt_base.wr_u64_io(imp.slot, module)
-        return .Ok { handle: module, status: STATUS_SUCCESS }
+    if cached != 0u64 { return .Ok { handle: cached, status: STATUS_SUCCESS } }
+    let module = match NtdllDHost.loader_load_dll_ascii(imp.dll_bytes.view_of()) {
+        .Ok { handle, status } => {
+            if status != STATUS_SUCCESS { return .Err(status) }
+            if handle == 0u64 { return .Err(STATUS_DLL_NOT_FOUND) }
+            handle
+        }
+        .Err(code) => return .Err(code)
+    }
+    // DllMain or another guest thread may have published a module during
+    // the load. Only the winning reference belongs to the descriptor.
+    // GuestMemSys also serializes compare-exchange on unaligned words.
+    if guest_writable(imp.slot, 8u64) {
+        if (try port_guest_mem.atomic_cas_u64(imp.slot, 0u64, module, .AcqRel, .Acquire)) is .Ok(cas) {
+            if cas.exchanged { return .Ok { handle: module, status: STATUS_SUCCESS } }
+            let _ = NtdllDHost.loader_unload_dll(module)
+            return .Ok { handle: cas.previous, status: STATUS_SUCCESS }
+        }
     }
     let _ = NtdllDHost.loader_unload_dll(module)
-    .Ok { handle: cached2, status: STATUS_SUCCESS }
+    .Err(STATUS_ACCESS_VIOLATION)
+}
+
+priv fn delay_fail(error: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(error)
+    0u64
+}
+
+// Keep the hook's NTSTATUS distinct from the Win32 error exposed to the
+// caller. GetProcAddress reports the same error for name and ordinal misses.
+priv fn delay_last_error(status: i32) -> u32 {
+    match status.cast_unsigned() {
+        0xC000_0135u32 | 0xC000_0034u32 => 126u32 // ERROR_MOD_NOT_FOUND
+        0xC000_0138u32 | 0xC000_0139u32 | 0xC000_007Au32 | 0xC000_0225u32 => 127u32 // ERROR_PROC_NOT_FOUND
+        0xC000_007Bu32 => 193u32 // ERROR_BAD_EXE_FORMAT
+        0xC000_0005u32 => 998u32 // ERROR_NOACCESS
+        0xC000_0017u32 => 8u32
+        0xC000_0008u32 => 6u32
+        0xC000_0022u32 => 5u32
+        0xC000_000Du32 => 87u32
+        _ => 31u32 // ERROR_GEN_FAILURE
+    }
 }
 
 pub fn ldr_resolve_delay_loaded_api(
-    mut st: NtdllDState,
     base: u64,
     descriptor: u64,
     dll_hook: u64,
@@ -116,13 +139,16 @@ pub fn ldr_resolve_delay_loaded_api(
     thunk: u64,
     flags: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
-    if flags != 0u32 || !NtdllDHost.has_loader() { return 0u64 }
+    if flags != 0u32 || descriptor == 0u64 || thunk == 0u64 { return delay_fail(87u32) }
+    if !NtdllDHost.has_loader() { return delay_fail(50u32) }
     let size = match NtdllDHost.loader_module_image_info(base) {
         .Some(mi) => mi.size.to_u64()
         .None => 0xFFFF_FFFFu64
     }
-    let img = GuestImage { base, size }
-    let .Some(imp) = delay_decode(img, descriptor, thunk) else { return 0u64 }
+    let .Ok(pe) = try gi_headers(GuestImage { base, size }) else { return delay_fail(193u32) }
+    if !pe.pe64 { return delay_fail(193u32) }
+    let .Some(imp) = delay_decode(pe.image, descriptor, thunk) else { return delay_fail(193u32) }
+    if !guest_writable(imp.slot, 8u64) || !guest_writable(thunk, 8u64) { return delay_fail(998u32) }
     let saved = get_last_error()
     let loaded_mod: u64 = 0u64
     let err_status: i32 = STATUS_SUCCESS
@@ -132,53 +158,63 @@ pub fn ldr_resolve_delay_loaded_api(
             let ord = if imp.by_name { 0u32 } else { low_u32(imp.api_va) }
             match NtdllDHost.loader_get_proc_address(handle, imp.by_name, imp.api_bytes.view_of(), ord) {
                 .Ok(target) => {
-                    set_last_error(saved)
-                    if !guest_writable(thunk, 8u64) {
+                    if target == 0u64 {
+                        err_status = -1073741511i32 // STATUS_ENTRYPOINT_NOT_FOUND
+                    } else if !guest_writable(thunk, 8u64)
+                        || (try port_guest_mem.atomic_store_u64(thunk, target, .Release)).is_err()
+                    {
                         err_status = STATUS_ACCESS_VIOLATION
                     } else {
-                        let _ = win32_rt_base.wr_u64_io(thunk, target)
+                        set_last_error(saved)
                         return target
                     }
                 }
                 .Err(s) => {
-                    set_last_error(saved)
                     err_status = s
                 }
             }
         }
-        .Err(s) => {
-            set_last_error(saved)
-            err_status = s
-        }
+        .Err(s) => err_status = s
     }
-    let info_va: u64 = if dll_hook != 0u64 {
-        let p = st.alloc_local(DELAY_INFO_SIZE, true)
-        if p == 0u64 { return 0u64 }
-        let _ = win32_rt_base.wr_u32_io(p + 0u64, 72u32)
+    let error = delay_last_error(err_status)
+    if dll_hook == 0u64 && system_hook == 0u64 { return delay_fail(error) }
+    let import_hook = dll_hook != 0u64
+    let cb = if import_hook { dll_hook } else { system_hook }
+    if !NtdllDHost.has_guest_dispatcher() || NtdllDHost.is_unregistered_host_text(cb)
+        || !guest_readable(cb, 1u64)
+    { return delay_fail(error) }
+
+    // A DLL hook gets a private, zero-filled Win64 DELAYLOAD_INFO. Keep
+    // it alive across guest code, including another import on this thread.
+    let info_va = if import_hook {
+        let p = NtdllDHost.heap_alloc(DELAY_INFO_SIZE, true)
+        if p == 0u64 { return delay_fail(8u32) }
+        if !guest_writable(p, DELAY_INFO_SIZE) {
+            let _ = NtdllDHost.heap_free(p)
+            return delay_fail(998u32)
+        }
+        let _ = win32_rt_base.wr_u32_io(p, low_u32(DELAY_INFO_SIZE))
         let _ = win32_rt_base.wr_u64_io(p + 8u64, descriptor)
         let _ = win32_rt_base.wr_u64_io(p + 16u64, thunk)
         let _ = win32_rt_base.wr_u64_io(p + 24u64, imp.dll_va)
         let _ = win32_rt_base.wr_u32_io(p + 32u64, if imp.by_name { 1u32 } else { 0u32 })
         let _ = win32_rt_base.wr_u64_io(p + 40u64, imp.api_va)
         let _ = win32_rt_base.wr_u64_io(p + 48u64, loaded_mod)
+        // +56 is the unresolved procedure address (NULL).
         let _ = win32_rt_base.wr_u32_io(p + 64u64, err_status.cast_unsigned())
         p
     } else {
         0u64
     }
-    let cb = if dll_hook != 0u64 { dll_hook } else { system_hook }
-    let a0 = if dll_hook != 0u64 { 4u64 } else { imp.dll_va }
-    let a1 = if dll_hook != 0u64 { info_va } else { imp.api_va }
-    let out: u64 = if cb != 0u64
-        && !NtdllDHost.is_unregistered_host_text(cb)
-        && guest_readable(cb, 1u64)
-    {
-        NtdllDHost.call_guest3(cb, a0, a1, 0u64) ?? 0u64
-    } else {
-        0u64
-    }
-    if info_va != 0u64 {
-        let _ = st.try_free_alloc(info_va)
-    }
-    out
+    let arg0 = if import_hook { 4u64 } else { imp.dll_va }
+    let arg1 = if import_hook { info_va } else { imp.api_va }
+    set_last_error(saved)
+    let result = NtdllDHost.call_guest3(cb, arg0, arg1, 0u64) ?? 0u64
+    let hook_error = get_last_error()
+    if info_va != 0u64 { let _ = NtdllDHost.heap_free(info_va) }
+    // Only a successful export lookup gets cached. A substitution is
+    // returned to the helper without touching its slot.
+    if result == 0u64 { return delay_fail(error) }
+    set_last_error(hook_error)
+    result
 }

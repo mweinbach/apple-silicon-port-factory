@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// System failure hook for PE delay imports. The same-named shell entry
+/// has different semantics and retains its non-continuable exception.
+namespace win32_kernel32_core
+
+pub fn op_delay_load_failure_hook(
+    dll: u64, symbol: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
+    if dll <= 65535u64 || symbol == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let name = match guest_read_ansi_bytes(dll, 4096u64) {
+        .Ok(bytes) => ascii_lower_str(std.text.from_utf8_lossy(bytes.view_of()))
+        .Err(e) => { set_last_error(e); return 0u64 }
+    }
+    if !name.starts_with("api-ms-") && !name.starts_with("ext-ms-") { return 0u64 }
+    // Reject qualified paths before basename normalization can turn an
+    // ordinary module into a contract hit. The hook performs lookup only.
+    for i in 0u64..name.len() {
+        let ch = name.byte(i)
+        if ch == ':' || ch == '\\' || ch == '/' { return 0u64 }
+    }
+    Kernel32CoreHost.lookup_delay_contract(name, symbol)
+}

@@ -21,6 +21,16 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(low_u32(idx))
 }
 
+pub fn is_delay_resolver_va(va: u64) -> bool {
+    dispatch_token(14u32) == .Some(va)
+}
+
+pub fn resolve_delay_call(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo
+} {
+    ldr_resolve_delay_loaded_api(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.u32(5u64))
+}
+
 pub fn is_dispatch_va(va: u64) -> bool {
     va == REPLACEMENT_NT_OPEN_PROCESS_TOKEN_VA || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
@@ -53,7 +63,7 @@ priv fn dispatch_range_0(
         11u32 => ok_rax(ldr_process_relocation_block(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64)))
         12u32 => ok_rax(ret_i32(ldr_query_image_file_execution_options(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64), a.arg(5u64))))
         13u32 => ok_rax(ret_i32(ldr_query_process_module_information(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
-        14u32 => ok_rax(ldr_resolve_delay_loaded_api(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.u32(5u64)))
+        14u32 => ok_rax(resolve_delay_call(a))
         15u32 => ok_rax(ret_u8(ldr_unload_alternate_resource_module(mut st, a.arg(0u64))))
         17u32 => ok_rax(ret_i32(nt_access_check_by_type_and_audit_alarm(
             a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64),
