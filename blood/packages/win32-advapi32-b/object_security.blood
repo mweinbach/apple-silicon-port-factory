@@ -117,17 +117,8 @@ priv fn security_obj_selected(sec: SecurityObj, info: u32) -> Vec<u8> {
     pack_relative_parts(only.control, only.owner.view_of(), only.group.view_of(), only.sacl.view_of(), only.dacl.view_of(), ord.view_of())
 }
 
-priv fn file_id_key(m: FileMeta) -> str {
-    let s = u64_to_dec(m.dev)
-    s.push(":")
-    s.push(u64_to_dec(m.ino))
-    s.push(":")
-    s.push(u64_to_dec(m.birth_ns))
-    s
-}
-
 priv enum SecTarget {
-    File { key: str }
+    File { path: str, handle: u64, meta: FileMeta }
     Service { key: str }
     KeyHandle { handle: u64 }
     KeyNamed { path: str }
@@ -170,7 +161,7 @@ priv fn resolve_sec_handle(
     if kind == SE_FILE_OBJECT {
         let fm = Advapi32BHost.file_query_by_handle(handle)?
         obj_authorize(fm.access, required)?
-        return .File { key: file_id_key(fm.meta) }
+        return .File { path: "", handle, meta: fm.meta }
     }
     if kind == SE_REGISTRY_KEY { return .KeyHandle { handle } }
     if kind == SE_SERVICE {
@@ -183,7 +174,7 @@ priv fn resolve_sec_handle(
     if kind == SE_KERNEL_OBJECT {
         if (try Advapi32BHost.file_query_by_handle(handle)) is .Ok(fm) {
             obj_authorize(fm.access, required)?
-            return .File { key: file_id_key(fm.meta) }
+            return .File { path: "", handle, meta: fm.meta }
         }
         if state.token_handles.lookup(handle) is .Some(th) {
             obj_authorize(th.access, required)?
@@ -208,7 +199,7 @@ priv fn resolve_sec_named(
     if name.is_empty() { fail HostWin32Error { code: ERROR_INVALID_NAME } }
     if kind == SE_FILE_OBJECT {
         let fm = Advapi32BHost.file_query_meta(name, required != READ_CONTROL)?
-        return .File { key: file_id_key(fm) }
+        return .File { path: move name, handle: 0u64, meta: fm }
     }
     if kind == SE_REGISTRY_KEY {
         return .KeyNamed { path: parse_reg_tree_root(name, required)? }
@@ -238,16 +229,8 @@ priv fn run_sec_target(
             }
             cur
         }
-        .File { key } => {
-            let cur = if state.file_security.get_view(key) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
-            if update is .Some(ch) {
-                if state.file_security.len() >= 4096u64 && !state.file_security.contains(key) {
-                    fail HostWin32Error { code: ERROR_NOT_ENOUGH_QUOTA }
-                }
-                security_obj_merge(mut cur, info, ch)
-                state.file_security.insert(move key, clone_security_obj(cur))
-            }
-            cur
+        .File { path, handle, meta } => {
+            file_descriptor_access(path, handle, meta, info, update)?
         }
         .Kernel { id } => {
             let cur = if state.kernel_security.get_view(id) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
@@ -950,6 +933,7 @@ priv fn invoke_tree_progress_str(
 }
 
 priv struct TreeNode {
+    file: Option<FileMeta> = .None
     key: str
     is_dir: bool
     has_parent: bool
@@ -1053,7 +1037,7 @@ pub fn tree_set_named_security_info_w(
                 return e.code
             }
         }
-        nodes.push(TreeNode { key: file_id_key(rmeta), is_dir: rmeta.is_dir, has_parent: false, parent_idx: 0u64, display: move raw_name })
+        nodes.push(TreeNode { key: "", file: .Some(rmeta), is_dir: rmeta.is_dir, has_parent: false, parent_idx: 0u64, display: move raw_name })
         let cursor: u64 = 0u64
         while cursor < nodes.len() {
             if nodes[cursor].is_dir {
@@ -1075,7 +1059,7 @@ pub fn tree_set_named_security_info_w(
                         let _ = invoke_tree_progress(mut state, progress, name, ERROR_NOT_ENOUGH_QUOTA, mut setting, args)
                         return ERROR_NOT_ENOUGH_QUOTA
                     }
-                    nodes.push(TreeNode { key: file_id_key(cm), is_dir: cm.is_dir, has_parent: true, parent_idx: cursor, display: move cd })
+                    nodes.push(TreeNode { key: "", file: .Some(cm), is_dir: cm.is_dir, has_parent: true, parent_idx: cursor, display: move cd })
                 }
             }
             cursor += 1u64
@@ -1084,7 +1068,7 @@ pub fn tree_set_named_security_info_w(
     let gmap = if kind == SE_REGISTRY_KEY {
         GenericMap { read: 0x0002_0019u32, write: 0x0002_0006u32, execute: 0x0002_0019u32, all: 0x000F_003Fu32 }
     } else {
-        GenericMap { read: 0x0012_0089u32, write: 0x0012_0116u32, execute: 0x0012_00A0u32, all: 0x001F_01FFu32 }
+        file_object_map()
     }
     let applied: Vec<Option<SecurityObj>> = Vec.with_capacity(nodes.len())
     let blocked: Vec<bool> = Vec.with_capacity(nodes.len())
@@ -1106,15 +1090,14 @@ pub fn tree_set_named_security_info_w(
                 reg_nid = nid
                 move loaded
             }
-        } else {
-            if state.file_security.len() >= 4096u64 && !state.file_security.contains(nk) {
-                st = ERROR_NOT_ENOUGH_QUOTA
-                default_security_obj()
-            } else if state.file_security.get_view(nk) is .Some(v) {
-                clone_security_obj(v)
-            } else {
-                default_security_obj()
+        } else if nodes[i].file is .Some(meta) {
+            match (try file_descriptor_access(nodes[i].display, 0u64, meta, info, .None)) {
+                .Ok(obj) => move obj
+                .Err(e) => { st = e.code; default_security_obj() }
             }
+        } else {
+            st = ERROR_INVALID_PARAMETER
+            default_security_obj()
         }
         if st == ERROR_SUCCESS {
             let is_blk: bool = false
@@ -1132,13 +1115,21 @@ pub fn tree_set_named_security_info_w(
                 }
             }
             if st == ERROR_SUCCESS {
-                blocked[i] = is_blk
-                applied[i] = .Some(clone_security_obj(cur))
                 if kind == SE_REGISTRY_KEY {
+                    blocked[i] = is_blk
+                    applied[i] = .Some(clone_security_obj(cur))
                     store_reg_security(mut state, nk.clone(), move cur, reg_nid)
                     Advapi32BHost.reg_notify_security_change(nk)
-                } else {
-                    state.file_security.insert(nk, move cur)
+                } else if nodes[i].file is .Some(meta) {
+                    // The named and tree APIs must use one store. The lazy
+                    // inheritance path observes the parent before this child.
+                    match (try file_descriptor_access(nodes[i].display, 0u64, meta, info, .Some(move cur))) {
+                        .Ok(saved) => {
+                            blocked[i] = is_blk
+                            applied[i] = .Some(move saved)
+                        }
+                        .Err(e) => { st = e.code }
+                    }
                 }
             }
         }

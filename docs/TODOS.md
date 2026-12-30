@@ -307,6 +307,10 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
       The `inherited_pipe` guest checks the selected process and pipe handles,
       a full 32-bit exit code and a request/reply after launcher shutdown.
+- [x] **Share additive file permissions across guest processes.** Run
+      `file_permissions` for parent/child grants on an existing directory and
+      file, then `file_acl_rules` for inheritance, handle access, unsupported
+      updates and replacement objects. See [the supported subset](STATUS.md#file-permissions-on-the-virtual-c-drive).
 - [x] **Map a second executable image outside the loader list.** Run
       `section_image` for guest fault recovery and `section_views` for PE
       layout, protection, invalid inputs and independent view lifetime.

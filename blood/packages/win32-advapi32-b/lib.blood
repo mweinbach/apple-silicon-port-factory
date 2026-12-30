@@ -330,6 +330,13 @@ pub struct FileMeta {
     pub is_dir: bool
 }
 
+/// Explicit guest ACL bytes from the target followed by its nearest
+/// ancestors. An absent attribute is empty. No host descriptor crosses here.
+pub struct FileDaclSnapshot {
+    pub explicit: Vec<u8>
+    pub parents: Vec<Vec<u8>>
+}
+
 /// File handle metadata returned by `Advapi32BHost.file_query_by_handle`.
 @derive(Copy, Eq, Show)
 pub struct FileHandleMeta {
@@ -417,6 +424,8 @@ pub service Advapi32BHost default Advapi32BHost.Unavailable {
     /// Query metadata of an open disk file/directory handle.
     fn file_query_by_handle(handle: u64) -> FileHandleMeta fails { HostWin32Error }
     /// Return `true` iff the parent directory of `path` exists and is a directory.
+    fn file_dacl_load(path: str, handle: u64, expected: FileMeta, write: bool) -> FileDaclSnapshot fails { HostWin32Error }
+    fn file_dacl_store(path: str, handle: u64, expected: FileMeta, prior: [u8], next_acl: [u8]) -> () fails { HostWin32Error }
     fn file_parent_is_dir(path: str) -> bool fails { HostWin32Error }
     /// List direct child entry names (excluding symlinks/specials) of a directory.
     fn file_list_dir(path: str) -> Vec<str> fails { HostWin32Error }
@@ -483,6 +492,12 @@ pub layer Advapi32BHost.Unavailable: Advapi32BHost {
         fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
     }
     fn file_query_by_handle(_handle: u64) -> FileHandleMeta fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn file_dacl_load(_p: str, _h: u64, _m: FileMeta, _w: bool) -> FileDaclSnapshot fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn file_dacl_store(_p: str, _h: u64, _m: FileMeta, _prior: [u8], _next: [u8]) -> () fails { HostWin32Error } {
         fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
     }
     fn file_parent_is_dir(_path: str) -> bool fails { HostWin32Error } {
@@ -843,7 +858,6 @@ pub struct Advapi32BState {
     pub token_handles: Map<u64, TokenHandle>
     pub thread_tokens: Map<u32, TokenHandle>
     // Object security metadata (process-local)
-    pub file_security: Map<str, SecurityObj>
     pub reg_security: Map<str, SecurityObj>
     pub reg_security_nodes: Map<str, u64>
     pub service_security: Map<str, SecurityObj>
@@ -898,7 +912,6 @@ pub fn Advapi32BState.new() -> Advapi32BState {
         token_datas: Map.new()
         token_handles: Map.new()
         thread_tokens: Map.new()
-        file_security: Map.new()
         reg_security: Map.new()
         reg_security_nodes: Map.new()
         service_security: Map.new()
@@ -987,7 +1000,6 @@ pub fn Advapi32BState.destroy(
     state.token_handles = Map.new()
     state.thread_tokens = Map.new()
     state.process_token_inited = false
-    state.file_security = Map.new()
     state.reg_security = Map.new()
     state.reg_security_nodes = Map.new()
     state.service_security = Map.new()

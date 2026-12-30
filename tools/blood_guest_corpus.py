@@ -3092,9 +3092,14 @@ def _has_aot_file(aot_dir: Path) -> bool:
     return any(p.is_file() and p.suffix.lower() == ".aot" for p in aot_dir.rglob("*"))
 
 
-def _populate_ime_system32(drive_c: Path, artifacts: CompiledArtifacts) -> None:
+def _populate_guest_system32(drive_c: Path, artifacts: CompiledArtifacts) -> None:
     sys32 = drive_c / "Windows/system32"
     sys32.mkdir(parents=True, exist_ok=True)
+    # The permissions fixture spawns a copy from a fixed guest path. Copy
+    # instead of hardlinking so the child never shares a cache inode.
+    if artifacts.exe_name == "file_permissions.exe":
+        shutil.copy2(artifacts.files[artifacts.exe_name], sys32 / "permission-test.exe")
+        return
     for dll in ("imefixture.dll", "imeinstall.dll"):
         if dll in artifacts.files:
             _link_or_copy(artifacts.files[dll], sys32 / dll)
@@ -3192,8 +3197,8 @@ def _invoke_prewarm(
     pso_dir = work_dir / f"pso-{tag}"
     for d in (drive_c, log_dir, pso_dir, aot_dir):
         d.mkdir(parents=True, exist_ok=True)
-    if is_ime:
-        _populate_ime_system32(drive_c, artifacts)
+    if is_ime or artifacts.exe_name == "file_permissions.exe":
+        _populate_guest_system32(drive_c, artifacts)
 
     env = _clean_runner_env(repo_root, drive_c, aot_dir, log_dir, pso_dir)
     fail, combined, rc = _prewarm_single_pe(caps, exe_path, aot_dir, env, timeout, log_dir, tag)
@@ -3267,8 +3272,8 @@ def _invoke_once(
     pso_dir = work_dir / f"pso-{run_tag}"
     for d in (drive_c, log_dir, pso_dir, aot_dir):
         d.mkdir(parents=True, exist_ok=True)
-    if is_ime:
-        _populate_ime_system32(drive_c, artifacts)
+    if is_ime or artifacts.exe_name == "file_permissions.exe":
+        _populate_guest_system32(drive_c, artifacts)
 
     cmd = [str(caps.path), "--pe", str(exe_path)]
     if needs_removable:

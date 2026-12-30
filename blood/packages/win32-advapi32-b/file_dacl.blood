@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/advapi32/file_acl.rs (guest file grants)
+// and this package's object_security.blood, derived from Wine 12.0-rc2
+// dlls/advapi32/security.c and dlls/kernelbase/security.c, Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+namespace win32_advapi32_b
+
+// This describes permissions in the local guest filesystem. No Windows
+// security descriptor can add a macOS user, grant host access, or change a mode.
+priv const FILE_GUEST_ALL: u32 = 0x001F_01FFu32
+priv const MAX_GUEST_GRANTS: u64 = 1024u64
+
+priv fn file_object_map() -> GenericMap {
+    GenericMap { read: 0x0012_0089u32, write: 0x0012_0116u32, execute: 0x0012_00A0u32, all: FILE_GUEST_ALL }
+}
+
+priv fn file_owner_grant() -> ParsedAce {
+    ParsedAce { ace_type: ACCESS_ALLOWED_ACE_TYPE, ace_flags: 0u8, mask: FILE_GUEST_ALL,
+        sid: token_user_sid(), raw_body: .None }
+}
+
+priv fn guest_grant_sid_allowed(sid: [u8]) -> bool {
+    if bytes_eq(sid, token_user_sid().view_of()) { return true }
+    let groups = token_default_groups()
+    for i in 0u64..groups.len() {
+        if (groups[i].attrs & SE_GROUP_ENABLED) != 0u32 && bytes_eq(groups[i].sid.view_of(), sid) {
+            return true
+        }
+    }
+    false
+}
+
+// Keep the accepted subset identical when parsing guest input and stored
+// data. The required owner ACE must always be explicit and non-inheritable.
+priv fn validate_guest_grants(entries: [ParsedAce]) fails { HostWin32Error } {
+    if entries.len() > MAX_GUEST_GRANTS { fail HostWin32Error { code: ERROR_NOT_ENOUGH_QUOTA } }
+    let owner = token_user_sid()
+    let has_owner = false
+    let permitted = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    for i in 0u64..entries.len() {
+        let ace = entries[i]
+        if ace.ace_type != ACCESS_ALLOWED_ACE_TYPE || ace.raw_body.is_some()
+            || (ace.ace_flags & bnot8(permitted)) != 0u8
+            || (ace.mask & bnot32(FILE_GUEST_ALL)) != 0u32
+            || !guest_grant_sid_allowed(ace.sid.view_of())
+        {
+            fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+        }
+        if ace.mask == FILE_GUEST_ALL && ace.ace_flags == 0u8 && bytes_eq(ace.sid.view_of(), owner.view_of()) {
+            has_owner = true
+        }
+    }
+    if !has_owner { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+}
+
+priv fn guest_explicit_grants(raw: [u8]) -> Vec<ParsedAce> fails { HostWin32Error } {
+    if raw.is_empty() { return [file_owner_grant()] }
+    if raw.len() < 8u64 || raw.len() > 65535u64 || rd16(raw, 2u64).to_u64() != raw.len() {
+        fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR }
+    }
+    let (rev, entries) = parse_acl_slice(raw)?
+    validate_guest_grants(entries.view_of())?
+    // A stored value must be exactly an ACL we could have emitted. In
+    // particular, do not accept padding or hidden ACEs after the last SID.
+    let encoded = serialize_acl(rev, entries.view_of())?
+    if !bytes_eq(raw, encoded.view_of()) { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
+    move entries
+}
+
+priv fn same_grant(a: ParsedAce, b: ParsedAce) -> bool {
+    a.ace_type == b.ace_type && a.ace_flags == b.ace_flags && bytes_eq(a.sid.view_of(), b.sid.view_of())
+}
+
+// Compute inheritance at query time. A directory may grant rights after
+// its children already exist. Never persist a descendant's inherited copy.
+priv fn guest_file_security(
+    snapshot: FileDaclSnapshot, directory: bool,
+) -> SecurityObj fails { HostWin32Error } {
+    let obj = default_security_obj()
+    let own = guest_explicit_grants(snapshot.explicit.view_of())?
+    obj.dacl = serialize_acl(ACL_REVISION, own.view_of())?
+    if snapshot.parents.is_empty() { return move obj }
+    // Start with the furthest ancestor. Only inheritable grants survive the
+    // descent. Existing propagation handles OI-only, CI-only and container ACEs.
+    let above: Vec<u8> = []
+    let i = snapshot.parents.len()
+    let count = own.len()
+    while i > 0u64 {
+        i -= 1u64
+        let entries = guest_explicit_grants(snapshot.parents[i].view_of())?
+        count += entries.len()
+        if count > MAX_GUEST_GRANTS { fail HostWin32Error { code: ERROR_NOT_ENOUGH_QUOTA } }
+        let parent = default_security_obj()
+        parent.dacl = serialize_acl(ACL_REVISION, entries.view_of())?
+        if !above.is_empty() {
+            parent.dacl = derive_inherited_dacl(above.view_of(), parent, true, file_object_map(), true)?
+        }
+        above = move parent.dacl
+    }
+    obj.dacl = derive_inherited_dacl(above.view_of(), obj, directory, file_object_map(), true)?
+    move obj
+}
+
+priv fn file_grant_update(
+    prev: [u8], effective: [u8], proposed: [u8],
+) -> Vec<u8> fails { HostWin32Error } {
+    if proposed.is_empty() { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    let (rev, items) = parse_acl_slice(proposed)?
+    if items.len() > MAX_GUEST_GRANTS { fail HostWin32Error { code: ERROR_NOT_ENOUGH_QUOTA } }
+    let explicit: Vec<ParsedAce> = []
+    let inherited: Vec<ParsedAce> = []
+    for i in 0u64..items.len() {
+        if (items[i].ace_flags & INHERITED_ACE) != 0u8 {
+            inherited.push(clone_parsed_ace(items[i]))
+        } else {
+            explicit.push(clone_parsed_ace(items[i]))
+        }
+    }
+    if !inherited.is_empty() {
+        let (_, actual) = parse_acl_slice(effective)?
+        let idx = 0u64
+        for i in 0u64..actual.len() {
+            if (actual[i].ace_flags & INHERITED_ACE) == 0u8 { continue }
+            if idx >= inherited.len() || !same_grant(actual[i], inherited[idx])
+                || actual[i].mask != inherited[idx].mask
+            { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+            idx += 1u64
+        }
+        if idx != inherited.len() { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    }
+    validate_guest_grants(explicit.view_of())?
+    let prior = guest_explicit_grants(prev)?
+    for i in 0u64..prior.len() {
+        let old = prior[i]
+        if !(for j in 0u64..explicit.len() {
+            if same_grant(old, explicit[j]) && (explicit[j].mask & old.mask) == old.mask { break true }
+        } else { false }) {
+            fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+        }
+    }
+    serialize_acl(rev, explicit.view_of())?
+}
+
+priv fn file_descriptor_access(
+    path: str, handle: u64, meta: FileMeta, info: u32, update: Option<SecurityObj>,
+) -> SecurityObj needs { Advapi32BHost } fails { HostWin32Error } {
+    if update.is_some() && info != SI_DACL { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    let snap = Advapi32BHost.file_dacl_load(path, handle, meta, update.is_some())?
+    let obj = guest_file_security(snap, meta.is_dir)?
+    if update is .Some(sd) {
+        if (sd.control & SE_DACL_PRESENT) == 0u16 || (sd.control & SE_DACL_PROTECTED) != 0u16 {
+            fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+        }
+        let data = file_grant_update(snap.explicit.view_of(), obj.dacl.view_of(), sd.dacl.view_of())?
+        if !bytes_eq(snap.explicit.view_of(), data.view_of()) {
+            Advapi32BHost.file_dacl_store(path, handle, meta, snap.explicit.view_of(), data.view_of())?
+        }
+        // Setters return only a status. Keep the effective inherited part
+        // available to tree callers that propagate to descendants.
+        if snap.parents.is_empty() {
+            obj.dacl = move data
+        } else {
+            let refreshed = FileDaclSnapshot { explicit: move data, parents: move snap.parents }
+            return guest_file_security(refreshed, meta.is_dir)?
+        }
+    }
+    move obj
+}

@@ -129,6 +129,23 @@ priv fn wave_op_vfs(
             }
             14u64 => wave_call_export_op(h, "ntdll.dll", "NtQueryInformationFile", req, mut rep)
             15u64 => wave_call_export_op(h, "ntdll.dll", "NtSetInformationFile", req, mut rep)
+            // Internal VFS metadata lease for the security shard. Never
+            // return a host descriptor to guest code. The host layer closes
+            // its independent descriptor after snapshot or update.
+            16u64 => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let granted = nt.handle_access_of(req.a0) ?? 0u32
+                let fd: i32 = if nt.handles.get(req.a0) is .Some(.File(f)) && f.raw_fd >= 0i32 {
+                    (try port_guest_mem.fd_dup(f.raw_fd)).ok() ?? -1i32
+                } else { -1i32 }
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if fd < 0i32 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                rep.r0 = fd.to_u64() + 1u64
+                rep.r1 = granted.to_u64()
+                port_wave_abi.WAVE_HOST_OK
+            }
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_VFS_DIR_OP => match req.subop {

@@ -104,6 +104,12 @@ priv layer MockAdvapi32BHost: Advapi32BHost {
         }
         fail HostWin32Error { code: ERROR_INVALID_HANDLE }
     }
+    fn file_dacl_load(_p: str, _h: u64, _m: FileMeta, _w: bool) -> FileDaclSnapshot fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn file_dacl_store(_p: str, _h: u64, _m: FileMeta, _prior: [u8], _next: [u8]) -> () fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
     fn file_parent_is_dir(path: str) -> bool fails { HostWin32Error } {
         ascii_eq_ci(path, r"C:\data\new.efs")
     }
@@ -335,6 +341,29 @@ test "export registry count uniqueness bounds and exclusions" {
     assert (try register_exports_at(mut r2, 0u64, 16u64)) == .Err(.NullBase)
     assert (try register_exports_at(mut r2, 0x1000u64, 0u64)) == .Err(.ZeroStride)
     assert (try register_exports_at(mut r2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+}
+
+test "file DACL grants remain additive and stored bytes must be canonical" {
+    let default = guest_explicit_grants([])?
+    assert default.len() == 1u64 && default[0u64].mask == FILE_GUEST_ALL
+    let initial = serialize_acl(ACL_REVISION, default.view_of())?
+    let first = file_grant_update([], initial.view_of(), initial.view_of())?
+    assert bytes_eq(initial.view_of(), first.view_of())
+
+    let grants: Vec<ParsedAce> = [file_owner_grant(), file_owner_grant()]
+    grants[1u64].ace_flags = OBJECT_INHERIT_ACE
+    grants[1u64].mask = 1u32
+    let add = serialize_acl(ACL_REVISION, grants.view_of())?
+    let prior = file_grant_update(first.view_of(), first.view_of(), add.view_of())?
+    assert (try file_grant_update(prior.view_of(), prior.view_of(), first.view_of())).is_err()
+    grants[1u64].ace_flags = INHERITED_ACE
+    let forged = serialize_acl(ACL_REVISION, grants.view_of())?
+    assert (try file_grant_update(first.view_of(), first.view_of(), forged.view_of())).is_err()
+
+    let stored = clone_bytes(prior.view_of())
+    stored[4u64] = 1u8
+    assert (try guest_explicit_grants(stored.view_of())).is_err()
+    assert (try guest_explicit_grants(prior.view_of())).is_ok()
 }
 
 test "sid names acl conditional descriptor trustee sddl round trip" {

@@ -77,6 +77,24 @@ are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_cove
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
 
+### File permissions on the virtual C drive
+
+The file security APIs report an explicit full-access grant for the guest
+owner. The macOS runner stores explicit allow entries for the guest user and
+enabled groups in a private extended attribute on the file or directory.
+Named and handle-based calls share the same data across processes. Reads
+derive inherited entries from the directory chain, including for files that
+predate a grant. Handle queries require `READ_CONTROL` and changes require
+`WRITE_DAC`. A stale writer must read the current list again.
+
+This supports additive grants on owned files and directories below the
+virtual drive root on a filesystem with extended attributes. Null lists,
+denials, removing grants, changing ownership and protected lists are outside
+this subset. The guest metadata neither changes macOS permissions nor
+implements Windows access checks for opening files. The `file_permissions`
+guest checks a child's directory grant from the parent. `file_acl_rules`
+checks inheritance, handle rights, rejected changes, rename and recreation.
+
 ### File-backed image views
 
 For a PE32+ file, `CreateFileMappingW` with `SEC_IMAGE` validates the headers.

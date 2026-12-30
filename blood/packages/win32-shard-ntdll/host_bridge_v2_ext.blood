@@ -55,10 +55,7 @@ priv fn wh_v2_file_query_meta(
     let access: u32 = if write { 0x0004_0000u32 } else { 0x0002_0000u32 }
     let h = match wh_file_open_w(path, access, 7u32, 3u32, 0x0200_0000u32) {
         .Ok(v) => v
-        .Err(_) => match wh_file_open_w(path, 0x8000_0000u32, 7u32, 3u32, 0x0200_0000u32) {
-            .Ok(v) => v
-            .Err(e) => fail win32_advapi32_b.HostWin32Error { code: e }
-        }
+        .Err(e) => fail win32_advapi32_b.HostWin32Error { code: e }
     }
     defer { let _ = wh_handle_close(h) }
     let .Some((attrs, ctime, vol, ino)) = wh_v2_file_bhfi(h) else {
@@ -75,6 +72,10 @@ priv fn wh_v2_file_query_meta(
 priv fn wh_v2_file_query_by_handle(
     h: u64,
 ) -> win32_advapi32_b.FileHandleMeta needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_b.HostWin32Error } {
+    let .Some((kind, granted, _, _)) = wh_handle_query_meta(h) else {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_INVALID_HANDLE }
+    }
+    if kind != 1u64 { fail win32_advapi32_b.HostWin32Error { code: WH_ERR_INVALID_HANDLE } }
     let .Some((attrs, ctime, vol, ino)) = wh_v2_file_bhfi(h) else {
         fail win32_advapi32_b.HostWin32Error { code: WH_ERR_INVALID_HANDLE }
     }
@@ -85,8 +86,97 @@ priv fn wh_v2_file_query_by_handle(
             birth_ns: std.u64.wrapping_mul(ctime, 100u64)
             is_dir: (attrs & 0x10u32) != 0u32
         }
-        access: 0x001F_01FFu32
+        access: granted
     }
+}
+
+// Guest DACL metadata is keyed by an open file, not the string passed to
+// GetNamedSecurityInfo. Reconfirm the identity on each open, including after
+// guest callbacks. Close the duplicate even when an ancestor read fails.
+priv fn wh_open_acl_file(
+    path: str, handle: u64, expected: win32_advapi32_b.FileMeta, writing: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_b.HostWin32Error } {
+    let required = if writing { 0x0004_0000u32 } else { 0x0002_0000u32 }
+    let h = if handle != 0u64 { handle } else {
+        let normalized = wh_full_path_w(path) ?? path.clone()
+        if !normalized.starts_with("C:\\") && !normalized.starts_with("c:\\") {
+            fail win32_advapi32_b.HostWin32Error { code: 5u32 }
+        }
+        match wh_file_open_w(path, required, 7u32, 3u32, 0x0200_0000u32) {
+            .Ok(v) => v
+            .Err(e) => fail win32_advapi32_b.HostWin32Error { code: e }
+        }
+    }
+    defer { if handle == 0u64 { let _ = wh_handle_close(h) } }
+    let .Some((attrs, time, dev, ino)) = wh_v2_file_bhfi(h) else {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_INVALID_HANDLE }
+    }
+    if dev != expected.dev || ino != expected.ino || std.u64.wrapping_mul(time, 100u64) != expected.birth_ns
+        || ((attrs & 0x10u32) != 0u32) != expected.is_dir
+    { fail win32_advapi32_b.HostWin32Error { code: WH_ERR_INVALID_HANDLE } }
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 16u64, 0u16, h, 0u64, 0u64, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    }
+    let fd = (rep.r0 - 1u64).to_i32()
+    if (wh_u32(rep.r1) & required) != required {
+        let _ = (try port_guest_mem.fd_close(fd)).is_ok()
+        fail win32_advapi32_b.HostWin32Error { code: 5u32 }
+    }
+    fd
+}
+
+priv fn wh_dacl_root() -> Vec<u8> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_b.HostWin32Error } {
+    let .Some(root) = wh_wt_vfs_resolve("C:\\") else {
+        fail win32_advapi32_b.HostWin32Error { code: 5u32 }
+    }
+    std.bytes.of_str(root)
+}
+
+priv fn wh_load_file_dacl(
+    path: str, handle: u64, meta: win32_advapi32_b.FileMeta, write: bool,
+) -> win32_advapi32_b.FileDaclSnapshot needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_b.HostWin32Error } {
+    let root = wh_dacl_root()?
+    let fd = wh_open_acl_file(path, handle, meta, write)?
+    defer { let _ = (try port_guest_mem.fd_close(fd)).is_ok() }
+    let bytes = Vec.zeroed_u8(65535u64)
+    let parents: Vec<Vec<u8>> = []
+    let own: Vec<u8> = []
+    let total = 0u64
+    for depth in 0u32..257u32 {
+        let n = port_guest_mem.GuestMemSys.guest_dacl(fd, root.view_of(), root.len(), depth,
+            mut bytes.view_of_mut(), 65535u64, 0u64, 0u64)
+        if n < 0i32 { fail win32_advapi32_b.HostWin32Error { code: (0i32 - n).to_u32() } }
+        if n == 65536i32 {
+            if depth == 0u32 { fail win32_advapi32_b.HostWin32Error { code: 5u32 } }
+            return win32_advapi32_b.FileDaclSnapshot { explicit: move own, parents: move parents }
+        }
+        if n == 0i32 { continue }
+        total += n.to_u64()
+        if total > 0x10_0000u64 { fail win32_advapi32_b.HostWin32Error { code: 1816u32 } }
+        let blob = wh_copy_slice(bytes.view_of(), 0u64, n.to_u64())
+        if depth == 0u32 { own = move blob } else { parents.push(move blob) }
+    }
+    fail win32_advapi32_b.HostWin32Error { code: 206u32 }
+}
+
+priv fn wh_store_file_dacl(
+    path: str, handle: u64, meta: win32_advapi32_b.FileMeta, prior: [u8], next: [u8],
+) -> () needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_b.HostWin32Error } {
+    if next.len() < 8u64 || next.len() > 65535u64 || prior.len() > 65535u64 {
+        fail win32_advapi32_b.HostWin32Error { code: 1336u32 }
+    }
+    let root = wh_dacl_root()?
+    let fd = wh_open_acl_file(path, handle, meta, true)?
+    defer { let _ = (try port_guest_mem.fd_close(fd)).is_ok() }
+    let buf = Vec.zeroed_u8(std.num.max(65535u64, prior.len() + next.len()))
+    for i in 0u64..prior.len() { buf[i] = prior[i] }
+    for i in 0u64..next.len() { buf[prior.len() + i] = next[i] }
+    let cap = buf.len()
+    let status = port_guest_mem.GuestMemSys.guest_dacl(fd, root.view_of(), root.len(), 0u32,
+        mut buf.view_of_mut(), cap, prior.len(), next.len())
+    if status < 0i32 { fail win32_advapi32_b.HostWin32Error { code: (0i32 - status).to_u32() } }
+    if status != 0i32 { fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED } }
 }
 
 priv fn wh_v2_file_encryption_info(
