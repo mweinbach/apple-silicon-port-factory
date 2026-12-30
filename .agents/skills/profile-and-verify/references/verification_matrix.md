@@ -14,11 +14,16 @@ fit on hosted `xcode-27` (arm64, `7 GiB` RAM assumption; selects Xcode `27.3+` f
 require a high-RAM Apple Silicon runner (`>= 64 GiB`).
 
 ### Baseline Universal Gate (Run Before Every Commit / PR)
+Use `scripts/blood_db.sh path <profile> [--slot <name>]` so parallel workers/worktrees never
+collide on shared literal `/tmp/aspf-*` paths, and set `BLOOD_CACHE_MAX_GB=32` on hosts with
+`>= 64 GiB` RAM/disk headroom (Blood's default `10 GiB` shared cache thrashes on 19-shard builds).
+During iteration, run scoped `blood check packages/<name>`; save `--all-errors` for the finish gate.
 ```sh
+export BLOOD_CACHE_MAX_GB=32
 bash scripts/audit_repo_hygiene.sh --staged --doctor
 for g in tools/gen_*.py; do python3 "$g" --check; done
-(cd blood && blood --db /tmp/aspf-check-db check --all-errors)
-(cd blood && blood --db /tmp/aspf-lint-db lint <changed.blood>)
+(cd blood && blood --db "$(../scripts/blood_db.sh path check)" check --all-errors)
+(cd blood && blood --db "$(../scripts/blood_db.sh path lint)" lint <changed.blood>)
 ```
 
 ### Subsystem Gates
@@ -31,7 +36,7 @@ for g in tools/gen_*.py; do python3 "$g" --check; done
 | **`blood/packages/dxil-*` / `native-*` / `shader-*` / `win32-d3dcompiler`** | `DXIL_REQUIRE_METAL=1 blood --db /tmp/aspf-test test packages/native-dxil` (`588/590` in `tests/fixtures/`) + sequential `dxil-*` / `shader-hub` / `shader-tools` / `win32-d3dcompiler` |
 | **`blood/packages/wwise-*` / `win32-audio`** | Sequential `blood --db /tmp/aspf-test test packages/<pkg>` for `wwise-{format,vorbis,dsp,engine}`, `win32-audio`, `win32-xaudio2`, `win32-fmod-openal-ext` |
 | **`blood/packages/port-factory` / `factory-*` / `port-manifest`** | Sequential `blood --db /tmp/aspf-test test packages/{port-manifest,factory-catalogs,factory-doctor,factory-bundle,port-factory}` + `tools/opsdb.sh doctor --repo .` |
-| **`blood/packages/port-runner` / `port-runner-cli`** | `scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner` + single-test `-k` in separate DB: `blood --db /tmp/aspf-rtest test packages/port-runner --release --timeout 300 -k '<pat>'` |
+| **`blood/packages/port-runner` / `port-runner-cli`** | `scripts/build_port_runner.sh --release --db "$(scripts/blood_db.sh path runner)" -o out/port-runner` + single-test `-k` in separate DB: `blood --db "$(../scripts/blood_db.sh path rtest)" test packages/port-runner --release --timeout 300 -k '<pat>'` |
 | **`blood/packages/port-ios-host` / `ios/PortHost` / `bink2-codec`** | `scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s` + `blood --db /tmp/aspf-test test packages/bink2-codec` |
 | **`macos/ASPF`** | `swift test --package-path macos/ASPF` |
 | **`scripts/` / `tools/` Python** | `bash -n scripts/*.sh tools/*.sh` + `python3 -m unittest discover -s tools/port_acquire/tests -v` + `python3 -m unittest discover -s scripts -p 'test_*.py' -v` + `python3 -m unittest discover -s tools -p 'test_*.py' -v` |

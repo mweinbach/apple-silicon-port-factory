@@ -3,8 +3,9 @@
 #
 # Resolution order:
 #   1. $PORT_FACTORY (when set and executable; fails if set to a non-executable path)
-#   2. `port-factory` found on PATH (unless PORT_FACTORY_REBUILD=1)
-#   3. Build `port_factory.main --release --opt s` from `blood/` using an isolated
+#   2. $ROOT/out/port-factory (unless PORT_FACTORY_REBUILD=1)
+#   3. `port-factory` found on PATH (unless PORT_FACTORY_REBUILD=1)
+#   4. Build `port_factory.main --release --opt s` from `blood/` using an isolated
 #      BLOOD_DB (${PORT_FACTORY_DB:-${TMPDIR:-/tmp}/aspf-port-factory-db-<hash>},
 #      never `blood/.blood`) and execute the built binary.
 set -euo pipefail
@@ -17,6 +18,10 @@ if [[ -n "${PORT_FACTORY:-}" ]]; then
         exit 1
     fi
     exec "$PORT_FACTORY" "$@"
+fi
+
+if [[ "${PORT_FACTORY_REBUILD:-0}" != "1" ]] && [[ -x "$ROOT/out/port-factory" ]]; then
+    exec "$ROOT/out/port-factory" "$@"
 fi
 
 if [[ "${PORT_FACTORY_REBUILD:-0}" != "1" ]] && command -v port-factory >/dev/null 2>&1; then
