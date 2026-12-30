@@ -427,7 +427,26 @@ priv layer WaveNtdllCHost(
     fn host_named_object_exists(n: str, i: bool) -> Option<str> { wh_w25_host_named_object_exists(n, i) }
     fn alert_status() -> u32 { wh_w25_alert_status() }
 
-    fn host_iocp_post(h: u64, p: win32_ntdll_c.HostIocpPacket) -> Option<u32> { wh_v2_iocp_post(h, p) }
+    fn host_wait_create(access: u32, flags: u32) -> (u32, u64) {
+        let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_IOCP_OP, port_wave_abi.IOCP_CREATE_WAIT,
+            0u16, access.to_u64(), flags.to_u64(), 0u64, 0u64)
+        if rc != port_wave_abi.WAVE_HOST_OK { return (win32_ntdll_c.STATUS_NOT_SUPPORTED, 0u64) }
+        (wh_u32(rep.r0), rep.r1)
+    }
+    fn host_wait_associate(w: u64, port: u64, target: u64, p: win32_ntdll_c.HostIocpPacket) -> (u32, bool) {
+        let r = wh_native_packet(port_wave_abi.IOCP_ASSOCIATE_WAIT, w, port, target, p)
+        (r.0, r.1 != 0u64)
+    }
+    fn host_wait_cancel(wait: u64, unlink: bool) -> u32 {
+        let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_IOCP_OP, port_wave_abi.IOCP_CANCEL_WAIT,
+            0u16, wait, if unlink { 1u64 } else { 0u64 }, 0u64, 0u64)
+        if rc != port_wave_abi.WAVE_HOST_OK { return win32_ntdll_c.STATUS_NOT_SUPPORTED }
+        wh_u32(rep.r0)
+    }
+    fn host_iocp_post(h: u64, p: win32_ntdll_c.HostIocpPacket, reserve: u64) -> Option<u32> {
+        let r = wh_native_packet(port_wave_abi.IOCP_POST_NATIVE, reserve, h, 0u64, p)
+        if r.0 == win32_ntdll_c.STATUS_INVALID_HANDLE { .None } else { .Some(r.0) }
+    }
     fn host_iocp_dequeue(h: u64, m: u32, t: Option<i64>, a: bool) -> win32_ntdll_c.HostIocpDequeue {
         wh_v2_iocp_dequeue(h, m, t, a)
     }

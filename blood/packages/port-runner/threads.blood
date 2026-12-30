@@ -179,6 +179,7 @@ priv struct RunnerAtomics {
     destroying: std.sync.Atomic<u64>
     process_exiting: std.sync.Atomic<u64>
     wsa_events_count: std.sync.Atomic<u64>
+    pending_port_waits: std.sync.Atomic<u64>
     steps_used: std.sync.Atomic<u64>
     host_calls: std.sync.Atomic<u64>
     pending_stop_flag: std.sync.Atomic<u32>
@@ -331,6 +332,7 @@ priv fn new_runner_atomics(
         destroying: std.sync.Atomic.new(0u64)
         process_exiting: std.sync.Atomic.new(0u64)
         wsa_events_count: std.sync.Atomic.new(0u64)
+        pending_port_waits: std.sync.Atomic.new(0u64)
         steps_used: std.sync.Atomic.new(limits.steps_used)
         host_calls: std.sync.Atomic.new(meta.host_calls)
         pending_stop_flag: std.sync.Atomic.new(0u32)
@@ -1171,10 +1173,11 @@ priv fn notify_sync_handle_count(h: RunnerHandle, handle: u64, count: u32) {
     }
 }
 
-priv fn dispatch_sync_wake(h: RunnerHandle, handle: u64, wake_count: u32) {
+priv fn dispatch_sync_wake(h: RunnerHandle, handle: u64, wake_count: u32) needs { port_guest_mem.GuestMemSys } {
     if wake_count == SYNC_WAKE_NONE {
         return
     }
+    poll_wait_packets(h)
     if wake_count == SYNC_WAKE_ALL {
         notify_sync_handle(h, handle)
     } else {
@@ -2538,6 +2541,10 @@ priv fn wait_single_unlocked(
     alertable: u32,
 ) -> WaitResult needs { RunnerHostServices, win32_ws2.EventSignaler } {
     if is_k32_child_tag(raw_h) {
+        if runner_acquire_port(h, raw_h) is .Some(ring) {
+            defer win32_kernel32.iocp_release_ring(ring)
+            return .Done(win32_kernel32.iocp_wait_ready(ring, timeout_ms))
+        }
         if wait_child_single_opt(h, raw_h, timeout_ms, alertable) is .Some(wr) {
             return wr
         }

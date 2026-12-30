@@ -7570,7 +7570,7 @@ priv fn dispatch_ntdll_call(
         return .Continue { rax: 0xC000_0024u64 }
     }
     if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT && is_k32_child_tag(args.arg(0u64)) {
-        if !(probe_child_wait_no_poll(h, args.arg(0u64)) is .NotChild) {
+        if is_completion_port(h, args.arg(0u64)) || !(probe_child_wait_no_poll(h, args.arg(0u64)) is .NotChild) {
             let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
                 .Ok(v) => v
                 .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
@@ -8143,7 +8143,7 @@ priv fn dispatch_ntdll_call(
     } else if id == win32_ntdll.EXP_NT_RELEASE_SEMAPHORE {
         let rel = args.i32(1u64)
         if nt_ok && rel > 0i32 {
-            notify_sync_handle_count(h, args.arg(0u64), rel.cast_unsigned())
+            dispatch_sync_wake(h, args.arg(0u64), rel.cast_unsigned())
         }
     } else if id == win32_ntdll.EXP_NT_SET_TIMER
         || id == win32_ntdll.EXP_NT_CANCEL_TIMER
@@ -13935,26 +13935,7 @@ priv fn dispatch_syscall_remove_iocp(
     }
     defer win32_kernel32.iocp_release_ring(ring_va)
     let timeout_ms = nt_timeout_to_ms(timeout_va)
-    let ok = win32_kernel32.get_queued_completion_status_unlocked(
-        ring_va,
-        iosb_va + 8u64,
-        key_va,
-        apc_va,
-        timeout_ms,
-    )
-    if ok != 0u32 {
-        let _ = (try port_guest_mem.wr_u64(iosb_va, 0u64)).is_ok()
-        let _ = (try port_guest_mem.wr_u32(iosb_va + 12u64, 0u32)).is_ok()
-        return 0u64
-    }
-    let err = win32_rt_base.tls_get_last_error()
-    if err == win32_kernel32.WAIT_TIMEOUT || err == win32_kernel32.ERROR_TIMEOUT {
-        return 0x0000_0102u64
-    }
-    if err == win32_abi_core.ERROR_INVALID_PARAMETER {
-        return 0xC000_000Du64
-    }
-    0xC000_0008u64
+    win32_kernel32.remove_native_completion(ring_va, key_va, apc_va, iosb_va, timeout_ms).to_u64()
 }
 
 // `handle_syscall_stop` moved to `runner_syscalls.blood` (all 30 Win10 SSNs + 0x0009/0x0043).

@@ -988,68 +988,57 @@ priv fn wh_v2_need_cwd_for_exe_path(
 // IOCP (`0x080C`)
 // ---------------------------------------------------------------------------
 
-priv fn wh_v2_iocp_post(
-    h: u64,
-    pkt: win32_ntdll_c.HostIocpPacket,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let a: [u64; 4] = [h, wh_u32(pkt.bytes).to_u64(), pkt.key, pkt.overlapped]
-    let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, a, WH_ERR_INVALID_HANDLE)
-    if ok { .Some(0u32) } else if err == WH_ERR_INVALID_HANDLE { .None } else { .Some(wh_win32_to_nt_u32(err)) }
+priv fn wh_native_packet(
+    sub: u64, tag: u64, port: u64, target: u64, pkt: win32_ntdll_c.HostIocpPacket,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_IOCP_OP)
+    req.subop = sub
+    req.a0 = tag
+    req.a1 = port
+    req.a2 = target
+    req.a3 = pkt.key
+    req.a4 = pkt.overlapped
+    req.a5 = pkt.internal_status
+    req.a6 = pkt.bytes
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return (win32_ntdll_c.STATUS_NOT_SUPPORTED, 0u64)
+    }
+    (wh_u32(rep.r0), rep.r1)
 }
 
 priv fn wh_v2_iocp_dequeue(
     h: u64,
     max_count: u32,
     timeout_opt: Option<i64>,
-    alertable: bool,
+    _alertable: bool,
 ) -> win32_ntdll_c.HostIocpDequeue needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let ms = match timeout_opt {
         .Some(t) => wh_timeout_100ns_to_ms(true, t)
         .None => 0xFFFF_FFFFu32
     }
-    let cnt = std.num.clamp(max_count, 1u32, 64u32).to_u64()
-    if cnt > 1u64 || alertable {
-        let .Some(sc) = wh_scratch_alloc(16u64 + cnt * 32u64) else { return .Status(0xC000_0017u32) }
-        defer wh_scratch_free(sc)
-        port_guest_mem.GuestMemSys.zero(sc.0, 16u64 + cnt * 32u64)
-        let a: [u64; 6] = [h, sc.0 + 16u64, cnt, sc.0, ms.to_u64(), if alertable { 1u64 } else { 0u64 }]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_IOCP_OP, 3u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok {
-            let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), cnt)
-            let out: Vec<win32_ntdll_c.HostIocpPacket> = Vec.with_capacity(got)
-            for i in 0u64..got {
-                let b = sc.0 + 16u64 + i * 32u64
-                out.push(win32_ntdll_c.HostIocpPacket {
-                    key: port_guest_mem.GuestMemSys.rd_u64(b + 0u64)
-                    overlapped: port_guest_mem.GuestMemSys.rd_u64(b + 8u64)
-                    internal_status: port_guest_mem.GuestMemSys.rd_u64(b + 16u64)
-                    bytes: port_guest_mem.GuestMemSys.rd_u32(b + 24u64).to_u64()
-                })
-            }
-            return .Packets(move out)
-        }
-        if err == WH_ERR_WAIT_TIMEOUT || err == WH_ERR_TIMEOUT { return .Timeout }
-        if err == WH_ERR_IO_COMPLETION { return .Alerted }
-        if err == WH_ERR_INVALID_HANDLE { return .NotOwned }
-        return .Status(wh_win32_to_nt_u32(err))
-    }
-    let .Some(sc) = wh_scratch_alloc(32u64) else { return .Status(0xC000_0017u32) }
+    let count = std.num.clamp(max_count, 1u32, 64u32).to_u64()
+    let .Some(sc) = wh_scratch_alloc(count * 32u64) else { return .Status(0xC000_0017u32) }
     defer wh_scratch_free(sc)
-    port_guest_mem.GuestMemSys.zero(sc.0, 32u64)
-    let a: [u64; 5] = [h, sc.0, sc.0 + 8u64, sc.0 + 16u64, ms.to_u64()]
-    let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_IOCP_OP, 2u64, a, WH_ERR_INVALID_HANDLE)
-    if ok {
-        let pkt = win32_ntdll_c.HostIocpPacket {
-            key: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
-            overlapped: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
-            internal_status: 0u64
-            bytes: port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
-        }
-        return .Packets([pkt])
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_IOCP_OP, port_wave_abi.IOCP_REMOVE_NATIVE,
+        0u16, h, sc.0, count, ms.to_u64())
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Status(win32_ntdll_c.STATUS_NOT_SUPPORTED) }
+    let st = wh_u32(rep.r0)
+    if st == win32_ntdll_c.STATUS_TIMEOUT { return .Timeout }
+    if st == win32_ntdll_c.STATUS_INVALID_HANDLE { return .NotOwned }
+    if st != 0u32 { return .Status(st) }
+    if rep.r1 > count { return .Status(win32_ntdll_c.STATUS_INVALID_PARAMETER) }
+    let out: Vec<win32_ntdll_c.HostIocpPacket> = Vec.with_capacity(rep.r1)
+    for i in 0u64..rep.r1 {
+        let b = sc.0 + i * 32u64
+        out.push(win32_ntdll_c.HostIocpPacket {
+            key: port_guest_mem.GuestMemSys.rd_u64(b)
+            overlapped: port_guest_mem.GuestMemSys.rd_u64(b + 8u64)
+            internal_status: port_guest_mem.GuestMemSys.rd_u64(b + 16u64)
+            bytes: port_guest_mem.GuestMemSys.rd_u64(b + 24u64)
+        })
     }
-    if err == WH_ERR_WAIT_TIMEOUT || err == WH_ERR_TIMEOUT { return .Timeout }
-    if err == WH_ERR_INVALID_HANDLE { return .NotOwned }
-    .Status(wh_win32_to_nt_u32(err))
+    .Packets(move out)
 }
 
 priv fn wh_v2_iocp_create_or_open(

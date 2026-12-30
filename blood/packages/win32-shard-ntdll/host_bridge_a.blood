@@ -347,19 +347,18 @@ priv layer WaveNtdllCoreHost(
             return win32_ntdll_core.IocpPacket { status: WH_ST_NO_MEMORY, key: 0u64, apc_context: 0u64, internal_status: 0u64, bytes: 0u64 }
         }
         defer wh_scratch_free(sc)
-        port_guest_mem.GuestMemSys.zero(sc.0, 24u64)
-        let a: [u64; 5] = [handle, sc.0 + 0u64, sc.0 + 8u64, sc.0 + 16u64, ms.to_u64()]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_IOCP_OP, 2u64, a, WH_ERR_INVALID_HANDLE)
-        if ok {
-            win32_ntdll_core.IocpPacket {
-                status: WH_ST_SUCCESS
-                key: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
-                apc_context: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
-                internal_status: 0u64
-                bytes: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 0u64).to_u64()
-            }
-        } else {
-            win32_ntdll_core.IocpPacket { status: wh_win32_to_nt(err), key: 0u64, apc_context: 0u64, internal_status: 0u64, bytes: 0u64 }
+        let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_IOCP_OP, port_wave_abi.IOCP_REMOVE_NATIVE,
+            0u16, handle, sc.0, 1u64, ms.to_u64())
+        let status = if rc == port_wave_abi.WAVE_HOST_OK { wh_u32(rep.r0) } else { 0xC000_00BBu32 }
+        if status != 0u32 {
+            return win32_ntdll_core.IocpPacket { status: status.cast_signed(), key: 0u64, apc_context: 0u64, internal_status: 0u64, bytes: 0u64 }
+        }
+        win32_ntdll_core.IocpPacket {
+            status: WH_ST_SUCCESS
+            key: port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            apc_context: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+            internal_status: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+            bytes: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 24u64)
         }
     }
     fn device_io_control(handle: u64, ioctl: u32, in_buf: u64, in_len: u32, out_buf: u64, out_len: u32) -> win32_ntdll_core.DevIoResult {

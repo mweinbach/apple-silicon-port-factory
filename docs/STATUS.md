@@ -66,7 +66,7 @@ memory pressure and actual game coverage still require an on-device run.
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 62836 exports across 625 DLLs (58131 real, 3646 partial, 926 stub, 133 failing).
+- Win32 — 62839 exports across 625 DLLs (58134 real, 3646 partial, 926 stub, 133 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
@@ -76,6 +76,23 @@ memory pressure and actual game coverage still require an on-device run.
 are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_coverage.tsv`
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
+
+### I/O completion ports and wait packets
+
+Unnamed NT ports and Win32 completion ports share the same queue in the runner.
+A post retains the status, completion key, context and 64-bit information until
+a consumer removes it. Win32 byte counts expose the low 32 bits. Waiting on a
+port observes readiness without removing a record. Dequeue releases the port
+state before sleeping so another guest thread can post a completion.
+
+The `Nt*` and `Zw*` wait completion packet calls support one-shot associations
+with local events and semaphores. Tests cover signaling before and after
+association, an event set followed by an immediate reset, disarming a pending
+wait, unlinking a queued packet and reusing a reservation. Named NT ports use
+the existing local queue. Other wait targets, named wait packets and general
+IOCP scheduling by concurrency level are outside this subset.
+
+Run the `completion` and `completion_packets` OS guests to exercise both APIs.
 
 ### File permissions on the virtual C drive
 

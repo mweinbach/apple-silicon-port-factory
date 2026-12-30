@@ -50,10 +50,14 @@ pub layer IocpExternalHandleHook.None: IocpExternalHandleHook {
 priv const STATUS_PIPE_BROKEN: i32 = -0x3FFF_FEB5 // 0xC000_014B
 
 // `IocpRing` guest-memory header layout (64 bytes, 8-byte aligned, followed by
-// `cap` 24-byte packet slots `{ bytes: u32, pad: u32, key: u64, overlapped: u64 }`).
+// `cap` 40-byte slots containing the Win32 prefix, native information and tag).
 priv const IOCP_RING_BYTES: u64 = 65_536
 priv const IOCP_HDR_SIZE: u64 = 64
-priv const IOCP_SLOT_SIZE: u64 = 24
+// Keep the Win32 prefix. Native callers also supply a pointer-sized
+// Information field and an optional reservation or wait-packet identity.
+priv const IOCP_SLOT_SIZE: u64 = 40
+priv const IOCP_SLOT_INFORMATION: u64 = 24
+priv const IOCP_SLOT_TAG: u64 = 32
 priv const IOCP_OFF_LOCK: u64 = 0
 priv const IOCP_OFF_CLOSED: u64 = 4
 priv const IOCP_OFF_HEAD: u64 = 8
@@ -93,6 +97,7 @@ priv enum K32ExtObj {
     NamedPipeClient(u64)
     MailslotEndpoint(MailslotEndObj)
     Iocp(u64)
+    WaitPacket(u64, u32)
     Snapshot(u64)
     Job(u64)
     ChildProcess(ChildProcessInfo)
@@ -101,7 +106,7 @@ priv enum K32ExtObj {
 
 @derive(Copy, Eq, Show)
 priv struct IocpPacket {
-    bytes: u32
+    bytes: u64
     status: u32
     key: u64
     overlapped: u64
@@ -194,7 +199,13 @@ priv fn finalize_k32_ext_obj(
         .NamedPipeServer(sid) => { np_finalize_server(mut state, sid); state.disassociate_iocp_handle(h) }
         .NamedPipeClient(cid) => { np_finalize_client(mut state, cid); state.disassociate_iocp_handle(h) }
         .MailslotEndpoint(me) => mailslot_finalize_endpoint(mut state, h, me)
+        .WaitPacket(id, _) => {
+            // The last handle disarms a pending wait. A packet already
+            // delivered to the port remains available to its reader.
+            forget_completion_wait(mut state, id, false)
+        }
         .Iocp(iocp_id) => {
+            forget_completion_wait(mut state, iocp_id, true)
             if state.iocp_rings.remove(iocp_id) is .Some(ring_va) {
                 iocp_ring_close(ring_va)
             }
@@ -992,25 +1003,34 @@ priv fn iocp_ring_push(ring_va: u64, bytes: u32, key: u64, overlapped: u64) -> b
     iocp_ring_push_status(ring_va, bytes, 0u32, key, overlapped)
 }
 pub fn iocp_ring_push_status(ring_va: u64, bytes: u32, status: u32, key: u64, overlapped: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    iocp_enqueue(ring_va, bytes.to_u64(), status, key, overlapped, 0u64, .None).is_some()
+}
+
+// The object and port must both be ready before consuming a signal. Testing
+// capacity, acquiring a token, and publishing the packet share the queue lock.
+priv fn iocp_enqueue(
+    ring_va: u64, bytes: u64, status: u32, key: u64, overlapped: u64, tag: u64, target: Option<CompletionSource>,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
     iocp_ring_lock(ring_va)
+    defer iocp_ring_unlock(ring_va)
     let closed = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CLOSED)
     let count = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_COUNT)
     let cap = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CAP)
-    if closed != 0 || cap == 0 || count >= cap {
-        iocp_ring_unlock(ring_va)
-        return false
-    }
+    if closed != 0 || cap == 0 || count >= cap { return .None }
     let head = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_HEAD)
+    if tag != 0u64 && iocp_tagged_slot(ring_va, tag, head, count, cap, false) { return .None }
+    if target is .Some(source) && !acquire_completion_source(source) { return .Some(false) }
     let tail = ((head.to_u64() + count.to_u64()) % cap.to_u64())
     let slot_va = ring_va + IOCP_HDR_SIZE + tail * IOCP_SLOT_SIZE
-    port_guest_mem.GuestMemSys.wr_u32(slot_va + 0, bytes)
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 0, (bytes & 0xFFFF_FFFFu64).to_u32())
     port_guest_mem.GuestMemSys.wr_u32(slot_va + 4, status)
     port_guest_mem.GuestMemSys.wr_u64(slot_va + 8, key)
     port_guest_mem.GuestMemSys.wr_u64(slot_va + 16, overlapped)
+    port_guest_mem.GuestMemSys.wr_u64(slot_va + IOCP_SLOT_INFORMATION, bytes)
+    port_guest_mem.GuestMemSys.wr_u64(slot_va + IOCP_SLOT_TAG, tag)
     port_guest_mem.GuestMemSys.wr_u32(ring_va + IOCP_OFF_COUNT, count + 1u32)
     let _ = (try port_guest_mem.atomic_fetch_add_u64(ring_va + IOCP_OFF_SEQ, 1u64, .Release)).is_ok()
-    iocp_ring_unlock(ring_va)
-    true
+    .Some(true)
 }
 
 priv fn iocp_ring_pop_many(
@@ -1037,7 +1057,7 @@ priv fn iocp_ring_pop_many(
     while i < take {
         let idx = (head + i) % cap64
         let slot_va = ring_va + IOCP_HDR_SIZE + idx * IOCP_SLOT_SIZE
-        let bytes = port_guest_mem.GuestMemSys.rd_u32(slot_va + 0)
+        let bytes = port_guest_mem.GuestMemSys.rd_u64(slot_va + IOCP_SLOT_INFORMATION)
         let status = port_guest_mem.GuestMemSys.rd_u32(slot_va + 4)
         let key = port_guest_mem.GuestMemSys.rd_u64(slot_va + 8)
         let overlapped = port_guest_mem.GuestMemSys.rd_u64(slot_va + 16)
@@ -1305,6 +1325,10 @@ priv fn wait_iocp_packets(
     let wf_opt: Option<std.sync.WaitFlag> = .None
     defer close_opt_wait_flag(mut wf_opt)
     loop {
+        // A single-object wait observes readiness without taking a packet.
+        if max_count == 0u32 && port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_COUNT) != 0u32 {
+            return ([], ERROR_SUCCESS)
+        }
         let (batch, closed) = iocp_ring_pop_many(ring_va, max_count)
         if !batch.is_empty() {
             return (move batch, ERROR_SUCCESS)
@@ -1371,7 +1395,7 @@ pub fn get_queued_completion_status_unlocked(
         return 0
     }
     let pkt = batch[0]
-    let _ = guest_write_u32(bytes_va, pkt.bytes)
+    let _ = guest_write_u32(bytes_va, (pkt.bytes & 0xFFFF_FFFFu64).to_u32())
     let _ = guest_write_u64(key_va, pkt.key)
     let _ = guest_write_u64(overlapped_va, pkt.overlapped)
     if pkt.status.cast_signed() < 0i32 { set_last_error_from_nt(pkt.status.cast_signed()); return 0 }
@@ -1439,7 +1463,7 @@ pub fn get_queued_completion_status_ex_unlocked(
         std.bytes.store_u64_le_slice(mut rec, 0, pkt.key)
         std.bytes.store_u64_le_slice(mut rec, 8, pkt.overlapped)
         std.bytes.store_u64_le_slice(mut rec, 16, pkt.status.to_u64())
-        std.bytes.store_u32_le_slice(mut rec, 24, pkt.bytes)
+        std.bytes.store_u32_le_slice(mut rec, 24, (pkt.bytes & 0xFFFF_FFFFu64).to_u32())
         let _ = guest_write_bytes(entries_va + i * OVERLAPPED_ENTRY_SIZE, rec)
         i += 1
     }

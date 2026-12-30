@@ -663,3 +663,58 @@ test "extended sync string module power console and overlapped pipe iocp" {
         assert wer_metadata_unimpl() == 0x8000_4001u32
     }
 }
+
+test "native IOCP width, reservations, cancellation and wait visibility" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+        std.tasks.PoolTasks,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let iocp = create_io_completion_port(mut state, nt, INVALID_HANDLE_VALUE, 0, 0, 2u32)
+        assert iocp != 0
+        assert create_io_completion_port(mut state, nt, INVALID_HANDLE_VALUE, iocp, 0, 0) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        let .Some(ring) = iocp_acquire_ring(state, iocp) else { assert false; return }
+        defer iocp_release_ring(ring)
+        let scratch = buf + 1u64
+        let wide = 0x2000_0005_1234_000Cu64
+        let rsv = 0x001E_5253_0000_0010u64
+        assert iocp_wait_ready(ring, 0u32) == WAIT_TIMEOUT
+        assert post_native_completion(ring, 1u64, 2u64, 0xC000_0120u32, wide, rsv)
+        assert !post_native_completion(ring, 1u64, 2u64, 0u32, 99u64, rsv)
+        assert iocp_wait_ready(ring, 0u32) == 0u32
+        assert iocp_wait_ready(ring, 0u32) == 0u32
+        assert remove_native_completions(ring, scratch, 2u32, 0u32) == (0u32, 1u32)
+        assert (guest_read_u64(scratch + 16u64) ?? 0u64) == 0xC000_0120u64
+        assert (guest_read_u64(scratch + 24u64) ?? 0u64) == wide
+        assert post_native_completion(ring, 1u64, 2u64, 0u32, wide, rsv)
+        assert get_queued_completion_status(state, iocp, buf, buf + 8u64, buf + 16u64, 0u32) == 1u32
+        assert (guest_read_u32(buf) ?? 0u32) == 0x1234_000Cu32
+        assert post_native_completion(ring, 11u64, 2u64, 0u32, wide, rsv)
+        assert post_native_completion(ring, 33u64, 4u64, 0u32, 5u64, 0u64)
+        assert iocp_reservation(ring, rsv, true)
+        assert !iocp_reservation(ring, rsv, true)
+        assert remove_native_completions(ring, scratch, 4u32, 0u32) == (0u32, 1u32)
+        assert (guest_read_u64(scratch) ?? 0u64) == 33u64
+        assert remove_native_completions(ring, scratch, 2u32, 0u32) == (0x102u32, 0u32)
+        assert close_k32_handle(mut state, iocp) != 0u32
+    }
+}

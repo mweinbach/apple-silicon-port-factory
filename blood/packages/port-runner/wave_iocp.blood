@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Shared Win32 / native completion port operations. Never wait with a state
+/// slot borrowed. The acquired ring reference spans the blocking operation.
+namespace port_runner
+
+priv fn runner_acquire_port(h: RunnerHandle, port: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return .None
+    }
+    let r = win32_kernel32.iocp_acquire_ring(k32, port)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    r
+}
+
+priv fn is_completion_port(h: RunnerHandle, port: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(ring) = runner_acquire_port(h, port) else { return false }
+    win32_kernel32.iocp_release_ring(ring)
+    true
+}
+
+priv fn release_completion_state(h: RunnerHandle, move k32: win32_kernel32.Kernel32State) {
+    let armed = win32_kernel32.armed_completion_waits(k32)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h =>
+        ri_h.atomics.pending_port_waits.store(armed, .Release)
+        put_slot_staged(ri_h.k32, sg_h)
+    }
+}
+
+priv fn poll_wait_packets(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    // Preserve the normal event/semaphore fast path with no packet waiters.
+    if std.sync.Shared.with(h.inner, { ri => ri.atomics.pending_port_waits.load(.Acquire) }) == 0u64 {
+        return
+    }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return }
+    win32_kernel32.poll_completion_waits(mut k32)
+    release_completion_state(h, move k32)
+}
+
+priv fn wave_native_completion(
+    h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if req.subop == port_wave_abi.IOCP_REMOVE_NATIVE || req.subop == port_wave_abi.IOCP_POST_NATIVE {
+        let dequeue = req.subop == port_wave_abi.IOCP_REMOVE_NATIVE
+        let handle = if dequeue { req.a0 } else { req.a1 }
+        let .Some(ring) = runner_acquire_port(h, handle) else {
+            rep.r0 = 0xC000_0008u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        defer win32_kernel32.iocp_release_ring(ring)
+        if dequeue {
+            if req.a1 == 0u64 || req.a2 == 0u64 || req.a2 > 64u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let (rc, n) = win32_kernel32.remove_native_completions(
+                ring, req.a1, req.a2.to_u32(), req.a3.to_u32(),
+            )
+            rep.r0 = rc.to_u64()
+            rep.r1 = n.to_u64()
+        } else {
+            let ok = win32_kernel32.post_native_completion(
+                ring, req.a3, req.a4, req.a5.to_u32(), req.a6, req.a0,
+            )
+            rep.r0 = if ok { 0u64 } else { 0xC000_0001u64 }
+        }
+        return port_wave_abi.WAVE_HOST_OK
+    }
+
+    let source: Option<win32_kernel32.CompletionSource> = .None
+    if req.subop == port_wave_abi.IOCP_ASSOCIATE_WAIT {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+        }
+        let target = win32_kernel32.completion_source(nt, req.a2)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        match target {
+            .Ok(t) => source = .Some(t)
+            .Err(err) => {
+                rep.r0 = err.to_u64()
+                return port_wave_abi.WAVE_HOST_OK
+            }
+        }
+    }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    if source is .Some(s) {
+        let (rc, ready) = win32_kernel32.associate_completion_wait(
+            mut k32, req.a0, req.a1, s, req.a3, req.a4, req.a5.to_u32(), req.a6,
+        )
+        rep.r0 = rc.to_u64()
+        rep.r1 = if ready { 1u64 } else { 0u64 }
+    } else if req.subop == port_wave_abi.IOCP_CREATE_WAIT {
+        rep.r1 = win32_kernel32.create_completion_wait(mut k32, req.a0.to_u32(), req.a1.to_u32())
+        rep.r0 = if rep.r1 != 0u64 { 0u64 } else { 0xC000_0017u64 }
+    } else {
+        rep.r0 = win32_kernel32.cancel_completion_wait(mut k32, req.a0, req.a1 != 0u64).to_u64()
+    }
+    release_completion_state(h, move k32)
+    port_wave_abi.WAVE_HOST_OK
+}

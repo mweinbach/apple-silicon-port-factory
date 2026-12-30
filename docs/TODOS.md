@@ -307,6 +307,10 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
       The `inherited_pipe` guest checks the selected process and pipe handles,
       a full 32-bit exit code and a request/reply after launcher shutdown.
+- [x] **Share native and Win32 completion packets.** Run `completion` for
+      batch removal, immediate events and delayed semaphore delivery, then
+      `completion_packets` for failed I/O, cancellation, reuse and mixed readers.
+      See [completion ports](STATUS.md#io-completion-ports-and-wait-packets).
 - [x] **Share additive file permissions across guest processes.** Run
       `file_permissions` for parent/child grants on an existing directory and
       file, then `file_acl_rules` for inheritance, handle access, unsupported

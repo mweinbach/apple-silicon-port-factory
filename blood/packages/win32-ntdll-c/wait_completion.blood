@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Win64 wait packets. The owning host registers the packet against its live
+/// waitable and IOCP objects. Never retain a guest output pointer after return.
+namespace win32_ntdll_c
+
+pub fn nt_create_wait_completion_packet(
+    st: NtdllCState, out_va: u64, access: u32, attr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
+    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if (access & 0x0100_0000u32) != 0u32 { return STATUS_PRIVILEGE_NOT_HELD }
+    let attrs = match parse_sync_object_attrs(st, attr_va, true) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if attrs.name.is_some() { return STATUS_NOT_SUPPORTED }
+    let (rc, h) = NtdllCHost.host_wait_create(access, handle_inherit_flag(attrs.flags))
+    if rc != STATUS_SUCCESS { return rc }
+    if !wr_u64_checked(out_va, h) {
+        NtdllCHost.close_handle(h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn nt_associate_wait_completion_packet(
+    wait: u64, port: u64, target: u64, key: u64, value: u64, status: u32,
+    bytes: u64, already_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
+    if already_va != 0u64 && !probe_write(already_va, 1u64) { return STATUS_ACCESS_VIOLATION }
+    let pkt = HostIocpPacket { key, overlapped: value, internal_status: status.to_u64(), bytes }
+    let (rc, ready) = NtdllCHost.host_wait_associate(wait, port, target, pkt)
+    if rc == STATUS_SUCCESS && already_va != 0u64 {
+        if !wr_u8_checked(already_va, if ready { 1u8 } else { 0u8 }) {
+            let _ = NtdllCHost.host_wait_cancel(wait, true)
+            return STATUS_ACCESS_VIOLATION
+        }
+    }
+    rc
+}
+
+pub fn nt_cancel_wait_completion_packet(wait: u64, remove: u8) -> u32 needs { NtdllCHost } {
+    NtdllCHost.host_wait_cancel(wait, remove != 0u8)
+}

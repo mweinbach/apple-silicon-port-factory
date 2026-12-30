@@ -61,7 +61,8 @@ priv layer NtdllCLeaseHost(scratch: u64): NtdllCHost needs { port_guest_mem.Gues
     fn callback_generation(_a: u64) -> u64 { 0u64 }
     fn call_guest8(a: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
         if a == 0x4000_0001u64 {
-            let inner_va = DISPATCH_BASE + 139u64 * DISPATCH_STRIDE
+            let .Some(rid) = export_id_by_name("RtlQueryRegistryValuesEx") else { assert false; return .None }
+            let .Some(inner_va) = export_token(rid) else { assert false; return .None }
             let inner_tbl = scratch + 512u64
             let rsp = scratch + 1024u64
             port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, 0u64)
@@ -108,7 +109,10 @@ priv layer NtdllCLeaseHost(scratch: u64): NtdllCHost needs { port_guest_mem.Gues
     fn host_named_object_exists(_n: str, _i: bool) -> Option<str> { .None }
     fn alert_status() -> u32 { 0x0000_00C0u32 }
 
-    fn host_iocp_post(_h: u64, _p: HostIocpPacket) -> Option<u32> { .None }
+    fn host_wait_create(_a: u32, _f: u32) -> (u32, u64) { (STATUS_NOT_SUPPORTED, 0u64) }
+    fn host_wait_associate(_w: u64, _p: u64, _t: u64, _v: HostIocpPacket) -> (u32, bool) { (STATUS_NOT_SUPPORTED, false) }
+    fn host_wait_cancel(_w: u64, _r: bool) -> u32 { STATUS_NOT_SUPPORTED }
+    fn host_iocp_post(_h: u64, _p: HostIocpPacket, _r: u64) -> Option<u32> { .None }
     fn host_iocp_dequeue(_h: u64, _m: u32, _t: Option<i64>, _a: bool) -> HostIocpDequeue { .NotOwned }
     fn host_iocp_create_or_open(_c: bool, _ac: u32, _n: Option<str>, _f: u32) -> Option<(u64, u32)> { .None }
 
@@ -233,6 +237,16 @@ test "ntdll_c lease ntuser thunk reset and recursive RtlQueryRegistryValuesEx" {
         provide { NtdllCTestLease(cell.share()) } {
             provide { NtdllCLeaseHost(sc) } {
                 assert(try_dispatch_unlocked(0u64, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Fallback)
+                // Public export insertions cannot turn these calls into LPC operations.
+                let a = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+                for name in ["NtAssociateWaitCompletionPacket", "NtCancelWaitCompletionPacket", "NtCreateWaitCompletionPacket"] {
+                    let .Some(wid) = export_id_by_name(name) else { assert false; return }
+                    let .Some(wva) = export_token(wid) else { assert false; return }
+                    assert try_dispatch_unlocked(wva, a) == .Fallback
+                }
+                let .Some(rid) = export_id_by_name("NtRemoveIoCompletionEx") else { assert false; return }
+                let .Some(rva) = export_token(rid) else { assert false; return }
+                assert try_dispatch_unlocked(rva, a) == .Handled(STATUS_INVALID_PARAMETER.to_u64())
                 let .Some(s0) = NtdllCStateLease.take() else { assert(false); return }
                 s0.native_user.mode = .Custom
                 s0.native_user.wide[1u64] = 0x4000_0010u64
@@ -253,7 +267,8 @@ test "ntdll_c lease ntuser thunk reset and recursive RtlQueryRegistryValuesEx" {
                 port_guest_mem.GuestMemSys.wr_u64(inner_tbl + 0u64, 0x4000_0002u64)
                 port_guest_mem.GuestMemSys.wr_u32(inner_tbl + 8u64, QR_NOVALUE)
                 let rsp = sc + 2048u64
-                let qva = DISPATCH_BASE + 139u64 * DISPATCH_STRIDE
+                let .Some(qid) = export_id_by_name("RtlQueryRegistryValuesEx") else { assert false; return }
+                let .Some(qva) = export_token(qid) else { assert false; return }
                 assert(try_dispatch_unlocked(qva, Win64Args.from_host_call(0x4000_0000u64, 0x5555u64, outer_tbl, 0u64, rsp)) == .Handled(0u64))
                 assert(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64) == 77u32)
                 assert(port_guest_mem.GuestMemSys.rd_u32(sc + 12u64) == 88u32)

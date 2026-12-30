@@ -2,7 +2,7 @@
 // Derived from crates/win32-rt/src/ntdll.rs and slice 0x1E unit tests
 // (Wine 12.0-rc2 dlls/ntdll/tests/, Copyright 1993-2026 the Wine project authors).
 // Standalone unit tests for `win32_ntdll_c` (Wave W2 slice `0x1E`):
-// registration (186 canonical + 60 shared-VA `Zw*`), dispatch contract,
+// registration (189 canonical + 63 shared-VA `Zw*`), dispatch contract,
 // unaligned pointers, fail-closed `NtdllCHost.Unavailable`, and idempotent
 // `NtdllCState.destroy()`.
 
@@ -61,16 +61,16 @@ priv fn mk_write_oa(oa_va: u64, root: u64, us_va: u64, attrs: u32) needs { port_
 test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" {
     assert DISPATCH_BASE == 0xFFFF_4000_1E00_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 186u64
-    assert ZW_ALIAS_COUNT == 60u64
-    assert DISPATCH_END == 0xFFFF_4000_1E00_0BA0u64
+    assert EXPORT_COUNT == 189u64
+    assert ZW_ALIAS_COUNT == 63u64
+    assert DISPATCH_END == 0xFFFF_4000_1E00_0BD0u64
     assert DATA_EXPORT_COUNT == 0u64
     assert NTUSER_THUNK_END < BAND_END
 
     let reg = win32_abi_core.DllRegistry.new()
     // Pre-existing WineStub gets upgraded; pre-existing concrete FnPtr is preserved.
     reg.register_export(NTDLL_DLL, .Name("NtCreatePort"), .WineStub { module: "ntdll", key: .Name("NtCreatePort"), syscall: true })
-    assert register_exports(mut reg) == 246u64
+    assert register_exports(mut reg) == 252u64
     assert register_exports(mut reg) == 0u64
 
     let zw_count: u64 = 0u64
@@ -90,9 +90,9 @@ test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" 
         }
         prev = move nm
     }
-    assert zw_count == 60u64
-    assert export_name_by_id(186u32).is_none()
-    assert export_token(186u32).is_none()
+    assert zw_count == 63u64
+    assert export_name_by_id(189u32).is_none()
+    assert export_token(189u32).is_none()
     assert !is_dispatch_va(DISPATCH_END)
     assert is_dispatch_va(NTUSER_THUNK_BASE)
     assert !is_dispatch_va(NTUSER_THUNK_END)
@@ -116,12 +116,12 @@ test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" 
     assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
     // Preserve direct concrete FnPtr.
     reg2.register_export(NTDLL_DLL, .Name("NtCreatePort"), .FnPtr(0x1234_5678u64))
-    assert (try register_exports_at(mut reg2, 0x2000_0000u64, 16u64)) == .Ok(245u64)
+    assert (try register_exports_at(mut reg2, 0x2000_0000u64, 16u64)) == .Ok(251u64)
     assert (try reg2.resolve_name(NTDLL_DLL, "NtCreatePort")) == .Ok(.FnPtr(0x1234_5678u64))
 
     let st = NtdllCState.new()
     assert data_exports(st).is_empty()
-    let .Some(tok_sqm) = export_token(182u32) else { assert false; return }
+    let .Some(tok_sqm) = export_token(185u32) else { assert false; return }
     provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert dispatch_token(mut st, tok_sqm, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
         st.destroy()
@@ -159,9 +159,9 @@ test "win32_ntdll_c standalone: IOCP, reserve objects, and CONTEXT_EX" {
         assert rd_u32_raw(written) == 2u32
         assert rd_u64_raw(info) == 0xAAu64
         assert rd_u64_raw(info + 32u64) == 0xCCu64
-        // Empty queue timeout sets *written = 1.
+        // An empty port returns STATUS_TIMEOUT with zero packets.
         assert nt_remove_io_completion_ex(mut st, h1, info, 4u32, written, zero_to, 0u8) == STATUS_TIMEOUT
-        assert rd_u32_raw(written) == 1u32
+        assert rd_u32_raw(written) == 0u32
         assert try_close_handle(mut st, rsv)
         assert try_close_handle(mut st, h1)
         assert try_close_handle(mut st, h2)

@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// One-shot wait packets on the same completion port used by Win32 file I/O.
+/// See NtAssociateWaitCompletionPacket and NtCancelWaitCompletionPacket.
+namespace win32_kernel32
+
+priv const CP_BAD_HANDLE: u32 = 0xC000_0008u32
+priv const CP_BAD_TYPE: u32 = 0xC000_0024u32
+priv const CP_DENIED: u32 = 0xC000_0022u32
+priv const CP_BUSY: u32 = 0xC000_0001u32
+priv const CP_CANCELLED: u32 = 0xC000_0120u32
+priv const CP_PENDING: u32 = 0x103u32
+
+// Like the runner's unlocked single-object waits, retain the atomic backing
+// word of the object, never a handle that can be closed and recycled.
+@derive(Copy)
+pub enum CompletionSource {
+    Event(win32_rt_base.Event)
+    Semaphore(win32_rt_base.Semaphore)
+}
+
+pub fn completion_source(nt: win32_ntdll.NtdllState, h: u64) -> Result<CompletionSource, u32> {
+    let .Some(obj) = nt.handles.get(h) else { return .Err(CP_BAD_HANDLE) }
+    if nt.handle_access_of(h) is .Some(mask) && (mask & win32_ntdll.SYNCHRONIZE) == 0u32 {
+        return .Err(CP_DENIED)
+    }
+    match obj {
+        .Event(e) => .Ok(.Event(e))
+        .Semaphore(s) => .Ok(.Semaphore(s))
+        _ => .Err(CP_BAD_TYPE)
+    }
+}
+
+priv fn acquire_completion_source(source: CompletionSource) -> bool needs { port_guest_mem.GuestMemSys } {
+    match source {
+        .Event(ev) => (try ev.try_wait()).ok() ?? false
+        .Semaphore(sem) => (try sem.try_acquire()).ok() ?? false
+    }
+}
+
+priv struct CompletionWait {
+    id: u64
+    port: u64
+    source: CompletionSource
+    packet: IocpPacket
+    queued: bool
+}
+
+// Search and optionally unlink one reserved packet while holding the ring
+// lock. Move the suffix in logical FIFO order, including at wraparound.
+priv fn iocp_tagged_slot(
+    ring: u64, tag: u64, head: u32, count: u32, cap: u32, unlink: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let base = ring + IOCP_HDR_SIZE
+    let i = 0u64
+    while i < count.to_u64() {
+        let slot = base + ((head.to_u64() + i) % cap.to_u64()) * IOCP_SLOT_SIZE
+        if port_guest_mem.GuestMemSys.rd_u64(slot + IOCP_SLOT_TAG) == tag {
+            if !unlink { return true }
+            let dst = slot
+            i += 1u64
+            while i < count.to_u64() {
+                let src = base + ((head.to_u64() + i) % cap.to_u64()) * IOCP_SLOT_SIZE
+                for j in 0u64..5u64 {
+                    port_guest_mem.GuestMemSys.wr_u64(dst + j * 8u64, port_guest_mem.GuestMemSys.rd_u64(src + j * 8u64))
+                }
+                dst = src
+                i += 1u64
+            }
+            port_guest_mem.GuestMemSys.wr_u32(ring + IOCP_OFF_COUNT, count - 1u32)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn iocp_reservation(ring: u64, tag: u64, unlink: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    iocp_ring_lock(ring)
+    defer iocp_ring_unlock(ring)
+    iocp_tagged_slot(ring, tag, port_guest_mem.GuestMemSys.rd_u32(ring + IOCP_OFF_HEAD),
+        port_guest_mem.GuestMemSys.rd_u32(ring + IOCP_OFF_COUNT),
+        port_guest_mem.GuestMemSys.rd_u32(ring + IOCP_OFF_CAP), unlink)
+}
+
+priv fn forget_completion_wait(mut state: Kernel32State, id: u64, by_port: bool) {
+    let i = state.completion_waits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let w = state.completion_waits[i]
+        if (if by_port { w.port } else { w.id }) == id {
+            let _ = (try state.completion_waits.swap_remove(i)).is_ok()
+        }
+    }
+}
+
+pub fn create_completion_wait(mut state: Kernel32State, access: u32, flags: u32) -> u64 {
+    let id = alloc_ext_id(mut state)
+    let raw = (try state.k32_handles.insert(.Other, .WaitPacket(id, access))).ok() ?? 0u64
+    if raw == 0u64 { return 0u64 }
+    if flags != 0u32 { let _ = (try state.k32_handles.set_flags(raw, 1u32, flags)).is_ok() }
+    tag_k32_ext_handle(raw)
+}
+
+priv fn wait_packet_id(state: Kernel32State, handle: u64) -> Result<u64, u32> {
+    let .Some(raw) = untag_k32_ext_handle(handle) else {
+        return .Err(if handle == 0u64 { CP_BAD_HANDLE } else { CP_BAD_TYPE })
+    }
+    let .Some(obj) = state.k32_handles.get(raw) else { return .Err(CP_BAD_HANDLE) }
+    let .WaitPacket(id, access) = obj else { return .Err(CP_BAD_TYPE) }
+    if (access & 0x5200_0001u32) == 0u32 { return .Err(CP_DENIED) }
+    .Ok(id)
+}
+
+pub fn associate_completion_wait(
+    mut state: Kernel32State, wait: u64, port: u64, source: CompletionSource,
+    key: u64, context: u64, status: u32, bytes: u64,
+) -> (u32, bool) needs { port_guest_mem.GuestMemSys } {
+    let id = match wait_packet_id(state, wait) {
+        .Ok(v) => v
+        .Err(e) => return (e, false)
+    }
+    let .Some(raw) = untag_k32_ext_handle(port) else { return (CP_BAD_HANDLE, false) }
+    let .Some(obj) = state.k32_handles.get(raw) else { return (CP_BAD_HANDLE, false) }
+    let .Iocp(pid) = obj else { return (CP_BAD_TYPE, false) }
+    let .Some(ring) = state.iocp_rings.get_cloned(pid) else { return (CP_BAD_HANDLE, false) }
+    if cancel_wait_id(mut state, id, false, true) != CP_CANCELLED { return (CP_BUSY, false) }
+    let .Some(queued) = iocp_enqueue(ring, bytes, status, key, context, id, .Some(source)) else {
+        return (CP_BUSY, false)
+    }
+    let packet = IocpPacket { bytes, status, key, overlapped: context }
+    state.completion_waits.push(CompletionWait { id, port: pid, source, packet, queued })
+    (0u32, queued)
+}
+
+// Last-handle close, association, and cancellation are serialized by the
+// kernel32 state lease. Queue consumers only take the ring lock.
+pub fn armed_completion_waits(state: Kernel32State) -> u64 {
+    let count = 0u64
+    for i in 0u64..state.completion_waits.len() {
+        if !state.completion_waits[i].queued { count += 1u64 }
+    }
+    count
+}
+
+pub fn poll_completion_waits(mut state: Kernel32State) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..state.completion_waits.len() {
+        let w = state.completion_waits[i]
+        if w.queued { continue }
+        let .Some(ring) = state.iocp_rings.get_cloned(w.port) else { continue }
+        let p = w.packet
+        if iocp_enqueue(ring, p.bytes, p.status, p.key, p.overlapped, w.id, .Some(w.source)) == .Some(true) {
+            state.completion_waits[i].queued = true
+        }
+    }
+}
+
+priv fn cancel_wait_id(
+    mut state: Kernel32State, id: u64, unlink: bool, check_only: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..state.completion_waits.len() {
+        let binding = state.completion_waits[i]
+        if binding.id != id { continue }
+        let rc = CP_CANCELLED
+        if !binding.queued {
+            if check_only { return CP_BUSY }
+            rc = 0u32
+        } else if state.iocp_rings.get_cloned(binding.port) is .Some(ring) && iocp_reservation(ring, id, unlink) {
+            if !unlink { return CP_PENDING }
+            rc = 0u32
+        }
+        let _ = (try state.completion_waits.swap_remove(i)).is_ok()
+        return rc
+    }
+    CP_CANCELLED
+}
+
+pub fn cancel_completion_wait(
+    mut state: Kernel32State, wait: u64, unlink: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match wait_packet_id(state, wait) {
+        .Ok(id) => cancel_wait_id(mut state, id, unlink, false)
+        .Err(e) => e
+    }
+}
+
+pub fn post_native_completion(
+    ring: u64, key: u64, value: u64, status: u32, bytes: u64, reserve: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    iocp_enqueue(ring, bytes, status, key, value, reserve, .None).is_some()
+}
+
+// NT consumes FILE_IO_COMPLETION_INFORMATION directly, with a full 64-bit
+// Information field and the packet's status separate from the dequeue result.
+pub fn remove_native_completions(
+    ring: u64, entries: u64, count: u32, timeout_ms: u32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys } {
+    let (batch, err) = wait_iocp_packets(ring, count, timeout_ms)
+    if err == WAIT_TIMEOUT { return (0x102u32, 0u32) }
+    if err != ERROR_SUCCESS { return (CP_BAD_HANDLE, 0u32) }
+    for i in 0u64..batch.len() {
+        let pkt = batch[i]
+        let dst = entries + i * 32u64
+        port_guest_mem.GuestMemSys.wr_u64(dst, pkt.key)
+        port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, pkt.overlapped)
+        port_guest_mem.GuestMemSys.wr_u64(dst + 16u64, pkt.status.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(dst + 24u64, pkt.bytes)
+    }
+    (0u32, batch.len().to_u32())
+}
+
+pub fn remove_native_completion(
+    ring: u64, key_va: u64, context_va: u64, iosb_va: u64, ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (packets, err) = wait_iocp_packets(ring, 1u32, ms)
+    if err == WAIT_TIMEOUT { return 0x102u32 }
+    if packets.is_empty() { return CP_BAD_HANDLE }
+    let p = packets[0u64]
+    if (key_va != 0u64 && !guest_write_u64(key_va, p.key))
+        || (context_va != 0u64 && !guest_write_u64(context_va, p.overlapped))
+        || !guest_write_u64(iosb_va, p.status.to_u64())
+        || !guest_write_u64(iosb_va + 8u64, p.bytes)
+    { return 0xC000_0005u32 }
+    0u32
+}
+
+pub fn iocp_wait_ready(ring: u64, ms: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (_, err) = wait_iocp_packets(ring, 0u32, ms)
+    if err == ERROR_SUCCESS { return WAIT_OBJECT_0 }
+    if err == WAIT_TIMEOUT { return WAIT_TIMEOUT }
+    set_last_error_raw(err)
+    WAIT_FAILED
+}
