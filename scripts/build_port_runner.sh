@@ -19,6 +19,8 @@ OUT_PATH=""
 SHARDS_OUT_DIR=""
 SELF_PROFILE=0
 SHARDS_ONLY=0
+REBUILD_SHARDS=0
+SKIP_SHARDS=0
 RUN_TEST=0
 DB_DIR=""
 STORE_BRANCH="main"
@@ -56,6 +58,8 @@ Options:
   -o, --out PATH               Output path for port-runner binary (or shard dir with --shards-only)
   --shards-only                Build only the staticlib shards and exit
   --shards-out DIR             Output directory for shard .a archives (default: port-runner/prebuilt)
+  --rebuild-shards             Force rebuilding all selected shards, stubs, and CryptoKit (ignore stamps)
+  --skip-shards                Reuse already-staged shard/CryptoKit .a archives without rebuilding
   --domain-shards              Build the 19 Stage-3 domain shards (default; kept for compatibility)
   --dll-profile MODE           Select domain shards: universal | minimal | shards:<csv>
   --shards-spec JSON           Select domain shards from a JSON file ({"shards":[...]} or [...])
@@ -114,6 +118,50 @@ fmt_elapsed() {
         ms=0
     fi
     printf '%d.%02ds' "$((ms / 1000))" "$(((ms % 1000) / 10))"
+}
+
+host_cpu_count() {
+    local n=""
+    if command -v sysctl >/dev/null 2>&1; then
+        n="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+    fi
+    if [ -z "$n" ] && command -v nproc >/dev/null 2>&1; then
+        n="$(nproc 2>/dev/null || true)"
+    fi
+    if [ -z "$n" ] && command -v getconf >/dev/null 2>&1; then
+        n="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+    fi
+    if ! printf '%s' "$n" | grep -qE '^[1-9][0-9]*$'; then
+        n=4
+    fi
+    printf '%s\n' "$n"
+}
+
+maybe_raise_blood_cache_cap() {
+    # Respect explicit caller settings. Blood's default 10 GiB shared cache cap
+    # thrashes mid-build on 19-shard port-runner builds.
+    if [ -n "${BLOOD_CACHE_MAX_GB:-}" ]; then
+        return 0
+    fi
+    local cache_probe="${XDG_CACHE_HOME:-${HOME:-/tmp}}"
+    while [ ! -d "$cache_probe" ] && [ "$cache_probe" != "/" ]; do
+        cache_probe="$(dirname "$cache_probe")"
+    done
+    local avail_kb=""
+    avail_kb="$(df -Pk "$cache_probe" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    if printf '%s' "$avail_kb" | grep -qE '^[0-9]+$' && [ "$avail_kb" -ge 67108864 ]; then
+        export BLOOD_CACHE_MAX_GB=32
+    fi
+}
+
+write_stamp() {
+    local out_file="$1"
+    local stamp="$2"
+    local stamp_file
+    stamp_file="$(dirname "$out_file")/.$(basename "$out_file").stamp"
+    local tmp_stamp="${stamp_file}.tmp.$$.${BASHPID:-0}"
+    printf '%s\n' "$stamp" > "$tmp_stamp"
+    mv -f "$tmp_stamp" "$stamp_file"
 }
 
 validate_opt() {
@@ -209,11 +257,8 @@ ensure_darwin_clang_lto() {
     echo "[build_port_runner] note: '$cur_clang' lacks sibling ../lib/libLTO.dylib; using '$fallback_clang' (set CC or BLOOD_CC to override)" >&2
 }
 
-build_stub_shard() {
-    local pfx="$1"
-    local out_a="$2"
+write_stub_source() {
     local stub_c="$WORK_TMP/shard_stub.c"
-    local stub_o="$WORK_TMP/stub_${pfx}.o"
     if [ ! -f "$stub_c" ]; then
         cat <<'EOF' > "$stub_c"
 // SPDX-License-Identifier: MIT OR Apache-2.0
@@ -235,6 +280,16 @@ int32_t FN(PFX, dispatch)(uint64_t h, uint64_t req, uint64_t rep) { (void)h; (vo
 void FN(PFX, destroy)(uint64_t h) { (void)h; }
 EOF
     fi
+}
+
+build_stub_shard() {
+    local pfx="$1"
+    local out_a="$2"
+    local stamp="${3:-}"
+    write_stub_source
+    local stub_c="$WORK_TMP/shard_stub.c"
+    local stub_o="$WORK_TMP/stub_${pfx}.o"
+    local tmp_a="$WORK_TMP/lib${pfx}.a.tmp.$$"
     if [ "$TARGET" = "ios-arm64" ]; then
         xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -Os -Wall -Wextra -Werror \
             -c -DPFX="$pfx" "$stub_c" -o "$stub_o"
@@ -242,26 +297,51 @@ EOF
         xcrun clang -arch arm64 -mmacosx-version-min=15.0 -Os -Wall -Wextra -Werror \
             -c -DPFX="$pfx" "$stub_c" -o "$stub_o"
     fi
-    rm -f "$out_a"
-    ar rcs "$out_a" "$stub_o"
+    rm -f "$tmp_a"
+    ar rcs "$tmp_a" "$stub_o"
     rm -f "$stub_o"
+    mv -f "$tmp_a" "$out_a"
+    if [ -n "$stamp" ]; then
+        write_stamp "$out_a" "$stamp"
+    fi
 }
 
 build_cryptokit_staticlib() {
     local out_dir="$1"
     local out_a="$out_dir/libaspf_cryptokit.a"
+    local stamp_file="$out_dir/.libaspf_cryptokit.a.stamp"
     local ck_dir="$BLOOD_DIR/native/cryptokit"
-    local tmp_dir="$WORK_TMP/cryptokit"
-    mkdir -p "$tmp_dir"
-    local obj="$tmp_dir/aspf_cryptokit.o"
     local sdk_name="macosx"
     local triple="arm64-apple-macos15.0"
     if [ "$TARGET" = "ios-arm64" ]; then
         sdk_name="iphoneos"
         triple="arm64-apple-ios17.4"
     fi
-    local sdk_path
+    local sdk_path swiftc_ver ck_stamp
     sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path)"
+    swiftc_ver="$(xcrun swiftc --version 2>/dev/null | head -n 1 || true)"
+    ck_stamp="$(python3 -B - "$triple" "$sdk_path" "$swiftc_ver" "$ck_dir/aspf_cryptokit.swift" "$ck_dir/aspf_tls13.swift" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+h.update(b"cryptokit-v1\0")
+for s in sys.argv[1:4]:
+    h.update(s.encode("utf-8", "replace") + b"\0")
+for fp in sys.argv[4:]:
+    h.update(fp.encode("utf-8", "replace") + b"\0")
+    with open(fp, "rb") as fh:
+        h.update(fh.read())
+    h.update(b"\0")
+print(h.hexdigest())
+PY
+)"
+    if [ "$REBUILD_SHARDS" -eq 0 ] && [ -s "$out_a" ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "$ck_stamp" ]; then
+        rm -f "$out_dir/libaspf_cryptokit.dylib"
+        echo "[build_port_runner] cached libaspf_cryptokit.a (${triple})" >&2
+        return 0
+    fi
+    local tmp_dir="$WORK_TMP/cryptokit"
+    mkdir -p "$tmp_dir"
+    local obj="$tmp_dir/aspf_cryptokit.o"
     local t0 t1 bytes
     t0="$(now_ms)"
     xcrun swiftc -parse-as-library -whole-module-optimization -O \
@@ -272,6 +352,7 @@ build_cryptokit_staticlib() {
     rm -f "$out_a" "$out_dir/libaspf_cryptokit.dylib"
     xcrun ar rcs "$out_a" "$obj"
     rm -f "$obj"
+    write_stamp "$out_a" "$ck_stamp"
     t1="$(now_ms)"
     bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
     echo "[build_port_runner] built libaspf_cryptokit.a (${bytes} bytes, ${triple}) in $(fmt_elapsed "$((t1 - t0))")" >&2
@@ -289,6 +370,14 @@ while [ $# -gt 0 ]; do
             ;;
         --shards-only)
             SHARDS_ONLY=1
+            shift
+            ;;
+        --rebuild-shards)
+            REBUILD_SHARDS=1
+            shift
+            ;;
+        --skip-shards)
+            SKIP_SHARDS=1
             shift
             ;;
         --domain-shards)
@@ -501,6 +590,16 @@ if [ "$TARGET" = "ios-arm64" ] && [ "$SHARDS_ONLY" -eq 0 ]; then
     exit 2
 fi
 
+if [ "$SKIP_SHARDS" -eq 1 ] && [ "$SHARDS_ONLY" -eq 1 ]; then
+    echo "error: --skip-shards cannot be combined with --shards-only" >&2
+    exit 2
+fi
+
+if [ "$SKIP_SHARDS" -eq 1 ] && [ "$REBUILD_SHARDS" -eq 1 ]; then
+    echo "error: --skip-shards cannot be combined with --rebuild-shards" >&2
+    exit 2
+fi
+
 if [ -n "$FOR_GAME" ] && { [ -n "$DLL_PROFILE" ] || [ -n "$SHARDS_SPEC" ]; }; then
     echo "error: --for-game cannot be combined with --dll-profile or --shards-spec" >&2
     exit 2
@@ -552,6 +651,7 @@ if [ "$SELF_PROFILE" -eq 1 ]; then
 fi
 
 ensure_darwin_clang_lto
+maybe_raise_blood_cache_cap
 
 cd "$BLOOD_DIR"
 
@@ -643,26 +743,6 @@ for s in shards:
 PY
 )"
 
-    # Remove any legacy Stage-2 archives or dylibs so stale artifacts never linger.
-    rm -f "$SHARDS_OUT_DIR"/libwave4.* "$SHARDS_OUT_DIR"/libwave5a.* "$SHARDS_OUT_DIR"/libwave5b.* "$SHARDS_OUT_DIR"/libwave5c.*
-
-    BUILD_SPECS=()
-    STUB_PFXS=()
-    while IFS= read -r line; do
-        [ -z "$line" ] && continue
-        mode="${line%%:*}"
-        rest="${line#*:}"
-        pkg="${rest%%:*}"
-        pfx="${rest#*:}"
-        # Darwin ld prefers .dylib over .a when both exist in the same search directory.
-        rm -f "$SHARDS_OUT_DIR/lib${pfx}.dylib"
-        if [ "$mode" = "build" ]; then
-            BUILD_SPECS+=("${pkg}:${pfx}")
-        else
-            STUB_PFXS+=("$pfx")
-        fi
-    done <<< "$PLAN_LINES"
-
     if [ "$SHARD_LTO_SET" -eq 0 ]; then
         if [ "$PROFILE" = "--release" ]; then
             SHARD_LTO="thin"
@@ -671,137 +751,437 @@ PY
         fi
     fi
 
-    echo "[build_port_runner] domain shards (${TARGET}, ${PROFILE#--}, opt=${SHARD_OPT}${SHARD_LTO:+, lto=$SHARD_LTO}): build=${#BUILD_SPECS[@]}, stub=${#STUB_PFXS[@]}, jobs=${SHARD_JOBS} -> ${SHARDS_OUT_DIR}" >&2
+    if [ "$SKIP_SHARDS" -eq 1 ]; then
+        missing_archives=()
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            pfx="${line##*:}"
+            if [ ! -s "$SHARDS_OUT_DIR/lib${pfx}.a" ]; then
+                missing_archives+=("lib${pfx}.a")
+            fi
+        done <<< "$PLAN_LINES"
+        if [ ! -s "$SHARDS_OUT_DIR/libaspf_cryptokit.a" ]; then
+            missing_archives+=("libaspf_cryptokit.a")
+        fi
+        if [ "${#missing_archives[@]}" -gt 0 ]; then
+            echo "error: --skip-shards requested but missing archive(s) in ${SHARDS_OUT_DIR}: ${missing_archives[*]}" >&2
+            exit 1
+        fi
+        echo "[build_port_runner] skipping shard & CryptoKit staging (reusing existing archives in ${SHARDS_OUT_DIR})" >&2
+    else
+        # Remove any legacy Stage-2 archives or dylibs so stale artifacts never linger.
+        rm -f "$SHARDS_OUT_DIR"/libwave4.* "$SHARDS_OUT_DIR"/libwave5a.* "$SHARDS_OUT_DIR"/libwave5b.* "$SHARDS_OUT_DIR"/libwave5c.*
 
-    build_one_domain_shard() {
-        local db_override="$1"
-        local pkg="$2"
-        local pfx="$3"
-        local out_a="$SHARDS_OUT_DIR/lib${pfx}.a"
-        local effective_db="$DB_DIR"
-        if [ -n "$db_override" ]; then
-            effective_db="$db_override"
-        fi
-        local cmd=("$BLOOD")
-        if [ -n "$effective_db" ]; then
-            cmd+=(--db "$effective_db")
-        fi
-        if [ "$SELF_PROFILE" -eq 1 ]; then
-            cmd+=(--self-profile)
-        fi
-        cmd+=(build "packages/${pkg}" --emit staticlib --rt-prefix "$pfx" "$PROFILE" --opt "$SHARD_OPT")
-        if [ -n "$SHARD_LTO" ]; then
-            cmd+=(--lto "$SHARD_LTO")
-        fi
+        write_stub_source
+        BLOOD_VER="$("$BLOOD" --version 2>/dev/null | head -n 1 || true)"
         if [ "$TARGET" = "ios-arm64" ]; then
-            cmd+=(--target ios-arm64)
-        fi
-        cmd+=(-o "$out_a")
-        local t0 t1 bytes
-        t0="$(now_ms)"
-        if [ -n "$effective_db" ]; then
-            BLOOD_DB="$effective_db" "${cmd[@]}"
+            CLANG_VER="$(xcrun --sdk iphoneos clang --version 2>/dev/null | head -n 1 || true)"
         else
-            "${cmd[@]}"
+            CLANG_VER="$(xcrun clang --version 2>/dev/null | head -n 1 || true)"
         fi
-        t1="$(now_ms)"
-        bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
-        echo "[build_port_runner] built lib${pfx}.a (${bytes} bytes) in $(fmt_elapsed "$((t1 - t0))")" >&2
-    }
 
-    if [ "${#BUILD_SPECS[@]}" -gt 0 ]; then
-        if [ "$SHARD_JOBS" -gt 1 ] && [ "${#BUILD_SPECS[@]}" -gt 1 ]; then
-            # Warm the single base store sequentially so isolated per-worker CoW
-            # store clones share synced verdicts with zero lock contention.
-            warm_pkgs=()
-            for spec in "${BUILD_SPECS[@]}"; do
-                warm_pkgs+=("packages/${spec%%:*}")
-            done
-            warm_cmd=("$BLOOD")
-            if [ "${#GLOBAL_FLAGS[@]}" -gt 0 ]; then
-                warm_cmd+=("${GLOBAL_FLAGS[@]}")
+        printf '%s\n' "$PLAN_LINES" > "$WORK_TMP/plan_lines.txt"
+        STAMP_LINES="$(python3 -B - "$SHARDS_MANIFEST" "$BLOOD_DIR" "$SHARDS_OUT_DIR" "$WORK_TMP/shard_stub.c" \
+            "$BLOOD_VER" "$CLANG_VER" "$TARGET" "$PROFILE" "$SHARD_OPT" "$SHARD_LTO" "$REBUILD_SHARDS" \
+            "$WORK_TMP/plan_lines.txt" <<'PY'
+import glob, hashlib, json, os, re, sys
+
+(
+    manifest_p, blood_dir, out_dir, stub_c_p,
+    blood_ver, clang_ver, target, profile, shard_opt, shard_lto, rebuild_str,
+    plan_file,
+) = sys.argv[1:13]
+rebuild = rebuild_str == "1"
+
+manifest = json.load(open(manifest_p, encoding="utf-8"))
+by_pfx = {s["rt_prefix"]: s for s in manifest["shards"]}
+stub_bytes = open(stub_c_p, "rb").read()
+ws_file = os.path.join(blood_dir, "workspace.blood")
+ws_bytes = open(ws_file, "rb").read() if os.path.isfile(ws_file) else b""
+
+dep_re = re.compile(r'Dep\s*\{\s*name:\s*"([^"]+)"')
+name_re = re.compile(r'^\s*name:\s*"([^"]+)"', re.M)
+
+pkgs = {}
+dir_to_name = {}
+for mf in sorted(glob.glob(os.path.join(blood_dir, "packages", "*", "package.blood"))):
+    pdir = os.path.basename(os.path.dirname(mf))
+    raw = open(mf, encoding="utf-8", errors="replace").read()
+    no_c = "\n".join(l for l in raw.splitlines() if not l.lstrip().startswith("//"))
+    nm = name_re.search(no_c)
+    if not nm:
+        continue
+    pname = nm.group(1)
+    pkgs[pname] = (pdir, dep_re.findall(no_c))
+    dir_to_name[pdir] = pname
+
+pkg_hash_cache = {}
+def hash_package(pdir):
+    if pdir in pkg_hash_cache:
+        return pkg_hash_cache[pdir]
+    h = hashlib.sha256()
+    total_bytes = 0
+    root_dir = os.path.join(blood_dir, "packages", pdir)
+    for cur, dirs, files in os.walk(root_dir):
+        dirs[:] = sorted(d for d in dirs if d not in (".blood", "prebuilt"))
+        for fn in sorted(files):
+            fp = os.path.join(cur, fn)
+            if not os.path.isfile(fp):
+                continue
+            rel = os.path.relpath(fp, root_dir).replace("\\", "/")
+            h.update(rel.encode("utf-8", "replace") + b"\0")
+            try:
+                with open(fp, "rb") as fh:
+                    while True:
+                        chunk = fh.read(1 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        total_bytes += len(chunk)
+            except OSError:
+                h.update(b"<unreadable>")
+            h.update(b"\0")
+    res = (h.hexdigest(), total_bytes)
+    pkg_hash_cache[pdir] = res
+    return res
+
+def read_stamp(out_a):
+    sf = os.path.join(os.path.dirname(out_a), "." + os.path.basename(out_a) + ".stamp")
+    try:
+        return open(sf, encoding="utf-8").read().strip()
+    except OSError:
+        return ""
+
+dirty_builds = []
+for raw_line in open(plan_file, encoding="utf-8").read().splitlines():
+    if not raw_line.strip():
+        continue
+    mode, pkg_dir, pfx = raw_line.split(":", 2)
+    out_a = os.path.join(out_dir, f"lib{pfx}.a")
+    has_out = os.path.isfile(out_a) and os.path.getsize(out_a) > 0
+    if mode == "build":
+        root_name = dir_to_name.get(pkg_dir, pkg_dir.replace("-", "_"))
+        seen = set()
+        stack = [root_name] if root_name in pkgs else []
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in pkgs:
+                continue
+            seen.add(cur)
+            stack.extend(pkgs[cur][1])
+        closure_dirs = sorted({pkgs[n][0] for n in seen} | {pkg_dir})
+        h = hashlib.sha256()
+        h.update(b"shard-v1\0")
+        for s in (blood_ver, target, profile, shard_opt, shard_lto, pkg_dir, pfx):
+            h.update(s.encode("utf-8", "replace") + b"\0")
+        h.update(json.dumps(by_pfx.get(pfx, {}), sort_keys=True).encode("utf-8") + b"\0")
+        h.update(ws_bytes + b"\0")
+        own_bytes = 0
+        leaf_set = {p["pkg"] for p in by_pfx.get(pfx, {}).get("packages", [])} | {pkg_dir}
+        for cd in closure_dirs:
+            if not os.path.isdir(os.path.join(blood_dir, "packages", cd)):
+                continue
+            dig, sz = hash_package(cd)
+            h.update(f"{cd}:{dig}\0".encode("utf-8"))
+            if cd in leaf_set:
+                own_bytes += sz
+        stamp = h.hexdigest()
+        if not rebuild and has_out and read_stamp(out_a) == stamp:
+            print(f"SKIP:{pkg_dir}:{pfx}:{stamp}")
+        else:
+            dirty_builds.append((own_bytes, pkg_dir, pfx, stamp))
+    else:
+        h = hashlib.sha256()
+        h.update(b"stub-v1\0")
+        for s in (clang_ver, target, pfx):
+            h.update(s.encode("utf-8", "replace") + b"\0")
+        h.update(stub_bytes)
+        stamp = h.hexdigest()
+        if not rebuild and has_out and read_stamp(out_a) == stamp:
+            print(f"SKIP_STUB:{pfx}:{stamp}")
+        else:
+            print(f"STUB:{pfx}:{stamp}")
+
+# Longest-processing-time-first heuristic: schedule largest shards first.
+dirty_builds.sort(key=lambda item: (-item[0], item[1]))
+for _, pkg_dir, pfx, stamp in dirty_builds:
+    print(f"BUILD:{pkg_dir}:{pfx}:{stamp}")
+PY
+)"
+
+        BUILD_SPECS=()
+        STUB_SPECS=()
+        CACHED_BUILD_COUNT=0
+        CACHED_STUB_COUNT=0
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            case "$line" in
+                BUILD:*)
+                    rest="${line#BUILD:}"
+                    pkg="${rest%%:*}"
+                    rest="${rest#*:}"
+                    pfx="${rest%%:*}"
+                    stamp="${rest#*:}"
+                    rm -f "$SHARDS_OUT_DIR/lib${pfx}.dylib"
+                    BUILD_SPECS+=("${pkg}:${pfx}:${stamp}")
+                    ;;
+                SKIP:*)
+                    rest="${line#SKIP:}"
+                    rest="${rest#*:}"
+                    pfx="${rest%%:*}"
+                    rm -f "$SHARDS_OUT_DIR/lib${pfx}.dylib"
+                    CACHED_BUILD_COUNT=$((CACHED_BUILD_COUNT + 1))
+                    ;;
+                STUB:*)
+                    rest="${line#STUB:}"
+                    pfx="${rest%%:*}"
+                    stamp="${rest#*:}"
+                    rm -f "$SHARDS_OUT_DIR/lib${pfx}.dylib"
+                    STUB_SPECS+=("${pfx}:${stamp}")
+                    ;;
+                SKIP_STUB:*)
+                    rest="${line#SKIP_STUB:}"
+                    pfx="${rest%%:*}"
+                    rm -f "$SHARDS_OUT_DIR/lib${pfx}.dylib"
+                    CACHED_STUB_COUNT=$((CACHED_STUB_COUNT + 1))
+                    ;;
+            esac
+        done <<< "$STAMP_LINES"
+
+        echo "[build_port_runner] domain shards (${TARGET}, ${PROFILE#--}, opt=${SHARD_OPT}${SHARD_LTO:+, lto=$SHARD_LTO}): build=${#BUILD_SPECS[@]}, cached=${CACHED_BUILD_COUNT}, stub=${#STUB_SPECS[@]}, stub_cached=${CACHED_STUB_COUNT}, jobs=${SHARD_JOBS} -> ${SHARDS_OUT_DIR}" >&2
+
+        build_one_domain_shard() {
+            local db_override="$1"
+            local jobs_override="$2"
+            local pkg="$3"
+            local pfx="$4"
+            local stamp="$5"
+            local out_a="$SHARDS_OUT_DIR/lib${pfx}.a"
+            local tmp_a="$WORK_TMP/lib${pfx}.a.tmp"
+            local effective_db="$DB_DIR"
+            if [ -n "$db_override" ]; then
+                effective_db="$db_override"
             fi
-            warm_cmd+=(check "${warm_pkgs[@]}")
-            echo "[build_port_runner] warming Blood store before ${SHARD_JOBS}-way parallel shard builds" >&2
-            if [ -n "$DB_DIR" ]; then
-                BLOOD_DB="$DB_DIR" "${warm_cmd[@]}"
+            local cmd=("$BLOOD")
+            if [ -n "$effective_db" ]; then
+                cmd+=(--db "$effective_db")
+            fi
+            if [ "$SELF_PROFILE" -eq 1 ]; then
+                cmd+=(--self-profile)
+            fi
+            cmd+=(build "packages/${pkg}" --emit staticlib --rt-prefix "$pfx" "$PROFILE" --opt "$SHARD_OPT")
+            if [ -n "$SHARD_LTO" ]; then
+                cmd+=(--lto "$SHARD_LTO")
+            fi
+            if [ "$TARGET" = "ios-arm64" ]; then
+                cmd+=(--target ios-arm64)
+            fi
+            cmd+=(-o "$tmp_a")
+            rm -f "$tmp_a"
+            local t0 t1 bytes
+            t0="$(now_ms)"
+            if [ -n "$effective_db" ] && [ -n "$jobs_override" ]; then
+                BLOOD_DB="$effective_db" BLOOD_JOBS="$jobs_override" "${cmd[@]}"
+            elif [ -n "$effective_db" ]; then
+                BLOOD_DB="$effective_db" "${cmd[@]}"
+            elif [ -n "$jobs_override" ]; then
+                BLOOD_JOBS="$jobs_override" "${cmd[@]}"
             else
-                "${warm_cmd[@]}"
+                "${cmd[@]}"
             fi
-
-            # DB_DIR already reflects $BLOOD_DB (normalized before cd) when --db is omitted.
-            base_db=""
-            if [ -n "$DB_DIR" ]; then
-                base_db="$DB_DIR"
-            elif [ -n "${BLOOD_DB:-}" ]; then
-                base_db="$BLOOD_DB"
-            elif [ -d "$BLOOD_DIR/.blood/store" ]; then
-                base_db="$BLOOD_DIR/.blood/store"
-            elif [ -d "$BLOOD_DIR/.blood/store-main" ]; then
-                base_db="$BLOOD_DIR/.blood/store-main"
+            mv -f "$tmp_a" "$out_a"
+            if [ -n "$stamp" ]; then
+                write_stamp "$out_a" "$stamp"
             fi
+            t1="$(now_ms)"
+            bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
+            echo "[build_port_runner] built lib${pfx}.a (${bytes} bytes) in $(fmt_elapsed "$((t1 - t0))")" >&2
+        }
 
-            if [ -z "$base_db" ] || [ ! -d "$base_db" ]; then
-                echo "[build_port_runner] warning: could not locate warmed store; falling back to --shard-jobs 1" >&2
-                SHARD_JOBS=1
-            else
-                n_workers="$SHARD_JOBS"
-                if [ "$n_workers" -gt "${#BUILD_SPECS[@]}" ]; then
-                    n_workers="${#BUILD_SPECS[@]}"
+        pop_queue_item() {
+            local qfile="$1"
+            local lockfile="$2"
+            local outvar="$3"
+            local item=""
+            item="$(python3 -B - "$qfile" "$lockfile" <<'PY'
+import fcntl, sys
+
+qfile, lockfile = sys.argv[1], sys.argv[2]
+with open(lockfile, "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    try:
+        with open(qfile, "r+", encoding="utf-8") as qf:
+            lines = qf.readlines()
+            if lines:
+                sys.stdout.write(lines[0].rstrip("\r\n"))
+                qf.seek(0)
+                qf.writelines(lines[1:])
+                qf.truncate()
+                qf.flush()
+    except FileNotFoundError:
+        pass
+PY
+)"
+            eval "${outvar}=\"\$item\""
+        }
+
+        if [ "${#BUILD_SPECS[@]}" -gt 0 ]; then
+            if [ "$SHARD_JOBS" -gt 1 ] && [ "${#BUILD_SPECS[@]}" -gt 1 ]; then
+                # Warm the single base store sequentially for only the dirty shards so
+                # isolated per-worker CoW store clones share synced verdicts with zero contention.
+                warm_pkgs=()
+                for spec in "${BUILD_SPECS[@]}"; do
+                    warm_pkgs+=("packages/${spec%%:*}")
+                done
+                warm_cmd=("$BLOOD")
+                if [ "${#GLOBAL_FLAGS[@]}" -gt 0 ]; then
+                    warm_cmd+=("${GLOBAL_FLAGS[@]}")
                 fi
-                for ((w = 0; w < n_workers; w++)); do
-                    wdb="$WORK_TMP/db_${w}"
-                    if ! cp -cR "$base_db" "$wdb" 2>/dev/null; then
-                        rm -rf "$wdb"
-                        cp -R "$base_db" "$wdb"
-                    fi
-                done
+                warm_cmd+=(check "${warm_pkgs[@]}")
+                echo "[build_port_runner] warming Blood store before ${SHARD_JOBS}-way parallel shard builds (${#BUILD_SPECS[@]} shard(s))" >&2
+                if [ -n "$DB_DIR" ]; then
+                    BLOOD_DB="$DB_DIR" "${warm_cmd[@]}"
+                else
+                    "${warm_cmd[@]}"
+                fi
 
-                pids=()
-                wlogs=()
-                for ((w = 0; w < n_workers; w++)); do
-                    wlog="$WORK_TMP/worker_${w}.log"
-                    wlogs+=("$wlog")
-                    wdb="$WORK_TMP/db_${w}"
+                base_db=""
+                if [ -n "$DB_DIR" ]; then
+                    base_db="$DB_DIR"
+                elif [ -n "${BLOOD_DB:-}" ]; then
+                    base_db="$BLOOD_DB"
+                elif [ -d "$BLOOD_DIR/.blood/store" ]; then
+                    base_db="$BLOOD_DIR/.blood/store"
+                elif [ -d "$BLOOD_DIR/.blood/store-main" ]; then
+                    base_db="$BLOOD_DIR/.blood/store-main"
+                fi
+
+                if [ -z "$base_db" ] || [ ! -d "$base_db" ]; then
+                    echo "[build_port_runner] warning: could not locate warmed store; falling back to --shard-jobs 1" >&2
+                    SHARD_JOBS=1
+                else
+                    n_workers="$SHARD_JOBS"
+                    if [ "$n_workers" -gt "${#BUILD_SPECS[@]}" ]; then
+                        n_workers="${#BUILD_SPECS[@]}"
+                    fi
+                    worker_blood_jobs=""
+                    if [ -z "${BLOOD_JOBS:-}" ]; then
+                        ncpu="$(host_cpu_count)"
+                        worker_blood_jobs=$(( (ncpu + n_workers - 1) / n_workers ))
+                        if [ "$worker_blood_jobs" -lt 1 ]; then
+                            worker_blood_jobs=1
+                        fi
+                    fi
+
+                    qfile="$WORK_TMP/shard_queue.txt"
+                    qlock="$WORK_TMP/shard_queue.lock"
+                    : > "$qfile"
+                    for spec in "${BUILD_SPECS[@]}"; do
+                        printf '%s\n' "$spec" >> "$qfile"
+                    done
+
+                    for ((w = 0; w < n_workers; w++)); do
+                        wdb="$WORK_TMP/db_${w}"
+                        if ! cp -cR "$base_db" "$wdb" 2>/dev/null; then
+                            rm -rf "$wdb"
+                            cp -R "$base_db" "$wdb"
+                        fi
+                    done
+
+                    pids=()
+                    wlogs=()
+                    for ((w = 0; w < n_workers; w++)); do
+                        wlog="$WORK_TMP/worker_${w}.log"
+                        wlogs+=("$wlog")
+                        wdb="$WORK_TMP/db_${w}"
+                        (
+                            while true; do
+                                spec=""
+                                pop_queue_item "$qfile" "$qlock" spec
+                                [ -n "$spec" ] || break
+                                pkg="${spec%%:*}"
+                                rest="${spec#*:}"
+                                pfx="${rest%%:*}"
+                                stamp="${rest#*:}"
+                                build_one_domain_shard "$wdb" "$worker_blood_jobs" "$pkg" "$pfx" "$stamp"
+                            done
+                        ) > "$wlog" 2>&1 &
+                        pids+=("$!")
+                    done
+
+                    worker_fail=0
+                    for ((w = 0; w < n_workers; w++)); do
+                        if ! wait "${pids[$w]}"; then
+                            worker_fail=1
+                        fi
+                        cat "${wlogs[$w]}" >&2
+                    done
+                    if [ "$worker_fail" -ne 0 ]; then
+                        echo "error: one or more parallel domain-shard builds failed" >&2
+                        exit 1
+                    fi
+                fi
+            fi
+
+            if [ "$SHARD_JOBS" -eq 1 ] || [ "${#BUILD_SPECS[@]}" -eq 1 ]; then
+                for spec in "${BUILD_SPECS[@]}"; do
+                    pkg="${spec%%:*}"
+                    rest="${spec#*:}"
+                    pfx="${rest%%:*}"
+                    stamp="${rest#*:}"
+                    build_one_domain_shard "" "" "$pkg" "$pfx" "$stamp"
+                done
+            fi
+        fi
+
+        if [ "${#STUB_SPECS[@]}" -gt 0 ]; then
+            if [ "$SHARD_JOBS" -gt 1 ] && [ "${#STUB_SPECS[@]}" -gt 1 ]; then
+                spids=()
+                slogs=()
+                n_sworkers="$SHARD_JOBS"
+                if [ "$n_sworkers" -gt "${#STUB_SPECS[@]}" ]; then
+                    n_sworkers="${#STUB_SPECS[@]}"
+                fi
+                for ((w = 0; w < n_sworkers; w++)); do
+                    slog="$WORK_TMP/stub_worker_${w}.log"
+                    slogs+=("$slog")
                     (
-                        for ((idx = w; idx < ${#BUILD_SPECS[@]}; idx += n_workers)); do
-                            spec="${BUILD_SPECS[$idx]}"
-                            build_one_domain_shard "$wdb" "${spec%%:*}" "${spec#*:}"
+                        for ((idx = w; idx < ${#STUB_SPECS[@]}; idx += n_sworkers)); do
+                            spec="${STUB_SPECS[$idx]}"
+                            pfx="${spec%%:*}"
+                            stamp="${spec#*:}"
+                            out_a="$SHARDS_OUT_DIR/lib${pfx}.a"
+                            build_stub_shard "$pfx" "$out_a" "$stamp"
+                            bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
+                            echo "[build_port_runner] stubbed lib${pfx}.a (${bytes} bytes)"
                         done
-                    ) > "$wlog" 2>&1 &
-                    pids+=("$!")
+                    ) > "$slog" 2>&1 &
+                    spids+=("$!")
                 done
-
-                worker_fail=0
-                for ((w = 0; w < n_workers; w++)); do
-                    if ! wait "${pids[$w]}"; then
-                        worker_fail=1
+                sfail=0
+                for ((w = 0; w < n_sworkers; w++)); do
+                    if ! wait "${spids[$w]}"; then
+                        sfail=1
                     fi
-                    cat "${wlogs[$w]}" >&2
+                    cat "${slogs[$w]}" >&2
                 done
-                if [ "$worker_fail" -ne 0 ]; then
-                    echo "error: one or more parallel domain-shard builds failed" >&2
+                if [ "$sfail" -ne 0 ]; then
+                    echo "error: one or more stub domain-shard builds failed" >&2
                     exit 1
                 fi
+            else
+                for spec in "${STUB_SPECS[@]}"; do
+                    pfx="${spec%%:*}"
+                    stamp="${spec#*:}"
+                    out_a="$SHARDS_OUT_DIR/lib${pfx}.a"
+                    build_stub_shard "$pfx" "$out_a" "$stamp"
+                    bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
+                    echo "[build_port_runner] stubbed lib${pfx}.a (${bytes} bytes)" >&2
+                done
             fi
         fi
-
-        if [ "$SHARD_JOBS" -eq 1 ] || [ "${#BUILD_SPECS[@]}" -eq 1 ]; then
-            for spec in "${BUILD_SPECS[@]}"; do
-                build_one_domain_shard "" "${spec%%:*}" "${spec#*:}"
-            done
-        fi
+        build_cryptokit_staticlib "$SHARDS_OUT_DIR"
     fi
-
-    if [ "${#STUB_PFXS[@]}" -gt 0 ]; then
-        for pfx in "${STUB_PFXS[@]}"; do
-            out_a="$SHARDS_OUT_DIR/lib${pfx}.a"
-            build_stub_shard "$pfx" "$out_a"
-            bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
-            echo "[build_port_runner] stubbed lib${pfx}.a (${bytes} bytes)" >&2
-        done
-    fi
-    build_cryptokit_staticlib "$SHARDS_OUT_DIR"
 else
     echo "error: legacy 4-shard mode has been removed; use the default 19 domain shards (--dll-profile / --shards-spec)" >&2
     exit 2
