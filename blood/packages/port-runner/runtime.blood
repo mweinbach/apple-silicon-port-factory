@@ -12402,29 +12402,24 @@ priv fn dispatch_host_call(
 // Fault-trapped guest call loop (`run_guest_call`)
 // ---------------------------------------------------------------------------
 
-priv fn format_decode_err(rip: u64, tag: u64, detail: u64) -> str {
-    let hex = win32_abi_core.format_hex_u64(rip)
+/// Recover the same typed error used by the JIT from the interpreter stop
+/// packet. Keep the diagnostic and the exception decision common to both.
+priv fn burst_decode_error(rip: u64, tag: u64, detail: u64) -> x86_decode_mini.DecodeError {
     match tag {
-        DEC_ERR_EMPTY => "empty buffer at $hex"
-        DEC_ERR_TRUNCATED => {
-            let need = detail & 0xFFu64
-            let have = (detail >> 8u64) & 0xFFu64
-            "truncated opcode at $hex (need=$need, have=$have)"
+        DEC_ERR_TRUNCATED => .Truncated {
+            rip, need: (detail & 0xFFu64).to_u8(), have: ((detail >> 8u64) & 0xFFu64).to_u8(),
         }
-        DEC_ERR_TOO_LONG => "instruction too long at $hex"
-        DEC_ERR_UNSUPPORTED => {
-            let pfx = detail & 0xFFu64
-            let op = (detail >> 8u64) & 0xFFu64
-            let op2 = (detail >> 16u64) & 0xFFu64
-            let h0f = (detail >> 24u64) != 0u64
-            let pfx_h = win32_abi_core.format_hex_u64(pfx)
-            let op_h = win32_abi_core.format_hex_u64(op)
-            let op2_h = win32_abi_core.format_hex_u64(op2)
-            "unsupported opcode at $hex (prefix=$pfx_h, 0f=$h0f, op=$op_h, op2=$op2_h)"
+        DEC_ERR_TOO_LONG => .TooLong { rip }
+        DEC_ERR_UNSUPPORTED => .UnsupportedOpcode {
+            rip
+            prefix: (detail & 0xFFu64).to_u8()
+            opcode: ((detail >> 8u64) & 0xFFu64).to_u8()
+            opcode2: ((detail >> 16u64) & 0xFFu64).to_u8()
+            has_0f: (detail >> 24u64) != 0u64
         }
-        DEC_ERR_INVALID_MODRM => "invalid ModRM at $hex"
-        DEC_ERR_INVALID_LOCK => "invalid LOCK prefix at $hex"
-        _ => "decode error #$tag at $hex"
+        DEC_ERR_INVALID_MODRM => .InvalidModRm { rip }
+        DEC_ERR_INVALID_LOCK => .InvalidLock { rip }
+        _ => .Empty
     }
 }
 
@@ -14142,6 +14137,40 @@ priv fn try_lazy_install_wshard_hook(
     true
 }
 
+/// Both #UD stops (no error) and failed decodes can come from bytes the host
+/// can read but the guest cannot execute. Check the guest page first. Release
+/// the JIT slot before calling this helper since exception handlers re-enter.
+priv fn handle_instruction_fault(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    rip: u64,
+    decode_err: Option<x86_decode_mini.DecodeError>,
+    scratch: u64,
+    orig_rsp: u64,
+    sentinel: u64,
+) -> Option<GuestCallResult> needs { RunnerHostServices, RunnerBaseLayers } {
+    cpu.rip = rip
+    let (status, addr) = probe_faulting_fetch(h, rip, scratch)
+    let outcome = if status != 0u8 {
+        dispatch_subpage_probe_err(h, mut cpu, status, addr, false, .Execute, orig_rsp, sentinel)
+    } else {
+        if decode_err is .Some(err) && !err.raises_ud() {
+            let msg = format_decode_err_value(rip, err)
+            emit_stderr_line("UNIMPL_OP $msg")
+            return .Some(.Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" }))
+        }
+        dispatch_subpage_exc(
+            h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, 0u64,
+            rip, "EXCEPTION_ILLEGAL_INSTRUCTION", orig_rsp, sentinel,
+        )
+    }
+    match outcome {
+        .Resumed => .None
+        .Done(r) => .Some(r)
+        .Unhandled => .Some(.Stopped(.Fault { exit_code: EXIT_FAULT, reason: "unhandled instruction fault" }))
+    }
+}
+
 priv fn run_guest_call_jit(
     h: RunnerHandle,
     ext_v: Vec<ExtHandle>,
@@ -14412,9 +14441,11 @@ priv fn run_guest_call_jit(
                 }
                 .Ok(.DecodeError { rip, err, steps }) => {
                     record_runner_steps(h, steps)
-                    let msg = format_decode_err_value(rip, err)
-                    emit_stderr_line("UNIMPL_OP $msg")
-                    return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" })
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    if handle_instruction_fault(h, mut cpu, rip, .Some(err), subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                        return done
+                    }
+                    continue
                 }
                 .Ok(.Syscall { num, rip, next_rip, steps }) => {
                     record_runner_steps(h, steps)
@@ -14438,15 +14469,10 @@ priv fn run_guest_call_jit(
                 .Ok(.Ud2 { rip, steps }) => {
                     record_runner_steps(h, steps)
                     release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
-                    let ea: [u64; 15] = [0u64; 15]
-                    match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
-                        .Resumed => continue
-                        .Done(r) => return r
-                        .Unhandled => {}
+                    if handle_instruction_fault(h, mut cpu, rip, .None, subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                        return done
                     }
-                    let sym = symbolize_addr(h, rip)
-                    emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
-                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
+                    continue
                 }
                 .Ok(.Fault { status, addr, rip, steps }) => {
                     record_runner_steps(h, steps)
@@ -14711,9 +14737,11 @@ priv fn run_guest_call_jit(
             }
             .DecodeErr { rip, err, stats } => {
                 record_runner_steps(h, stats.steps)
-                let msg = format_decode_err_value(rip, err)
-                emit_stderr_line("UNIMPL_OP $msg")
-                return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" })
+                release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                if handle_instruction_fault(h, mut cpu, rip, .Some(err), subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                    return done
+                }
+                continue
             }
             .MemFault { rip, err, stats } => {
                 record_runner_steps(h, stats.steps)
@@ -14826,16 +14854,10 @@ priv fn run_guest_call_jit(
                     }
                     .Ud2 { rip } => {
                         release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
-                        let ea: [u64; 15] = [0u64; 15]
-                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
-                            .Resumed => continue
-                            .Done(r) => return r
-                            .Unhandled => {
-                                let sym = symbolize_addr(h, rip)
-                                emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
-                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
-                            }
+                        if handle_instruction_fault(h, mut cpu, rip, .None, subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                            return done
                         }
+                        continue
                     }
                     .DivideByZero { rip } => {
                         release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
@@ -15469,10 +15491,16 @@ priv fn run_guest_call_ext_inner(
             }
             continue
         }
-        if tag == STOP_DECODE_ERR {
-            let msg = format_decode_err(out_a, out_b, out_d)
-            emit_stderr_line("UNIMPL_OP $msg")
-            return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" })
+        if tag == STOP_UD2 || tag == STOP_DECODE_ERR {
+            let decode_err: Option<x86_decode_mini.DecodeError> = if tag == STOP_UD2 {
+                .None
+            } else {
+                .Some(burst_decode_error(out_a, out_b, out_d))
+            }
+            if handle_instruction_fault(h, mut cpu, out_a, decode_err, page.0 + BP_OFF_SUBPAGE_TMP, orig_rsp, sentinel) is .Some(done) {
+                return done
+            }
+            continue
         }
         if tag == STOP_SYSCALL {
             let num = cpu.gpr[x86_cpu.GPR_RAX]
@@ -15489,17 +15517,6 @@ priv fn run_guest_call_ext_inner(
             let sym = symbolize_addr(h, out_a)
             emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
             return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
-        }
-        if tag == STOP_UD2 {
-            let ea: [u64; 15] = [0u64; 15]
-            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
-                .Resumed => continue
-                .Done(r) => return r
-                .Unhandled => {}
-            }
-            let sym = symbolize_addr(h, out_a)
-            emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
-            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
         }
         if tag == STOP_DIVIDE_ERROR {
             let ea: [u64; 15] = [0u64; 15]

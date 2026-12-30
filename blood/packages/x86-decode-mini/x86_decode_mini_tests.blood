@@ -1024,6 +1024,25 @@ test "length limit truncation and empty errors" {
     assert check_err("66 0f 70 c1", 0x10u64) == .Truncated { rip: 0x10u64, need: 5u8, have: 4u8 }
 }
 
+test "undefined long-mode opcodes are distinct from unsupported instructions" {
+    assert check_err("06", 0x123u64).raises_ud()
+    assert check_err("66 07", 0x123u64).raises_ud()
+    assert check_err("f0 90", 0x123u64).raises_ud()
+    assert check_err("48 8d c0", 0x123u64).raises_ud()
+    assert !check_err("0f", 0x123u64).raises_ud()
+    assert !check_err("c5 f8 77", 0x123u64).raises_ud()
+    assert !check_err("0f 38 00 c0", 0x123u64).raises_ud()
+    for op in [0x06u8, 0x07u8, 0x0Eu8, 0x16u8, 0x17u8, 0x1Eu8, 0x1Fu8,
+               0x27u8, 0x2Fu8, 0x37u8, 0x3Fu8, 0x60u8, 0x61u8, 0x82u8,
+               0x9Au8, 0xD4u8, 0xD5u8, 0xEAu8] {
+        assert undefined_primary_64(op, false)
+        assert !undefined_primary_64(op, true)
+    }
+    for op in [0x0Fu8, 0x62u8, 0x8Fu8, 0x90u8, 0xC4u8, 0xC5u8, 0xD8u8] {
+        assert !undefined_primary_64(op, false)
+    }
+}
+
 test "unsupported opcodes invalid modrm and invalid lock" {
     // VEX, EVEX, x87
     assert check_err("c4 e2 79 f7 c1", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0u8, opcode: 0xC4u8, opcode2: 0u8, has_0f: false }

@@ -77,6 +77,21 @@ are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_cove
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
 
+### Win64 instruction faults
+
+The runner checks guest execute permission at the faulting RIP before reporting
+an illegal instruction. A denied fetch raises an execute access violation with
+parameters 8 and the inaccessible address. When a prefix ends an executable
+page and decoding needs the next page, the exception stays at the first byte
+and the access violation identifies the next page.
+
+Run the `instruction_faults` and `instruction_fault_edges` OS guests to check
+vectored handler resumption, including changes to RIP and RAX. The decoder
+recognizes invalid LOCK and ModRM encodings and a subset of legacy opcodes
+invalid in long mode. Unsupported extensions still report a decoder diagnostic.
+This check applies to decode failures and explicit undefined instructions.
+It does not check execute permission on every translated instruction.
+
 ### PE32+ delay imports
 
 `ResolveDelayLoadedAPI` and `LdrResolveDelayLoadedAPI` resolve one x64 import

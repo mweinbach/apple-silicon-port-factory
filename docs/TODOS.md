@@ -307,6 +307,10 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
       The `inherited_pipe` guest checks the selected process and pipe handles,
       a full 32-bit exit code and a request/reply after launcher shutdown.
+- [x] **Dispatch Win64 fetch and illegal-instruction faults to guest handlers.**
+      Run `instruction_faults` and `instruction_fault_edges` for saved context,
+      resume, execute permissions and cross-page fetches.
+      See [instruction faults](STATUS.md#win64-instruction-faults).
 - [x] **Resolve PE32+ delay imports by name or ordinal.** Run `delay_import`
       and `delay_import_edges` for unaligned IATs, failure records, nested
       callbacks and system API-set lookups. See [delay imports](STATUS.md#pe32-delay-imports).

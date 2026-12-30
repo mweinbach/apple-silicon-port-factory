@@ -28,6 +28,31 @@ pub enum DecodeError {
     InvalidLock { rip: u64 }
 }
 
+/// Only architecturally invalid encodings raise #UD. Unknown but potentially
+/// valid extensions must remain distinguishable from a guest fault.
+pub fn DecodeError.raises_ud(err: DecodeError) -> bool {
+    match err {
+        .InvalidLock { .. } | .InvalidModRm { .. } => true
+        .UnsupportedOpcode { opcode, has_0f, .. } => undefined_primary_64(opcode, has_0f)
+        _ => false
+    }
+}
+
+/// One-byte legacy opcodes that are undefined in 64-bit mode. A missing
+/// decoder implementation alone is not evidence of #UD. In particular 62,
+/// C4 and C5 can start EVEX/VEX instructions and 0F selects a different map.
+priv fn undefined_primary_64(opcode: u8, has_0f: bool) -> bool {
+    if has_0f { return false }
+    match opcode {
+        // PUSH/POP of ES, CS, SS or DS.
+        0x06u8 | 0x07u8 | 0x0Eu8 | 0x16u8 | 0x17u8 | 0x1Eu8 | 0x1Fu8 => true
+        // Decimal adjust, PUSHA/POPA, the 82 group and immediate far CALL/JMP.
+        0x27u8 | 0x2Fu8 | 0x37u8 | 0x3Fu8 | 0x60u8 | 0x61u8 | 0x82u8
+        | 0x9Au8 | 0xD4u8 | 0xD5u8 | 0xEAu8 => true
+        _ => false
+    }
+}
+
 /// Decode a single x86-64 instruction starting at `bytes[0]` located at virtual address `rip`.
 pub fn decode(bytes: [u8], rip: u64) -> x86_ir.DecodedInsn fails { DecodeError } {
     if bytes.is_empty() {

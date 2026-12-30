@@ -392,6 +392,26 @@ priv fn probe_subpage_exec_range(
     (status, bad_addr)
 }
 
+/// A decode stop carries a RIP but no reliable instruction length. Probe
+/// the first byte before considering #UD. At a 4 KiB boundary only a truncated
+/// first-page decode warrants touching the next page (possibly PAGE_GUARD).
+priv fn probe_faulting_fetch(
+    h: RunnerHandle,
+    rip: u64,
+    scratch: u64,
+) -> (u8, u64) needs { port_guest_mem.GuestMemSys } {
+    let first = probe_subpage_exec_range(h, rip, 1u64, true, scratch)
+    let left = 4096u64 - (rip & 4095u64)
+    if first.0 != 0u8 || left >= 15u64 { return first }
+    let buf: [u8; 15] = [0u8; 15]
+    let have = fetch_insn_span_subpage(h, rip, left, 0u64, mut buf, host_page_bytes(), true)
+    if have == left && x86_decode_ext.decode_ir(buf[0u64..have], rip) is .Err(.Truncated { .. }) {
+        let .Ok(next_pg) = try port_bytes.checked_add_u64(rip, left) else { return (2u8, 0u64) }
+        return probe_subpage_exec_range(h, next_pg, 1u64, true, scratch)
+    }
+    first
+}
+
 priv fn dispatch_subpage_probe_err(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
