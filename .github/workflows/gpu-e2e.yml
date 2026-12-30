@@ -38,6 +38,13 @@ run-name: >-
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.agents/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - 'LICENSE*'
+      - 'THIRD_PARTY_NOTICES.md'
   pull_request_target:
     types: [labeled]
 
@@ -46,12 +53,16 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  # Cancel superseded queued/running `push` runs on `main` (e.g. multi-commit waves
+  # or when the self-hosted runner is temporarily offline); never cancel approved PR runs.
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
   MTL_DEBUG_LAYER: "1"
   BLOOD_VERSION: "0.0.26"
   BLOOD_MACOS_ARM64_SHA256: "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+  # Blood's default 10 GiB shared object cache thrashes mid-build on 19-shard runner builds.
+  BLOOD_CACHE_MAX_GB: "32"
 
 jobs:
   # Pre-approval metadata job (runs on GitHub-hosted ubuntu-latest with zero checkout):
@@ -247,12 +258,20 @@ jobs:
       - name: Prepare isolated run directories
         run: |
           rm -rf "${RUNNER_TEMP}/db-"*
+          # Reuse the content-addressed compiled PE cache across trusted `main` pushes;
+          # keep `pull_request_target` runs strictly isolated under RUNNER_TEMP.
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            corpus_cache="${PORT_GUEST_CORPUS_CACHE:-$HOME/Library/Caches/port-factory/guest-corpus}"
+          else
+            corpus_cache="${RUNNER_TEMP}/guest-corpus-cache"
+          fi
           mkdir -p "${RUNNER_TEMP}/port-aot" "${RUNNER_TEMP}/port-crash" "${RUNNER_TEMP}/translator" \
-                   "${RUNNER_TEMP}/guest-corpus-cache"
+                   "${corpus_cache}"
           {
             echo "PORT_AOT_DIR=${RUNNER_TEMP}/port-aot"
             echo "PORT_CRASH_DIR=${RUNNER_TEMP}/port-crash"
             echo "TRANSLATOR_HOME=${RUNNER_TEMP}/translator"
+            echo "CORPUS_CACHE_DIR=${corpus_cache}"
             echo "PORT_RUNNER=${RUNNER_TEMP}/port-runner"
             echo "PORT_FACTORY=${RUNNER_TEMP}/port-factory"
             echo "D3D12_REPLAY=${RUNNER_TEMP}/d3d12-replay"
@@ -267,20 +286,22 @@ jobs:
           BLOOD_DB="$db" blood --db "$db" check --all-errors
           rm -rf "$db"
 
-      - name: Build port-factory (isolated BLOOD_DB)
+      # `port-factory` and `d3d12-replay` share the identical `--release --opt s` profile
+      # and overlap on shader/DXIL/Metal packages, so they share one isolated DB sequentially.
+      - name: Build port-factory (shared --release --opt s BLOOD_DB)
         working-directory: blood
         run: |
-          db="${RUNNER_TEMP}/db-pf"
+          db="${RUNNER_TEMP}/db-opt-s"
           BLOOD_DB="$db" blood --db "$db" build port_factory.main --release --opt s -o "${PORT_FACTORY}"
-          rm -rf "$db"
+          echo "PORT_FACTORY=${RUNNER_TEMP}/port-factory" >> "$GITHUB_ENV"
 
       - name: Repo hygiene and catalog drift check (port-factory doctor)
         run: bash scripts/audit_repo_hygiene.sh --doctor
 
-      - name: Build d3d12-replay (isolated BLOOD_DB)
+      - name: Build d3d12-replay (shared --release --opt s BLOOD_DB)
         working-directory: blood
         run: |
-          db="${RUNNER_TEMP}/db-replay"
+          db="${RUNNER_TEMP}/db-opt-s"
           BLOOD_DB="$db" blood --db "$db" build d3d12_replay.main --release --opt s -o "${D3D12_REPLAY}"
           rm -rf "$db"
 
@@ -343,7 +364,7 @@ jobs:
             --port-factory "${PORT_FACTORY}" \
             --suite all \
             --mode jit \
-            --cache-dir "${RUNNER_TEMP}/guest-corpus-cache" \
+            --cache-dir "${CORPUS_CACHE_DIR}" \
             --json "${RUNNER_TEMP}/guest_corpus.json"
 
       - name: Guest benchmark suite (port-factory bench)

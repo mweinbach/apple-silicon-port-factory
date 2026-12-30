@@ -100,17 +100,18 @@ else
     rm -rf "$stage/.db-runner"
 fi
 
+# `port-factory` and `d3d12-replay` share the identical `--release --opt s` profile
+# and overlap on shader/DXIL/Metal packages, so reuse one isolated DB sequentially.
 if [ -n "$prebuilt_factory" ]; then
     copy_prebuilt "$prebuilt_factory" "$stage/bin/port-factory" PORT_FACTORY
 else
     require_blood
     (
         cd blood
-        BLOOD_DB="$stage/.db-factory" "$BLOOD" --db "$stage/.db-factory" \
+        BLOOD_DB="$stage/.db-opt-s" "$BLOOD" --db "$stage/.db-opt-s" \
             build port_factory.main --release --opt s -o "$stage/bin/port-factory"
     )
     chmod 755 "$stage/bin/port-factory"
-    rm -rf "$stage/.db-factory"
 fi
 
 if [ -n "$prebuilt_replay" ]; then
@@ -119,12 +120,12 @@ else
     require_blood
     (
         cd blood
-        BLOOD_DB="$stage/.db-replay" "$BLOOD" --db "$stage/.db-replay" \
+        BLOOD_DB="$stage/.db-opt-s" "$BLOOD" --db "$stage/.db-opt-s" \
             build d3d12_replay.main --release --opt s -o "$stage/bin/d3d12-replay"
     )
     chmod 755 "$stage/bin/d3d12-replay"
-    rm -rf "$stage/.db-replay"
 fi
+rm -rf "$stage/.db-opt-s"
 
 unset MACOSX_DEPLOYMENT_TARGET
 
