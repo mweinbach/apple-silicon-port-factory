@@ -44,11 +44,24 @@ import time
 from typing import Any
 
 
+def _default_cache_dir() -> str:
+    env_dir = os.environ.get("PORT_GUEST_CORPUS_CACHE")
+    if env_dir:
+        return env_dir
+    if sys.platform == "darwin":
+        return str(Path.home() / "Library/Caches/port-factory/guest-corpus")
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".cache")
+    return str(base / "port-factory/guest-corpus")
+
+
 CACHE_SCHEMA_VERSION = "v1"
-DEFAULT_CACHE_DIR = "/tmp/blood-guest-corpus-cache"
+DEFAULT_CACHE_DIR = _default_cache_dir()
 DEFAULT_TIMEOUT_SECS = 45.0
 STUBS_TIMEOUT_SECS = 180.0
 SUITES = ("os", "stubs", "abi", "wine", "gpu", "e2e")
+_NON_GPU_SUITES = frozenset({"os", "stubs", "abi", "wine", "e2e"})
+_AOT_ENV_CACHE_KEYS = ("PORT_AOT_OPT", "PORT_AOT_LSE2", "PORT_AOT_CPU_FEATS")
 MODES = ("interp", "jit", "aot", "aot-only", "aot-strict")
 
 
@@ -79,6 +92,7 @@ PASSTHROUGH_ENV_KEYS = (
     "PORT_AOT_STRICT",
     "PORT_AOT_CPU_FEATS",
     "PORT_JIT_LSE2",
+    "PORT_SHADER_CACHE_JOBS",
 )
 
 
@@ -2940,6 +2954,56 @@ def _build_into_dir(
     raise ValueError(f"unknown build_kind: {case.build_kind}")
 
 
+def _touch_ready(ready_file: Path) -> None:
+    # Refresh ready.ok mtime/atime on cache hits so periodic /tmp reapers
+    # (when callers pass --cache-dir /tmp/...) do not delete ready.ok while
+    # leaving compiled executables behind.
+    try:
+        os.utime(ready_file, None)
+    except OSError:
+        pass
+
+
+def _publish_cache_dir(
+    tmp_stage: Path,
+    slot_dir: Path,
+    required_files: tuple[str, ...],
+) -> None:
+    ready_file = slot_dir / "ready.ok"
+    (tmp_stage / "ready.ok").write_text("ok\n", encoding="ascii")
+    try:
+        os.replace(tmp_stage, slot_dir)
+        return
+    except OSError:
+        if ready_file.is_file() and all((slot_dir / f).is_file() for f in required_files):
+            _touch_ready(ready_file)
+            return
+        # Recover from a poisoned/incomplete slot directory (e.g. crash or
+        # /tmp reaper deleting ready.ok) where os.replace fails with ENOTEMPTY.
+        stale_dir = slot_dir.parent / f".stale-{slot_dir.name[:12]}-{os.getpid()}-{threading.get_ident()}"
+        moved_stale = False
+        try:
+            os.replace(slot_dir, stale_dir)
+            moved_stale = True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            if ready_file.is_file() and all((slot_dir / f).is_file() for f in required_files):
+                _touch_ready(ready_file)
+                return
+            shutil.rmtree(slot_dir, ignore_errors=True)
+        try:
+            os.replace(tmp_stage, slot_dir)
+        except OSError:
+            if ready_file.is_file() and all((slot_dir / f).is_file() for f in required_files):
+                _touch_ready(ready_file)
+                return
+            raise
+        finally:
+            if moved_stale:
+                shutil.rmtree(stale_dir, ignore_errors=True)
+
+
 def ensure_compiled(
     case: TestCase,
     tools: Toolchain,
@@ -2975,6 +3039,7 @@ def ensure_compiled(
     ready_file = slot_dir / "ready.ok"
 
     if ready_file.is_file() and all((slot_dir / f).is_file() for f in expected):
+        _touch_ready(ready_file)
         return CompiledArtifacts(
             exe_name=expected[0],
             files={f: slot_dir / f for f in expected},
@@ -2995,13 +3060,7 @@ def ensure_compiled(
             if not built.is_file():
                 raise CompileError(f"expected compiled artifact missing: {fname}")
             shutil.copy2(built, tmp_stage / fname)
-        (tmp_stage / "ready.ok").write_text("ok\n", encoding="ascii")
-        try:
-            os.replace(tmp_stage, slot_dir)
-        except OSError:
-            # Another concurrent worker populated the identical content-addressed slot.
-            if not (ready_file.is_file() and all((slot_dir / f).is_file() for f in expected)):
-                raise
+        _publish_cache_dir(tmp_stage, slot_dir, tuple(expected))
     finally:
         shutil.rmtree(tmp_build, ignore_errors=True)
         shutil.rmtree(tmp_stage, ignore_errors=True)
@@ -3103,6 +3162,73 @@ def _has_aot_file(aot_dir: Path) -> bool:
     return any(p.is_file() and p.suffix.lower() == ".aot" for p in aot_dir.rglob("*"))
 
 
+_RUNNER_KEY_LOCK = threading.Lock()
+_RUNNER_KEY_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _hash_file_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _runner_cache_key(caps: RunnerCaps) -> str:
+    resolved = str(caps.path.resolve())
+    st = caps.path.stat()
+    sig = (resolved, st.st_size, st.st_mtime_ns)
+    with _RUNNER_KEY_LOCK:
+        cached = _RUNNER_KEY_CACHE.get(sig)
+    if cached is not None:
+        return cached
+    digest = _hash_file_sha256(caps.path)
+    with _RUNNER_KEY_LOCK:
+        _RUNNER_KEY_CACHE[sig] = digest
+    return digest
+
+
+def _compute_aot_cache_key(
+    runner_key: str,
+    caps: RunnerCaps,
+    exe_path: Path,
+    drive_c: Path,
+) -> str:
+    h = hashlib.sha256()
+    h.update(f"aot-v1\0{CACHE_SCHEMA_VERSION}\0{runner_key}\0".encode("utf-8"))
+    h.update(f"max_blocks={int(caps.has_aot_max_blocks)}\0".encode("utf-8"))
+    for k in _AOT_ENV_CACHE_KEYS:
+        h.update(f"{k}={os.environ.get(k, '')}\0".encode("utf-8"))
+    h.update(f"exe:{exe_path.name}:{_hash_file_sha256(exe_path)}\0".encode("utf-8"))
+    if exe_path.suffix.lower() == ".exe":
+        seen: set[Path] = {exe_path.resolve()}
+        for scope, sdir in (("bin", exe_path.parent), ("sys32", drive_c / "Windows/system32")):
+            if not sdir.is_dir():
+                continue
+            for cand in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+                if cand.suffix.lower() not in _COMPANION_PE_SUFFIXES:
+                    continue
+                if not _is_pe32_plus_image(cand):
+                    continue
+                resolved = cand.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                h.update(f"{scope}:{cand.name}:{_hash_file_sha256(cand)}\0".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _copy_aot_tree(src_dir: Path, dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.rglob("*"):
+        if not item.is_file() or item.name == "ready.ok":
+            continue
+        rel = item.relative_to(src_dir)
+        out = dst_dir / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, out)
+
+
 def _populate_guest_system32(drive_c: Path, artifacts: CompiledArtifacts) -> None:
     sys32 = drive_c / "Windows/system32"
     sys32.mkdir(parents=True, exist_ok=True)
@@ -3202,6 +3328,8 @@ def _invoke_prewarm(
     timeout: float,
     expect_aot: bool = True,
     tag: str = "prewarm",
+    aot_cache_dir: Path | None = None,
+    runner_key: str | None = None,
 ) -> _ExecFailure | None:
     drive_c = work_dir / f"drive_c-{tag}"
     log_dir = work_dir / f"logs-{tag}"
@@ -3211,46 +3339,76 @@ def _invoke_prewarm(
     if is_ime or artifacts.exe_name == "file_permissions.exe":
         _populate_guest_system32(drive_c, artifacts)
 
-    env = _clean_runner_env(repo_root, drive_c, aot_dir, log_dir, pso_dir)
-    fail, combined, rc = _prewarm_single_pe(caps, exe_path, aot_dir, env, timeout, log_dir, tag)
-    if fail is not None:
-        return fail
-    has_aot = _has_aot_file(aot_dir)
-    if expect_aot and not has_aot:
-        return _ExecFailure("failed", "runtime_error", rc, f"{tag} produced no .aot cache file", combined)
-    if not expect_aot:
-        if has_aot:
-            return _ExecFailure("failed", "runtime_error", rc, f"{tag} unexpectedly produced .aot file", combined)
-        if not caps.is_blood and ("skipping non-PE32+" not in combined or "SKIPPED" not in combined):
-            return _ExecFailure(
-                "failed",
-                "missing_marker",
-                rc,
-                f"{tag} missing Rust PE32 skip markers",
-                combined,
+    slot_dir: Path | None = None
+    stage_dir: Path | None = None
+    target_aot_dir = aot_dir
+    if expect_aot and aot_cache_dir is not None and runner_key:
+        try:
+            aot_digest = _compute_aot_cache_key(runner_key, caps, exe_path, drive_c)
+            slot_dir = aot_cache_dir / runner_key[:16] / aot_digest[:2] / aot_digest
+            ready_file = slot_dir / "ready.ok"
+            if ready_file.is_file() and _has_aot_file(slot_dir):
+                _touch_ready(ready_file)
+                _copy_aot_tree(slot_dir, aot_dir)
+                return None
+            slot_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage_dir = Path(
+                tempfile.mkdtemp(prefix=f".aot-stage-{aot_digest[:12]}-", dir=str(slot_dir.parent))
             )
-    if expect_aot and exe_path.suffix.lower() == ".exe":
-        seen: set[Path] = {exe_path.resolve()}
-        for sdir in (exe_path.parent, drive_c / "Windows/system32"):
-            if not sdir.is_dir():
-                continue
-            for cand in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
-                if cand.suffix.lower() not in _COMPANION_PE_SUFFIXES:
-                    continue
-                if not _is_pe32_plus_image(cand):
-                    continue
-                resolved = cand.resolve()
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                c_log = work_dir / f"logs-{tag}-{cand.name}"
-                c_log.mkdir(parents=True, exist_ok=True)
-                c_env = _clean_runner_env(repo_root, drive_c, aot_dir, c_log, pso_dir)
-                c_fail, _, _ = _prewarm_single_pe(
-                    caps, cand, aot_dir, c_env, timeout, c_log, f"{tag}:{cand.name}"
+            target_aot_dir = stage_dir
+        except OSError:
+            slot_dir = None
+            stage_dir = None
+            target_aot_dir = aot_dir
+
+    prewarm_extra: dict[str, str | None] = {"PORT_SHADER_CACHE_JOBS": "0"}
+    try:
+        env = _clean_runner_env(repo_root, drive_c, target_aot_dir, log_dir, pso_dir, prewarm_extra)
+        fail, combined, rc = _prewarm_single_pe(caps, exe_path, target_aot_dir, env, timeout, log_dir, tag)
+        if fail is not None:
+            return fail
+        has_aot = _has_aot_file(target_aot_dir)
+        if expect_aot and not has_aot:
+            return _ExecFailure("failed", "runtime_error", rc, f"{tag} produced no .aot cache file", combined)
+        if not expect_aot:
+            if has_aot:
+                return _ExecFailure("failed", "runtime_error", rc, f"{tag} unexpectedly produced .aot file", combined)
+            if not caps.is_blood and ("skipping non-PE32+" not in combined or "SKIPPED" not in combined):
+                return _ExecFailure(
+                    "failed",
+                    "missing_marker",
+                    rc,
+                    f"{tag} missing Rust PE32 skip markers",
+                    combined,
                 )
-                if c_fail is not None:
-                    return c_fail
+        if expect_aot and exe_path.suffix.lower() == ".exe":
+            seen: set[Path] = {exe_path.resolve()}
+            for sdir in (exe_path.parent, drive_c / "Windows/system32"):
+                if not sdir.is_dir():
+                    continue
+                for cand in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+                    if cand.suffix.lower() not in _COMPANION_PE_SUFFIXES:
+                        continue
+                    if not _is_pe32_plus_image(cand):
+                        continue
+                    resolved = cand.resolve()
+                    if resolved in seen:
+                        continue
+                    seen.add(resolved)
+                    c_log = work_dir / f"logs-{tag}-{cand.name}"
+                    c_log.mkdir(parents=True, exist_ok=True)
+                    c_env = _clean_runner_env(repo_root, drive_c, target_aot_dir, c_log, pso_dir, prewarm_extra)
+                    c_fail, _, _ = _prewarm_single_pe(
+                        caps, cand, target_aot_dir, c_env, timeout, c_log, f"{tag}:{cand.name}"
+                    )
+                    if c_fail is not None:
+                        return c_fail
+        if stage_dir is not None and slot_dir is not None:
+            _publish_cache_dir(stage_dir, slot_dir, ())
+            _copy_aot_tree(slot_dir, aot_dir)
+    finally:
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
     return None
 
 
@@ -3276,6 +3434,7 @@ def _invoke_once(
     windowed: bool = False,
     tag: str | None = None,
     out_log: list[str] | None = None,
+    suite: str | None = None,
 ) -> _ExecFailure | None:
     run_tag = tag or mode
     drive_c = work_dir / f"drive_c-{run_tag}"
@@ -3360,6 +3519,8 @@ def _invoke_once(
     if extra_runner_args:
         cmd.extend(extra_runner_args)
 
+    if suite in _NON_GPU_SUITES and "PORT_SHADER_CACHE_JOBS" not in os.environ:
+        mode_env.setdefault("PORT_SHADER_CACHE_JOBS", "0")
     if extra_env:
         mode_env.update(extra_env)
     env = _clean_runner_env(repo_root, drive_c, aot_dir, log_dir, pso_dir, mode_env)
@@ -5011,6 +5172,8 @@ def _run_case_mode(
     timeout: float,
     keep_tmp: bool,
     sub_artifacts: list[CompiledArtifacts] | None = None,
+    aot_cache_dir: Path | None = None,
+    runner_key: str | None = None,
 ) -> TestResult:
     t0 = time.monotonic()
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", case.name)[:48]
@@ -5042,7 +5205,8 @@ def _run_case_mode(
                 aot_dir = sub_dir / "aot"
                 if _mode_uses_aot(mode):
                     failure = _invoke_prewarm(
-                        caps, repo_root, exe_path, sub_dir, aot_dir, artifacts, is_ime, timeout
+                        caps, repo_root, exe_path, sub_dir, aot_dir, artifacts, is_ime, timeout,
+                        aot_cache_dir=aot_cache_dir, runner_key=runner_key,
                     )
                     if failure is not None:
                         failure.reason = f"[case={sub}] {failure.reason}"
@@ -5059,6 +5223,7 @@ def _run_case_mode(
                     is_ime,
                     timeout,
                     needs_removable=case.needs_removable,
+                    suite=case.suite,
                 )
                 if failure is not None:
                     failure.reason = f"[case={sub}] {failure.reason}"
@@ -5080,7 +5245,8 @@ def _run_case_mode(
             aot_dir = tmp_dir / "aot"
             if _mode_uses_aot(mode):
                 failure = _invoke_prewarm(
-                    caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, is_ime, timeout
+                    caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, is_ime, timeout,
+                    aot_cache_dir=aot_cache_dir, runner_key=runner_key,
                 )
             if failure is None:
                 failure = _invoke_once(
@@ -5101,6 +5267,7 @@ def _run_case_mode(
                     allow_forbidden=case.allow_forbidden,
                     forbidden_markers=case.forbidden_markers,
                     windowed=case.windowed,
+                    suite=case.suite,
                 )
             if failure is None and case.extra_kind == "cpu_topo":
                 cap_below = 2 if host_cpu.logical > 2 else 1
@@ -5206,6 +5373,8 @@ def _execute_case(
     keep_tmp: bool,
     compile_only: bool,
     stop_event: threading.Event,
+    aot_cache_dir: Path | None = None,
+    runner_key: str | None = None,
 ) -> list[TestResult]:
     if stop_event.is_set():
         return []
@@ -5304,6 +5473,8 @@ def _execute_case(
                 timeout,
                 keep_tmp,
                 sub_artifacts=sub_artifacts,
+                aot_cache_dir=aot_cache_dir,
+                runner_key=runner_key,
             )
         )
     return results
@@ -5495,7 +5666,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cache-dir",
         type=Path,
         default=Path(DEFAULT_CACHE_DIR),
-        help=f"Directory caching compiled PE artifacts by SHA-256 (default: {DEFAULT_CACHE_DIR}).",
+        help=f"Directory caching compiled PE and prewarmed AOT artifacts by SHA-256 (default: {DEFAULT_CACHE_DIR}, env: PORT_GUEST_CORPUS_CACHE).",
+    )
+    p.add_argument(
+        "--no-aot-cache",
+        action="store_true",
+        help="Disable reusing cached prewarmed .aot artifacts under --cache-dir.",
     )
     p.add_argument(
         "--timeout",
@@ -5639,6 +5815,11 @@ def main(argv: list[str] | None = None) -> int:
     }
     cache_dir = args.cache_dir.expanduser().resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
+    aot_cache_dir: Path | None = None
+    runner_key: str | None = None
+    if not args.compile_only and not args.no_aot_cache and caps is not None and any(_mode_uses_aot(m) for m in modes):
+        aot_cache_dir = cache_dir / "aot"
+        runner_key = _runner_cache_key(caps)
     host_cpu = detect_host_cpu()
 
     stop_event = threading.Event()
@@ -5666,6 +5847,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.keep_tmp,
                 args.compile_only,
                 stop_event,
+                aot_cache_dir,
+                runner_key,
             ): case
             for case in cases
         }
