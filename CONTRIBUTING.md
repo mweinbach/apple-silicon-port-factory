@@ -7,11 +7,18 @@ iOS) via Metal 4, MetalFX, and native ARM64 translation.
 Please read [AGENTS.md](AGENTS.md) and [blood/README.md](blood/README.md) alongside this guide
 for detailed package boundaries, build commands, and repo conventions.
 
-The sole active runtime is the **Blood `0.0.26`** workspace under `blood/` (`317` packages). The
+The sole active runtime is the **Blood `0.0.26`** workspace under `blood/` (see [package index](docs/ARCHITECTURE.md)). The
 legacy Rust workspace (`crates/` and `games/alan-wake-2/crates/`) is archived on the
 deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.
 
 ---
+
+## Finding code and validating a change
+
+Use [the workflow guide](docs/WORKFLOW.md) to build with isolated stores, [the generated package index](docs/ARCHITECTURE.md)
+to find owners and consumers, and [the catalog guide](db/README.md) for Win32 export changes.
+A PR that touches a public API includes the DLL/name/ordinal delta, provider limitations,
+and the guest behavior that was tested. If the manifest changes, run `./dev packages --write`.
 
 ## Ground Rules
 
@@ -61,7 +68,7 @@ Win32, x86-64, or graphics fixes in the universal Blood packages:
    optional `steam_app_id`, and runtime flags (`builtin_overrides`, `args`, etc.).
 3. **Prewarm the ARM64 `.aot` block cache and test booting:**
    ```sh
-   scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+   ./dev build runner
    ./out/port-runner --manifest games/<game-id>/game.toml --game-dir /path/to/Game --prewarm-aot
    ./out/port-runner --manifest games/<game-id>/game.toml --game-dir /path/to/Game
    ```
@@ -96,13 +103,12 @@ for g in tools/gen_*.py; do python3 "$g" --check; done
 tools/opsdb.sh doctor --repo .
 
 # 2. Affected package tests & lint (separate isolated DBs!)
-(cd blood && blood --db /tmp/aspf-test-db test packages/<name>)
-(cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/<file>.blood)
+./dev test <name>
+./dev lint packages/<name>/<file>.blood
 
 # 3. Full typecheck (~13.5 GiB RSS) and universal runner build (~46.8 GiB RSS)
-(cd blood && blood --db /tmp/aspf-check-db check --all-errors)
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
-
+./dev check
+./dev build runner
 # 4. macOS SwiftUI launcher tests (if touching macos/ASPF or CLI JSON contracts)
 swift test --package-path macos/ASPF
 ```

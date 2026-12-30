@@ -8,8 +8,8 @@ This repo (**Apple Silicon Port Factory**) is an **experimental** native Apple S
 and renders on Metal 4 with **no Wine, CrossOver, or D3DMetal at runtime**.
 
 It started as an Alan Wake 2 port and grew into a general-purpose, single-repo runtime (zero git
-submodules; `db/` catalogs are plain text). **Blood `0.0.26` under `blood/` (`318` packages, kept
-in place under `blood/`) is the sole active runtime.** The legacy Rust workspace (`crates/`,
+submodules; `db/` catalogs are plain text). **Blood `0.0.26` is the sole active runtime.**
+See the [generated workspace index](docs/ARCHITECTURE.md). The legacy Rust workspace (`crates/`,
 `games/alan-wake-2/crates/`, Rust-only tooling, and the large Alan Wake 2 Git LFS analysis tables)
 is archived on the deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.
 
@@ -76,6 +76,15 @@ Alan Wake 2 runs on the universal `port-runner`; the legacy bespoke `aw2-game` d
 `aw2-data` crates live on `legacy-rust`.
 
 ---
+
+## Developer shortcuts
+
+Search `./dev packages <query>` before changing package boundaries. Run `./dev test <package>`
+for scoped tests, `./dev catalogs registry` for live export changes and `./dev verify` for
+offline gates. See [package map](docs/ARCHITECTURE.md) and [catalog ownership](db/README.md).
+The flat package names and 19 domain archives are build and ABI boundaries. CLI setup,
+profiles and T3 actions use `scripts/blood_db.sh`. Keep `re/ghidra/` and ignored analysis
+tables out of staging. Output retention is documented in [workflow](docs/WORKFLOW.md).
 
 ## Hard rules (and why they exist)
 
@@ -159,7 +168,7 @@ Use this lookup table before you create or edit a file:
 
 ## Blood `0.0.26` build, run, and test commands
 
-The Blood `0.0.26` workspace lives under `blood/` (`318` packages; see
+The Blood `0.0.26` workspace lives under `blood/` (see [the live package index](docs/ARCHITECTURE.md),
 [`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood)).
 Run `blood` commands **from `blood/`** (never inside `blood/packages/<name>`). Run `blood guide`
 for syntax and laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all
@@ -168,7 +177,7 @@ topics.
 **Critical `BLOOD_DB` isolation rules (`blood 0.0.26`):**
 - Always pass a dedicated `--db <isolated>` (or `BLOOD_DB`) per checkout/worker and per build
   profile via `scripts/blood_db.sh path <profile> [--slot <name>]` (rather than shared literal paths
-  like `/tmp/aspf-test-db` that collide across parallel agents/worktrees). **Never reuse a
+  like fixed stores under `/tmp` that collide across parallel agents/worktrees). **Never reuse a
   `BLOOD_DB` across worktrees** or run concurrent `blood` invocations against the same store (aborts
   with exit `2`).
 - **Never run `blood test` in the same `BLOOD_DB` after `blood lint`**, and never mix `--release`
@@ -222,7 +231,7 @@ tools/opsdb.sh win32-audit /path/to/game/
 tools/opsdb.sh runtime-audit /path/to/game/        # static MXCSR/x87/AVX-narrow/sync/RWX hazard scan
 tools/opsdb.sh verify-x86 /path/to/game/ --oracle  # offline 4-tier diff verify + Rosetta 2 oracle
 tools/opsdb.sh aot-prewarm /path/to/game.exe
-tools/opsdb.sh scan /path/to/game/ --record
+tools/opsdb.sh scan /path/to/game/
 
 # Generators, hygiene, and macOS SwiftUI host tests
 for g in tools/gen_*.py; do python3 "$g" --check; done
@@ -258,7 +267,9 @@ Key host paths and env vars:
   `"dxil-metal/pso-manifest-digest/v1"`, and `"port-factory/vulkan-program/v1"` unchanged in
   `shader-types` and `pso-manifest` so on-disk `.metallib`/PSO caches stay valid.
 - **Catalog sync after the Rust cutover.**
-  `db/win32_apis.tsv` is the canonical catalog and `db/isa_coverage.tsv` exhaustive `iced_x86`
+  `db/win32_apis.tsv` contains export keys, binding providers and behavior limits. Review the
+  [catalog rules](db/README.md). Run `./dev catalogs registry` for the live universal registry.
+  `db/isa_coverage.tsv` exhaustive `iced_x86`
   regeneration is frozen from `legacy-rust`. Keep `tools/opsdb.sh doctor --repo .` and
   `for g in tools/gen_*.py; do python3 "$g" --check; done` green.
 - **Zsh `$path` trap.**

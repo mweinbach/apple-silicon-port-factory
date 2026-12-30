@@ -1,11 +1,17 @@
 # Documentation Index (`docs/`)
 
-Index of all 45 top-level documentation files in `docs/`, grouped by subsystem. The sole active
-runtime is the **Blood `0.0.26`** workspace under `blood/` (`317` packages); the legacy Rust
-workspace (`crates/`) is archived on the deletion-protected `legacy-rust` branch
+The [package index](ARCHITECTURE.md) describes the active Blood workspace.
+The legacy Rust workspace is on the deletion-protected `legacy-rust` branch
 (`archive/legacy-rust` tag). Documents marked *(archived)* carry an archive banner pointing to
 `legacy-rust`. For historical design memos and experiment notes, see
 [`docs/design/README.md`](design/README.md).
+
+## Daily reference
+
+- [Local development](WORKFLOW.md) covers commands, compiler stores and generated output.
+- [Architecture](ARCHITECTURE.md) maps subsystems to packages, tests and consumers.
+- [Catalogs](../db/README.md) covers providers, ownership and live export validation.
+- [Project history](history/README.md) retains detailed verification records.
 
 ## Status, Planning & Releases
 

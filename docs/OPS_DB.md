@@ -1,37 +1,29 @@
 # Factory CLI (`blood/packages/port-factory`), Ops DB, Win32 DB & Virtual Filesystem
 
-`blood/packages/port-factory` (with helper packages `factory-{catalogs,doctor,bundle,ios-sign,json,report,store}`)
-is the analysis, auditing, precompilation, and packaging toolkit for the port factory (`91`
-canonical commands). Run it via `./tools/opsdb.sh <command>` (or directly via a built
-`port-factory` binary; `tools/opsdb.sh` uses `$PORT_FACTORY` if executable, else `port-factory` on
-`PATH`, else builds `port_factory.main --release --opt s` from `blood/` in an isolated `BLOOD_DB`,
-`3.93 GiB` peak RSS on `blood 0.0.26`).
+Use `tools/opsdb.sh <command>` from any directory in the checkout. Run
+`tools/opsdb.sh help` for the current command list. See [developer setup](WORKFLOW.md)
+and [catalog ownership](../db/README.md) before changing a table.
 
-*(The legacy Rust `crates/port-factory` and `cargo opsdb` alias are archived on `legacy-rust`.)*
-
----
 
 ## 1. Architecture & Catalogs
 
-`doctor` validates the checked-in `db/*.tsv` catalogs (`db/ops_x86_to_arm64.tsv`,
-`db/win32_apis.tsv`, `db/isa_coverage.tsv`, `db/shader_formats.tsv`, `db/game_profiles.tsv`,
-`db/stub_inventory.tsv`, `db/compatibility.tsv`, `db/a64_*.tsv`) and the `<!-- opsdb:catalog -->`
-block in `docs/STATUS.md`. When `crates/` is absent (post-cutover), `doctor` validates
-`db/win32_apis.tsv` and `db/stub_inventory.tsv` schemas directly without scanning `crates/`, and
-skips disk-existence checks for archived `crates/...` source links.
+Doctor checks generated formats against their owning Blood libraries. The Win32
+API check enforces schema, unique keys, canonical bytes, reviewed receiver data,
+and the catalog totals in [Status](STATUS.md#catalog-totals). The Wine supplement
+is distinct from native providers. `./dev catalogs registry` checks the active
+universal runner. A binding alone cannot determine API maturity.
 
 | Component | Code & Data | What it does |
 |---|---|---|
 | **x86-64 → ARM64 Ops DB** | `blood/packages/factory-catalogs/ops_db_{gp,simd}.blood`, `db/ops_x86_to_arm64.tsv` | Groups mnemonics by implementation tier, with vector counts. [Current totals and known gaps](STATUS.md#catalog-totals) |
-| **x86-64 ISA Coverage Ledger** | `blood/packages/factory-doctor/`, `db/isa_coverage.tsv` | Validates schema, `ops_db`, and live `x86-jit` `942/942` `Arm64` mnemonics. Exhaustive `iced_x86::Code` regeneration of `db/isa_coverage.tsv` is frozen from `legacy-rust`. Checked by `doctor`. |
+| **x86-64 ISA Coverage Ledger** | `blood/packages/factory-doctor/`, `db/isa_coverage.tsv` | Validates schema, `ops_db`, and live `x86-jit` `942/942` `Arm64` mnemonics. Exhaustive `iced_x86::Code` regeneration of `db/isa_coverage.tsv` is frozen from `the pre-cutover snapshot`. Checked by `doctor`. |
 | **A64 encoding forms and JIT emitter matches** | [A64 catalog](../db/a64_encodings.tsv), [emitter matches](../db/a64_emitter_matches.tsv) | Look up an Arm operation's encodings, operand fields and feature requirements, or find the form used by a JIT test word. [Verification and regeneration](DIAGNOSTICS.md#check-the-a64-words-emitted-by-the-jit) |
-| **Win32 API DB** | `blood/packages/factory-catalogs/`, `db/win32_apis.tsv` | Canonical catalog indexing exports by DLL, symbol, ordinal and implementation kind. Supports `api-ms-win-*` normalization and `kernel32 ↔ ntdll` forwarding. |
-| **PE Coverage Scanner** | `blood/packages/port-factory/`, `db/ops_profiles.tsv` | Disassembles any Windows x86-64 `.exe`/`.dll` and measures ARM64 JIT coverage, instruction mix, and Win32 import readiness. |
+| **Win32 API catalog** | [Compact Win32 data](../db/win32_apis.tsv) and [registry evidence](../db/win32_registry.tsv) | Review export identity, source provider and limitations independently. |
+| **PE coverage** | `blood/packages/port-factory/` | Inspect PE32+ code with the live Blood decoder. Historical `db/ops_profiles.tsv` is read-only. |
 | **Offline `.aot` & PSO Prewarmers** | `blood/packages/x86-aot-cache/`, `port-factory {aot-prewarm,pso-prewarm}` | Drives `port-runner --prewarm-aot` to compile PE `.pdata` + exports + entry + static CFG closures into relocatable ARM64 `.aot` block caches ahead of launch, and drives portable `PsoManifest` inspection, `.app` bundle export (zero `*.mtl4a`), offline `MTL4Archive` prewarming, and strict archive-only cache-hit verification (`--verify`). |
 | **Auditors** | `blood/packages/port-factory/`, `factory-report/` | Audits anti-cheat / direct syscalls / VEH traps, .NET CLR / ReadyToRun / Unity Mono / IL2CPP, desktop/GPU capabilities, embedded shaders, and known engine profiles (`db/game_profiles.tsv`, `db/shader_formats.tsv`). |
 | **Steam Scanner & `.app` Bundler** | `blood/packages/factory-bundle/`, `factory-store/`, `port-factory` | Scans macOS/CrossOver/Heroic Steam libraries, runs `installscript.vdf` post-install, and packages self-contained macOS apps with [signed ARM64 code](OPTIMIZING_AOT.md#signed-apps). Use `--no-static-aot` for a prewarmed disk cache and JIT. |
 | **iOS Bundler & Storage Optimizer** | `blood/packages/factory-bundle/`, `factory-ios-sign/`, `bink2-codec/` | Packages any Windows game into a signed ARM64 iOS `.app`/`.ipa` with static `.aot.o` code, trimmed runtime-only `ShaderCache/`, and opt-in storage optimization (`optimize-assets` / `ios-bundle --optimize-storage`). Calls `scripts/build_ios_staticlibs.sh` directly. |
-| **Scaffolding & Prototype Rust AOT** | `cmd_scaffold.blood`, `cmd_aot_rust.blood` | `aot` / `aot-crate` remain in the CLI and emit standalone Rust snippets/crates; `scaffold-op` and `scaffold-dll` return honest errors when archived `crates/` is absent. |
 | **Diagnostic & Verification Toolkit** | `port-factory`, `x86-verify`, `tools/debug/{x86_oracle,bisect_runtime,live_probe}.py` | Static runtime-hazard auditing (`runtime-audit`), offline differential verification (`verify-x86 --oracle`), Rosetta 2 x86-64 snapshot replay (`oracle`), knob-matrix + VA bisection (`bisect-runtime`), frame-paced game automation (`live-probe`), and `PORT_NAN_TRACE` runner (`nan-trace`). See [docs/DIAGNOSTICS.md](DIAGNOSTICS.md). |
 | **Virtual Windows VFS** | `blood/packages/port-factory/`, `port-manifest/` | Maps standard Windows paths and env vars onto `~/Translator`. |
 
@@ -41,8 +33,8 @@ skips disk-existence checks for archived `crates/...` source links.
 
 ### Auditing a new game or binary
 ```sh
-# 1. Measure x86-64 -> ARM64 instruction coverage (add --record to log to db/ops_profiles.tsv)
-tools/opsdb.sh scan /path/to/Game/ --record
+# Measure translation coverage without changing the checked-in observations.
+tools/opsdb.sh scan /path/to/Game/
 
 # 2. Check which Win32/CRT/middleware imports are implemented vs missing
 tools/opsdb.sh win32-audit /path/to/Game/
@@ -86,12 +78,12 @@ executing thread, including the configured `PORT_NUM_CPUS` count. Leaf 0xD repor
 832-byte x87/SSE/YMM image with YMM upper halves at byte 576. Its state mask is independent
 of the SIMD instruction families exposed for application dispatch.
 
-### Syncing & querying the Ops and Win32 databases
+### Updating and querying the operation and Win32 catalogs
 ```sh
-# Query the canonical Win32 catalog (win32-sync returns an honest error when archived crates/ is absent)
+# Query reviewed export policy. Use the live registry check after a change.
 tools/opsdb.sh win32-stats --search VirtualAlloc
 
-# Ops DB & ISA coverage ledger queries (db/isa_coverage.tsv exhaustive iced_x86 regen is frozen from legacy-rust)
+# Ops DB & ISA coverage ledger queries (db/isa_coverage.tsv exhaustive iced_x86 regen is frozen from the pre-cutover snapshot)
 tools/opsdb.sh ops-db --sync
 tools/opsdb.sh stats
 tools/opsdb.sh isa-coverage
@@ -125,10 +117,6 @@ tools/opsdb.sh nan-trace games/<id>/game.toml --game-dir /path/to/Game --dump-di
 tools/opsdb.sh oracle out/snaps/ --mxcsr 0x9fc0
 ```
 See [docs/DIAGNOSTICS.md](DIAGNOSTICS.md) for the full 5-stage debugging workflow and env-var reference.
-
-### Scaffolding new ops and Win32 DLLs
-*(Note: `scaffold-op` and `scaffold-dll` remain in the CLI surface but target archived
-`crates/` paths, so they return an honest error when `crates/` is absent.)*
 
 ### Shaders & Steam `.app` packaging
 ```sh
@@ -219,7 +207,7 @@ shaders and AOT caches from app containers. Keep captures needed for future buil
 Build the developer distribution with **Blood `0.0.26`** (high-RAM Apple Silicon Mac, `>= 64 GiB`),
 Python 3, Xcode, and its Metal toolchain. `scripts/build_runtime_sdk.sh` stages Blood's `3`
 binaries (`bin/port-runner`, `bin/port-factory`, `bin/d3d12-replay`, `24` required entries total —
-the `9` Rust-only shader-kit/launcher tools and `libport_loader.a` are retired to `legacy-rust`).
+the `9` Rust-only shader-kit/launcher tools and `libport_loader.a` are retired to `the pre-cutover snapshot`).
 The iOS device staticlibs (`lib/ios/libport_ios_host_ios.a` and `lib/ios/libaspf_cryptokit.a`) are
 included when the iPhoneOS SDK is installed. Use `--with-ios` to require them or `--without-ios`
 to omit them.
@@ -267,9 +255,9 @@ The `msc_mode` check in `bundle-verify` distinguishes `native-no-msc`, `sealed-n
 Both `steam-port` and `steam-convert` accept `--manifest FILE`. Use game-relative paths for
 `exe` and `working_dir`. The guest starts in the executable's directory when `working_dir`
 is absent. The `[launch_env]` table supplies guest variables only. Use `--no-static-aot`
-to select disk caching and JIT. Use `aot` or `aot-crate` for prototype Rust translation.
+to select disk caching and JIT. Use `aot-prewarm` and `aot-static-obj` for native caches and linkable objects.
 App builds launch `port-runner` with signed `Contents/Resources/launcher.json` (the legacy
-`port-game-launcher` binary was retired to `legacy-rust`).
+`port-game-launcher` binary was retired to `the pre-cutover snapshot`).
 
 The packager filters redistributable installers and writes Steam metadata into the
 staged payload. Rebuilding an existing development app requires a volume supporting
@@ -279,18 +267,6 @@ the virtual C drive live under
 directory without `HOME`. Existing `TRANSLATOR_HOME` and `AW2_DRIVE_C` overrides still apply.
 The bundled caches are read-only seeds. A successful local verification does not
 establish notarization, Steam IPC access or compatibility with a different GPU family.
-
-### Prototype Static Rust AOT (small C-leaf DLLs only)
-For large games, `x86-runtime`'s ARM64 block JIT + `.aot` machine-code cache is the primary engine.
-For small self-contained C libraries (such as `zlib1.dll`), `port-factory` also includes an
-experimental PE → Rust transpiler (`aot` / `aot-crate`). At runtime, `port-runner` only activates
-compiled Rust AOT entries flagged `aw2_aot_entry_fully_lowered` so partially lowered functions fall
-back safely to `x86-runtime`.
-
-```sh
-tools/opsdb.sh aot /path/to/zlib1.dll --out out/zlib1_aot.rs
-tools/opsdb.sh aot-crate /path/to/zlib1.dll --out out/aot_zlib1
-```
 
 ---
 
@@ -381,7 +357,7 @@ synthesizes representative `reg` and `mem` forms from `OpCodeInfo` (round-trippe
 |---|---|
 | `Arm64` | Lowered to `FastOp` and compiled to native ARM64/NEON in JIT & `.aot` |
 | `FastInterpreter` | Lowered to `FastOp` but executed in the pre-decoded fast interpreter |
-| `MmxDispatch` | Legacy MMX / MMX-aliased op routed through `emu/mmx.rs` |
+| `MmxDispatch` | Legacy MMX / MMX-aliased op routed through `blood/packages/x86-mmx` |
 | `GenericDispatch` | Generic `iced-x86` interpreter dispatch (or unimplemented) |
 | `Boundary` | User-mode guest trap/syscall boundary (`int3`, `int1`, `int`, `ud0..2`, `syscall`, `sysenter`) |
 
@@ -396,7 +372,7 @@ fails if any advertised extension regresses or falls outside the explicit, justi
 tools/opsdb.sh isa-coverage          # human-readable summary by CpuidFeature and catalog family
 tools/opsdb.sh isa-coverage --json   # versioned JSON envelope for dashboards/CI
 ```
-*(Exhaustive `iced_x86` regeneration of `db/isa_coverage.tsv` is frozen from `legacy-rust`; Blood
+*(Exhaustive `iced_x86` regeneration of `db/isa_coverage.tsv` is frozen from `the pre-cutover snapshot`; Blood
 `isa-coverage` validates schema, `ops_db`, and live `x86-jit` `942/942` mnemonics.)*
 
 ---
@@ -448,7 +424,7 @@ Emulating 512-bit AVX-512 honestly requires:
    expansion, FPCR override save/restore, and fault suppression on masked-off memory lanes.
 3. **XSAVE / `CONTEXT` ABI expansion**: Advertising `XCR0[7:5] = 0b111` grows the guest XSAVE area
    from 832 bytes to **2,688 bytes** (opmask 64B + `ZMM_Hi256` 512B + `Hi16_ZMM` 1,024B), requiring
-   full `xstate.rs`, SEH/VEH `CONTEXT_XSTATE`, and `RtlCaptureContext` / `GetEnabledXStateFeatures`
+   full the `x86-cpu` extended-state helpers, SEH/VEH `CONTEXT_XSTATE`, and `RtlCaptureContext` / `GetEnabledXStateFeatures`
    updates across `x86-runtime` and `win32-rt`.
 4. **EVEX decoder & JIT surface area**: Hundreds of EVEX-only opcodes (`vpermt2*`, `vcompress*`,
    `vexpand*`, `vconflict*`, `vternlog*`, `vscatter*`, `kadd*`/`kand*`/`kshift*`) plus strict
@@ -456,7 +432,7 @@ Emulating 512-bit AVX-512 honestly requires:
 
 Because shipping PC games always provide AVX2/SSE4.2 dispatch paths when `CPUID` leaves AVX-512 and
 `XCR0[7:5]` clear, keeping AVX-512 unadvertised avoids massive complexity and code-size bloat with
-zero compatibility loss. A future AVX-512 track would start by extending `Cpu` + `xstate.rs` +
-`win32-rt` XSTATE context frames to 2,688 bytes, adding EVEX decoding in `fast/decode.rs`, and
+zero compatibility loss. A future AVX-512 track would start by extending `Cpu` + the `x86-cpu` extended-state helpers +
+`win32-rt` XSTATE context frames to 2,688 bytes, adding EVEX decoding in the `x86-decode-ext` decoder, and
 implementing `k0..k7` mask registers and 4-lane NEON splitting behind an explicit opt-in gate before
 flipping `XCR0[7:5]` and CPUID bits.

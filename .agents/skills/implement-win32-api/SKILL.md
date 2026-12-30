@@ -28,8 +28,7 @@ COM, and the catalog of already-implemented native middleware runtimes), read
      Schannel/Crypt32/BCrypt/WinVerifyTrust, and GameInput already exist under `blood/packages/win32-*`.
    - Reproduce with `port-runner`, adding `-v` / `--trace` or `--no-run`. Audit a game install up
      front with `tools/opsdb.sh win32-audit /path/to/game/`.
-   - *(Note: `tools/opsdb.sh scaffold-dll` targeted the archived Rust `crates/win32-rt/src/misc/`
-     and returns an honest error when `crates/` is absent.)*
+   - Locate the current provider using `./dev packages <DLL stem>` and `tools/opsdb.sh win32-stats --search <symbol>`.
 
 2. **Verify the exact Windows x64 ABI and contract.**
    - Verify against `third_party/directx-headers`, Microsoft docs, or the retail PE vtable /
@@ -61,27 +60,25 @@ COM, and the catalog of already-implemented native middleware runtimes), read
      (`oo2core_*`, `zstd`, `lz4`) with fake `memcpy`s.
 
 4. **Check sharding, tables & generator sync.**
-   - `146` W2–W5 Win32 leaf packages feed the `19` Stage-3 `staticlib` domain shards
-     (`win32-shard-*`) declared in `blood/data/win32_shards.json`.
+   - Review `blood/data/win32_shards.json` and `./dev packages --check` for active leaf and shard counts.
    - Run all `5` generators and the repo hygiene audit:
      ```sh
      for g in tools/gen_*.py; do python3 "$g" --check; done
      bash scripts/audit_repo_hygiene.sh
      ```
-   - *(Note: the legacy Rust `crates/win32-rt/build.rs` `#[cfg(test)]` scanner and
-     `audit_win32_module.py` script are archived on `legacy-rust`. `win32-sync` also targeted
-     `crates/win32-rt/src` and returns an honest error when `crates/` is absent; `db/win32_apis.tsv`
-     is maintained directly as the canonical catalog and validated by `tools/opsdb.sh doctor`.)*
+   - Follow [catalog ownership](../../../db/README.md). Record partial, failing and stub behavior
+     separately. Run `./dev catalogs registry` with the universal shard profile. Validate the guest
+     ABI and API behavior independently before promoting a provider.
 
 5. **Test and cross-check targets.**
    - Add unit tests covering normal, error, null, and unaligned paths.
    - Run from `blood/` with isolated `BLOOD_DB` dirs (one `packages/<name>` per `blood test`,
      and a separate `BLOOD_DB` for `blood lint`!):
      ```sh
-     (cd blood && blood --db /tmp/aspf-test-db test packages/<win32-pkg>)
-     (cd blood && blood --db /tmp/aspf-lint-db lint packages/<win32-pkg>/<file>.blood)
+     ./dev test <win32-pkg>
+     ./dev lint packages/<win32-pkg>/<file>.blood
      tools/opsdb.sh doctor --repo .
-     scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+     ./dev build runner
      ```
    - For guest-facing behavior, also run relevant suites in `tests/guest-corpus/` via
      `python3 tools/blood_guest_corpus.py --runner ./out/port-runner`.

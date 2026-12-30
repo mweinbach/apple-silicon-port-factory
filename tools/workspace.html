@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>ASPF package explorer</title>
+<style>
+:root{color-scheme:light dark;font:15px/1.5 system-ui,sans-serif;--hair:color-mix(in srgb,CanvasText 20%,transparent);--dim:color-mix(in srgb,CanvasText 70%,Canvas);--teal:light-dark(#006554,#70e1ca);--hi:color-mix(in srgb,var(--teal) 12%,Canvas)}
+body{max-width:1100px;margin:28px auto;padding:0 15px}
+h1,h2,h3,p{margin:0 0 10px}h1{font-size:24px}h2{font-size:18px}
+h3{margin-top:18px;font-size:14px}small,p{color:var(--dim)}
+nav{display:flex;gap:9px;margin:24px 0 8px;flex-wrap:wrap}
+select,input,button{font:inherit;color:inherit;background:Canvas;border:1px solid var(--hair);border-radius:6px;padding:6px 9px;cursor:pointer}
+input{cursor:text;flex:1;min-width:140px}section{display:grid;grid-template-columns:31% 1fr;gap:20px;padding-top:12px;border-top:1px solid var(--hair);margin-top:10px}
+article,aside{min-width:0;overflow-wrap:anywhere}aside{overflow-y:auto;max-height:630px}
+button{font:13px ui-monospace,monospace;text-align:left}aside button{display:block;width:100%;padding:9px;border-color:transparent;overflow-wrap:anywhere}
+button:hover,button[aria-pressed=true]{background:var(--hi);color:var(--teal)}
+button[aria-pressed=true]{font-weight:650}article button{margin:0 4px 5px 0}code{font-size:13px}button:focus-visible,input:focus-visible{outline:2px solid var(--teal)}
+@media(max-width:620px){section{grid-template-columns:1fr}aside{max-height:170px}select{max-width:165px}nav input{flex:1 0 92%}}
+</style>
+<h1>ASPF package explorer</h1>
+<p>Search by directory, namespace, domain or description. Select a dependency to follow it.</p>
+<nav aria-label="Package filters">
+<input id="query" type="search" placeholder="Find a package" aria-label="Package or keyword">
+<select id="area" aria-label="Subsystem"></select>
+<select id="domain" aria-label="Shard"></select>
+</nav>
+<small id="count" aria-live="polite"></small>
+<section><aside id="paths"></aside><article id="info" aria-live="polite"></article></section>
+<script>
+const graph = /*WORKSPACE*/;
+const $ = id => document.getElementById(id);
+const keys = Object.keys(graph);
+function node(parent, tag, content) {
+  const el = document.createElement(tag);
+  el.textContent = content;
+  parent.append(el);
+  return el;
+}
+function select(key, jump) {
+  if (jump) {
+    $('area').value = $('domain').value = $('query').value = '';
+    list(key);
+    $('paths').querySelector('[aria-pressed="true"]').scrollIntoView({block:'nearest'});
+    return;
+  }
+  const info = $('info'), p = graph[key];
+  for(const button of $('paths').children) button.setAttribute('aria-pressed', String(button.dataset.name === key));
+  info.replaceChildren();
+  node(info,'h2',p.name);
+  node(info,'code',p.path+'/package.blood');
+  node(info,'p',p.area + (p.shard ? ' · '+p.shard+' shard' : '') + ' · '+p.tests.length+' test files');
+  if (p.description) node(info,'p',p.description);
+  if (p.files.length) {
+    node(info,'h3','Source files');
+    node(info,'code',p.files.join(' · '));
+  }
+  for (let [label, deps] of [['Direct dependencies',p.depends],['Direct consumers',p.consumers]]) {
+    node(info,'h3',label+' ('+deps.length+')');
+    if(!deps.length) node(info,'small','None declared');
+    for (const k of deps) node(info,'button',graph[k].name).onclick=()=>select(k,true);
+  }
+}
+function list(selected) {
+  let q=$('query').value.trim().toLowerCase(), a=$('area').value, d=$('domain').value;
+  const filtered=keys.filter(k=>{
+    const p=graph[k];
+    return (!a||a===p.area)&&(!d||d===p.shard)&&[p.name,k,p.description,p.shard].join(' ').toLowerCase().includes(q);
+  });
+  const matches=filtered.sort((l,r)=>Number(!graph[l].name.startsWith(q))-Number(!graph[r].name.startsWith(q)));
+  $('paths').replaceChildren();
+  $('count').textContent=matches.length+' of '+keys.length+' packages';
+  for (const k of matches) {
+    const b=node($('paths'),'button',graph[k].name);
+    b.dataset.name=k;
+    b.onclick=()=>select(k,false);
+  }
+  $('paths').scrollTop=0;
+  if (matches.length) select(matches.includes(selected)?selected:matches[0],false);
+  else $('info').textContent='No matching packages. Clear the search or choose a broader domain.';
+}
+for(const [id,field,label] of [['area','area','All subsystems'],['domain','shard','All shards']]){
+  const box=$(id);
+  box.add(new Option(label,''));
+  for (const value of [...new Set(keys.map(k=>graph[k][field]).filter(Boolean))].sort()) box.add(new Option(value,value));
+  box.onchange=()=>list();
+}
+$('query').oninput=()=>list();
+list('port-runner');
+</script>
+</html>

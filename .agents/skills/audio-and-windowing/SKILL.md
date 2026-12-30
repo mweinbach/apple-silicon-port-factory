@@ -69,16 +69,16 @@ keep `blood lint` in a separate `BLOOD_DB` and never reuse a DB across worktrees
 ```sh
 # Windowing, input, TSF, gamepads & HID (one package per call)
 (cd blood && for p in win32-window win32-input win32-dinput win32-setupapi win32-imm32-ext win32-msctf-ext; do
-  blood --db /tmp/aspf-audio-test test "packages/$p" || exit 1
+  "$(git rev-parse --show-toplevel)/dev" test "$p" || exit 1
 done)
 
 # WASAPI + native audio middleware + Wwise 2022.1
 (cd blood && for p in win32-audio win32-xaudio2 win32-fmod-openal-ext win32-dsound win32-bink2 wwise-format wwise-vorbis wwise-dsp wwise-engine; do
-  blood --db /tmp/aspf-audio-test test "packages/$p" || exit 1
+  "$(git rev-parse --show-toplevel)/dev" test "$p" || exit 1
 done)
 
 # Hygiene & runner / iOS staticlib builds (when touching cross-cutting code or native shims)
 bash scripts/audit_repo_hygiene.sh
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./dev build runner
 scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 ```

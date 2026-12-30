@@ -47,7 +47,7 @@ DirectML), DXGI driver version & fullscreen state rules, and CS-thread zero-allo
 Build `d3d12-replay` (`3.27 GiB` peak RSS on Blood `0.0.26`):
 
 ```sh
-(cd blood && blood --db /tmp/aspf-replay-db build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)
+(cd blood && blood --db "$(../scripts/blood_db.sh path replay)" build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)
 AW2_D3D12_TRACE=out/d3d12.trace ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game
 ./out/d3d12-replay out/d3d12.trace --stats
 ./out/d3d12-replay out/d3d12.trace --dump --until 500
@@ -90,7 +90,7 @@ python3 tools/blood_guest_corpus.py --runner ./out/port-runner
 # 4. Hygiene (checks [8/10] zero Metal in win32-*), doctor & runner build
 bash scripts/audit_repo_hygiene.sh
 tools/opsdb.sh doctor --repo .
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./dev build runner
 ```
 
 Confirm **0 Metal validation errors** in stderr. See `docs/D3D12.md` for design details.

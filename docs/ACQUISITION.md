@@ -170,7 +170,7 @@ tools/port-acquire launch-args <app_id> --store epic --json \
   --export-game-toml "games/<id>/game.toml"
 
 # 3. Build universal runner and prewarm ARM64 .aot cache
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+scripts/build_port_runner.sh --release --db "$(scripts/blood_db.sh path runner)" -o out/port-runner
 ./out/port-runner --manifest "games/<id>/game.toml" --game-dir "<game-dir>" --ops-report --no-run
 ./out/port-runner --manifest "games/<id>/game.toml" --game-dir "<game-dir>" --prewarm-aot
 

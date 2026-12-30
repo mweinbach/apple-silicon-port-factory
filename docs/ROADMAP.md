@@ -33,7 +33,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
   Metal-free `win32-rt`, D3D11/Vulkan support, and `games/<id>/game.toml` manifests.
 
 ### Phase 3 — Blood `0.0.25` Rewrite & Cutover ✅
-- **Sole active runtime (`blood/`, `317` packages):** Rewrote the universal runtime, `port-runner`,
+- **Sole active runtime ([Blood workspace](ARCHITECTURE.md) packages):** Rewrote the universal runtime, `port-runner`,
   `port-runner-cli`, `port-ios-host`, `port-factory`, `d3d12-replay`, `x86-*`, `win32-*` (`19`
   Stage-3 `staticlib` domain shards), `d3d12-*`, `vulkan-*`, `dxil-*` / `native-*`, `cubin-metal`,
   `dlss45-metal`, and `wwise-*` in Blood `0.0.25` (now targeting Blood `0.0.26`).

@@ -7,7 +7,7 @@ Use `port-factory shader-inspect` to identify inputs and `shader-convert` to wor
 From the repository root on a build Mac, create a fresh scratch directory. The example writes project-owned shaders and matching test roots. The cache stays inside that directory.
 
 ```sh
-(cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
+(cd blood && blood --db "$(../scripts/blood_db.sh path pf)" build port_factory.main --release --opt s -o ../out/port-factory)
 pf="$PWD/out/port-factory"
 d=$(mktemp -d)
 export PORT_SHADER_BACKEND=inprocess PORT_SHADER_CACHE="$d/cache" PORT_SHADER_CACHE_FALLBACK=0

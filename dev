@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# One entry point for local development. All stores belong to this checkout.
+set -euo pipefail
+root="$(cd "$(dirname "$0")" && pwd -P)"
+cd "$root"
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-32}"
+
+usage() {
+    cat <<'HELP'
+Usage: ./dev COMMAND [ARGS ...]
+  setup                         Check host tools and build port-factory
+  build runner|factory          Build release binaries in out/
+  check [PACKAGE]               Check one package or the entire workspace
+  test PACKAGE [FLAGS...]       Test one package (stage shards for port-runner)
+  lint packages/PATH            Lint in a separate compiler store
+  doctor                        Check catalog drift using the current CLI
+  verify                        Check generated files, hygiene and catalogs
+  catalogs check|registry       Check catalog data or run the universal registry test
+  packages [QUERY] [--reverse]  Find packages, paths and shard ownership
+  packages --html FILE          Write a searchable offline workspace map
+  cache status|plan             Inspect compiler stores or preview stale stores
+  out TYPE NAME                 Create a fresh directory for a build, report or capture
+  clean --dry-run               Preview regenerable stores and build products
+  help                          Show this list
+Use ASPF_DB_SLOT for additional isolated workers. No command deletes experiments or releases.
+HELP
+}
+die() { echo "dev: $*" >&2; exit 2; }
+store_for() {
+    local profile="$1"
+    if [ -n "${ASPF_DB_SLOT:-}" ]; then
+        scripts/blood_db.sh path "$profile" --slot "$ASPF_DB_SLOT" --mkdir
+    else
+        scripts/blood_db.sh path "$profile" --mkdir
+    fi
+}
+pkg_arg() {
+    local pkg="${1#packages/}"
+    [[ "$pkg" =~ ^[a-z0-9][a-z0-9_-]*$ && -f "blood/packages/$pkg/package.blood" ]] || die "unknown package: $1"
+    printf '%s\n' "packages/$pkg"
+}
+case "${1:-help}" in
+    help|--help|-h) usage ;;
+    setup) exec scripts/setup.sh ;;
+    build)
+        target="${2:-}"
+        [ $# -ge 2 ] || die "choose runner or factory"
+        shift 2
+        case "$target" in
+            factory) exec scripts/build_port_factory.sh "$@" ;;
+            runner)
+                [ "$#" = 0 ] || die "use scripts/build_port_runner.sh for custom profiles and an isolated --db"
+                db="$(store_for runner)"
+                mkdir -p out
+                exec scripts/build_port_runner.sh --release --db "$db" -o out/port-runner ;;
+            *) die "unknown build target: $target" ;;
+        esac ;;
+    check|test|lint)
+        verb="$1"; shift
+        case "$verb" in
+            test)
+                [ $# -gt 0 ] || die "test requires one package"
+                pkg="$(pkg_arg "$1")"; shift
+                for arg in "$@"; do
+                    case "$arg" in packages/*|--db|--db=*|--all-reached|--release|--debug|--opt|--opt=*|--lto|--lto=*) die "one package and one isolated store per invocation" ;; esac
+                done
+                if [ "$pkg" = packages/port-runner ]; then
+                    db="$(store_for rtest)"
+                    exec scripts/build_port_runner.sh --test --release --db "$db" -- "$@"
+                fi
+                set -- "$pkg" "$@" ;;
+            check)
+                [ $# -le 1 ] || die "check accepts at most one package"
+                if [ $# = 0 ]; then set -- --all-errors; else set -- "$(pkg_arg "$1")"; fi ;;
+            lint)
+                [ $# = 1 ] || die "lint requires one path relative to blood/"
+                [[ "$1" == packages/*/*.blood && "$1" != *..* && -f "blood/$1" ]] || die "expected packages/<package>/<file>.blood" ;;
+        esac
+        BLOOD_DB="$(store_for "$verb")"
+        export BLOOD_DB
+        cd blood
+        exec "${BLOOD:-blood}" --db "$BLOOD_DB" "$verb" "$@" ;;
+    doctor) shift; exec tools/opsdb.sh doctor --repo . "$@" ;;
+    verify)
+        for g in tools/gen_*.py; do python3 -B "$g" --check; done
+        python3 -B tools/workspace.py --check
+        python3 -B tools/win32_catalog.py check
+        exec scripts/audit_repo_hygiene.sh --doctor ;;
+    catalogs)
+        case "${2:-}" in
+            check) python3 -B tools/win32_catalog.py check; exec "$root/dev" doctor ;;
+            registry)
+                mkdir -p out/reports
+                shift 2
+                case "${1:-}" in
+                    "") [[ $# = 0 ]] || die "unexpected registry option" ;;
+                    --reviewed) [[ $# = 1 ]] || die "use catalogs registry --reviewed" ;;
+                    --report)
+                        [[ $# = 2 && ! -e "$2" && ! -L "$2" ]] || die "choose a new TSV file for --report" ;;
+                    *) die "use catalogs registry [--reviewed | --report FILE]" ;;
+                esac
+                snapshot="$(mktemp "$root/out/reports/registry.XXXXXXXX")"
+                trap 'rm -f "$snapshot"' EXIT
+                ASPF_EXPORT_SNAPSHOT="$snapshot" BLOOD_NO_VERDICT_CACHE=1 "$root/dev" test port-runner --timeout 420 -k 'win32_apis.tsv impl coverage'
+                python3 -B tools/win32_catalog.py registry "$snapshot" "$@" ;;
+            *) die "choose catalogs check or catalogs registry" ;;
+        esac ;;
+    packages) shift; exec python3 -B tools/workspace.py "$@" ;;
+    cache)
+        [ "$#" = 2 ] || die "choose cache status or cache plan"
+        case "${2:-}" in
+            status) exec scripts/blood_db.sh status ;;
+            plan) exec scripts/blood_db.sh prune --dry-run --no-shared-cache ;;
+            *) die "choose cache status or cache plan" ;;
+        esac ;;
+    out)
+        [ "$#" = 3 ] || die "use out TYPE NAME"
+        case "$2" in
+            build|cache|reports|captures|releases|experiments) ;;
+            *) die "TYPE must be build, cache, reports, captures, releases or experiments" ;;
+        esac
+        [[ "$3" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die "choose a short name without a path"
+        [[ ! -L out && ! -L "out/$2" ]] || die "output root must be a local directory"
+        mkdir -p "out/$2"
+        mktemp -d "$root/out/$2/$3.XXXXXXXX" ;;
+    clean)
+        [ "$#" = 2 ] && [ "$2" = --dry-run ] || die "use clean --dry-run for a non-destructive inventory"
+        scripts/blood_db.sh clean --dry-run
+        for f in out/port-factory out/port-runner out/build out/cache blood/packages/port-runner/prebuilt; do
+            if [[ -e "$f" && ! -L "$f" ]]; then du -sh "$f"; fi
+        done
+        echo 'Kept: packaged apps, third_party, experiments, captures and evidence.' ;;
+    *) die "unknown command: $1 (see ./dev help)" ;;
+esac

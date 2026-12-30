@@ -47,12 +47,12 @@ bash scripts/audit_repo_hygiene.sh --staged --doctor
 for g in tools/gen_*.py; do python3 "$g" --check; done
 
 # 2. Targeted package tests & lint (separate isolated DBs!)
-(cd blood && blood --db /tmp/aspf-test-db test packages/<name>)
-(cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/<file>.blood)
+./dev test <name>
+./dev lint packages/<name>/<file>.blood
 
 # 3. Full check (13.47 GiB RSS) and universal runner build (46.76 GiB RSS, cross-cutting edits) on Blood 0.0.26
-(cd blood && blood --db /tmp/aspf-check-db check --all-errors)
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./dev check
+./dev build runner
 ```
 
 Then run the subsystem-specific tests from [verification_matrix.md](./references/verification_matrix.md)

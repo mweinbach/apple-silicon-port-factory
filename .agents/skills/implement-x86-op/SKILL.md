@@ -22,8 +22,7 @@ Read [cpu_and_aot_invariants.md](./references/cpu_and_aot_invariants.md) before 
    ```sh
    tools/opsdb.sh explain <mnemonic>
    ```
-   *(Note: `tools/opsdb.sh scaffold-op` targeted the archived Rust `crates/` tree and returns an
-   honest error when `crates/` is absent.)*
+   Inspect the existing family in `blood/packages/factory-catalogs/ops_db_{gp,simd}.blood` before extending it.
    - Find hot `GENERIC_INTERP` mnemonics in a real run via `AW2_EMU_PROF=2`
      (`out/hitch/emu-prof-<pid>.log`).
 
@@ -37,7 +36,7 @@ Read [cpu_and_aot_invariants.md](./references/cpu_and_aot_invariants.md) before 
        narrowing ops (`K_VCVT_PD`, `K_VCVT_PH`) must read `ymm_hi[src]` BEFORE clobbering `dst`
        when `dst == src`.
      - **Partial GPR writes, `Cpu::last_bits`, lazy flags (`Cpu::pfv` + `NZCV`), shift-by-0,
-       `B_GS`/`B_ADDR32`, unaligned TSO (`ldapr`/`stlr` + `dmb`), W^X (`exec_mem.rs`).**
+       `B_GS`/`B_ADDR32`, unaligned TSO (`ldapr`/`stlr` + `dmb`), W^X (`port-guest-mem`).**
      - **Hardware feature gating & CPUID honesty:** gate `aes`/`crc` intrinsics on `target_feature`
        with portable iOS fallbacks; never advertise a CPUID feature bit unless all tiers implement it.
      - **Stubs & AOT limits:** keep `FastOp` at **32 bytes**, keep shared stubs inside
@@ -72,11 +71,11 @@ Read [cpu_and_aot_invariants.md](./references/cpu_and_aot_invariants.md) before 
      per call, separate DB from `blood lint`), plus offline verification (`--oracle` checks Rosetta 2):
      ```sh
      (cd blood && for p in a64-encode x86-cpu x86-decode-mini x86-decode-ext x86-ir x86-interp x86-x87-sse x86-avx x86-jit x86-jit-exec x86-jit-ext x86-aot-cache x86-verify; do
-       blood --db /tmp/aspf-x86-test test "packages/$p" || exit 1
+       "$(git rev-parse --show-toplevel)/dev" test "$p" || exit 1
      done)
      for g in tools/gen_*.py; do python3 "$g" --check; done
      tools/opsdb.sh verify-x86 /path/to/target.dll --trials 4 --oracle --oracle-sample 64
-     scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+     ./dev build runner
      ```
    - Live sanity checks: `AW2_EMU_VERIFY=1` and `PORT_AOT_VERIFY=1`.
 

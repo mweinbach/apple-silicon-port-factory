@@ -80,9 +80,8 @@ shares the uncommon conversion and verifier routines.
 
 `RDTSCP` completes prior loads with `DSB ISHLD`. On Darwin hosts advertising FEAT_ECV,
 live reads then use the self-synchronizing `CNTVCTSS_EL0` at every counter rate. Older
-hosts issue `ISB` before sampling `CNTVCT_EL0`. Standalone Rust AOT caches the
-frequency on its first live sample. Generated modules containing `RDTSCP` check ECV during
-image setup when they use their own clock.
+hosts issue `ISB` before sampling `CNTVCT_EL0`. The native JIT, cached AOT
+and interpreter paths are the supported comparison modes.
 
 `verify-x86`, `--diff-test`, shadow comparisons, and `AW2_EMU_VERIFY=1` use a repeatable
 timestamp of `0x1000` so the same instruction can run twice and produce comparable register
@@ -95,7 +94,7 @@ its `load_tscp` export from a verified cache. The returned tick count divided by
 the iteration count gives nanoseconds per read-and-load pair.
 
 ```sh
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+scripts/build_port_runner.sh --release --db "$(scripts/blood_db.sh path runner)" -o out/port-runner
 bench_dir=$(mktemp -d)
 xcrun clang -target x86_64-pc-windows-msvc -c tools/perf/guest_tsc.s -o "$bench_dir/probe.obj"
 lld-link /dll /noentry /nodefaultlib "/out:$bench_dir/probe.dll" "$bench_dir/probe.obj"
@@ -108,12 +107,14 @@ lld-link /dll /noentry /nodefaultlib "/out:$bench_dir/probe.dll" "$bench_dir/pro
 )
 ```
 
+
 `use_tsc` and `use_tscp` consume four full timestamps per iteration. `load_tsc` closes
 each indexed load with an additional ordered read. `bench_rdtsc`, `bench_rdtscp` and
-`bench_empty` measure eight back-to-back instructions per iteration. The same PE can
-be compiled with `tools/opsdb.sh aot-crate` for standalone Rust measurements.
-Regenerate Rust AOT crates and dylibs with `tools/opsdb.sh aot-crate FILE --out DIR` to
-pick up the live clock and the loader's differential-verification mode.
+`bench_empty` measure eight back-to-back instructions per iteration.
+
+Compare the same PE across native interpreter, JIT and cached AOT with an
+identical clock source and host. Capture differences with `verify-x86` before
+changing the timestamp contract.
 
 #### Check the A64 words emitted by the JIT
 

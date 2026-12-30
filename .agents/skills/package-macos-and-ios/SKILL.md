@@ -61,7 +61,7 @@ linked directly into signed `__TEXT`:
 
 ```sh
 # 1. Build universal runner (46.76 GiB RSS) + release iOS staticlibs (46.80 GiB RSS) on Blood 0.0.26
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./dev build runner
 scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 # Outputs: out/ios-staticlibs/libport_ios_host_ios.a + libaspf_cryptokit.a + ios_link_flags.txt
 
@@ -107,8 +107,8 @@ tools/opsdb.sh optimize-assets /path/to/Game --out /path/to/Game_Opt \
 ```sh
 tools/opsdb.sh bundle-verify out/apps/MyGame.app
 tools/opsdb.sh ios-verify out/ios/MyGame.ipa
-(cd blood && blood --db /tmp/aspf-test-db test packages/factory-bundle)
-(cd blood && blood --db /tmp/aspf-test-db test packages/port-factory)
-(cd blood && blood --db /tmp/aspf-test-db test packages/bink2-codec)
+./dev test factory-bundle
+./dev test port-factory
+./dev test bink2-codec
 scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 ```

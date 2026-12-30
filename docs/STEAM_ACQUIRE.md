@@ -189,7 +189,7 @@ tools/opsdb.sh audit-game ~/Games/PortFactory/steam/<GameName> --json --init-man
 tools/opsdb.sh steam-postinstall ~/Games/PortFactory/steam/<GameName>
 
 # 3. Build universal runner and prewarm ARM64 .aot block caches
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+scripts/build_port_runner.sh --release --db "$(scripts/blood_db.sh path runner)" -o out/port-runner
 ./out/port-runner --manifest games/<id>/game.toml \
   --game-dir ~/Games/PortFactory/steam/<GameName> --prewarm-aot
 

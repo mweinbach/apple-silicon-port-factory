@@ -82,7 +82,7 @@ Build the universal Blood runner (requires a high-RAM Apple Silicon Mac; `46.76 
 precompile ARM64 `.aot` blocks:
 
 ```sh
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./dev build runner
 ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game --ops-report --no-run
 ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game --prewarm-aot
 ```
@@ -126,8 +126,8 @@ tools/opsdb.sh live-probe \
 ## Step 5 — Verify & Land Cleanly
 
 ```sh
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
-(cd blood && blood --db /tmp/aspf-test-db test packages/port-manifest)
+./dev build runner
+./dev test port-manifest
 scripts/audit_repo_hygiene.sh --staged --doctor
 ```
 

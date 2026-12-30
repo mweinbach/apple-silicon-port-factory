@@ -81,7 +81,7 @@ separate DB from `blood lint`):
 
 ```sh
 (cd blood && for p in llvm-bitcode dxil-parse dxil-bind dxil-opt dxil-emit dxil-stages dxbc-core native-dxbc native-sm13 spirv-decode spirv-msl shader-hub shader-tools pso-manifest win32-d3dcompiler; do
-  blood --db /tmp/aspf-shader-test test "packages/$p" || exit 1
+  "$(git rev-parse --show-toplevel)/dev" test "$p" || exit 1
 done)
 (cd blood && DXIL_REQUIRE_METAL=1 blood --db /tmp/aspf-shader-test test packages/native-dxil)
 tools/opsdb.sh shader-formats --sync && tools/opsdb.sh doctor --repo .

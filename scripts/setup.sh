@@ -80,13 +80,10 @@ fi
 #    requires ~46.8 GiB RSS and is left as an explicit step. Never share a BLOOD_DB across
 #    worktrees or reuse a store for `blood test` after `blood lint`.
 if command -v "$BLOOD" >/dev/null 2>&1; then
-  SETUP_DB="$(mktemp -d "${TMPDIR:-/tmp}/aspf-setup-pf-db.XXXXXX")"
-  trap 'rm -rf "$SETUP_DB"' EXIT
-  mkdir -p out
-  if (cd blood && BLOOD_DB="$SETUP_DB" "$BLOOD" --db "$SETUP_DB" build port_factory.main --release --opt s -o ../out/port-factory >/dev/null 2>&1); then
-    ok "Built out/port-factory (isolated BLOOD_DB)"
+  if ./dev build factory; then
+    ok "Built out/port-factory (per-checkout opt-s store)"
   else
     fail "Failed to build port_factory.main (run from blood/ with an isolated --db to inspect)"
   fi
-  warn "To build the full runtime runner (~46.8 GiB RSS): scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner"
+  warn "To build the full runtime runner (~46.8 GiB RSS): ./dev build runner"
 fi

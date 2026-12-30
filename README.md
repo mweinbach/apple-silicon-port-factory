@@ -33,10 +33,15 @@ issues, and proposed optimizations, each tied to the code it would touch.
 
 ## Architecture
 
+[Developer commands](docs/WORKFLOW.md) · [Package map](docs/ARCHITECTURE.md) · [Catalogs](db/README.md) · [Verified status](docs/STATUS.md)
+
+Use `./dev packages <keyword>` to find source and dependents, `./dev test <package>` to
+test a leaf, and `./dev verify` to check tables and repository boundaries. Run
+`./dev packages --html out/reports/workspace.html` for an offline searchable package map.
+
 This is a single, self-contained monorepo (zero git submodules; `db/` catalogs are plain text).
 The sole active runtime is the **Blood `0.0.26`** workspace under [`blood/`](blood/README.md)
-(**`317`** packages in [`blood/workspace.blood`](blood/workspace.blood), kept in place under
-`blood/`). The legacy Rust workspace (`crates/`, `games/alan-wake-2/crates/`, and Rust-only tools)
+([package index](docs/ARCHITECTURE.md), [workspace](blood/workspace.blood)). The legacy Rust workspace (`crates/`, `games/alan-wake-2/crates/`, and Rust-only tools)
 is archived on the deletion-protected `legacy-rust` branch and the `archive/legacy-rust` tag.
 Declarative per-game manifests live in `games/<id>/` (including **Overwatch**, **Alan Wake 2**,
 and **Marvel's Spider-Man 2**, plus a starter template at
@@ -141,9 +146,8 @@ and **Marvel's Spider-Man 2**, plus a starter template at
    (never reuse a `BLOOD_DB` across worktrees or run `blood test` in the same DB after
    `blood lint`; see [`blood/README.md`](blood/README.md#5-workflow--store-rules)).
    ```sh
-   ./scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
-   (cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
-   export PORT_FACTORY="$PWD/out/port-factory"
+   ./dev build runner
+   ./dev build factory
    ```
 4. **Audit, prewarm, and launch a Windows game you already own:**
    ```sh
@@ -163,9 +167,9 @@ and **Marvel's Spider-Man 2**, plus a starter template at
 5. **Run checks and tests** (from `blood/`, one `packages/<name>` per `blood test` call, using a
    separate `BLOOD_DB` for `lint` vs `test`):
    ```sh
-   (cd blood && blood --db /tmp/aspf-check-db check --all-errors)
-   (cd blood && blood --db /tmp/aspf-test-db test packages/port-manifest)
-   (cd blood && blood --db /tmp/aspf-test-db test packages/port-factory)
+   ./dev check
+   ./dev test port-manifest
+   ./dev test port-factory
    tools/opsdb.sh doctor --repo .
    bash scripts/audit_repo_hygiene.sh
    ```

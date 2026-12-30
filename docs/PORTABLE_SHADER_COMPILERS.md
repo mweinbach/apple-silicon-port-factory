@@ -65,8 +65,8 @@ SDK, target and converter binaries.
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4
 export MTL_DEBUG_LAYER=1 PORT_PREWARM_SHADER_THREADS=1 PORT_SHADERD_WORKERS=1
 mkdir -p "$OUT"
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
-(cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
+scripts/build_port_runner.sh --release --db "$(scripts/blood_db.sh path runner)" -o out/port-runner
+(cd blood && blood --db "$(../scripts/blood_db.sh path pf)" build port_factory.main --release --opt s -o ../out/port-factory)
 factory="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/port-factory"
 export PORT_RUNNER="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/port-runner"
 
