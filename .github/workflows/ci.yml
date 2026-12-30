@@ -36,6 +36,68 @@ env:
   BLOOD_MACOS_ARM64_SHA256: "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
 
 jobs:
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run_swift: ${{ steps.detect.outputs.run_swift }}
+      run_factory: ${{ steps.detect.outputs.run_factory }}
+      run_macos: ${{ steps.detect.outputs.run_macos }}
+    steps:
+      - name: Classify changed files (fail-open)
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -u
+          fail_open() {
+            echo "run_swift=true" >> "$GITHUB_OUTPUT"
+            echo "run_factory=true" >> "$GITHUB_OUTPUT"
+            echo "run_macos=true" >> "$GITHUB_OUTPUT"
+            echo "Changed-area detection failed open ($1); running full macOS job."
+            exit 0
+          }
+          files=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            files="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --paginate --jq '.[].filename' 2>/dev/null)" || fail_open "PR files API error"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            files="$(gh api "repos/${REPO}/compare/${BEFORE_SHA}...${AFTER_SHA}" --jq '.files[].filename' 2>/dev/null)" || fail_open "compare API error"
+            count="$(printf '%s\n' "$files" | grep -c . || true)"
+            if [ "$count" -ge 300 ]; then
+              fail_open "compare API 300-file cap reached"
+            fi
+          else
+            fail_open "event=${EVENT_NAME}"
+          fi
+          if [ -z "$files" ]; then
+            fail_open "empty file list"
+          fi
+          run_swift=false
+          run_factory=false
+          if printf '%s\n' "$files" | grep -qE '^(macos/ASPF/|\.github/workflows/ci\.yml$)'; then
+            run_swift=true
+          fi
+          if printf '%s\n' "$files" | grep -qE '^(blood/|db/|games/|\.github/workflows/ci\.yml$)'; then
+            run_factory=true
+          fi
+          run_macos=false
+          if [ "$run_swift" = "true" ] || [ "$run_factory" = "true" ]; then
+            run_macos=true
+          fi
+          echo "run_swift=${run_swift}" >> "$GITHUB_OUTPUT"
+          echo "run_factory=${run_factory}" >> "$GITHUB_OUTPUT"
+          echo "run_macos=${run_macos}" >> "$GITHUB_OUTPUT"
+          echo "Detected: run_swift=${run_swift}, run_factory=${run_factory}, run_macos=${run_macos}"
+
   hygiene:
     name: Repo hygiene & Python checks
     runs-on: ubuntu-latest
@@ -78,6 +140,8 @@ jobs:
 
   test:
     name: Swift & port-factory (macOS arm64)
+    needs: [changes]
+    if: needs.changes.outputs.run_macos == 'true'
     runs-on: xcode-27
     timeout-minutes: 45
     steps:
@@ -140,14 +204,34 @@ jobs:
           sudo xcode-select -s "$xcode_dev"
           xcodebuild -version
           xcrun --show-sdk-version
+      - name: Cache SwiftPM build directory (macos/ASPF)
+        if: needs.changes.outputs.run_swift == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: macos/ASPF/.build
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-${{ hashFiles('macos/ASPF/Package.swift', 'macos/ASPF/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swiftpm-
       - name: Swift tests (macos/ASPF)
+        if: needs.changes.outputs.run_swift == 'true'
         run: swift test --package-path macos/ASPF
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} archive
+        if: needs.changes.outputs.run_factory == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/blood-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-blood-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_MACOS_ARM64_SHA256 }}
       - name: Install Blood ${{ env.BLOOD_VERSION }} (macOS arm64)
+        if: needs.changes.outputs.run_factory == 'true'
         working-directory: ${{ runner.temp }}
         run: |
-          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
-          curl --fail --location --retry 3 -o "$archive" "$url"
+          cache_dir="${PWD}/blood-cache"
+          mkdir -p "$cache_dir"
+          archive="${cache_dir}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          if [ ! -f "$archive" ] || ! echo "${BLOOD_MACOS_ARM64_SHA256}  ${archive}" | shasum -a 256 -c - >/dev/null 2>&1; then
+            curl --fail --location --retry 3 -o "$archive" "$url"
+          fi
           echo "${BLOOD_MACOS_ARM64_SHA256}  ${archive}" | shasum -a 256 -c -
           extract_dir="${PWD}/blood-${BLOOD_VERSION}"
           mkdir -p "$extract_dir"
@@ -157,6 +241,7 @@ jobs:
           echo "BLOOD=$blood_bin" >> "$GITHUB_ENV"
           echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
       - name: Show toolchain
+        if: needs.changes.outputs.run_factory == 'true'
         run: |
           sw_vers
           sysctl -n machdep.cpu.brand_string
@@ -166,6 +251,7 @@ jobs:
       # Full `blood check` (13.47 GiB), `port-runner` (46.76 GiB), and iOS staticlibs
       # (46.80 GiB) exceed 7 GiB and run on the self-hosted runner in gpu-e2e.yml.
       - name: Build port-factory (release, opt=s)
+        if: needs.changes.outputs.run_factory == 'true'
         working-directory: blood
         run: |
           db="${RUNNER_TEMP}/db-pf"
@@ -173,4 +259,5 @@ jobs:
             -o "${RUNNER_TEMP}/port-factory"
           echo "PORT_FACTORY=${RUNNER_TEMP}/port-factory" >> "$GITHUB_ENV"
       - name: Catalog drift check (port-factory doctor)
+        if: needs.changes.outputs.run_factory == 'true'
         run: '"${RUNNER_TEMP}/port-factory" doctor --repo .'
