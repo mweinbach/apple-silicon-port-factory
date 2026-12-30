@@ -16,7 +16,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '10,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '11,15p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
