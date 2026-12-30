@@ -329,6 +329,11 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] **Map a second executable image outside the loader list.** Run
       `section_image` for guest fault recovery and `section_views` for PE
       layout, protection, invalid inputs and independent view lifetime.
+- [x] **Query local ALPC port metadata and resolve the remaining guest imports.**
+      `alpc_query` checks both NT names, return lengths, buffer access, per-endpoint
+      flags, duplicate handles and the accepted port context. `export_aliases`
+      calls both Shell32 file specification helpers and the User32 notification
+      by name and ordinal.
 - [x] **Handle waitable local ALPC on two guest threads.** The `local_port`
       guest checks connection identity, refusal and acceptance, request/reply
       correlation, listener wakeups, caller context and the final close notice.

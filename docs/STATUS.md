@@ -66,7 +66,7 @@ memory pressure and actual game coverage still require an on-device run.
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 62839 exports across 625 DLLs (58134 real, 3646 partial, 926 stub, 133 failing).
+- Win32 — 62843 exports across 625 DLLs (58138 real, 3646 partial, 926 stub, 133 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
@@ -203,12 +203,25 @@ The supported security mode supplies a query-only guest identity for an outstand
 connection with static, effective-only `SecurityIdentification` QoS. Other levels,
 dynamic tracking, handle transfer and cross-process ALPC remain unsupported.
 
-Run the four synthetic guests with a freshly built runner. Use `--mode aot-only`
+`NtAlpcQueryInformation` and `ZwAlpcQueryInformation` support the 16-byte
+Win64 `AlpcBasicInformation` record (class 0) for local ALPC ports. The record
+contains the endpoint flags, a process-local sequence number shared by duplicate
+handles, and the server context from `NtAlpcAcceptConnectPort`. Listener and
+client contexts are zero. A short buffer returns `STATUS_INFO_LENGTH_MISMATCH`
+and reports 16 bytes when given a return length. Other classes return
+`STATUS_NOT_SUPPORTED` on a valid ALPC endpoint.
+
+The `export_aliases` guest checks the Shell32 compatibility names
+`PathIsFileSpecA/W` against SHLWAPI and the User32 name
+`ScheduleDispatchNotification` against ordinal 2582. Both User32 lookups
+use the same Win32u handler.
+
+Run the six synthetic guests with a freshly built runner. Use `--mode aot-only`
 to exercise the prewarmed path.
 
 ```sh
 python3 tools/blood_guest_corpus.py --runner out/port-runner --suite os --mode jit \
-    -k '^(inherited_pipe|local_rpc|local_port|ipc_controls)$'
+    -k '^(inherited_pipe|local_rpc|local_port|alpc_query|ipc_controls|export_aliases)$'
 ```
 
 ### Windows API bindings
@@ -453,10 +466,10 @@ runtime** under [`blood/`](../blood/README.md)
   `1a57147a2` (`#2047`, unchanged `crates/`/`games/` & earlier full suites), `8bffc67af` (`#2137`),
   or `14c35655a` (`#2143`).
 - **Live Win32 `DllRegistry` coverage & catalog (`1a57147a2` `#2047`, `40 T3 overlap` vs.
-  `db/win32_apis.tsv`):** **`61,776 / 61,776` (`100.00%`)** `real`+`partial` (`0` missing, `0`
-  dangling: `58,130` `real` + `3,646` `partial`, incl. `23` strictly ordinal-only `-noname` rows),
-  **`4,402 / 4,402` (`100.00%`)** named fixed ordinals (**`ord_distinct_va == 0u64`**), across
-  **`625`** DLLs. `db/win32_apis.tsv` totals **`62,835`** rows (`58,130` `real`, `3,646` `partial`,
+  `db/win32_apis.tsv`):** **`61,784 / 61,784` (`100.00%`)** `real`+`partial` (`0` missing, `0`
+  dangling: `58,138` `real` + `3,646` `partial`, incl. `23` strictly ordinal-only `-noname` rows),
+  **`4,403 / 4,403` (`100.00%`)** named fixed ordinals (**`ord_distinct_va == 0u64`**), across
+  **`625`** DLLs. `db/win32_apis.tsv` totals **`62,843`** rows (`58,138` `real`, `3,646` `partial`,
   `926` `stub`, `133` `failing`); `db/wine12_exports.tsv` holds **`4,558`** rows across `96`
   modules, verified in sync by `port-factory doctor` at `8bffc67af` and Rust `opsdb doctor` at
   `14c35655a`.

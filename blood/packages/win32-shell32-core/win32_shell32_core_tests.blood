@@ -532,9 +532,14 @@ test "shell32 core registration counts ordinals forwards and no clobber" {
     provide { port_guest_mem.GuestMemSys } {
         let reg = win32_abi_core.DllRegistry.new()
         let n = register_exports(mut reg)?
-        assert n == 365u64
+        assert n == 367u64
         assert ordinal_exports().len() == 120u64
-        assert forward_exports().len() == 69u64
+        assert forward_exports().len() == 71u64
+        for name in ["PathIsFileSpecA", "PathIsFileSpecW"] {
+            let target = 0x4390_0000u64 + name.byte(14u64).to_u64()
+            reg.register_export("shlwapi.dll", .Name(name.clone()), .FnPtr(target))
+            assert reg.resolve_name(SHELL32_DLL, name)? == .FnPtr(target)
+        }
         let st = Shell32CoreState.new()
         assert data_exports(st).is_empty()
         for i in 0u32..194u32 { assert !export_uses_xmm(i) }
@@ -571,7 +576,7 @@ test "shell32 core registration counts ordinals forwards and no clobber" {
         reg2.register_export(SHELL32_DLL, .Name("ILFree"), .FnPtr(sentinel))
         reg2.register_export(SHELL32_DLL, .Name("SHAlloc"), .FnPtr(sentinel))
         let n2 = register_exports(mut reg2)?
-        assert n2 == 364u64
+        assert n2 == 366u64
         assert reg2.resolve_name(SHELL32_DLL, "SHAlloc")? == .FnPtr(sentinel)
         assert reg2.resolve_ordinal(SHELL32_DLL, 155u16)? == .FnPtr(sentinel)
         assert !reg.contains_direct(SHELL32_DLL, .Name("DragQueryPoint"))

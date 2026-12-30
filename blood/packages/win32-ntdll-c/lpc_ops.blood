@@ -4,7 +4,7 @@
 // dlls/ntdll/tests/alpc.c, Copyright 2026 Zhiyi Zhang for CodeWeavers;
 // dlls/ntdll/tests/port.c, Copyright 2006 James Hawkins).
 
-/// The 20 exported Win64 LPC/ALPC syscall implementations plus cooperative
+/// The 21 exported Win64 LPC/ALPC syscall implementations plus cooperative
 /// non-blocking `lpc_begin_*` / `lpc_finish_*` helpers for hosts and tests.
 namespace win32_ntdll_c
 
@@ -53,7 +53,7 @@ priv fn lpc_create_port(
     }
     let lid = st.lpc.next_listener_id
     st.lpc.next_listener_id = lid + 1u64
-    let (_, h) = lpc_insert_port(mut st, ep_listener(lid), cfg, move attrs.name, PORT_ALL_ACCESS, hflags)
+    let (_, h) = lpc_insert_port(mut st, ep_listener(lid), cfg, move attrs.name, 0u64, PORT_ALL_ACCESS, hflags)
     lpc_publish_handle(mut st, h, out_va)
 }
 
@@ -166,7 +166,7 @@ pub fn lpc_finish_connect(
         .Ok(l) => l
         .Err(e) => return .Err(e)
     }
-    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, PORT_ALL_ACCESS, hflags)
+    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, 0u64, PORT_ALL_ACCESS, hflags)
     .Ok((h, move resp))
 }
 
@@ -279,7 +279,7 @@ priv fn lpc_legacy_connect_finish(
         lpc_disconnect_endpoint(mut st, client_ep, 0u64, 0u64)
         return STATUS_ACCESS_VIOLATION
     }
-    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, PORT_ALL_ACCESS, 0u32)
+    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, 0u64, PORT_ALL_ACCESS, 0u32)
     lpc_publish_handle(mut st, h, out_va)
 }
 
@@ -337,6 +337,7 @@ pub fn nt_secure_connect_port(
 
 priv struct AlpcConnPending {
     id: u32
+    client_flags: u32
     hflags: u32
     output: Option<LpcOutput>
     incoming: AttrsOut
@@ -407,7 +408,7 @@ priv fn lpc_alpc_connect_begin(
         .Ok(i) => i
         .Err(e) => return .Err(e)
     }
-    .Ok(AlpcConnPending { id, hflags, output, incoming, timeout })
+    .Ok(AlpcConnPending { id, client_flags: cfg.flags, hflags, output, incoming, timeout })
 }
 
 priv fn lpc_alpc_connect_finish(
@@ -430,7 +431,11 @@ priv fn lpc_alpc_connect_finish(
         lpc_disconnect_endpoint(mut st, client_ep, 0u64, 0u64)
         return e
     }
-    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, PORT_ALL_ACCESS, p.hflags)
+    // Only the message limits and routing are shared. The server can set
+    // different endpoint flags at accept without changing the client's flags.
+    let client_cfg = link.config
+    client_cfg.flags = p.client_flags
+    let (_, h) = lpc_insert_port(mut st, client_ep, client_cfg, .None, 0u64, PORT_ALL_ACCESS, p.hflags)
     lpc_publish_handle(mut st, h, out_va)
 }
 
@@ -506,7 +511,7 @@ priv fn lpc_accept_conn(
     }
     let rbytes = resp_msg.bytes
     lpc_msg_mark(mut rbytes, LPC_CONNECTION_REPLY, req.sender, id)
-    let (_, h) = lpc_insert_port(mut st, ep_server(id), cfg, .None, PORT_ALL_ACCESS, hflags)
+    let (_, h) = lpc_insert_port(mut st, ep_server(id), cfg, .None, context, PORT_ALL_ACCESS, hflags)
     if !wr_u64_checked(out_va, h) {
         let _ = lpc_close_handle(mut st, h)
         let _ = st.handle_flags.remove(h)
@@ -863,6 +868,41 @@ pub fn nt_alpc_send_wait_receive_port(
             .Err(e) => e
         }
     }
+    STATUS_SUCCESS
+}
+
+/// AlpcBasicInformation (class 0), Win64. SequenceNo identifies the port
+/// object across handle duplication. It is unrelated to the message counter.
+/// Querying does not consume a message or change the endpoint's wait state.
+pub fn nt_alpc_query_information(
+    st: NtdllCState,
+    handle: u64,
+    info_class: u32,
+    out_va: u64,
+    length: u32,
+    needed_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
+    let grant = match lpc_lookup_grant(st, handle) {
+        .Ok(g) => g
+        .Err(e) => return e
+    }
+    let .Some(port) = st.lpc.ports.get_view(grant.port_id) else { return STATUS_INVALID_HANDLE }
+    if !port.cfg.alpc { return STATUS_INVALID_PORT_HANDLE }
+    if info_class != 0u32 { return STATUS_NOT_SUPPORTED }
+
+    // ALPC_BASIC_INFORMATION is two ULONGs followed by the pointer-sized
+    // PortContext. Probe both destinations before publishing any of it.
+    let need = 16u32
+    if needed_va != 0u64 && !probe_write(needed_va, 4u64) { return STATUS_ACCESS_VIOLATION }
+    if length < need {
+        if needed_va != 0u64 { wr_u32_raw(needed_va, need) }
+        return STATUS_INFO_LENGTH_MISMATCH
+    }
+    if !probe_write(out_va, need.to_u64()) { return STATUS_ACCESS_VIOLATION }
+    wr_u32_raw(out_va, port.cfg.flags)
+    wr_u32_raw(out_va + 4u64, grant.port_id.to_u32())
+    wr_u64_raw(out_va + 8u64, port.port_context)
+    if needed_va != 0u64 { wr_u32_raw(needed_va, need) }
     STATUS_SUCCESS
 }
 

@@ -2,7 +2,7 @@
 // Derived from crates/win32-rt/src/ntdll.rs and slice 0x1E unit tests
 // (Wine 12.0-rc2 dlls/ntdll/tests/, Copyright 1993-2026 the Wine project authors).
 // Standalone unit tests for `win32_ntdll_c` (Wave W2 slice `0x1E`):
-// registration (189 canonical + 63 shared-VA `Zw*`), dispatch contract,
+// registration (190 canonical + 64 shared-VA `Zw*`), dispatch contract,
 // unaligned pointers, fail-closed `NtdllCHost.Unavailable`, and idempotent
 // `NtdllCState.destroy()`.
 
@@ -61,16 +61,16 @@ priv fn mk_write_oa(oa_va: u64, root: u64, us_va: u64, attrs: u32) needs { port_
 test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" {
     assert DISPATCH_BASE == 0xFFFF_4000_1E00_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 189u64
-    assert ZW_ALIAS_COUNT == 63u64
-    assert DISPATCH_END == 0xFFFF_4000_1E00_0BD0u64
+    assert EXPORT_COUNT == 190u64
+    assert ZW_ALIAS_COUNT == 64u64
+    assert DISPATCH_END == 0xFFFF_4000_1E00_0BE0u64
     assert DATA_EXPORT_COUNT == 0u64
     assert NTUSER_THUNK_END < BAND_END
 
     let reg = win32_abi_core.DllRegistry.new()
     // Pre-existing WineStub gets upgraded; pre-existing concrete FnPtr is preserved.
     reg.register_export(NTDLL_DLL, .Name("NtCreatePort"), .WineStub { module: "ntdll", key: .Name("NtCreatePort"), syscall: true })
-    assert register_exports(mut reg) == 252u64
+    assert register_exports(mut reg) == 254u64
     assert register_exports(mut reg) == 0u64
 
     let zw_count: u64 = 0u64
@@ -90,9 +90,12 @@ test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" 
         }
         prev = move nm
     }
-    assert zw_count == 63u64
-    assert export_name_by_id(189u32).is_none()
-    assert export_token(189u32).is_none()
+    assert zw_count == 64u64
+    let expected = try reg.resolve_name(NTDLL_DLL, "NtAlpcQueryInformation")
+    assert expected.is_ok()
+    assert (try reg.resolve_name(NTDLL_DLL, "ZwAlpcQueryInformation")) == expected
+    assert export_name_by_id(190u32).is_none()
+    assert export_token(190u32).is_none()
     assert !is_dispatch_va(DISPATCH_END)
     assert is_dispatch_va(NTUSER_THUNK_BASE)
     assert !is_dispatch_va(NTUSER_THUNK_END)
@@ -116,12 +119,13 @@ test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" 
     assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
     // Preserve direct concrete FnPtr.
     reg2.register_export(NTDLL_DLL, .Name("NtCreatePort"), .FnPtr(0x1234_5678u64))
-    assert (try register_exports_at(mut reg2, 0x2000_0000u64, 16u64)) == .Ok(251u64)
+    assert (try register_exports_at(mut reg2, 0x2000_0000u64, 16u64)) == .Ok(253u64)
     assert (try reg2.resolve_name(NTDLL_DLL, "NtCreatePort")) == .Ok(.FnPtr(0x1234_5678u64))
 
     let st = NtdllCState.new()
     assert data_exports(st).is_empty()
-    let .Some(tok_sqm) = export_token(185u32) else { assert false; return }
+    let .Some(sqm_id) = export_id_by_name("WinSqmIsOptedIn") else { assert false; return }
+    let .Some(tok_sqm) = export_token(sqm_id) else { assert false; return }
     provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert dispatch_token(mut st, tok_sqm, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
         st.destroy()
@@ -448,6 +452,20 @@ test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
         mk_write_oa(oa_p, 0u64, us_p, OBJ_CASE_INSENSITIVE)
         assert nt_alpc_create_port(mut st, buf + 70360u64, oa_p, 0u64) == STATUS_SUCCESS
         let lst = rd_u64_raw(buf + 70360u64)
+        let basic = buf + 71701u64
+        let needed = basic + 23u64
+        wr_u64_raw(basic, 0x0123_4567_89AB_CDEFu64)
+        wr_u64_raw(needed, std.u64.MAX)
+        assert nt_alpc_query_information(st, lst, 0u32, basic, 15u32, needed) == STATUS_INFO_LENGTH_MISMATCH
+        assert rd_u64_raw(basic) == 0x0123_4567_89AB_CDEFu64
+        assert rd_u64_raw(needed) == 0xFFFF_FFFF_0000_0010u64
+        assert nt_alpc_query_information(st, lst, 1u32, basic, 16u32, needed) == STATUS_NOT_SUPPORTED
+        assert nt_alpc_query_information(st, lst, 0u32, 0u64, 16u32, needed) == STATUS_ACCESS_VIOLATION
+        assert nt_alpc_query_information(st, lst, 0u32, basic, 16u32, 1u64) == STATUS_ACCESS_VIOLATION
+        assert rd_u64_raw(basic) == 0x0123_4567_89AB_CDEFu64
+        assert nt_alpc_query_information(st, lst, 0u32, basic, 16u32, needed) == STATUS_SUCCESS
+        let listener_seq = rd_u32_raw(basic + 4u64)
+        assert listener_seq != 0u32 && rd_u32_raw(basic) == 0u32 && rd_u64_raw(basic + 8u64) == 0u64
         assert nt_alpc_create_port(mut st, buf + 70368u64, oa_p, 0u64) == STATUS_OBJECT_NAME_COLLISION
         let .Ok(cid) = lpc_begin_connect(mut st, us_p, true, 1024u64, [1u8, 2u8]) else { assert false; return }
         let creq = buf + 70400u64
@@ -463,6 +481,11 @@ test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
         let srv = rd_u64_raw(buf + 70600u64)
         assert nt_alpc_impersonate_client_of_port(st, lst, creq, 0u64) == STATUS_INVALID_PARAMETER
         let .Ok((cli, _)) = lpc_finish_connect(mut st, cid, 0u32) else { assert false; return }
+        assert nt_alpc_query_information(st, srv, 0u32, basic, 16u32, 0u64) == STATUS_SUCCESS
+        let server_seq = rd_u32_raw(basic + 4u64)
+        assert server_seq != listener_seq && rd_u64_raw(basic + 8u64) == 0xBEEFu64
+        assert nt_alpc_query_information(st, cli, 0u32, basic, 16u32, 0u64) == STATUS_SUCCESS
+        assert rd_u32_raw(basic + 4u64) != server_seq && rd_u64_raw(basic + 8u64) == 0u64
 
         // Datagram send + receive + ALPC context attribute
         let dmsg = buf + 70700u64
@@ -505,6 +528,7 @@ test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
         mk_write_oa(oa_l, 0u64, us_l, OBJ_CASE_INSENSITIVE)
         assert nt_create_port(mut st, buf + 71360u64, oa_l, 64u32, 256u32, 0u32) == STATUS_SUCCESS
         let llst = rd_u64_raw(buf + 71360u64)
+        assert nt_alpc_query_information(st, llst, 0u32, basic, 16u32, 0u64) == STATUS_INVALID_PORT_HANDLE
         let .Ok(lcid) = lpc_begin_connect(mut st, us_l, false, 0u64, [9u8]) else { assert false; return }
         let lcreq = buf + 71400u64
         assert nt_listen_port(mut st, llst, lcreq) == STATUS_SUCCESS
