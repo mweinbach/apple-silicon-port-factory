@@ -55,6 +55,40 @@ for req in LICENSE-MIT LICENSE-APACHE LICENSE-LGPL-2.1 THIRD_PARTY_NOTICES.md; d
         fail "Required license/notice file missing or empty: $req"
     fi
 done
+MD_ISSUES="$(python3 - <<'PY'
+import os, re, subprocess
+issues = []
+for link_name in ("CLAUDE.md", "GEMINI.md"):
+    if not os.path.islink(link_name) or os.readlink(link_name) != "AGENTS.md":
+        issues.append(f"{link_name}: must be a symlink to AGENTS.md")
+fence_re = re.compile(r"^\s*(\x60{3,}|~{3,})")
+for f in subprocess.check_output(["git", "ls-files"], text=True).splitlines():
+    if not f.endswith(".md") or os.path.islink(f) or not os.path.exists(f):
+        continue
+    in_fence = None
+    start = 0
+    with open(f, errors="replace") as fh:
+        for lineno, line in enumerate(fh, 1):
+            m = fence_re.match(line)
+            if m:
+                tok = m.group(1)
+                if in_fence is None:
+                    in_fence = (tok[0], len(tok))
+                    start = lineno
+                elif tok[0] == in_fence[0] and len(tok) >= in_fence[1] and line.strip() == tok:
+                    in_fence = None
+    if in_fence is not None:
+        issues.append(f"{f}:{start}: unclosed fenced code block")
+for iss in issues[:25]:
+    print(iss)
+PY
+)"
+if [[ -n "$MD_ISSUES" ]]; then
+    fail "Markdown / instruction symlink issue(s) found:"
+    echo "$MD_ISSUES" | sed 's/^/         /'
+else
+    ok "CLAUDE.md/GEMINI.md symlinks intact and tracked markdown fences balanced"
+fi
 
 # 2. db/*.tsv storage: catalogs are plain text (reviewable diffs, no Git LFS needed to build,
 #    test or run doctor); only large analysis tables go to Git LFS.
