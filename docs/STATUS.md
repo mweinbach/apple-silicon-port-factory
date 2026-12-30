@@ -77,6 +77,44 @@ are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_cove
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
 
+### Local RPC NDR32 sequences and Win64 SEH dispatch
+
+The local NDR32 `/Oif` interpreter (`win32-rpcrt4-core`, with `NdrConvert2` in
+`win32-rpcrt4-b`) supports both synchronous and asynchronous top-level
+`FC_CARRAY`, `FC_CVARRAY` (including non-zero element offsets within
+`offset + actual <= max`), conformant strings (`FC_C_CSTRING` / `FC_C_WSTRING`,
+including `FC_STRING_SIZED` for `[in]`/`[out]`/`[in, out]`), and fixed strings
+(`FC_CSTRING` / `FC_WSTRING`) for pointer-syntax (`IsSimpleRef`), array-syntax,
+nullable `FC_UP` / `FC_FP` (with per-direction aliasing and `Oi_FULL_PTR_USED`),
+and indirect `FC_RP(FC_POINTER_DEREF)` -> `FC_UP` / `FC_FP` parameters (with
+`pfnAllocate` / `pfnFree` and `FC_DONT_FREE`), using constant (24-bit) or
+top-level scalar/dereferenced correlation descriptors (4-byte and 6-byte
+extended). Element storage aligns after the conformance/variance header by
+buffer offset (including zero-length arrays); servers receive isolated
+zero-initialized copies before advancing the stub phase to `STUB_CALL_SERVER`;
+synchronous clients validate descriptors and lengths before publishing any
+`[out]` parameter; asynchronous calls pack converted output sequence bytes into
+the deferred reply so caller storage stays untouched until
+`RpcAsyncCompleteCall`; and big-endian ASCII/IEEE payloads
+(`DataRepresentation & 0xFFFF == 0x00`) are converted on a scratch copy before
+unmarshalling (leaving caller input buffers untouched and returning `0x10`
+local representation). Unsized direct `[out]` conformant strings, direct
+`[out]`-only `FC_UP` / `FC_FP` pointers, non-zero string offsets, and
+unsupported data representations (such as EBCDIC or non-IEEE floats) return
+explicit RPC errors.
+
+In `port-runner`, search-pass Win64 SEH dispatch passes a separate virtually
+unwound `CONTEXT` via `DispatcherContext.ContextRecord` instead of aliasing
+the resumable fault `CONTEXT`, `runner_c_specific_handler` validates every
+`SCOPE_TABLE` row against its `RUNTIME_FUNCTION` before running any filter or
+`__finally` routine, and shard-raised synchronous export exceptions write the
+guest return address into `[RSP - 8]` (when writable and within stack bounds)
+so handlers observe `ExceptionAddress == ContextRecord.Rip == entry` while
+continuing unchanged returns cleanly to the caller.
+
+Run the `ndr_sequences`, `ndr_sequences_ext`, `seh_frame_unwind`, and
+`rpc_exceptions` OS guests.
+
 ### Win64 instruction faults
 
 The runner checks guest execute permission at the faulting RIP before reporting

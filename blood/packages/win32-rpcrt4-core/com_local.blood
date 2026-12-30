@@ -100,7 +100,7 @@ priv fn local_plan_parse(
     let kind = match fmt_rd_u8(mut st, src.string, lim, src.offset) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let oi = match fmt_rd_u8(mut st, src.string, lim, src.offset + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ver == 0u32 && (oi & OI2_OI_NEW_INIT) == 0u8 { return .Err(RPC_X_WRONG_STUB_VERSION) }
-    if (oi & ~(OI2_OI_RPCFLAGS | OI2_OI_NEW_INIT)) != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
+    if (oi & ~(OI2_OI_FULL_PTR_USED | OI2_OI_RPCFLAGS | OI2_OI_NEW_INIT)) != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
     let pos = src.offset + 2u64
     let has_flags = (oi & OI2_OI_RPCFLAGS) != 0u8
     let flags = 0u32
@@ -134,7 +134,7 @@ priv fn local_plan_parse(
     let count = match fmt_rd_u8(mut st, src.string, lim, pos + 5u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
     let returns = (oif & OI2_OIF_RETURN) != 0u8
     if count > OI2_MAX_PARAMS
-        || (oif & ~(OI2_OIF_RETURN | OI2_OIF_EXTENSIONS | OI2_OIF_ASYNC)) != 0u8
+        || (oif & ~(3u8 | OI2_OIF_RETURN | OI2_OIF_EXTENSIONS | OI2_OIF_ASYNC)) != 0u8
         || ((oif & OI2_OIF_ASYNC) != 0u8) != is_async
     {
         return .Err(RPC_S_CANNOT_SUPPORT)
@@ -150,10 +150,12 @@ priv fn local_plan_parse(
         if bidx >= arguments { return .Err(RPC_X_BAD_STUB_DATA) }
     }
     pos += 6u64
+    let extended = false
     if (oif & OI2_OIF_EXTENSIONS) != 0u8 {
         let esz = match fmt_rd_u8(mut st, src.string, lim, pos) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
         let efl = match fmt_rd_u8(mut st, src.string, lim, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        if (esz != 8u64 && esz != 10u64) || (efl & ~1u8) != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
+        if (esz != 8u64 && esz != 10u64) || (efl & ~7u8) != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
+        extended = (efl & 1u8) != 0u8
         for k in 2u64..8u64 {
             let zb = match fmt_rd_u8(mut st, src.string, lim, pos + k) { .Ok(v) => v, .Err(e) => return .Err(e) }
             if zb != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
@@ -177,11 +179,35 @@ priv fn local_plan_parse(
         let pcode = match fmt_rd_u8(mut st, src.string, lim, po + 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let pres = match fmt_rd_u8(mut st, src.string, lim, po + 5u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let param = Oi2Param { attr, stack: pstack, code: pcode, reserved: pres }
-        let rec = match oi2_param_validate(mut st, param, src.desc, slot * 8u64, returns && i + 1u64 == count) {
-            .Ok(r) => r
-            .Err(e) => return .Err(e)
+        let async_bit: u16 = if is_async { OI2_SAVE_FOR_ASYNC } else { 0u16 }
+        let rec: Option<Oi2Record> = if (attr & OI2_MUST_SIZE) != 0u16 {
+            let dir = attr & (OI2_IN | OI2_OUT)
+            let allowed = OI2_MUST_SIZE | OI2_MUST_FREE | OI2_SIMPLE_REF | OI2_SERVER_ALLOC_8 | async_bit | dir
+            let required = OI2_MUST_SIZE | OI2_MUST_FREE | dir
+            if (returns && i + 1u64 == count) || dir == 0u16
+                || (attr & ~allowed) != 0u16 || (attr & required) != required
+            {
+                return .Err(RPC_S_CANNOT_SUPPORT)
+            }
+            if pstack.to_u64() != slot * 8u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+            let kind = match local_sequence_parse(mut st, param, src.desc, extended) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if (attr & OI2_SERVER_ALLOC_8) != 0u16 && !local_seq_is_indirect(kind) {
+                return .Err(RPC_S_CANNOT_SUPPORT)
+            }
+            param.sequence = .Some(kind)
+            .None
+        } else {
+            let check_param = param
+            if is_async { check_param.attr &= ~OI2_SAVE_FOR_ASYNC }
+            match oi2_param_validate(mut st, check_param, src.desc, slot * 8u64, returns && i + 1u64 == count) {
+                .Ok(r) => r
+                .Err(e) => return .Err(e)
+            }
         }
-        if rec.is_some() && src.has_types {
+        if (rec.is_some() || param.sequence.is_some()) && src.has_types {
             let dt = match ndr_rd_u64(mut st, src.desc, 64u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
             if dt != src.types { return .Err(RPC_S_CANNOT_SUPPORT) }
         }
@@ -331,13 +357,13 @@ priv fn local_execute_body(
             return .Err(e)
         }
     }
-    let ex_res = local_exchange_wire(mut st, plan.proc, handle, sig, stub, msg, vals_va)
+    let ex_res = local_exchange_wire(mut st, plan.proc, handle, sig, stub, msg, vals_va, if is_async { dests.view_of()[0u64..0u64] } else { dests.view_of() })
     if !is_async {
         let _ = st.signals.remove(sig)
     }
     if is_async {
         match ex_res {
-            .Ok(()) => {
+            .Ok(owned) => {
                 let width = match local_plan_width(plan) { .Ok(w) => w, .Err(e) => return .Err(e) }
                 let ret_val = if plan.returns {
                     gio_rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES)
@@ -354,6 +380,7 @@ priv fn local_execute_body(
                     proc: move plan.proc,
                     values: move snap,
                     dests: move dests,
+                    resp_buf: move owned,
                 })
                 if Rpcrt4CoreHost.async_deliver_ok(async_state, rid) is .Err(e) {
                     let _ = st.async_replies.remove(rid)
@@ -368,8 +395,6 @@ priv fn local_execute_body(
         }
     } else {
         if ex_res is .Err(e) { return .Err(e) }
-        if oi2_validate_records(mut st, plan.proc) is .Err(e) { return .Err(e) }
-        if oi2_publish_args(mut st, plan.proc, dests.view_of(), vals_va, false) is .Err(e) { return .Err(e) }
         let ret = if plan.returns {
             gio_rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES)
         } else {
@@ -435,8 +460,10 @@ priv fn local_exchange_finish(
     stub: u64,
     msg: u64,
     vals_va: u64,
+    dests: [(u64, u64)],
     resp: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    rep: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let resp_len = resp.len()
     let resp_cap = if resp_len < 8u64 { 8u64 } else { resp_len }
     let resp_va = scratch_alloc(mut st, resp_cap)
@@ -444,11 +471,33 @@ priv fn local_exchange_finish(
     for i in 0u64..resp_len {
         gio_wr_u8(resp_va + i, resp[i])
     }
-    wr_u32(msg, 8u64, 0x10u32)
+    wr_u32(msg, 8u64, rep)
     local_setup_stub_window(msg, stub, proc.desc, resp_va, resp_len)
-    let ur = oi2_transfer(mut st, proc, stub, vals_va, OI2_OUT, false)
-    scratch_free(mut st, resp_va)
-    ur
+    defer scratch_free(mut st, resp_va)
+    if oi2_transfer(mut st, proc, stub, vals_va, OI2_OUT, false) is .Err(e) { return .Err(e) }
+    if local_sequence_check(mut st, proc, vals_va, OI2_OUT, false, 0u64, 0u64) is .Err(e) { return .Err(e) }
+    if !dests.is_empty() {
+        if oi2_validate_records(mut st, proc) is .Err(e) { return .Err(e) }
+        if oi2_publish_args(mut st, proc, dests, vals_va, false) is .Err(e) { return .Err(e) }
+        return .Ok([])
+    }
+    // Deferred async replies pack converted output sequence bytes into a host
+    // Vec and store relative offsets in slot[+0] so resp_va can be freed now.
+    let owned: Vec<u8> = []
+    for i in 0u64..proc.params.len() {
+        let p = proc.params[i]
+        if p.sequence is .Some(seq) && (p.attr & OI2_OUT) != 0u16 {
+            let va = vals_va + i * OI2_MAX_BYTES
+            if gio_rd_u64(va + 32u64) == SSLOT_DATA {
+                let used = gio_rd_u64(va + 16u64) * seq.width.to_u64()
+                let src = gio_rd_u64(va)
+                let rel = owned.len()
+                for k in 0u64..used { owned.push(gio_rd_u8(src + k)) }
+                wr_u64(va, 0u64, rel)
+            }
+        }
+    }
+    .Ok(move owned)
 }
 
 priv fn local_exchange_wire(
@@ -459,7 +508,8 @@ priv fn local_exchange_wire(
     stub: u64,
     msg: u64,
     vals_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    dests: [(u64, u64)],
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let prep = match local_exchange_prepare(mut st, proc, handle, stub, msg, vals_va) {
         .Ok(p) => move p
         .Err(e) => return .Err(e)
@@ -468,7 +518,7 @@ priv fn local_exchange_wire(
         .Ok(v) => move v
         .Err(e) => return .Err(e)
     }
-    local_exchange_finish(mut st, proc, stub, msg, vals_va, resp.view_of())
+    local_exchange_finish(mut st, proc, stub, msg, vals_va, dests, resp.view_of(), 0x10u32)
 }
 
 /// Complete a previously queued asynchronous local RPC reply (for host
@@ -493,17 +543,37 @@ pub fn complete_async_reply_io(
         st.async_replies.insert(reply_id, move reply)
         return .Err(RPC_S_OUT_OF_MEMORY)
     }
+    let buf_va = 0u64
+    if !reply.resp_buf.is_empty() {
+        buf_va = scratch_alloc(mut st, reply.resp_buf.len())
+        if buf_va == 0u64 {
+            scratch_free(mut st, vals_va)
+            st.async_replies.insert(reply_id, move reply)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        for i in 0u64..reply.resp_buf.len() { gio_wr_u8(buf_va + i, reply.resp_buf[i]) }
+    }
     for i in 0u64..reply.values.len() {
         let base = vals_va + i * OI2_MAX_BYTES
         let row = reply.values[i]
         for k in 0u64..7u64 { wr_u64(base, k * 8u64, row[k]) }
+        if i < reply.proc.params.len() {
+            let p = reply.proc.params[i]
+            if p.sequence.is_some() && (p.attr & OI2_OUT) != 0u16 && row[4] == SSLOT_DATA {
+                wr_u64(base, 0u64, buf_va + row[0])
+            }
+        }
     }
     let ok: Result<(), i32> = match oi2_validate_records(mut st, reply.proc) {
         .Ok(()) => oi2_publish_args(mut st, reply.proc, reply.dests.view_of(), vals_va, false)
         .Err(e) => .Err(e)
     }
     scratch_free(mut st, vals_va)
-    if ok is .Err(e) { return .Err(e) }
+    if buf_va != 0u64 { scratch_free(mut st, buf_va) }
+    if ok is .Err(e) {
+        st.async_replies.insert(reply_id, move reply)
+        return .Err(e)
+    }
     if reply.return_width > 0u64 {
         for i in 0u64..reply.return_width {
             let b = ((reply.ret_val >> (i * 8u64)) & 0xFFu64).to_u8()
@@ -558,6 +628,8 @@ priv fn local_variadic(
 }
 
 priv struct LocalServerPrep {
+    sequences_va: u64
+    sequences_len: u64
     cur: CallFrame
     msg: RpcTransportMsg
     target: u64
@@ -609,8 +681,11 @@ priv fn local_server_prepare(
         }
     }
     if cur.message != address { return .Err(RPC_S_INVALID_BINDING) }
+    let drep = msg.representation & 0xFFFFu32
+    if drep != 0x10u32 && drep != 0x00u32 {
+        return .Err(RPC_S_CANNOT_SUPPORT)
+    }
     if msg.handle != cur.server
-        || msg.representation != 0x10u32
         || msg.length.to_u64() > NDR_LIMIT
         || !outputs_ok(mut st, [(address, 80u64), (phase, 4u64)])
     {
@@ -647,7 +722,28 @@ priv fn local_server_prepare(
     let stub = scratch
     let vals_va = scratch + OI2_STUB_FRAME_BYTES
     let hslot_va = vals_va + OI2_VALS_BYTES
-    if Rpcrt4CoreHost.ndr_stub_init(address, stub, plan.proc.desc, false, 0u32) is .Err(e) {
+    let conv_scratch = 0u64
+    let init_msg = address
+    if drep != 0x10u32 {
+        let blen = msg.length.to_u64()
+        if blen > 0u64 && ndr_access(mut st, msg.buffer, blen, false) is .Err(e) {
+            scratch_free(mut st, scratch)
+            return .Err(e)
+        }
+        let bcap = if blen < 8u64 { 8u64 } else { blen }
+        conv_scratch = scratch_alloc(mut st, OI2_MSG_BYTES + bcap)
+        if conv_scratch == 0u64 {
+            scratch_free(mut st, scratch)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        let conv_buf = conv_scratch + OI2_MSG_BYTES
+        local_seq_copy(conv_scratch, address, OI2_MSG_BYTES)
+        if blen > 0u64 { local_seq_copy(conv_buf, msg.buffer, blen) }
+        wr_u64(conv_scratch, 16u64, conv_buf)
+        init_msg = conv_scratch
+    }
+    defer if conv_scratch != 0u64 { scratch_free(mut st, conv_scratch) }
+    if Rpcrt4CoreHost.ndr_stub_init(init_msg, stub, plan.proc.desc, false, 0u32) is .Err(e) {
         scratch_free(mut st, scratch)
         return .Err(e)
     }
@@ -655,11 +751,20 @@ priv fn local_server_prepare(
         scratch_free(mut st, scratch)
         return .Err(e)
     }
+    let (sequences_va, sequences_len) = match local_server_sequences(mut st, plan.proc, vals_va) {
+        .Ok(v) => v
+        .Err(e) => {
+            scratch_free(mut st, scratch)
+            return .Err(e)
+        }
+    }
     if oi2_update_phase(mut st, phase, OI2_STUB_CALL_SERVER) is .Err(e) {
+        scratch_free(mut st, sequences_va)
         scratch_free(mut st, scratch)
         return .Err(e)
     }
     if signal_result(st, cur.signal_id) is .Err(e) {
+        scratch_free(mut st, sequences_va)
         scratch_free(mut st, scratch)
         return .Err(e)
     }
@@ -674,7 +779,7 @@ priv fn local_server_prepare(
     for i in 0u64..inputs {
         let p = plan.proc.params[i]
         let slot_va = vals_va + i * OI2_MAX_BYTES
-        let v = if (p.attr & OI2_SIMPLE_REF) != 0u16 {
+        let v = if (p.attr & OI2_SIMPLE_REF) != 0u16 && p.sequence.is_none() {
             slot_va
         } else {
             gio_rd_u64(slot_va)
@@ -682,6 +787,7 @@ priv fn local_server_prepare(
         call_args[p.stack.to_u64() / 8u64] = v
     }
     if !Rpcrt4CoreHost.valid_callback(target) {
+        scratch_free(mut st, sequences_va)
         scratch_free(mut st, scratch)
         return .Err(RPC_X_BAD_STUB_DATA)
     }
@@ -689,6 +795,7 @@ priv fn local_server_prepare(
         match local_plan_width(plan) {
             .Ok(w) => w
             .Err(e) => {
+                scratch_free(mut st, sequences_va)
                 scratch_free(mut st, scratch)
                 return .Err(e)
             }
@@ -697,6 +804,8 @@ priv fn local_server_prepare(
         0u64
     }
     .Ok(LocalServerPrep {
+        sequences_va,
+        sequences_len,
         cur, msg, target, op, plan: move plan, scratch, stub, vals_va, inputs,
         call_args: move call_args, async_width,
     })
@@ -720,14 +829,13 @@ priv fn local_server_invoke(
     }
 }
 
-priv fn local_server_finish(
+priv fn local_server_finish_body(
     mut st: Rpcrt4CoreState,
     prep: LocalServerPrep,
     address: u64,
     phase: u64,
     ret_res: Result<u64, i32>,
 ) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
-    defer scratch_free(mut st, prep.scratch)
     let ret = match ret_res { .Ok(v) => v, .Err(e) => return .Err(e) }
     if prep.plan.returns { wr_u64(prep.vals_va, prep.inputs * OI2_MAX_BYTES, ret) }
     if signal_result(st, prep.cur.signal_id) is .Err(e) { return .Err(e) }
@@ -738,6 +846,10 @@ priv fn local_server_finish(
     }
     if msg2 != prep.msg || tgt2 != prep.target { return .Err(RPC_X_BAD_STUB_DATA) }
     if oi2_update_phase(mut st, phase, OI2_STUB_MARSHAL) is .Err(e) { return .Err(e) }
+    local_server_load_indirect(prep.plan.proc, prep.vals_va)
+    if local_sequence_check(mut st, prep.plan.proc, prep.vals_va, OI2_OUT, true, prep.sequences_va, prep.sequences_len) is .Err(e) {
+        return .Err(e)
+    }
     let length = match oi2_wire_size(prep.plan.proc, 0u64, OI2_OUT, prep.vals_va) { .Ok(v) => v, .Err(e) => return .Err(e) }
     // The scratch MIDL_STUB_MESSAGE dies on return. Attach the reply to
     // RPC_MESSAGE instead, so the transport (or I_RpcFreeBuffer) owns it.
@@ -745,9 +857,24 @@ priv fn local_server_finish(
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
+    wr_u32(address, 8u64, 0x10u32)
     local_setup_stub_window(address, prep.stub, prep.plan.proc.desc, allocation.addr, length)
     if oi2_transfer(mut st, prep.plan.proc, prep.stub, prep.vals_va, OI2_OUT, true) is .Err(e) { return .Err(e) }
     .Ok(RPC_S_OK)
+}
+
+priv fn local_server_finish(
+    mut st: Rpcrt4CoreState,
+    prep: LocalServerPrep,
+    address: u64,
+    phase: u64,
+    ret_res: Result<u64, i32>,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    defer scratch_free(mut st, prep.scratch)
+    defer scratch_free(mut st, prep.sequences_va)
+    let out = local_server_finish_body(mut st, prep, address, phase, ret_res)
+    local_server_free_indirect(mut st, prep.plan.proc, prep.vals_va, prep.sequences_va, prep.sequences_len)
+    out
 }
 
 priv fn local_server(

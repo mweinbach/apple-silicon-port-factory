@@ -208,14 +208,16 @@ priv fn local_execute_unlocked(
     let wire_resp = Rpcrt4CoreHost.transport_exchange(prep.tmsg, prep.payload.view_of(), sig)
 
     let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .None }
-    let ex_res: Result<(), i32> = match wire_resp {
-        .Ok(resp) => local_exchange_finish(mut st2, plan.proc, stub, msg, vals_va, resp.view_of())
+    let ex_res: Result<Vec<u8>, i32> = match wire_resp {
+        .Ok(resp) => local_exchange_finish(mut st2, plan.proc, stub, msg, vals_va, if is_async { dests.view_of()[0u64..0u64] } else { dests.view_of() }, resp.view_of(), 0x10u32)
         .Err(e) => .Err(e)
     }
     if !is_async { let _ = st2.signals.remove(sig) }
     if is_async {
-        let deliver_rid: Option<u64> = match ex_res {
-            .Ok(()) => {
+        let deliver_rid: Option<u64> = .None
+        let err_code = 0
+        match ex_res {
+            .Ok(owned) => {
                 let width = match local_plan_width(plan) { .Ok(w) => w, .Err(e) => { scratch_free(mut st2, scratch); Rpcrt4CoreStateLease.put(move st2); return .Some(.Err(e)) } }
                 let ret_val = if plan.returns {
                     gio_rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES)
@@ -226,10 +228,11 @@ priv fn local_execute_unlocked(
                 st2.async_replies.insert(rid, AsyncReply {
                     has_return: plan.returns, return_width: width, ret_val,
                     proc: move plan.proc, values: move snap, dests: move dests,
+                    resp_buf: move owned,
                 })
-                .Some(rid)
+                deliver_rid = .Some(rid)
             }
-            .Err(_) => .None
+            .Err(code) => { err_code = code }
         }
         scratch_free(mut st2, scratch)
         Rpcrt4CoreStateLease.put(move st2)
@@ -241,16 +244,12 @@ priv fn local_execute_unlocked(
                 }
                 return .Some(.Err(e))
             }
-        } else if ex_res is .Err(code) {
-            if Rpcrt4CoreHost.async_deliver_err(async_state, code) is .Err(e) { return .Some(.Err(e)) }
+        } else {
+            if Rpcrt4CoreHost.async_deliver_err(async_state, err_code) is .Err(e) { return .Some(.Err(e)) }
         }
         return .Some(.Ok(0u64))
     }
     let out: Result<u64, i32> = if ex_res is .Err(e) {
-        .Err(e)
-    } else if oi2_validate_records(mut st2, plan.proc) is .Err(e) {
-        .Err(e)
-    } else if oi2_publish_args(mut st2, plan.proc, dests.view_of(), vals_va, false) is .Err(e) {
         .Err(e)
     } else {
         .Ok(if plan.returns { gio_rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES) } else { 0u64 })

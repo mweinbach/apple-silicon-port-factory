@@ -304,6 +304,17 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 ## Win32, Input & Audio (`blood/packages/win32-*`, `wwise-*`)
 
+- [x] **Support local NDR32 sequences and tighten Win64 SEH dispatch.**
+      Run `ndr_sequences` (conformant/varying arrays, strings, 8-byte element
+      alignment, array-syntax attributes, and cross-process secure `ncalrpc`),
+      `ndr_sequences_ext` (async sequence parameters, nullable `FC_UP`/`FC_FP`
+      and indirect `FC_RP(FC_POINTER_DEREF)` pointers, sized/fixed/indirect
+      `[out]` strings, non-zero varying array offsets, and big-endian input
+      conversion), `seh_frame_unwind` (isolated
+      `DispatcherContext.ContextRecord`, opaque handler data, non-continuable
+      rejection, and full-table `SCOPE_TABLE` validation), and `rpc_exceptions`
+      (export call-site `RIP` parity and VEH continuation). See
+      [RPC NDR32 sequences and SEH dispatch](STATUS.md#local-rpc-ndr32-sequences-and-win64-seh-dispatch).
 - [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
       The `inherited_pipe` guest checks the selected process and pipe handles,
       a full 32-bit exit code and a request/reply after launcher shutdown.

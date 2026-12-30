@@ -43,6 +43,7 @@ priv struct ConvPlan {
     limit: u64
     client: bool
     swaps: Vec<ConvStep>
+    seen_fp: Vec<u32>
 }
 
 priv fn ndr_fmt_new(st: Rpcrt4BState, base: u64) -> Result<NdrFmt, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
@@ -429,7 +430,7 @@ priv fn conv_plan_new(st: Rpcrt4BState, stub: u64, msg: u64) -> Result<ConvPlan,
     if cursor < base || cursor > limit {
         return .Err(RPC_BAD_STUB_DATA)
     }
-    .Ok(ConvPlan { cursor: cursor, limit: limit, client: ndr_rd_u8(st, stub, 56u64)? != 0u8, swaps: [] })
+    .Ok(ConvPlan { cursor: cursor, limit: limit, client: ndr_rd_u8(st, stub, 56u64)? != 0u8, swaps: [], seen_fp: [] })
 }
 
 priv fn conv_push(mut p: ConvPlan, step: ConvStep) -> Result<(), i32> {
@@ -805,7 +806,7 @@ priv fn conv_pointee(st: Rpcrt4BState, mut p: ConvPlan, types: NdrFmt, offset: u
     }
     let fc = ndr_fmt_u8(st, types, target)?
     if (flags & 0x10u8) != 0u8 {
-        if kind != 0x11u8 || fc != 0x12u8 {
+        if kind != 0x11u8 || (flags & 0x08u8) != 0u8 || (fc != 0x12u8 && fc != 0x14u8) {
             return .Err(RPC_CANNOT_SUPPORT)
         }
         return conv_pointee(st, mut p, types, target)
@@ -817,13 +818,22 @@ priv fn conv_pointee(st: Rpcrt4BState, mut p: ConvPlan, types: NdrFmt, offset: u
         if id == 0u64 {
             return .Ok(.None)
         }
+        if kind == 0x14u8 {
+            let id32 = id.to_u32()
+            for k in 0u64..p.seen_fp.len() {
+                if p.seen_fp[k] == id32 {
+                    return .Ok(.None)
+                }
+            }
+            p.seen_fp.push(id32)
+        }
     }
     .Ok(.Some(target))
 }
 
 priv fn conv_value(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, offset_in: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc0 = ndr_fmt_u8(st, types, offset_in)?
-    let offset = if fc0 == 0x11u8 || fc0 == 0x12u8 || fc0 == 0x13u8 {
+    let offset = if fc0 == 0x11u8 || fc0 == 0x12u8 || fc0 == 0x13u8 || fc0 == 0x14u8 {
         let .Some(t) = conv_pointee(st, mut p, types, offset_in)? else { return .Ok(()) }
         t
     } else {
@@ -976,7 +986,7 @@ priv fn ndr_convert_type(st: Rpcrt4BState, stub: u64, format: u64, start: u64, e
             }
         }
     }
-    let plan = ConvPlan { cursor: start, limit: end, client: ndr_rd_u8(st, stub, 56u64)? != 0u8, swaps: [] }
+    let plan = ConvPlan { cursor: start, limit: end, client: ndr_rd_u8(st, stub, 56u64)? != 0u8, swaps: [], seen_fp: [] }
     conv_value(st, mut plan, stub, types, offset)?
     conv_apply(plan.swaps.view_of(), 0u64, plan.swaps.len(), 0u64)
     .Ok(plan.cursor)

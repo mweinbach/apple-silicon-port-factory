@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/com/interpreter.rs and
+// com/interpreter/{record,client,stubless,local}.rs. Wine 12.0-rc2
+// dlls/rpcrt4/{ndr_stubless.c,ndr_stubless.h,cproxy.c} (Copyright 2001 Ove
+// Kåven, TransGaming Technologies, 2003-2005 and 2007 Robert Shearman for
+// CodeWeavers, 2009 Alexandre Julliard), include/ndrtypes.h (Copyright 2006
+// Robert Shearman for CodeWeavers), include/{rpcndr.h,rpcdcep.h} (Copyright
+// 2000 Francois Gouget), include/rpcproxy.h (Copyright 2001 Ove Kaaven),
+// tools/widl/{typegen.c,proxy.c} (Copyright 2002 Ove Kaaven, 2004 Mike
+// McCormack, 2005-2006 Eric Kohl and Robert Shearman), and ndr_marshall.c
+// (Copyright 2002 Greg Turner and 2003-2006 CodeWeavers).
+
+/// Local NDR32 Oi2 (sync and async): top-level array/string references,
+/// nullable `FC_UP`/`FC_FP` pointers, indirect `FC_RP(FC_POINTER_DEREF)`
+/// outputs, sized/fixed `[out]` strings, and non-zero varying array offsets.
+/// Headers belong to the wire only, never to the manager.
+namespace win32_rpcrt4_core
+
+priv const LOCAL_FC_RP: u8 = 0x11u8
+priv const LOCAL_FC_UP: u8 = 0x12u8
+priv const LOCAL_FC_FP: u8 = 0x14u8
+priv const LOCAL_CARRAY: u8 = 0x1Bu8
+priv const LOCAL_CVARRAY: u8 = 0x1Cu8
+priv const LOCAL_C_CSTRING: u8 = 0x22u8
+priv const LOCAL_C_WSTRING: u8 = 0x25u8
+priv const LOCAL_CSTRING: u8 = 0x26u8
+priv const LOCAL_WSTRING: u8 = 0x29u8
+priv const LOCAL_STRING_SIZED: u8 = 0x44u8
+
+priv const LOCAL_PTR_REF: u8 = 0u8
+priv const LOCAL_PTR_UP: u8 = 1u8
+priv const LOCAL_PTR_FP: u8 = 2u8
+priv const LOCAL_PTR_REF_UP: u8 = 3u8
+priv const LOCAL_PTR_REF_FP: u8 = 4u8
+
+priv const LSEQ_EXTENDED: u8 = 1u8
+priv const LSEQ_SIZED: u8 = 2u8
+priv const LSEQ_DONT_FREE: u8 = 4u8
+
+priv const SSLOT_NULL: u64 = 0u64
+priv const SSLOT_DATA: u64 = 1u64
+priv const SSLOT_ALIAS: u64 = 2u64
+
+@derive(Copy, Eq)
+priv enum LocalCount {
+    Constant(u32)
+    Argument(u16, bool)
+}
+
+@derive(Copy, Eq)
+priv struct LocalSequence {
+    ptr_kind: u8
+    flags: u8
+    fc: u8
+    element: u8
+    width: u8
+    maximum: LocalCount
+    used: Option<LocalCount>
+}
+
+priv fn local_seq_extended(seq: LocalSequence) -> bool { (seq.flags & LSEQ_EXTENDED) != 0u8 }
+priv fn local_seq_sized(seq: LocalSequence) -> bool { (seq.flags & LSEQ_SIZED) != 0u8 }
+priv fn local_seq_dont_free(seq: LocalSequence) -> bool { (seq.flags & LSEQ_DONT_FREE) != 0u8 }
+
+priv fn local_seq_is_conf_text(seq: LocalSequence) -> bool {
+    seq.fc == LOCAL_C_CSTRING || seq.fc == LOCAL_C_WSTRING
+}
+
+priv fn local_seq_is_text(seq: LocalSequence) -> bool {
+    local_seq_is_conf_text(seq) || seq.fc == LOCAL_CSTRING || seq.fc == LOCAL_WSTRING
+}
+
+priv fn local_seq_is_conformant(seq: LocalSequence) -> bool {
+    seq.fc == LOCAL_CARRAY || seq.fc == LOCAL_CVARRAY || local_seq_is_conf_text(seq)
+}
+
+priv fn local_seq_is_varying(seq: LocalSequence) -> bool {
+    seq.fc == LOCAL_CVARRAY || local_seq_is_text(seq)
+}
+
+priv fn local_seq_has_ref_id(seq: LocalSequence) -> bool { seq.ptr_kind != LOCAL_PTR_REF }
+
+priv fn local_seq_is_full(seq: LocalSequence) -> bool {
+    seq.ptr_kind == LOCAL_PTR_FP || seq.ptr_kind == LOCAL_PTR_REF_FP
+}
+
+priv fn local_seq_is_indirect(seq: LocalSequence) -> bool {
+    seq.ptr_kind == LOCAL_PTR_REF_UP || seq.ptr_kind == LOCAL_PTR_REF_FP
+}
+
+priv fn local_seq_has_explicit_cap(seq: LocalSequence) -> bool {
+    !local_seq_is_conf_text(seq) || local_seq_sized(seq)
+}
+
+priv fn local_seq_wire_compat(a: LocalSequence, b: LocalSequence) -> bool {
+    a.fc == b.fc
+        && a.element == b.element
+        && a.width == b.width
+        && (a.flags & LSEQ_SIZED) == (b.flags & LSEQ_SIZED)
+        && local_seq_is_indirect(a) == local_seq_is_indirect(b)
+}
+
+priv fn local_fmt_rel(
+    mut st: Rpcrt4CoreState, table: u64, limit: u64, at: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let rel = match fmt_rd_u16(mut st, table, limit, at) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let .Some(target) = chk_add_i16(at, u16_to_i16(rel)) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(target)
+}
+
+// Old and new top-level correlations occupy 4 and 6 bytes. The offset is
+// byte-addressed in the virtual parameter stack, including a binding slot.
+priv fn local_count_parse(
+    mut st: Rpcrt4CoreState,
+    table: u64,
+    limit: u64,
+    at: u64,
+    extended: bool,
+) -> Result<LocalCount, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let tag = match fmt_rd_u8(mut st, table, limit, at) { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let op = match fmt_rd_u8(mut st, table, limit, at + 1u64) { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let arg = match fmt_rd_u16(mut st, table, limit, at + 2u64) { .Ok(n) => n, .Err(e) => return .Err(e) }
+    if extended {
+        let flags = match fmt_rd_u16(mut st, table, limit, at + 4u64) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        if (flags & ~1u16) != 0u16 { return .Err(RPC_S_CANNOT_SUPPORT) }
+    }
+    if tag == 0x40u8 { return .Ok(.Constant(arg.to_u32() | (op.to_u32() << 16u32))) }
+    if (tag != 0x28u8 && tag != 0x29u8) || (op != 0u8 && op != 0x54u8) {
+        return .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    if (arg & 7u16) != 0u16 { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(.Argument(arg, op == 0x54u8))
+}
+
+priv fn local_sequence_parse(
+    mut st: Rpcrt4CoreState,
+    p: Oi2Param,
+    desc: u64,
+    extended: bool,
+) -> Result<LocalSequence, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let table = match ndr_rd_u64(mut st, desc, 64u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let limit = match fmt_open(mut st, table) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let off = oi2_param_type_off(p)
+    let fc0 = match fmt_rd_u8(mut st, table, limit, off) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let b1 = match fmt_rd_u8(mut st, table, limit, off + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ptr_kind = LOCAL_PTR_REF
+    let flags: u8 = if extended { LSEQ_EXTENDED } else { 0u8 }
+    let cur = off
+    let inline_simple = false
+    if fc0 == LOCAL_FC_RP || fc0 == LOCAL_FC_UP || fc0 == LOCAL_FC_FP {
+        if (p.attr & OI2_SIMPLE_REF) != 0u16 { return .Err(RPC_X_BAD_STUB_DATA) }
+        if (b1 & ~0x1Eu8) != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
+        if (b1 & 0x10u8) != 0u8 {
+            if fc0 != LOCAL_FC_RP || (b1 & 0x08u8) != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
+            let inner = match local_fmt_rel(mut st, table, limit, off + 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let ifc = match fmt_rd_u8(mut st, table, limit, inner) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let iflags = match fmt_rd_u8(mut st, table, limit, inner + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if (ifc != LOCAL_FC_UP && ifc != LOCAL_FC_FP) || (iflags & ~0x0Eu8) != 0u8 {
+                return .Err(RPC_S_CANNOT_SUPPORT)
+            }
+            ptr_kind = if ifc == LOCAL_FC_UP { LOCAL_PTR_REF_UP } else { LOCAL_PTR_REF_FP }
+            if (iflags & 0x02u8) != 0u8 { flags |= LSEQ_DONT_FREE }
+            inline_simple = (iflags & 0x08u8) != 0u8
+            cur = if inline_simple {
+                inner + 2u64
+            } else {
+                match local_fmt_rel(mut st, table, limit, inner + 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            }
+        } else {
+            ptr_kind = if fc0 == LOCAL_FC_UP {
+                LOCAL_PTR_UP
+            } else if fc0 == LOCAL_FC_FP {
+                LOCAL_PTR_FP
+            } else {
+                LOCAL_PTR_REF
+            }
+            if (b1 & 0x02u8) != 0u8 { flags |= LSEQ_DONT_FREE }
+            inline_simple = (b1 & 0x08u8) != 0u8
+            cur = if inline_simple {
+                off + 2u64
+            } else {
+                match local_fmt_rel(mut st, table, limit, off + 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            }
+        }
+    }
+    let dir = p.attr & (OI2_IN | OI2_OUT)
+    // MIDL forbids a top-level [out]-only unique/full pointer (it has no caller
+    // pointer on the wire in the request); use FC_RP(FC_POINTER_DEREF) instead.
+    if dir == OI2_OUT && (ptr_kind == LOCAL_PTR_UP || ptr_kind == LOCAL_PTR_FP) {
+        return .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    let indirect = ptr_kind == LOCAL_PTR_REF_UP || ptr_kind == LOCAL_PTR_REF_FP
+    let fc = match fmt_rd_u8(mut st, table, limit, cur) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let align = match fmt_rd_u8(mut st, table, limit, cur + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if inline_simple && !((fc == LOCAL_C_CSTRING || fc == LOCAL_C_WSTRING) && (align == OI2_FC_PAD || align == 0u8)) {
+        return .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    if fc == LOCAL_C_CSTRING || fc == LOCAL_C_WSTRING {
+        let width: u8 = if fc == LOCAL_C_CSTRING { 1u8 } else { 2u8 }
+        if align == LOCAL_STRING_SIZED {
+            let maximum = match local_count_parse(mut st, table, limit, cur + 2u64, extended) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            return .Ok(LocalSequence { ptr_kind, flags: flags | LSEQ_SIZED, fc, element: 0u8, width, maximum, used: .None })
+        }
+        if align == OI2_FC_PAD || align == 0u8 {
+            if (p.attr & OI2_OUT) != 0u16 && !indirect { return .Err(RPC_S_CANNOT_SUPPORT) }
+            return .Ok(LocalSequence { ptr_kind, flags, fc, element: 0u8, width, maximum: .Constant(0u32), used: .None })
+        }
+        return .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    if fc == LOCAL_CSTRING || fc == LOCAL_WSTRING {
+        if align != OI2_FC_PAD && align != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
+        let sz = match fmt_rd_u16(mut st, table, limit, cur + 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if sz == 0u16 { return .Err(RPC_X_BAD_STUB_DATA) }
+        let width: u8 = if fc == LOCAL_CSTRING { 1u8 } else { 2u8 }
+        return .Ok(LocalSequence { ptr_kind, flags, fc, element: 0u8, width, maximum: .Constant(sz.to_u32()), used: .None })
+    }
+    if fc != LOCAL_CARRAY && fc != LOCAL_CVARRAY { return .Err(RPC_S_CANNOT_SUPPORT) }
+    let width = match fmt_rd_u16(mut st, table, limit, cur + 2u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let stride = if extended { 6u64 } else { 4u64 }
+    let maximum = match local_count_parse(mut st, table, limit, cur + 4u64, extended) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let k = cur + 4u64 + stride
+    let used: Option<LocalCount> = if fc == LOCAL_CVARRAY {
+        let n = match local_count_parse(mut st, table, limit, k, extended) { .Ok(c) => c, .Err(e) => return .Err(e) }
+        .Some(n)
+    } else { .None }
+    let pos = if fc == LOCAL_CARRAY { k } else { k + stride }
+    let element = match fmt_rd_u8(mut st, table, limit, pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let w = match oi2_record_width(element) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if w != width || align.to_u64() + 1u64 != w { return .Err(RPC_X_BAD_STUB_DATA) }
+    let end = match oi2_record_end(mut st, table, limit, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !end { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(LocalSequence { ptr_kind, flags, fc, element, width: width.to_u8(), maximum, used })
+}
+
+// The scalar can follow the array. Do not evaluate a format-string offset
+// against arbitrary guest memory or the binding slot.
+priv fn local_count_value(proc: Oi2Proc, vals: u64, source: LocalCount, direction: u16) -> Result<u64, i32> needs { win32_rt_base.GuestIo } {
+    match source {
+        .Constant(n) => .Ok(n.to_u64())
+        .Argument(off, indirect) => {
+            for j in 0u64..proc.params.len() {
+                let q = proc.params[j]
+                if q.stack != off { continue }
+                if (q.attr & OI2_BASETYPE) == 0u16 || (q.attr & OI2_RETURN) != 0u16
+                    || ((q.attr & OI2_SIMPLE_REF) != 0u16) != indirect
+                    || ((q.attr & OI2_IN) == 0u16 && direction == OI2_IN)
+                    || (q.code != 8u8 && q.code != 9u8)
+                { return .Err(RPC_X_BAD_STUB_DATA) }
+                return .Ok(gio_rd_u32(vals + j * OI2_MAX_BYTES).to_u64())
+            }
+            .Err(RPC_X_BAD_STUB_DATA)
+        }
+    }
+}
+
+priv fn local_string_units(
+    mut st: Rpcrt4CoreState, addr: u64, width: u64, limit: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    // Probe incrementally. The first inaccessible page after a terminator
+    // need not be readable, including for unaligned wide strings.
+    if addr == 0u64 { return .Err(RPC_X_NULL_REF_POINTER) }
+    let n: u64 = 0u64
+    while n < limit {
+        let .Some(p) = chk_add(addr, n * width) else { return .Err(RPC_X_BAD_STUB_DATA) }
+        if ndr_access(mut st, p, width, false) is .Err(e) { return .Err(e) }
+        n += 1u64
+        if (if width == 1u64 { gio_rd_u8(p) == 0u8 } else { gio_rd_u16(p) == 0u16 }) { return .Ok(n) }
+    }
+    .Err(RPC_X_BAD_STUB_DATA)
+}
+
+priv fn local_seq_bounds(seq: LocalSequence, cap: u64, offset: u64, n: u64, require_text: bool) -> Result<(), i32> {
+    let w = seq.width.to_u64()
+    if cap > NDR_LIMIT / w || offset > cap || n > cap - offset { return .Err(RPC_X_BAD_STUB_DATA) }
+    if local_seq_is_text(seq) {
+        if cap > MAX_RPC_STRING || offset != 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+        if require_text && (cap == 0u64 || n == 0u64) { return .Err(RPC_X_BAD_STUB_DATA) }
+        if require_text && local_seq_is_conf_text(seq) && !local_seq_sized(seq) && n != cap {
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+    }
+    .Ok(())
+}
+
+// Variable parameters share the 56-byte private value slot (7 u64s):
+//   [+0]  data pointer (or byte offset inside AsyncReply.resp_buf when deferred)
+//   [+8]  conformance / maximum element count
+//   [+16] variance / actual element count
+//   [+24] starting element offset (FC_CVARRAY; 0 for strings and FC_CARRAY)
+//   [+32] SSLOT_NULL (0) / SSLOT_DATA (1) / SSLOT_ALIAS (2)
+//   [+40] alias source param index (on SSLOT_ALIAS) or server indirect cell VA
+//   [+48] client had_buf flag (1 if caller supplied storage) or server orig_mem
+priv fn local_sequence_head(seq: LocalSequence) -> u64 {
+    (if local_seq_is_conformant(seq) { 4u64 } else { 0u64 })
+        + (if local_seq_is_varying(seq) { 8u64 } else { 0u64 })
+}
+
+// NDR32 aligns element storage after the conformance/variance header to the
+// element alignment, even when count is 0.
+priv fn local_sequence_shift(aligned: u64, seq: LocalSequence) -> Result<u64, i32> {
+    let .Some(after) = chk_add(aligned, local_sequence_head(seq)) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let .Some(data) = chk_next_mult(after, seq.width.to_u64()) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(data - aligned)
+}
+
+priv fn local_seq_find_fp_tx(fp_tx: [(u64, u32)], ptr: u64) -> Option<u32> {
+    for k in 0u64..fp_tx.len() {
+        if fp_tx[k].0 == ptr { return .Some(fp_tx[k].1) }
+    }
+    .None
+}
+
+priv fn local_seq_find_fp_rx(fp_rx: [(u32, u64)], id: u32) -> Option<u64> {
+    for k in 0u64..fp_rx.len() {
+        if fp_rx[k].0 == id { return .Some(fp_rx[k].1) }
+    }
+    .None
+}
+
+priv fn local_seq_transfer(
+    mut st: Rpcrt4CoreState,
+    proc: Oi2Proc,
+    idx: u64,
+    seq: LocalSequence,
+    stub: u64,
+    vals_va: u64,
+    writing: bool,
+    input: bool,
+    mut fp_tx: Vec<(u64, u32)>,
+    mut fp_rx: Vec<(u32, u64)>,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let slot = vals_va + idx * OI2_MAX_BYTES
+    if local_seq_has_ref_id(seq) {
+        let ref_win = match ndr_stub_window(mut st, stub, 4u64, 4u64, writing) {
+            .Ok(w) => w
+            .Err(e) => return .Err(e)
+        }
+        if writing {
+            let ptr = gio_rd_u64(slot)
+            let id = 0u32
+            let skip_body = ptr == 0u64
+            if ptr != 0u64 {
+                if local_seq_is_full(seq) {
+                    match local_seq_find_fp_tx(fp_tx.view_of(), ptr) {
+                        .Some(existing) => {
+                            id = existing
+                            skip_body = true
+                        }
+                        .None => {
+                            id = (fp_tx.len() + 1u64).to_u32()
+                            fp_tx.push((ptr, id))
+                        }
+                    }
+                } else {
+                    let cnt = gio_rd_u16(stub + 98u64)
+                    id = 0x20000u32 + cnt.to_u32() * 4u32
+                    wr_u16(stub, 98u64, if cnt == 0xFFFFu16 { 0u16 } else { cnt + 1u16 })
+                }
+            }
+            let _ = win32_rt_base.zero_io(ref_win.cursor, ref_win.aligned - ref_win.cursor)
+            wr_u32(ref_win.aligned, 0u64, id)
+            wr_u64(stub, 8u64, ref_win.next)
+            if skip_body { return .Ok(()) }
+        } else {
+            let id = gio_rd_u32(ref_win.aligned)
+            wr_u64(stub, 8u64, ref_win.next)
+            if id == 0u32 {
+                wr_u64(slot, 0u64, 0u64)
+                wr_u64(slot, 8u64, 0u64)
+                wr_u64(slot, 16u64, 0u64)
+                wr_u64(slot, 24u64, 0u64)
+                wr_u64(slot, 32u64, SSLOT_NULL)
+                wr_u64(slot, 40u64, 0u64)
+                return .Ok(())
+            }
+            // A direct [in, out] NULL pointer cannot receive a non-null reply.
+            if !input && !local_seq_is_indirect(seq) && gio_rd_u64(slot + 48u64) == 0u64 {
+                return .Err(RPC_X_BAD_STUB_DATA)
+            }
+            if local_seq_is_full(seq) {
+                if local_seq_find_fp_rx(fp_rx.view_of(), id) is .Some(first_idx) {
+                    let .Some(first_seq) = proc.params[first_idx].sequence else { return .Err(RPC_X_BAD_STUB_DATA) }
+                    if !local_seq_wire_compat(first_seq, seq) { return .Err(RPC_X_BAD_STUB_DATA) }
+                    let first_slot = vals_va + first_idx * OI2_MAX_BYTES
+                    let fcap = gio_rd_u64(first_slot + 8u64)
+                    let fact = gio_rd_u64(first_slot + 16u64)
+                    let foff = gio_rd_u64(first_slot + 24u64)
+                    if !input && !local_seq_is_indirect(seq) && fcap > gio_rd_u64(slot + 8u64) {
+                        return .Err(RPC_X_BAD_STUB_DATA)
+                    }
+                    if local_seq_bounds(seq, fcap, foff, fact, true) is .Err(e) { return .Err(e) }
+                    wr_u64(slot, 0u64, 0u64)
+                    wr_u64(slot, 8u64, fcap)
+                    wr_u64(slot, 16u64, fact)
+                    wr_u64(slot, 24u64, foff)
+                    wr_u64(slot, 32u64, SSLOT_ALIAS)
+                    wr_u64(slot, 40u64, first_idx)
+                    return .Ok(())
+                }
+                fp_rx.push((id, idx))
+            }
+        }
+    }
+    let head = local_sequence_head(seq)
+    let header = match ndr_stub_window(mut st, stub, 4u64, head, writing) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let maximum = 0u64
+    let offset = 0u64
+    let count = 0u64
+    if writing {
+        maximum = gio_rd_u64(slot + 8u64)
+        count = gio_rd_u64(slot + 16u64)
+        offset = gio_rd_u64(slot + 24u64)
+    } else if head == 4u64 {
+        maximum = gio_rd_u32(header.aligned).to_u64()
+        count = maximum
+    } else if head == 8u64 {
+        maximum = match seq.maximum { .Constant(n) => n.to_u64(), _ => return .Err(RPC_X_BAD_STUB_DATA) }
+        offset = gio_rd_u32(header.aligned).to_u64()
+        count = gio_rd_u32(header.aligned + 4u64).to_u64()
+    } else {
+        maximum = gio_rd_u32(header.aligned).to_u64()
+        offset = gio_rd_u32(header.aligned + 4u64).to_u64()
+        count = gio_rd_u32(header.aligned + 8u64).to_u64()
+    }
+    if local_seq_bounds(seq, maximum, offset, count, true) is .Err(e) { return .Err(e) }
+    // Never let a changed correlation argument in the response expand a
+    // direct caller allocation beyond the capacity that was actually passed in.
+    if !writing && !input && !local_seq_is_indirect(seq) && maximum > gio_rd_u64(slot + 8u64) {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let shift = match local_sequence_shift(header.aligned, seq) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let width = seq.width.to_u64()
+    let size = count * width
+    let .Some(span) = chk_add(shift, size) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let range = match ndr_stub_window(mut st, stub, 4u64, span, writing) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let data = range.aligned + shift
+    if writing {
+        let .Some(off_b) = chk_mul(offset, width) else { return .Err(RPC_X_BAD_STUB_DATA) }
+        let .Some(src) = chk_add(gio_rd_u64(slot), off_b) else { return .Err(RPC_X_BAD_STUB_DATA) }
+        if ndr_access(mut st, src, size, false) is .Err(e) { return .Err(e) }
+        let _ = win32_rt_base.zero_io(range.cursor, data - range.cursor)
+        if head == 4u64 {
+            wr_u32(range.aligned, 0u64, maximum.to_u32())
+        } else if head == 8u64 {
+            wr_u32(range.aligned, 0u64, offset.to_u32())
+            wr_u32(range.aligned, 4u64, count.to_u32())
+        } else {
+            wr_u32(range.aligned, 0u64, maximum.to_u32())
+            wr_u32(range.aligned, 4u64, offset.to_u32())
+            wr_u32(range.aligned, 8u64, count.to_u32())
+        }
+        local_seq_copy(data, src, size)
+    } else {
+        if local_seq_is_text(seq) {
+            let len = match local_string_units(mut st, data, width, count) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if len != count { return .Err(RPC_X_BAD_STUB_DATA) }
+        }
+        wr_u64(slot, 0u64, data)
+        wr_u64(slot, 8u64, maximum)
+        wr_u64(slot, 16u64, count)
+        wr_u64(slot, 24u64, offset)
+        wr_u64(slot, 32u64, SSLOT_DATA)
+        wr_u64(slot, 40u64, 0u64)
+    }
+    wr_u64(stub, 8u64, range.next)
+    .Ok(())
+}
+
+priv fn local_seq_copy(dst: u64, src: u64, length: u64) needs { win32_rt_base.GuestIo } {
+    for i in 0u64..length { gio_wr_u8(dst + i, gio_rd_u8(src + i)) }
+}
+
+priv fn local_seq_add_block(total: u64, bytes: u64) -> Result<u64, i32> {
+    let .Some(a) = chk_next_mult(total, 8u64) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let alloc = if bytes == 0u64 { 8u64 } else { bytes }
+    if a > NDR_LIMIT || alloc > NDR_LIMIT - a { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(a + alloc)
+}
+
+/// Called only after the scalar arguments have been captured or decoded.
+/// For direct [out] parameters the original allocation bound survives manager calls.
+priv fn local_sequence_check(
+    mut st: Rpcrt4CoreState,
+    proc: Oi2Proc,
+    vals: u64,
+    dir: u16,
+    writing: bool,
+    seq_base: u64,
+    seq_len: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let total = 0u64
+    let fp_checked: Vec<(u64, u64)> = []
+    for i in 0u64..proc.params.len() {
+        let p = proc.params[i]
+        let .Some(seq) = p.sequence else { continue }
+        if dir == OI2_OUT && (p.attr & OI2_OUT) == 0u16 { continue }
+        let visible = (p.attr & dir) != 0u16
+        let indirect = local_seq_is_indirect(seq)
+        let nullable = local_seq_has_ref_id(seq)
+        let va = vals + i * OI2_MAX_BYTES
+        let addr = gio_rd_u64(va)
+        let width = seq.width.to_u64()
+
+        if !writing && visible && gio_rd_u64(va + 32u64) == SSLOT_NULL {
+            if !nullable { return .Err(RPC_X_BAD_STUB_DATA) }
+            if indirect {
+                total = match local_seq_add_block(total, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            }
+            continue
+        }
+        if writing && visible && addr == 0u64 {
+            if !nullable { return .Err(RPC_X_NULL_REF_POINTER) }
+            wr_u64(va, 8u64, 0u64)
+            wr_u64(va, 16u64, 0u64)
+            wr_u64(va, 24u64, 0u64)
+            wr_u64(va, 32u64, SSLOT_NULL)
+            continue
+        }
+        // [out]-only indirect T **pp has no data buffer during OI2_IN (and its
+        // count parameter may itself be [out]-only); reserve only the 8-byte cell.
+        if indirect && !visible {
+            if !writing {
+                total = match local_seq_add_block(total, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            }
+            wr_u64(va, 8u64, 0u64)
+            wr_u64(va, 16u64, 0u64)
+            wr_u64(va, 24u64, 0u64)
+            wr_u64(va, 32u64, SSLOT_NULL)
+            continue
+        }
+
+        let offset = if !writing && visible { gio_rd_u64(va + 24u64) } else { 0u64 }
+        let cap = if local_seq_has_explicit_cap(seq) {
+            match local_count_value(proc, vals, seq.maximum, dir) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if writing {
+            match local_string_units(mut st, addr, width, MAX_RPC_STRING) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            gio_rd_u64(va + 8u64)
+        }
+        let actual = if !visible {
+            0u64
+        } else if local_seq_is_text(seq) {
+            if writing {
+                if local_seq_has_explicit_cap(seq) {
+                    let lim = if cap < MAX_RPC_STRING { cap } else { MAX_RPC_STRING }
+                    match local_string_units(mut st, addr, width, lim) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                } else {
+                    cap
+                }
+            } else {
+                gio_rd_u64(va + 16u64)
+            }
+        } else if seq.used is .Some(c) {
+            match local_count_value(proc, vals, c, dir) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            cap
+        }
+        if writing && dir == OI2_IN && addr == 0u64 { return .Err(RPC_X_NULL_REF_POINTER) }
+        if local_seq_is_text(seq) && !visible && cap == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+        if local_seq_bounds(seq, cap, offset, actual, visible) is .Err(e) { return .Err(e) }
+
+        if !writing && visible {
+            if gio_rd_u64(va + 8u64) != cap
+                || gio_rd_u64(va + 16u64) != actual
+                || gio_rd_u64(va + 24u64) != offset
+            {
+                return .Err(RPC_X_BAD_STUB_DATA)
+            }
+        } else if dir == OI2_OUT && writing {
+            let orig_cap = gio_rd_u64(va + 8u64)
+            if indirect {
+                let orig_mem = gio_rd_u64(va + 48u64)
+                let in_block = seq_base != 0u64 && seq_len != 0u64
+                    && addr >= seq_base && addr < seq_base + seq_len
+                if addr == orig_mem {
+                    if cap > orig_cap { return .Err(RPC_X_BAD_STUB_DATA) }
+                } else if in_block {
+                    return .Err(RPC_X_BAD_STUB_DATA)
+                }
+            } else if cap > orig_cap {
+                return .Err(RPC_X_BAD_STUB_DATA)
+            }
+        }
+
+        if writing && dir == OI2_IN {
+            if addr == 0u64 { return .Err(RPC_X_NULL_REF_POINTER) }
+            if visible {
+                if oi2_ref_check(mut st, addr, actual * width, false) is .Err(e) { return .Err(e) }
+            }
+            if (p.attr & OI2_OUT) != 0u16 && !indirect {
+                if oi2_ref_check(mut st, addr, cap * width, true) is .Err(e) { return .Err(e) }
+            }
+        }
+
+        if writing && visible && local_seq_is_full(seq) {
+            let prev_opt: Option<u64> = for k in 0u64..fp_checked.len() {
+                if fp_checked[k].0 == addr { break .Some(fp_checked[k].1) }
+            } else { .None }
+            if prev_opt is .Some(prev_i) {
+                let .Some(prev_seq) = proc.params[prev_i].sequence else { return .Err(RPC_X_BAD_STUB_DATA) }
+                let pva = vals + prev_i * OI2_MAX_BYTES
+                if !local_seq_wire_compat(prev_seq, seq)
+                    || gio_rd_u64(pva + 8u64) != cap
+                    || gio_rd_u64(pva + 16u64) != actual
+                {
+                    return .Err(RPC_X_BAD_STUB_DATA)
+                }
+            } else {
+                fp_checked.push((addr, i))
+            }
+        }
+
+        let is_alias = !writing && visible && gio_rd_u64(va + 32u64) == SSLOT_ALIAS
+        if !is_alias {
+            total = match local_seq_add_block(total, cap * width) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        if indirect {
+            total = match local_seq_add_block(total, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        wr_u64(va, 8u64, cap)
+        wr_u64(va, 16u64, actual)
+        wr_u64(va, 24u64, offset)
+        if writing {
+            wr_u64(va, 32u64, if visible { SSLOT_DATA } else { SSLOT_NULL })
+        } else if !visible {
+            wr_u64(va, 32u64, SSLOT_DATA)
+        }
+    }
+    .Ok(total)
+}
+
+/// Materialize all server arguments in one zeroed block owned by this call frame.
+/// A zero count still supplies a non-null ref; null FC_UP/FC_FP passes NULL;
+/// aliased FC_FP parameters share the same isolated allocation; indirect T **pp
+/// parameters receive an 8-byte cell holding their data pointer (or NULL).
+priv fn local_server_sequences(
+    mut st: Rpcrt4CoreState, proc: Oi2Proc, vals: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let total = match local_sequence_check(mut st, proc, vals, OI2_IN, false, 0u64, 0u64) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if total == 0u64 { return .Ok((0u64, 0u64)) }
+    let block = scratch_alloc(mut st, total)
+    if block == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let pos = 0u64
+    let mems: Vec<u64> = Vec.with_capacity(proc.params.len())
+    for i in 0u64..proc.params.len() {
+        let p = proc.params[i]
+        let .Some(seq) = p.sequence else {
+            mems.push(0u64)
+            continue
+        }
+        let slot = vals + i * OI2_MAX_BYTES
+        let state = gio_rd_u64(slot + 32u64)
+        let indirect = local_seq_is_indirect(seq)
+        let mem = 0u64
+        if state == SSLOT_DATA {
+            pos = (pos + 7u64) & ~7u64
+            let width = seq.width.to_u64()
+            let n = gio_rd_u64(slot + 8u64) * width
+            let used = gio_rd_u64(slot + 16u64) * width
+            let off_b = gio_rd_u64(slot + 24u64) * width
+            mem = block + pos
+            if used != 0u64 { local_seq_copy(mem + off_b, gio_rd_u64(slot), used) }
+            pos += if n == 0u64 { 8u64 } else { n }
+        } else if state == SSLOT_ALIAS {
+            let aidx = gio_rd_u64(slot + 40u64)
+            mem = mems[aidx]
+        }
+        mems.push(mem)
+        if indirect {
+            pos = (pos + 7u64) & ~7u64
+            let cell = block + pos
+            wr_u64(cell, 0u64, mem)
+            wr_u64(slot, 0u64, cell)
+            wr_u64(slot, 40u64, cell)
+            wr_u64(slot, 48u64, mem)
+            pos += 8u64
+        } else {
+            wr_u64(slot, 0u64, mem)
+            wr_u64(slot, 40u64, 0u64)
+            wr_u64(slot, 48u64, mem)
+        }
+    }
+    .Ok((block, total))
+}
+
+priv fn local_alloc_guest(
+    mut st: Rpcrt4CoreState, pfn: u64, size: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    if pfn == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+    let addr = if matches_own_export(pfn, "NdrRpcSsDefaultAllocate", SLOT_NDR_RPC_SS_DEFAULT_ALLOCATE) {
+        rpc_alloc(mut st, size, false)
+    } else if matches_own_export(pfn, "NdrOleAllocate", SLOT_NDR_OLE_ALLOCATE) {
+        Rpcrt4CoreHost.ole_alloc(size) ?? rpc_alloc(mut st, size, false)
+    } else {
+        match Rpcrt4CoreHost.ss_alloc_callback(pfn, size) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    if addr == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    .Ok(addr)
+}
+
+priv fn local_server_load_indirect(
+    proc: Oi2Proc, vals_va: u64,
+) needs { win32_rt_base.GuestIo } {
+    for i in 0u64..proc.params.len() {
+        let p = proc.params[i]
+        if p.sequence is .Some(seq) && (p.attr & OI2_OUT) != 0u16 && local_seq_is_indirect(seq) {
+            let slot = vals_va + i * OI2_MAX_BYTES
+            let cell = gio_rd_u64(slot + 40u64)
+            wr_u64(slot, 0u64, if cell != 0u64 { gio_rd_u64(cell) } else { 0u64 })
+        }
+    }
+}
+
+priv fn local_server_free_indirect(
+    mut st: Rpcrt4CoreState, proc: Oi2Proc, vals_va: u64, seq_base: u64, seq_len: u64,
+) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let freed: Vec<u64> = []
+    let pfn_loaded = false
+    let pfn_free = 0u64
+    for i in 0u64..proc.params.len() {
+        let p = proc.params[i]
+        if p.sequence is .Some(seq) && local_seq_is_indirect(seq) && !local_seq_dont_free(seq) {
+            let slot = vals_va + i * OI2_MAX_BYTES
+            let cell = gio_rd_u64(slot + 40u64)
+            if cell == 0u64 { continue }
+            let ptr = gio_rd_u64(cell)
+            let orig_mem = gio_rd_u64(slot + 48u64)
+            if ptr == 0u64 || ptr == orig_mem { continue }
+            if seq_base != 0u64 && seq_len != 0u64 && ptr >= seq_base && ptr < seq_base + seq_len { continue }
+            let seen = for k in 0u64..freed.len() {
+                if freed[k] == ptr { break true }
+            } else { false }
+            if seen { continue }
+            if !is_accessible(mut st, ptr, 1u64, false) { continue }
+            if !pfn_loaded {
+                pfn_loaded = true
+                if ndr_rd_u64(mut st, proc.desc, 16u64) is .Ok(v) { pfn_free = v }
+            }
+            freed.push(ptr)
+            r50_free_if_not_borrowed(mut st, 1u64, 0u64, pfn_free, ptr)
+        }
+    }
+}

@@ -279,10 +279,19 @@ priv fn runner_c_specific_handler(
     let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else {
         return .Continue { rax: cont_search }
     }
-    if dc.handler_data == 0u64 {
+    // Only the C personality owns a scope table. A foreign language
+    // handler receives opaque HandlerData and must never be parsed here.
+    if dc.function_entry == 0u64 || dc.handler_data == 0u64 {
+        return .Continue { rax: cont_search }
+    }
+    let .Ok(func) = try x86_eh.read_runtime_function_with(dc.function_entry, { a, mut d => runner_subpage_read(h, a, mut d) }) else {
         return .Continue { rax: cont_search }
     }
     let .Ok(table) = try x86_eh.parse_scope_table_with(dc.handler_data, { a, mut d => runner_subpage_read(h, a, mut d) }) else {
+        return .Continue { rax: cont_search }
+    }
+    // Check every row before running any filter or termination routine.
+    if !x86_eh.validate_scope_table(table, func) {
         return .Continue { rax: cont_search }
     }
     let .Ok(rel_pc) = try x86_eh.rel_pc_for_frame(dc.control_pc, dc.image_base, false) else {
@@ -364,6 +373,51 @@ priv fn dispatch_guest_exception(
     x86_eh.GuestDispatch,
 } {
     dispatch_guest_exception_at(h, mut cpu, code, flags, num_args, args, 0u64)
+}
+
+/// Host import interception delivers `HostCall` with `RSP` pointing at the
+/// caller's Win64 shadow space (for `call`, the return address was not pushed;
+/// for a tail `jmp`/`jcc`, it was already popped into `return_rip`). A
+/// synchronous export exception originates *inside* `entry`. Write `return_pc`
+/// into `[saved_rsp - 8]` when writable and inside the thread stack bounds so
+/// handlers observe `ExceptionAddress == ContextRecord.Rip == entry` while the
+/// ordinary leaf walk pops `return_pc` exactly once.
+priv fn dispatch_export_exception(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+    entry: u64,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    x86_eh.GuestDispatch,
+} {
+    let tf = get_thread_frame(h)
+    let saved_rsp = cpu.gpr[win32_abi_core.RSP]
+    let return_pc = cpu.rip
+    let in_bounds = (tf.stack_limit == 0u64 && tf.stack_base == 0u64)
+        || (saved_rsp >= 8u64 && saved_rsp - 8u64 >= tf.stack_limit && saved_rsp <= tf.stack_base)
+    if entry == 0u64 || saved_rsp < 8u64 || return_pc == 0u64 || !in_bounds {
+        return dispatch_guest_exception_at(h, mut cpu, code, flags, num_args, args, entry)
+    }
+    let ret_buf = std.bytes.Bytes.with_capacity(8u64)
+    ret_buf.push_u64_le(return_pc)
+    if !runner_subpage_write(h, saved_rsp - 8u64, ret_buf.view_of()) {
+        return dispatch_guest_exception_at(h, mut cpu, code, flags, num_args, args, entry)
+    }
+    cpu.gpr[win32_abi_core.RSP] = saved_rsp - 8u64
+    cpu.rip = entry
+    let result = dispatch_guest_exception_at(h, mut cpu, code, flags, num_args, args, entry)
+    // A resumed import has no real guest epilogue. Honor explicit context
+    // edits; continuing at its original entry simply returns to the caller.
+    if result is .ContinueCpu && cpu.rip == entry && cpu.gpr[win32_abi_core.RSP] == saved_rsp - 8u64 {
+        cpu.gpr[win32_abi_core.RSP] = saved_rsp
+        cpu.rip = return_pc
+    }
+    move result
 }
 
 /// Like `dispatch_guest_exception`, setting `EXCEPTION_RECORD.ExceptionAddress`
@@ -617,13 +671,19 @@ priv fn dispatch_guest_exception_at_esr(
                 }
                 if unw.handler is .Some(handler_va) {
                     let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+                    // Search: argument 3 is the original, resumable fault CONTEXT.
+                    // DispatcherContext.ContextRecord is a separate virtual unwind
+                    // of this frame. The termination pass below has its own cursor.
+                    if (try x86_eh.write_context_raw(page + EH_OFF_WALK_CTX, next_ctx)).is_err() {
+                        break
+                    }
                     let dc = win32_abi_core.DispatcherContext {
                         control_pc: frame_pc
                         image_base: img_base
                         function_entry: rf_va
                         establisher_frame: frame
                         target_ip: 0u64
-                        context_record: orig_ctx_va
+                        context_record: page + EH_OFF_WALK_CTX
                         language_handler: handler_va
                         handler_data: unw.handler_data
                         history_table: hist_va

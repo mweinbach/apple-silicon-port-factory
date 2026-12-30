@@ -861,6 +861,49 @@ test "rpcrt4 b ndr1 ndr core fullptr partial ignore and convert" {
             assert st.last_exception().is_none()
             assert raw_rd_u32(mbuf) == 0x0102_0304u32
 
+            // NdrConvert2: aliased FC_FP + FC_RP(FC_POINTER_DEREF)->FC_FP skips duplicate body.
+            let ftypes = arena + 3700u64
+            let fdesc = arena + 3800u64
+            let fparams = arena + 3900u64
+            // 0: FC_CARRAY of LONG, const 2, FC_END (6-byte ext corr desc)
+            // 12: FC_FP -> rel -14 -> 0
+            // 16: FC_RP(FC_POINTER_DEREF=0x10) -> rel -6 -> 12
+            t_write_bytes(ftypes, [
+                0x1Bu8, 3u8, 4u8, 0u8, 0x40u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0x08u8, 0x5Bu8,
+                0x14u8, 0u8, 0xF2u8, 0xFFu8,
+                0x11u8, 0x10u8, 0xFAu8, 0xFFu8,
+            ])
+            raw_wr_u64(fdesc + 64u64, ftypes)
+            // 2 [in] params: attr=0x000B, stack=8/16, toff=12 and toff=16.
+            t_write_bytes(fparams, [
+                0x0Bu8, 0u8, 8u8, 0u8, 12u8, 0u8,
+                0x0Bu8, 0u8, 16u8, 0u8, 16u8, 0u8,
+            ])
+            // Wire: ref_id=1, max=2, [0x0A0B0C0D, 0x11223344], duplicate ref_id=1 (no second body).
+            t_write_bytes(mbuf, [
+                0u8, 0u8, 0u8, 1u8,
+                0u8, 0u8, 0u8, 2u8,
+                0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8,
+                0x11u8, 0x22u8, 0x33u8, 0x44u8,
+                0u8, 0u8, 0u8, 1u8,
+            ])
+            raw_wr_u64(stub + 168u64, fdesc)
+            raw_wr_u8(stub + 96u64, 2u8)
+            raw_wr_u16(stub + 192u64, 0x0020u16)
+            raw_wr_u32(msg + 8u64, 0x00u32)
+            raw_wr_u32(msg + 24u64, 20u32)
+            raw_wr_u64(stub + 8u64, mbuf)
+            raw_wr_u64(stub + 24u64, mbuf + 20u64)
+            assert call_h(mut st, "NdrConvert2", a3(stub, fparams, 2u64)) == 0u64
+            assert st.last_exception().is_none()
+            assert raw_rd_u32(mbuf) == 1u32
+            assert raw_rd_u32(mbuf + 4u64) == 2u32
+            assert raw_rd_u32(mbuf + 8u64) == 0x0A0B_0C0Du32
+            assert raw_rd_u32(mbuf + 12u64) == 0x1122_3344u32
+            assert raw_rd_u32(mbuf + 16u64) == 1u32
+            raw_wr_u8(stub + 96u64, 0u8)
+            raw_wr_u16(stub + 192u64, 0u16)
+
             // NdrFullPointerXlatInit / QueryPointer / QueryRefId / XlatFree.
             let fpt = call_h(mut st, "NdrFullPointerXlatInit", a2(4u64, 1u64))
             assert fpt != 0u64

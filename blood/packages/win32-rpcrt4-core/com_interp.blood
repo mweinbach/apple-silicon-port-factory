@@ -26,6 +26,7 @@ priv const OI2_FC_EMBEDDED_COMPLEX: u8 = 0x4Cu8
 priv const OI2_FC_END: u8 = 0x5Bu8
 priv const OI2_FC_PAD: u8 = 0x5Cu8
 
+priv const OI2_OI_FULL_PTR_USED: u8 = 0x01u8
 priv const OI2_OI_OBJECT: u8 = 0x04u8
 priv const OI2_OI_OBJECT_V2: u8 = 0x24u8
 priv const OI2_OI_RPCFLAGS: u8 = 0x08u8
@@ -41,6 +42,7 @@ priv const OI2_OUT: u16 = 0x0010u16
 priv const OI2_RETURN: u16 = 0x0020u16
 priv const OI2_BASETYPE: u16 = 0x0040u16
 priv const OI2_SIMPLE_REF: u16 = 0x0100u16
+priv const OI2_SAVE_FOR_ASYNC: u16 = 0x0400u16
 priv const OI2_SERVER_ALLOC_8: u16 = 0x2000u16
 
 priv const OI2_MAX_OBJECT_PARAMS: u64 = 8u64
@@ -418,6 +420,13 @@ priv fn oi2_validate_records(
     proc: Oi2Proc,
 ) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     for i in 0u64..proc.params.len() {
+        if proc.params[i].sequence is .Some(seq) {
+            let cur = match local_sequence_parse(mut st, proc.params[i], proc.desc, local_seq_extended(seq)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if cur != seq { return .Err(RPC_X_BAD_STUB_DATA) }
+        }
         if proc.records[i] is .Some(rec) {
             let cur = match oi2_record_parse(mut st, proc.desc, oi2_param_type_off(proc.params[i])) {
                 .Ok(r) => r
@@ -442,9 +451,46 @@ priv fn oi2_wire_size(
     vals_va: u64,
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cursor = start
+    let seen_fp: Vec<u64> = []
     for i in 0u64..proc.params.len() {
         let p = proc.params[i]
         if (p.attr & dir) == 0u16 { continue }
+        if p.sequence is .Some(seq) {
+            let slot = vals_va + i * OI2_MAX_BYTES
+            let .Some(al0) = chk_next_mult(cursor, 4u64) else { return .Err(RPC_X_BAD_STUB_DATA) }
+            let al = al0
+            if local_seq_has_ref_id(seq) {
+                let .Some(after_id) = chk_add(al, 4u64) else { return .Err(RPC_X_BAD_STUB_DATA) }
+                if after_id - start > NDR_LIMIT { return .Err(RPC_X_BAD_STUB_DATA) }
+                al = after_id
+                let ptr = gio_rd_u64(slot)
+                if ptr == 0u64 {
+                    cursor = al
+                    continue
+                }
+                if local_seq_is_full(seq) {
+                    let dup = for k in 0u64..seen_fp.len() {
+                        if seen_fp[k] == ptr { break true }
+                    } else { false }
+                    if dup {
+                        cursor = al
+                        continue
+                    }
+                    seen_fp.push(ptr)
+                }
+            }
+            let count = gio_rd_u64(slot + 16u64)
+            let shift = match local_sequence_shift(al, seq) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let .Some(bytes) = chk_mul(count, seq.width.to_u64()) else { return .Err(RPC_X_BAD_STUB_DATA) }
+            let .Some(span) = chk_add(shift, bytes) else { return .Err(RPC_X_BAD_STUB_DATA) }
+            let .Some(nx) = chk_add(al, span) else { return .Err(RPC_X_BAD_STUB_DATA) }
+            if nx - start > NDR_LIMIT { return .Err(RPC_X_BAD_STUB_DATA) }
+            cursor = nx
+            continue
+        }
         let (align, size) = match proc.records[i] {
             .Some(rec) => (rec.align.to_u64(), rec.bytes.to_u64())
             .None => {
@@ -474,8 +520,26 @@ priv fn oi2_transfer(
     if oi2_validate_records(mut st, proc) is .Err(e) { return .Err(e) }
     if !writing {
         let msg = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let rep = match ndr_rd_u32(mut st, msg, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rep = (match ndr_rd_u32(mut st, msg, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }) & 0xFFFFu32
         if rep != 0x10u32 {
+            let has_seq = false
+            let has_ext = false
+            for p in proc.params.view_of() {
+                if p.sequence is .Some(seq) {
+                    has_seq = true
+                    if local_seq_extended(seq) { has_ext = true }
+                }
+            }
+            if has_seq {
+                let cur_flags = match ndr_rd_u16(mut st, stub, 192u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                if has_ext {
+                    wr_u8(stub, 96u64, 2u8)
+                    wr_u16(stub, 192u64, cur_flags | 0x0020u16)
+                } else {
+                    wr_u8(stub, 96u64, 0u8)
+                    wr_u16(stub, 192u64, cur_flags & ~0x0020u16)
+                }
+            }
             let pb = std.bytes.Bytes.with_capacity(proc.params.len() * 6u64)
             for i in 0u64..proc.params.len() {
                 let p = proc.params[i]
@@ -489,10 +553,18 @@ priv fn oi2_transfer(
             }
         }
     }
+    let fp_tx: Vec<(u64, u32)> = []
+    let fp_rx: Vec<(u32, u64)> = []
     for i in 0u64..proc.params.len() {
         let p = proc.params[i]
         if (p.attr & dir) == 0u16 { continue }
         let slot_va = vals_va + i * OI2_MAX_BYTES
+        if p.sequence is .Some(seq) {
+            if local_seq_transfer(mut st, proc, i, seq, stub, vals_va, writing, dir == OI2_IN, mut fp_tx, mut fp_rx) is .Err(e) {
+                return .Err(e)
+            }
+            continue
+        }
         match proc.records[i] {
             .Some(rec) => {
                 if oi2_record_transfer(mut st, rec, stub, slot_va, writing) is .Err(e) { return .Err(e) }
@@ -766,6 +838,21 @@ priv fn oi2_capture_args(
         if sidx >= slots.len() { return .Err(RPC_X_BAD_STUB_DATA) }
         let slot = slots[sidx]
         let dst_va = vals_va + i * OI2_MAX_BYTES
+        if p.sequence is .Some(seq) {
+            if local_seq_is_indirect(seq) {
+                let writing = (p.attr & OI2_OUT) != 0u16
+                if oi2_ref_check(mut st, slot, 8u64, writing) is .Err(e) { return .Err(e) }
+                let inner = if (p.attr & OI2_IN) != 0u16 { gio_rd_u64(slot) } else { 0u64 }
+                wr_u64(dst_va, 0u64, inner)
+                wr_u64(dst_va, 48u64, 1u64)
+                dests.push(if writing { (slot, 8u64) } else { (0u64, 0u64) })
+            } else {
+                wr_u64(dst_va, 0u64, slot)
+                wr_u64(dst_va, 48u64, if slot != 0u64 { 1u64 } else { 0u64 })
+                dests.push((0u64, 0u64))
+            }
+            continue
+        }
         if (p.attr & OI2_SIMPLE_REF) == 0u16 {
             wr_u64(dst_va, 0u64, slot)
             dests.push((0u64, 0u64))
@@ -781,7 +868,33 @@ priv fn oi2_capture_args(
         }
         if writing { dests.push((slot, size)) } else { dests.push((0u64, 0u64)) }
     }
+    // Counts may refer forward to another parameter. Take the snapshot
+    // only after all scalar slots have been copied and validated.
+    if local_sequence_check(mut st, proc, vals_va, OI2_IN, true, 0u64, 0u64) is .Err(e) { return .Err(e) }
+    for i in 0u64..count {
+        let p = proc.params[i]
+        if p.sequence is .Some(seq) && (p.attr & OI2_OUT) != 0u16 && !local_seq_is_indirect(seq) {
+            let va = vals_va + i * OI2_MAX_BYTES
+            let ptr = gio_rd_u64(va)
+            dests[i] = if ptr != 0u64 {
+                (ptr, gio_rd_u64(va + 8u64) * seq.width.to_u64())
+            } else {
+                (0u64, 0u64)
+            }
+        }
+    }
     .Ok(move dests)
+}
+
+priv fn oi2_free_allocs(
+    mut st: Rpcrt4CoreState, desc: u64, allocs: [u64],
+) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    let pfn_free = match ndr_rd_u64(mut st, desc, 16u64) { .Ok(v) => v, .Err(_) => 0u64 }
+    for i in 0u64..allocs.len() {
+        if allocs[i] != 0u64 {
+            r50_free_if_not_borrowed(mut st, 1u64, 0u64, pfn_free, allocs[i])
+        }
+    }
 }
 
 priv fn oi2_publish_args(
@@ -797,6 +910,55 @@ priv fn oi2_publish_args(
             if oi2_ref_check(mut st, addr, size, true) is .Err(e) { return .Err(e) }
         }
     }
+    let allocs: Vec<u64> = []
+    let did_alloc = false
+    if !init {
+        let pfn_alloc = 0u64
+        let pfn_loaded = false
+        for i in 0u64..dests.len() {
+            let (addr, _) = dests[i]
+            let src_va = vals_va + i * OI2_MAX_BYTES
+            if addr != 0u64 && proc.params[i].sequence is .Some(seq)
+                && local_seq_is_indirect(seq) && gio_rd_u64(src_va + 32u64) == SSLOT_DATA
+            {
+                if allocs.is_empty() {
+                    for _ in 0u64..dests.len() { allocs.push(0u64) }
+                }
+                if !pfn_loaded {
+                    pfn_loaded = true
+                    pfn_alloc = match ndr_rd_u64(mut st, proc.desc, 8u64) {
+                        .Ok(v) => v
+                        .Err(e) => { oi2_free_allocs(mut st, proc.desc, allocs.view_of()); return .Err(e) }
+                    }
+                }
+                let raw_len = gio_rd_u64(src_va + 8u64) * seq.width.to_u64()
+                let alloc_len = if raw_len == 0u64 { 1u64 } else { raw_len }
+                let buf = match local_alloc_guest(mut st, pfn_alloc, alloc_len) {
+                    .Ok(v) => v
+                    .Err(e) => { oi2_free_allocs(mut st, proc.desc, allocs.view_of()); return .Err(e) }
+                }
+                allocs[i] = buf
+                did_alloc = true
+                if oi2_ref_check(mut st, buf, alloc_len, true) is .Err(e) {
+                    oi2_free_allocs(mut st, proc.desc, allocs.view_of())
+                    return .Err(e)
+                }
+                if buf < addr + 8u64 && addr < buf + alloc_len {
+                    oi2_free_allocs(mut st, proc.desc, allocs.view_of())
+                    return .Err(RPC_X_BAD_STUB_DATA)
+                }
+            }
+        }
+        if did_alloc {
+            for j in 0u64..dests.len() {
+                let (addr, size) = dests[j]
+                if addr != 0u64 && oi2_ref_check(mut st, addr, size, true) is .Err(e) {
+                    oi2_free_allocs(mut st, proc.desc, allocs.view_of())
+                    return .Err(e)
+                }
+            }
+        }
+    }
     for i in 0u64..dests.len() {
         let (addr, size) = dests[i]
         if addr == 0u64 { continue }
@@ -806,6 +968,41 @@ priv fn oi2_publish_args(
             }
         } else {
             let src_va = vals_va + i * OI2_MAX_BYTES
+            if proc.params[i].sequence is .Some(seq) {
+                let state = gio_rd_u64(src_va + 32u64)
+                let width = seq.width.to_u64()
+                if local_seq_is_indirect(seq) {
+                    if state == SSLOT_NULL {
+                        wr_u64(addr, 0u64, 0u64)
+                    } else if state == SSLOT_ALIAS {
+                        let aidx = gio_rd_u64(src_va + 40u64)
+                        wr_u64(addr, 0u64, allocs[aidx])
+                    } else {
+                        let buf = allocs[i]
+                        let cap_b = gio_rd_u64(src_va + 8u64) * width
+                        let off_b = gio_rd_u64(src_va + 24u64) * width
+                        let used_b = gio_rd_u64(src_va + 16u64) * width
+                        let zero_len = if cap_b == 0u64 { 1u64 } else { cap_b }
+                        let _ = win32_rt_base.zero_io(buf, zero_len)
+                        if used_b != 0u64 { local_seq_copy(buf + off_b, gio_rd_u64(src_va), used_b) }
+                        wr_u64(addr, 0u64, buf)
+                    }
+                    continue
+                }
+                if state == SSLOT_NULL { continue }
+                let off_b = gio_rd_u64(src_va + 24u64) * width
+                let used_b = gio_rd_u64(src_va + 16u64) * width
+                if used_b == 0u64 { continue }
+                if state == SSLOT_ALIAS {
+                    let aidx = gio_rd_u64(src_va + 40u64)
+                    if dests[aidx].0 != addr {
+                        local_seq_copy(addr + off_b, gio_rd_u64(vals_va + aidx * OI2_MAX_BYTES), used_b)
+                    }
+                } else {
+                    local_seq_copy(addr + off_b, gio_rd_u64(src_va), used_b)
+                }
+                continue
+            }
             for k in 0u64..size {
                 gio_wr_u8(addr + k, gio_rd_u8(src_va + k))
             }

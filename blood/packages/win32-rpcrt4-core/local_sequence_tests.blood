@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs (Wine 12.0-rc2 dlls/rpcrt4/;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused unit tests for `local_sequence` NDR32 alignment, bounds, pointers,
+// strings, async replies, and non-local conversion hooks.
+namespace win32_rpcrt4_core
+
+priv fn ls_mk(fc: u8, width: u64) -> LocalSequence {
+    LocalSequence {
+        ptr_kind: LOCAL_PTR_REF
+        flags: LSEQ_EXTENDED
+        fc
+        element: 0u8
+        width: width.to_u8()
+        maximum: .Constant(0u32)
+        used: .None
+    }
+}
+
+priv fn ls_mk_ptr(ptr_kind: u8, flags: u8, fc: u8, width: u64) -> LocalSequence {
+    LocalSequence {
+        ptr_kind
+        flags
+        fc
+        element: 0u8
+        width: width.to_u8()
+        maximum: .Constant(0u32)
+        used: .None
+    }
+}
+
+test "local_sequence_shift_aligns_after_header_by_offset" {
+    for w in [1u64, 2u64, 4u64] {
+        for off in [0u64, 4u64, 8u64, 12u64] {
+            assert local_sequence_shift(off, ls_mk(LOCAL_CARRAY, w)) == .Ok(4u64)
+            assert local_sequence_shift(off, ls_mk(LOCAL_CVARRAY, w)) == .Ok(12u64)
+        }
+    }
+    // Non-conformant strings carry only the 8-byte variance header.
+    assert local_sequence_shift(0u64, ls_mk(LOCAL_CSTRING, 1u64)) == .Ok(8u64)
+    assert local_sequence_shift(4u64, ls_mk(LOCAL_WSTRING, 2u64)) == .Ok(8u64)
+    // 8-byte elements pad only when `aligned + head` is 4 mod 8.
+    assert local_sequence_shift(0u64, ls_mk(LOCAL_CARRAY, 8u64)) == .Ok(8u64)
+    assert local_sequence_shift(4u64, ls_mk(LOCAL_CARRAY, 8u64)) == .Ok(4u64)
+    assert local_sequence_shift(8u64, ls_mk(LOCAL_CARRAY, 8u64)) == .Ok(8u64)
+    assert local_sequence_shift(12u64, ls_mk(LOCAL_CARRAY, 8u64)) == .Ok(4u64)
+    assert local_sequence_shift(0u64, ls_mk(LOCAL_CVARRAY, 8u64)) == .Ok(16u64)
+    assert local_sequence_shift(4u64, ls_mk(LOCAL_CVARRAY, 8u64)) == .Ok(12u64)
+    assert local_sequence_shift(0xFFFF_FFFF_FFFF_FFFCu64, ls_mk(LOCAL_CARRAY, 8u64)) == .Err(RPC_X_BAD_STUB_DATA)
+    assert local_sequence_shift(0xFFFF_FFFF_FFFF_FFF8u64, ls_mk(LOCAL_CVARRAY, 8u64)) == .Err(RPC_X_BAD_STUB_DATA)
+}
+
+test "local_seq_bounds_checks_limits_offsets_and_strings" {
+    let arr8 = ls_mk(LOCAL_CARRAY, 8u64)
+    assert local_seq_bounds(arr8, 0u64, 0u64, 0u64, true) == .Ok(())
+    assert local_seq_bounds(arr8, 4u64, 0u64, 4u64, true) == .Ok(())
+    assert local_seq_bounds(arr8, 4u64, 0u64, 5u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+    assert local_seq_bounds(arr8, NDR_LIMIT / 8u64 + 1u64, 0u64, 0u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+
+    // Varying arrays allow non-zero element offsets within `offset + count <= cap`.
+    let cvar = ls_mk(LOCAL_CVARRAY, 4u64)
+    assert local_seq_bounds(cvar, 6u64, 2u64, 3u64, true) == .Ok(())
+    assert local_seq_bounds(cvar, 6u64, 6u64, 0u64, true) == .Ok(())
+    assert local_seq_bounds(cvar, 6u64, 4u64, 3u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+    assert local_seq_bounds(cvar, 6u64, 7u64, 0u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+
+    // Unsized conformant strings require offset == 0, non-zero count, and count == cap.
+    let ws = ls_mk(LOCAL_C_WSTRING, 2u64)
+    assert local_seq_bounds(ws, 1u64, 0u64, 1u64, true) == .Ok(())
+    assert local_seq_bounds(ws, 4u64, 0u64, 2u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+    assert local_seq_bounds(ws, 4u64, 1u64, 3u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+    assert local_seq_bounds(ws, 4u64, 0u64, 0u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+    assert local_seq_bounds(ws, MAX_RPC_STRING + 1u64, 0u64, MAX_RPC_STRING + 1u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+
+    // Sized conformant strings allow count <= cap and count == 0 when not transmitted on OI2_IN.
+    let sws = ls_mk_ptr(LOCAL_PTR_REF, LSEQ_EXTENDED | LSEQ_SIZED, LOCAL_C_WSTRING, 2u64)
+    assert local_seq_bounds(sws, 8u64, 0u64, 3u64, true) == .Ok(())
+    assert local_seq_bounds(sws, 8u64, 1u64, 3u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+    assert local_seq_bounds(sws, 8u64, 0u64, 0u64, false) == .Ok(())
+    assert local_seq_bounds(sws, 8u64, 0u64, 0u64, true) == .Err(RPC_X_BAD_STUB_DATA)
+}
+
+test "oi2_wire_size_aligns_hyper_and_deduplicates_full_pointers" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        let st = Rpcrt4CoreState.new()
+        defer st.destroy()
+        let vals = scratch_alloc(mut st, OI2_VALS_BYTES)
+        assert vals != 0u64
+        defer scratch_free(mut st, vals)
+
+        let p_u32 = Oi2Param { attr: OI2_BASETYPE | OI2_IN, stack: 8u16, code: 9u8, reserved: 0u8 }
+        let p_arr = Oi2Param {
+            sequence: .Some(ls_mk(LOCAL_CARRAY, 8u64))
+            attr: OI2_MUST_SIZE | OI2_MUST_FREE | OI2_IN | OI2_SIMPLE_REF
+            stack: 16u16
+            code: 0u8
+            reserved: 0u8
+        }
+        // `hyper[]` at offset 0: header 0..4, pad 4..8, elements 8..8+8*n.
+        let proc_first = Oi2Proc {
+            desc: 0u64
+            index: 0u64
+            has_flags: false
+            flags: 0u32
+            params: [p_arr, p_u32]
+            records: [.None, .None]
+        }
+        wr_u64(vals, 16u64, 0u64)
+        assert oi2_wire_size(proc_first, 0u64, OI2_IN, vals) == .Ok(12u64)
+        wr_u64(vals, 16u64, 2u64)
+        assert oi2_wire_size(proc_first, 0u64, OI2_IN, vals) == .Ok(28u64)
+
+        // `ULONG` then `hyper[]`: scalar 0..4, header 4..8, zero pad, elements 8..8+8*n.
+        let proc_after = Oi2Proc {
+            desc: 0u64
+            index: 1u64
+            has_flags: false
+            flags: 0u32
+            params: [p_u32, p_arr]
+            records: [.None, .None]
+        }
+        wr_u64(vals + OI2_MAX_BYTES, 16u64, 0u64)
+        assert oi2_wire_size(proc_after, 0u64, OI2_IN, vals) == .Ok(8u64)
+        wr_u64(vals + OI2_MAX_BYTES, 16u64, 2u64)
+        assert oi2_wire_size(proc_after, 0u64, OI2_IN, vals) == .Ok(24u64)
+
+        // FC_UP hyper[] at offset 0: ref_id 0..4, header 4..8, zero pad, elements 8..24.
+        let p_up8 = Oi2Param {
+            sequence: .Some(ls_mk_ptr(LOCAL_PTR_UP, LSEQ_EXTENDED, LOCAL_CARRAY, 8u64))
+            attr: OI2_MUST_SIZE | OI2_MUST_FREE | OI2_IN
+            stack: 8u16
+            code: 0u8
+            reserved: 0u8
+        }
+        let proc_up = Oi2Proc { desc: 0u64, index: 2u64, has_flags: false, flags: 0u32, params: [p_up8], records: [.None] }
+        wr_u64(vals, 0u64, 0u64)
+        wr_u64(vals, 16u64, 99u64)
+        assert oi2_wire_size(proc_up, 0u64, OI2_IN, vals) == .Ok(4u64)
+        wr_u64(vals, 0u64, 0x10000u64)
+        wr_u64(vals, 16u64, 2u64)
+        assert oi2_wire_size(proc_up, 0u64, OI2_IN, vals) == .Ok(24u64)
+
+        // Two aliased FC_FP LONG[2]: first writes 4+4+8 = 16, second writes 4-byte ref_id only.
+        let p_fp4 = Oi2Param {
+            sequence: .Some(ls_mk_ptr(LOCAL_PTR_FP, LSEQ_EXTENDED, LOCAL_CARRAY, 4u64))
+            attr: OI2_MUST_SIZE | OI2_MUST_FREE | OI2_IN
+            stack: 8u16
+            code: 0u8
+            reserved: 0u8
+        }
+        let proc_fp = Oi2Proc { desc: 0u64, index: 3u64, has_flags: false, flags: 0u32, params: [p_fp4, p_fp4], records: [.None, .None] }
+        wr_u64(vals, 0u64, 0x20000u64)
+        wr_u64(vals, 16u64, 2u64)
+        wr_u64(vals + OI2_MAX_BYTES, 0u64, 0x20000u64)
+        wr_u64(vals + OI2_MAX_BYTES, 16u64, 2u64)
+        assert oi2_wire_size(proc_fp, 0u64, OI2_IN, vals) == .Ok(20u64)
+        // Distinct FC_FP pointers each emit their body.
+        wr_u64(vals + OI2_MAX_BYTES, 0u64, 0x20010u64)
+        assert oi2_wire_size(proc_fp, 0u64, OI2_IN, vals) == .Ok(32u64)
+    }
+}
+
+priv fn ls_write_bytes(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..data.len() {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, data[i])
+    }
+}
+
+test "local_sequence_parse_and_plan_accept_pointers_strings_and_async" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        provide { Rpcrt4CoreHost.Unavailable } {
+            let st = Rpcrt4CoreState.new()
+            defer st.destroy()
+            let mem = scratch_alloc(mut st, 4096u64)
+            assert mem != 0u64
+            defer scratch_free(mut st, mem)
+            let desc = mem
+            let types = mem + 256u64
+            let fmt = mem + 512u64
+            wr_u64(desc, 64u64, types)
+            wr_u32(desc, 76u64, 0x50002u32)
+
+            // 0:  FC_CARRAY of LONG (align 3, size 4), ext corr slot 8, FC_END
+            // 12: FC_CVARRAY of BYTE, const corr 0x010203, indirect slot 24, FC_END
+            // 30: FC_UP (flags=0) -> rel -32 -> 0 (FC_CARRAY)
+            // 34: FC_C_WSTRING, FC_PAD
+            // 36: FC_CARRAY with mismatched align (0 vs size 4)
+            // 48: FC_FP (FC_SIMPLE_POINTER | FC_DONT_FREE = 0x0A), FC_C_CSTRING, FC_PAD
+            // 52: FC_RP (FC_POINTER_DEREF | FC_ALLOCED_ON_STACK = 0x14), rel +2 -> 56
+            // 56: FC_UP (FC_SIMPLE_POINTER = 0x08), FC_C_WSTRING, FC_PAD
+            // 60: FC_C_CSTRING, FC_STRING_SIZED (0x44), ext corr slot 8
+            // 68: FC_WSTRING (0x29), FC_PAD, size 12
+            let tbytes: [u8; 72] = [
+                0x1Bu8, 3u8, 4u8, 0u8, 0x29u8, 0u8, 8u8, 0u8, 0u8, 0u8, 8u8, 0x5Bu8,
+                0x1Cu8, 0u8, 1u8, 0u8, 0x40u8, 1u8, 3u8, 2u8, 0u8, 0u8, 0x29u8, 0x54u8, 24u8, 0u8, 0u8, 0u8, 1u8, 0x5Bu8,
+                0x12u8, 0u8, 0xE0u8, 0xFFu8,
+                0x25u8, 0x5Cu8,
+                0x1Bu8, 0u8, 4u8, 0u8, 0x29u8, 0u8, 8u8, 0u8, 0u8, 0u8, 8u8, 0x5Bu8,
+                0x14u8, 0x0Au8, 0x22u8, 0x5Cu8,
+                0x11u8, 0x14u8, 2u8, 0u8,
+                0x12u8, 0x08u8, 0x25u8, 0x5Cu8,
+                0x22u8, 0x44u8, 0x29u8, 0u8, 8u8, 0u8, 0u8, 0u8,
+                0x29u8, 0x5Cu8, 12u8, 0u8,
+            ]
+            ls_write_bytes(types, tbytes)
+
+            let p_cvar = Oi2Param { attr: 0x0013u16, stack: 16u16, code: 12u8, reserved: 0u8 }
+            assert local_sequence_parse(mut st, p_cvar, desc, true) == .Ok(LocalSequence {
+                ptr_kind: LOCAL_PTR_REF
+                flags: LSEQ_EXTENDED
+                fc: LOCAL_CVARRAY
+                element: 1u8
+                width: 1u8
+                maximum: .Constant(0x010203u32)
+                used: .Some(.Argument(24u16, true))
+            })
+            // FC_UP is invalid with IsSimpleRef, forbidden as direct [out]-only, valid for [in] without IsSimpleRef.
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x010Bu16, stack: 16u16, code: 30u8, reserved: 0u8 }, desc, true)
+                == .Err(RPC_X_BAD_STUB_DATA)
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x0013u16, stack: 16u16, code: 30u8, reserved: 0u8 }, desc, true)
+                == .Err(RPC_S_CANNOT_SUPPORT)
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x000Bu16, stack: 16u16, code: 30u8, reserved: 0u8 }, desc, true) == .Ok(LocalSequence {
+                ptr_kind: LOCAL_PTR_UP
+                flags: LSEQ_EXTENDED
+                fc: LOCAL_CARRAY
+                element: 8u8
+                width: 4u8
+                maximum: .Argument(8u16, false)
+                used: .None
+            })
+            // Unsized direct [out] conformant string stays rejected; indirect and sized/fixed [out] strings succeed.
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x011Bu16, stack: 16u16, code: 34u8, reserved: 0u8 }, desc, true)
+                == .Err(RPC_S_CANNOT_SUPPORT)
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x000Bu16, stack: 16u16, code: 48u8, reserved: 0u8 }, desc, true)
+                == .Ok(ls_mk_ptr(LOCAL_PTR_FP, LSEQ_EXTENDED | LSEQ_DONT_FREE, LOCAL_C_CSTRING, 1u64))
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x2013u16, stack: 16u16, code: 52u8, reserved: 0u8 }, desc, true)
+                == .Ok(ls_mk_ptr(LOCAL_PTR_REF_UP, LSEQ_EXTENDED, LOCAL_C_WSTRING, 2u64))
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x0113u16, stack: 16u16, code: 60u8, reserved: 0u8 }, desc, true) == .Ok(LocalSequence {
+                ptr_kind: LOCAL_PTR_REF
+                flags: LSEQ_EXTENDED | LSEQ_SIZED
+                fc: LOCAL_C_CSTRING
+                element: 0u8
+                width: 1u8
+                maximum: .Argument(8u16, false)
+                used: .None
+            })
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x0013u16, stack: 16u16, code: 68u8, reserved: 0u8 }, desc, true) == .Ok(LocalSequence {
+                ptr_kind: LOCAL_PTR_REF
+                flags: LSEQ_EXTENDED
+                fc: LOCAL_WSTRING
+                element: 0u8
+                width: 2u8
+                maximum: .Constant(12u32)
+                used: .None
+            })
+            assert local_sequence_parse(mut st, Oi2Param { attr: 0x010Bu16, stack: 16u16, code: 36u8, reserved: 0u8 }, desc, true)
+                == .Err(RPC_X_BAD_STUB_DATA)
+
+            // Proc header: explicit handle at 0, 2 params (ULONG n, LONG[] p), stack 24.
+            let fbytes: [u8; 42] = [
+                0u8, 0x48u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 24u8, 0u8,
+                0x32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x42u8, 2u8,
+                10u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0x48u8, 0u8, 8u8, 0u8, 9u8, 0u8,
+                0x0Bu8, 0u8, 16u8, 0u8, 0u8, 0u8,
+            ]
+            ls_write_bytes(fmt, fbytes)
+            let src = LocalSource { desc, string: fmt, offset: 0u64, has_index: false, index: 0u64, has_types: false, types: 0u64 }
+            assert local_plan_parse(mut st, src, false).is_ok()
+            wr_u8(fmt, 37u64, 1u8) // IsSimpleRef
+            assert local_plan_parse(mut st, src, false).is_ok()
+            // Oi_FULL_PTR_USED (0x01) is accepted alongside FC_FP.
+            wr_u8(fmt, 1u64, 0x49u8)
+            wr_u8(fmt, 37u64, 0u8)
+            wr_u8(fmt, 40u64, 48u8)
+            assert local_plan_parse(mut st, src, false).is_ok()
+            // ServerAllocSize=1 (0x2000) is accepted only for indirect T **pp.
+            wr_u8(fmt, 36u64, 0x13u8)
+            wr_u8(fmt, 37u64, 0x20u8)
+            wr_u8(fmt, 40u64, 52u8)
+            assert local_plan_parse(mut st, src, false).is_ok()
+            wr_u8(fmt, 40u64, 30u8) // direct FC_UP [out]-only -> rejected
+            assert local_plan_parse(mut st, src, false) is .Err(RPC_S_CANNOT_SUPPORT)
+            // Unexpected attribute bit (IsByValue 0x0080) is rejected.
+            wr_u8(fmt, 36u64, 0x8Bu8)
+            wr_u8(fmt, 37u64, 0u8)
+            wr_u8(fmt, 40u64, 0u8)
+            assert local_plan_parse(mut st, src, false) is .Err(RPC_S_CANNOT_SUPPORT)
+            // Async sequence parameter (with SaveForAsyncFinish on scalar and array) is accepted.
+            wr_u8(fmt, 8u64, 32u8)
+            wr_u8(fmt, 12u64, 8u8)
+            wr_u8(fmt, 18u64, 0xC2u8)
+            wr_u8(fmt, 31u64, 0x04u8)
+            wr_u8(fmt, 32u64, 16u8)
+            wr_u8(fmt, 36u64, 0x0Bu8)
+            wr_u8(fmt, 37u64, 0x04u8)
+            wr_u8(fmt, 38u64, 24u8)
+            assert local_plan_parse(mut st, src, true).is_ok()
+        }
+    }
+}
+
+priv layer LsMockConvertHost: Rpcrt4CoreHost needs { port_guest_mem.GuestMemSys } {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn has_process_heap() -> bool { false }
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn ole_alloc(_size: u64) -> Option<u64> { .None }
+    fn ole_free(_ptr: u64) -> Option<bool> { .None }
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn is_executable_addr(_addr: u64) -> bool { false }
+    fn call_guest8(
+        _t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn call_guest_n(_t: u64, _args: [u64]) -> Option<u64> { .None }
+    fn incoming_rsp_bounds() -> (u64, u64) { (0u64, 0u64) }
+    fn raise_exception(_entry_va: u64, _name: str, _code: u32) {}
+    fn resolve_rpcrt4_export(_name: str) -> Option<u64> { .None }
+    fn register_internal_va(_va: u64) {}
+    fn current_thread_id() -> u64 { 0u64 }
+    fn is_thread_alive(_tid: u64) -> bool { true }
+    fn resolve_thread_handle(_handle: u64) -> Option<u64> { .None }
+    fn current_process_id() -> u32 { 1u32 }
+    fn computer_name() -> str { "PORTFACTORY" }
+    fn user_name_sam() -> Option<str> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn new_guid_bytes() -> Option<Vec<u8>> { .None }
+    fn switch_to_thread() {}
+    fn sleep_ms(_ms: u32) {}
+    fn has_local_threads() -> bool { false }
+    fn start_local_thread(_entry: u64, _generation: u64) -> bool { false }
+    fn wait_step_ms(_ms: u32) -> bool { false }
+    fn authz_free_context(_ctx: u64) -> bool { false }
+    fn etw_event_register(_guid_bytes: [u8]) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn etw_event_unregister(_reg_handle: u64) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+    fn etw_event_enabled(_reg_handle: u64, _desc_bytes: [u8]) -> bool { false }
+    fn etw_event_write_transfer(
+        _reg_handle: u64, _desc_bytes: [u8], _payload: [u8], _chunk_lens: [u32],
+    ) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+    fn binding_validate(_h: u64) -> Result<(), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_is_server(_h: u64) -> Result<bool, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_peer(_h: u64) -> Result<RpcPeer, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_object(_h: u64) -> Result<UuidKey, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_duplicate(_h: u64) -> Result<u64, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_discard(_h: u64) {}
+    fn binding_trim() {}
+    fn binding_local(_p: RpcPeer, _s: bool, _o: UuidKey, _e: Option<str>) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn binding_resolve(_h: u64, _o: UuidKey, _ep: str) -> Result<(), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_get_auth(_h: u64) -> Result<Option<RpcAuthInfo>, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_set_auth(_h: u64, _a: Option<RpcAuthInfo>) -> i32 { RPC_S_INVALID_BINDING }
+    fn managers_interfaces() -> Result<Vec<IfIdKey>, i32> { .Ok([]) }
+    fn managers_method(_ifid: IfIdKey, _obj: UuidKey, _op: u32) -> Result<u64, i32> { .Err(RPC_S_UNKNOWN_IF) }
+    fn ndr_convert_params(stub: u64, _params: [u8], _cnt: i32) -> Result<(), i32> {
+        let msg = port_guest_mem.GuestMemSys.rd_u64(stub)
+        let drep = port_guest_mem.GuestMemSys.rd_u32(msg + 8u64) & 0xFFFFu32
+        if drep != 0x00u32 { return .Err(RPC_S_CANNOT_SUPPORT) }
+        // Confirm oi2_transfer configured CorrDespIncrement=2 and STUB_HAS_NEW_DESC for extended descriptors.
+        let inc = port_guest_mem.GuestMemSys.rd_u8(stub + 96u64)
+        let flags = port_guest_mem.GuestMemSys.rd_u16(stub + 192u64)
+        if inc != 2u8 || (flags & 0x0020u16) == 0u16 { return .Err(RPC_X_BAD_STUB_DATA) }
+        // Swap 3 u32 header words (max, offset, actual) and 2 u32 elements in place.
+        let buf = port_guest_mem.GuestMemSys.rd_u64(stub + 8u64)
+        for i in 0u64..5u64 {
+            let at = buf + i * 4u64
+            let b0 = port_guest_mem.GuestMemSys.rd_u8(at)
+            let b1 = port_guest_mem.GuestMemSys.rd_u8(at + 1u64)
+            let b2 = port_guest_mem.GuestMemSys.rd_u8(at + 2u64)
+            let b3 = port_guest_mem.GuestMemSys.rd_u8(at + 3u64)
+            port_guest_mem.GuestMemSys.wr_u8(at, b3)
+            port_guest_mem.GuestMemSys.wr_u8(at + 1u64, b2)
+            port_guest_mem.GuestMemSys.wr_u8(at + 2u64, b1)
+            port_guest_mem.GuestMemSys.wr_u8(at + 3u64, b0)
+        }
+        .Ok(())
+    }
+    fn ndr_stub_init(_msg: u64, _stub: u64, _desc: u64, _ho: bool, _op: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_stub_get_buffer(_stub: u64, _sz: u32, _h: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_msg_owned_bounds(_owner: u64, _msg: u64) -> Result<(u64, u64), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_msg_get_for_stub(_o: u64, _m: u64, _h: u64, _s: u32) -> Result<NdrAllocResult, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_msg_snapshot(_o: u64, _m: u64, _l: u64) -> Result<Vec<u8>, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_msg_release(_o: u64, _m: u64) -> Result<(u64, u64), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_channel_bounds(_s: u64, _m: u64, _c: u64) -> Result<(u64, u64), i32> { .Err(RPC_X_BAD_STUB_DATA) }
+    fn ndr_channel_proxy_init(_i: u64, _m: u64, _s: u64, _d: u64, _o: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_get(_i: u64, _s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_exchange(_s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_free(_s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_stub_init(_m: u64, _s: u64, _d: u64, _c: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_stub_get(_i: u64, _c: u64, _s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ss_valid_free_callback(_pfn: u64) -> bool { false }
+    fn ss_free_callback(_pfn: u64, _buf: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ss_alloc_callback(_pfn: u64, _sz: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_status(_sv: u64) -> i32 { RPC_S_INVALID_ASYNC_HANDLE }
+    fn async_begin(_sv: u64, _sig: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_ok(_sv: u64, _rid: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_err(_sv: u64, _code: i32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_begin(_w: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_finish(_sv: u64, _ok: bool, _code: i32) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_exchange(_r: RpcTransportMsg, _p: [u8], _sig: u64) -> Result<Vec<u8>, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_exchange_stub(_s: u64, _e: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_free(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_reallocate(_m: u64, _l: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_receive(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_get_marshal_size_max(_iid: UuidKey, _obj: u64, _ctx: u32) -> Result<u32, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_prepare_wdtp(_obj: u64, _iid: UuidKey, _ctx: u32) -> Result<(u64, Vec<u8>), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_publish_wdtp(_token: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_discard_wdtp(_token: u64) {}
+    fn com_unmarshal_wdtp(_ctx: u32, _wdtp: [u8], _iid: UuidKey) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn oleaut_inspect_type_info(_info: u64, _iid: UuidKey) -> Option<TypeInfoNativeSnapshot> { .None }
+}
+
+test "local_exchange_finish_handles_async_nonlocal_and_nonzero_offset" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
+        provide { LsMockConvertHost } {
+            let st = Rpcrt4CoreState.new()
+            defer st.destroy()
+            let mem = scratch_alloc(mut st, 4096u64)
+            assert mem != 0u64
+            defer scratch_free(mut st, mem)
+            let desc = mem
+            let types = mem + 256u64
+            let stub = mem + 512u64
+            let msg = mem + 1024u64
+            let vals = mem + 1280u64
+            let out_buf = mem + 2560u64
+            wr_u64(desc, 64u64, types)
+            wr_u32(desc, 76u64, 0x50002u32)
+            // FC_CVARRAY of LONG, size_is(4), length_is(2)
+            let tbytes: [u8; 18] = [
+                0x1Cu8, 3u8, 4u8, 0u8,
+                0x40u8, 0u8, 4u8, 0u8, 0u8, 0u8,
+                0x40u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+                8u8, 0x5Bu8,
+            ]
+            ls_write_bytes(types, tbytes)
+            let p_arr = Oi2Param {
+                sequence: .Some(LocalSequence {
+                    ptr_kind: LOCAL_PTR_REF
+                    flags: LSEQ_EXTENDED
+                    fc: LOCAL_CVARRAY
+                    element: 8u8
+                    width: 4u8
+                    maximum: .Constant(4u32)
+                    used: .Some(.Constant(2u32))
+                })
+                attr: OI2_MUST_SIZE | OI2_MUST_FREE | OI2_OUT | OI2_SIMPLE_REF
+                stack: 16u16
+                code: 0u8
+                reserved: 0u8
+            }
+            let proc = Oi2Proc { desc, index: 0u64, has_flags: false, flags: 0u32, params: [p_arr], records: [.None] }
+            for k in 0u64..4u64 { wr_u32(out_buf, k * 4u64, 0xAAAA_0000u32 + k.to_u32()) }
+            wr_u64(vals, 0u64, out_buf)
+            wr_u64(vals, 8u64, 4u64)
+            wr_u64(vals, 48u64, 1u64)
+            // Big-endian reply: max=4, offset=1, actual=2, [0x11223344, 0x55667788].
+            let resp_be: [u8; 20] = [
+                0u8, 0u8, 0u8, 4u8,
+                0u8, 0u8, 0u8, 1u8,
+                0u8, 0u8, 0u8, 2u8,
+                0x11u8, 0x22u8, 0x33u8, 0x44u8,
+                0x55u8, 0x66u8, 0x77u8, 0x88u8,
+            ]
+            let empty: [(u64, u64); 0] = []
+            // Unsupported drep fails with RPC_S_CANNOT_SUPPORT.
+            assert local_exchange_finish(mut st, proc, stub, msg, vals, empty, resp_be, 0x01u32) == .Err(RPC_S_CANNOT_SUPPORT)
+            let owned: Vec<u8> = match local_exchange_finish(mut st, proc, stub, msg, vals, empty, resp_be, 0x00u32) {
+                .Ok(v) => move v
+                .Err(_) => { assert false; [] }
+            }
+            assert owned.len() == 8u64
+            // Caller buffer untouched before complete_async_reply_io.
+            assert gio_rd_u32(out_buf + 4u64) == 0xAAAA_0001u32
+            let snap = snapshot_vals_vec(vals, 1u64)
+            st.async_replies.insert(7u64, AsyncReply {
+                has_return: false
+                return_width: 0u64
+                ret_val: 0u64
+                proc: move proc
+                values: move snap
+                dests: [(out_buf, 16u64)]
+                resp_buf: move owned
+            })
+            assert complete_async_reply_io(mut st, 7u64, 0u64) == .Ok(())
+            assert gio_rd_u32(out_buf) == 0xAAAA_0000u32
+            assert gio_rd_u32(out_buf + 4u64) == 0x1122_3344u32
+            assert gio_rd_u32(out_buf + 8u64) == 0x5566_7788u32
+            assert gio_rd_u32(out_buf + 12u64) == 0xAAAA_0003u32
+        }
+    }
+}
