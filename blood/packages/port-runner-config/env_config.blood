@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Environment snapshot, bundle discovery, plist parsing, and `C:\\` root
+/// resolution helpers for `port-runner`.
+namespace port_runner_config
+
+/// Snapshot of relevant host environment variables.
+@derive(Eq, Show)
+pub struct RunnerEnv {
+    pub translator_home: Option<str> = .None
+    pub legacy_drive_c: Option<str> = .None
+    pub home: Option<str> = .None
+    pub game_dir: Option<str> = .None
+    pub manifest: Option<str> = .None
+    pub mounts: Option<str> = .None
+    pub headless: Option<bool> = .None
+    pub audio: Option<bool> = .None
+    pub trace_gpu: Option<bool> = .None
+    pub trace_exceptions: Option<bool> = .None
+    pub v8_jitless: Option<bool> = .None
+    pub jit: Option<bool> = .None
+    pub jit_lse2: Option<bool> = .None
+    pub fast_thunks: Option<bool> = .None
+    pub aot: Option<bool> = .None
+    pub aot_mode: Option<u8> = .None
+    pub aot_only: Option<bool> = .None
+    pub child_process: bool = false
+    pub aot_dir: Option<str> = .None
+    pub aot_fallback_dir: Option<str> = .None
+    pub aot_threads: Option<u32> = .None
+    pub aot_strict: Option<str> = .None
+    pub aot_skip: Option<str> = .None
+    pub aot_no_link: bool = false
+    pub aot_verify: bool = false
+    pub aot_pcmap: bool = false
+    pub aot_opt: Option<bool> = .None
+    pub aot_lse2: Option<bool> = .None
+    pub aot_cpu_feats: Option<str> = .None
+    pub interp_loops: bool = false
+    pub interp_arm64: bool = false
+    pub interp_hw_tso: bool = false
+    pub base_retry_attempt: u32 = 0u32
+    pub no_base_retry: bool = false
+    pub allow_base_reexec: bool = false
+    pub allow_fast_timeout_exit: bool = false
+    pub num_cpus: Option<u32> = .None
+    pub cpu_max_cores: Option<u32> = .None
+    pub cpu_mode: Option<str> = .None
+    pub bundle_contents: Option<str> = .None
+    pub fail_on_unimpl_op: Option<bool> = .None
+    pub report_json: Option<str> = .None
+    pub builtin_overrides: Option<str> = .None
+    pub repo_root: Option<str> = .None
+    pub pso_cache_root: Option<str> = .None
+    pub pso_cache_fallback: Option<str> = .None
+    pub shader_cache_root: Option<str> = .None
+    pub shader_cache_fallback: Option<str> = .None
+    pub shader_backend: Option<str> = .None
+    pub shader_backend_legacy: Option<str> = .None
+    pub dxc_env: Vec<(str, str)> = []
+    pub vulkan_env: Vec<(str, str)> = []
+    pub pso_max_compiles: Option<str> = .None
+    pub mtl_shader_validation: Option<str> = .None
+    pub net_online: bool = false
+    pub steam_app_id: Option<str> = .None
+    pub steam_client_dylib: Option<str> = .None
+    pub steam_library_path: Option<str> = .None
+    pub steam_native: Option<str> = .None
+    pub pin_ymm_hi: bool = false
+    pub pso_reset_batch: Option<str> = .None
+    pub metal_pipeline_export: Option<str> = .None
+    pub upscaler: Option<str> = .None
+    pub metalfx: Option<bool> = .None
+    pub metalfx_temporal: Option<bool> = .None
+    pub nvapi: Option<bool> = .None
+    pub gpu_vendor: Option<str> = .None
+    pub dlss: DlssEnvConfig = DlssEnvConfig {}
+    pub d3d12_trace: Option<str> = .None
+    pub d3d12_behaviors: Option<str> = .None
+    pub dpapi_keychain: bool = false
+    pub d3d11_disabled: bool = false
+    pub gl_programmable: bool = false
+    pub dxr_enabled: bool = false
+    pub cs_implicit_uav_barrier: Option<bool> = .None
+    pub vsync: Option<bool> = .None
+    pub shader_pso_opt_v2: Option<bool> = .None
+    pub frame_breakdown: Option<str> = .None
+    pub frame_breakdown_range: Option<str> = .None
+    pub frame_breakdown_pc_hz: Option<u64> = .None
+    pub prewarm_shaders: bool = false
+    pub prewarm_shaders_mode: Option<str> = .None
+    pub pso_manifest: Option<str> = .None
+    pub pso_record_recipes: Option<str> = .None
+    pub control_dir: Option<str> = .None
+    pub present_capture: Option<str> = .None
+    pub present_capture_at: Option<str> = .None
+    pub stall_ms: Option<u64> = .None
+    pub log_dir: Option<str> = .None
+    pub child_env: Option<str> = .None
+    pub child_win_dir: Option<str> = .None
+    pub child_exit_file: Option<str> = .None
+    pub child_depth: Option<u32> = .None
+}
+
+pub fn read_opt_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+pub fn read_opt_env_u32(name: str) -> Option<u32> needs { std.sys.Env } {
+    if read_opt_env(name) is .Some(v) {
+        let parsed: Option<u64> = try std.num.parse_u64(v)
+        if parsed is .Some(n) && n > 0u64 {
+            return .Some(if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() })
+        }
+    }
+    .None
+}
+
+/// Read all `port-runner` environment knobs from `std.sys.Env`.
+pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
+    let arm64 = match read_opt_env("PORT_INTERP_ARM64") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let hw_tso = match read_opt_env("PORT_INTERP_HW_TSO") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    RunnerEnv.from_host_with_defaults(.None, arm64, hw_tso)
+}
+
+/// Read all `port-runner` environment knobs with caller-supplied defaults
+/// computed by `d3d12_pipeline` and `x86_exec`.
+pub fn RunnerEnv.from_host_with_defaults(
+    default_pso_cache_root: Option<str>,
+    interp_arm64: bool,
+    interp_hw_tso: bool,
+) -> RunnerEnv needs { std.sys.Env } {
+    let headless: Option<bool> = match read_opt_env("PORT_HEADLESS") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let audio: Option<bool> = match read_opt_env("PORT_AUDIO") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let trace_gpu: Option<bool> = match read_opt_env("PORT_TRACE_GPU") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let trace_exceptions: Option<bool> = match read_opt_env("PORT_TRACE_EXCEPTIONS") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let v8_jitless: Option<bool> = match read_opt_env("PORT_V8_JITLESS") {
+        .Some(v) => parse_env_bool(v)
+        .None => match read_opt_env("AW2_V8_JITLESS") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+    }
+    let jit: Option<bool> = match read_opt_env("PORT_JIT") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let jit_lse2: Option<bool> = match read_opt_env("PORT_JIT_LSE2") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let fast_thunks: Option<bool> = match read_opt_env("PORT_FAST_THUNKS") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let aot_mode: Option<u8> = match read_opt_env("PORT_AOT") {
+        .Some(v) => parse_env_aot_mode(v)
+        .None => .None
+    }
+    let aot: Option<bool> = match aot_mode {
+        .Some(m) => .Some(m != 0u8)
+        .None => .None
+    }
+    let aot_only: Option<bool> = match read_opt_env("PORT_AOT_ONLY") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let child_process = match read_opt_env("PORT_CHILD_PROCESS") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let aot_dir: Option<str> = match read_opt_env("PORT_AOT_DIR") {
+        .Some(v) => .Some(move v)
+        .None => read_opt_env("AW2_DLL_AOT_DIR")
+    }
+    let aot_fallback_dir = read_opt_env("PORT_AOT_FALLBACK_DIR")
+    let aot_no_link = match read_opt_env("PORT_AOT_NO_LINK") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let aot_verify = match read_opt_env("PORT_AOT_VERIFY") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let aot_pcmap = match read_opt_env("PORT_AOT_PCMAP") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let aot_opt: Option<bool> = match read_opt_env("PORT_AOT_OPT") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let aot_lse2: Option<bool> = match read_opt_env("PORT_AOT_LSE2") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let interp_loops = match read_opt_env("PORT_INTERP_LOOPS") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let pso_cache_fallback: Option<str> = match read_opt_env("PORT_PSO_CACHE_FALLBACK") {
+        .Some(v) => .Some(move v)
+        .None => read_opt_env("PORT_SHADER_CACHE_FALLBACK")
+    }
+    let shader_cache_root: Option<str> = match read_opt_env("PORT_SHADER_CACHE") {
+        .Some(v) => .Some(move v)
+        .None => read_opt_env("AW2_SHADER_CACHE")
+    }
+    let shader_cache_fallback = read_opt_env("PORT_SHADER_CACHE_FALLBACK")
+    let no_base_retry = match read_opt_env("PORT_NO_BASE_RETRY") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let fail_unimpl: Option<bool> = match read_opt_env("PORT_FAIL_ON_UNIMPL_OP") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let dxc_env: Vec<(str, str)> = []
+    if read_opt_env("DXC_DYLIB") is .Some(v) { dxc_env.push(("DXC_DYLIB", move v)) }
+    if read_opt_env("DXCOMPILER") is .Some(v) { dxc_env.push(("DXCOMPILER", move v)) }
+    if read_opt_env("DXC_BIN") is .Some(v) { dxc_env.push(("DXC_BIN", move v)) }
+    if read_opt_env("DXC") is .Some(v) { dxc_env.push(("DXC", move v)) }
+    if read_opt_env("PORT_HLSL_COMPILER") is .Some(v) { dxc_env.push(("PORT_HLSL_COMPILER", move v)) }
+    let vulkan_env: Vec<(str, str)> = []
+    if read_opt_env("PORT_VULKAN_BACKEND") is .Some(v) { vulkan_env.push(("PORT_VULKAN_BACKEND", move v)) }
+    if read_opt_env("PORT_VULKAN_DYLIB") is .Some(v) { vulkan_env.push(("PORT_VULKAN_DYLIB", move v)) }
+    if read_opt_env("MOLTENVK_DYLIB") is .Some(v) { vulkan_env.push(("MOLTENVK_DYLIB", move v)) }
+    if read_opt_env("PORT_MOLTENVK_DYLIB") is .Some(v) { vulkan_env.push(("PORT_MOLTENVK_DYLIB", move v)) }
+    if read_opt_env("VULKAN_SDK") is .Some(v) { vulkan_env.push(("VULKAN_SDK", move v)) }
+    if read_opt_env("PORT_VULKAN_SHADER_MODE") is .Some(v) { vulkan_env.push(("PORT_VULKAN_SHADER_MODE", move v)) }
+    if read_opt_env("PORT_VULKAN_SHADER_STORE") is .Some(v) { vulkan_env.push(("PORT_VULKAN_SHADER_STORE", move v)) }
+    if read_opt_env("PORT_SHADER_BACKEND") is .Some(v) { vulkan_env.push(("PORT_SHADER_BACKEND", move v)) }
+    if read_opt_env("AW2_SHADER_BACKEND") is .Some(v) { vulkan_env.push(("AW2_SHADER_BACKEND", move v)) }
+    if read_opt_env("PORT_SHADER_TARGET") is .Some(v) { vulkan_env.push(("PORT_SHADER_TARGET", move v)) }
+    if read_opt_env("PORT_SHADER_BUILD") is .Some(v) { vulkan_env.push(("PORT_SHADER_BUILD", move v)) }
+    RunnerEnv {
+        translator_home: read_opt_env("TRANSLATOR_HOME")
+        legacy_drive_c: read_opt_env("AW2_DRIVE_C")
+        home: read_opt_env("HOME")
+        game_dir: match read_opt_env("PORT_GAME_DIR") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_GAME_DIR")
+        }
+        manifest: read_opt_env("PORT_MANIFEST")
+        mounts: read_opt_env("PORT_MOUNTS")
+        headless
+        audio
+        trace_gpu
+        trace_exceptions
+        v8_jitless
+        jit
+        jit_lse2
+        fast_thunks
+        aot
+        aot_mode
+        aot_only
+        child_process
+        aot_dir
+        aot_fallback_dir
+        aot_threads: read_opt_env_u32("PORT_AOT_THREADS")
+        aot_strict: read_opt_env("PORT_AOT_STRICT")
+        aot_skip: read_opt_env("PORT_AOT_SKIP")
+        aot_no_link
+        aot_verify
+        aot_pcmap
+        aot_opt
+        aot_lse2
+        aot_cpu_feats: read_opt_env("PORT_AOT_CPU_FEATS")
+        interp_loops
+        interp_arm64
+        base_retry_attempt: read_opt_env_u32("PORT_BASE_RETRY_ATTEMPT") ?? 0u32
+        no_base_retry
+        allow_base_reexec: false
+        interp_hw_tso
+        num_cpus: read_opt_env_u32("PORT_NUM_CPUS")
+        cpu_max_cores: read_opt_env_u32("PORT_CPU_MAX_CORES")
+        cpu_mode: read_opt_env("PORT_CPU_MODE")
+        bundle_contents: .None
+        fail_on_unimpl_op: fail_unimpl
+        report_json: read_opt_env("PORT_REPORT_JSON")
+        builtin_overrides: read_opt_env("PORT_BUILTIN_OVERRIDES")
+        repo_root: read_opt_env("PORT_REPO_ROOT")
+        pso_cache_root: default_pso_cache_root.clone()
+        pso_cache_fallback
+        shader_cache_root
+        shader_cache_fallback
+        shader_backend: read_opt_env("PORT_SHADER_BACKEND")
+        shader_backend_legacy: read_opt_env("AW2_SHADER_BACKEND")
+        dxc_env
+        vulkan_env
+        pso_max_compiles: read_opt_env("PORT_MAX_PSO_COMPILES")
+        mtl_shader_validation: read_opt_env("MTL_SHADER_VALIDATION")
+        net_online: false
+        steam_app_id: match read_opt_env("STEAM_APPID") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("SteamAppId")
+        }
+        steam_client_dylib: read_opt_env("PORT_STEAMCLIENT_DYLIB")
+        steam_library_path: read_opt_env("STEAM_LIBRARY_PATH")
+        steam_native: read_opt_env("PORT_STEAM_NATIVE")
+        pin_ymm_hi: match read_opt_env("PORT_PIN_YMM_HI") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
+        pso_reset_batch: read_opt_env("PORT_IOS_PSO_RESET_BATCH")
+        metal_pipeline_export: read_opt_env("PORT_METAL_PIPELINE_EXPORT")
+        upscaler: read_opt_env("PORT_UPSCALER")
+        metalfx: match read_opt_env("PORT_METALFX") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        metalfx_temporal: match read_opt_env("PORT_METALFX_TEMPORAL") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        nvapi: match read_opt_env("PORT_NVAPI") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        gpu_vendor: read_opt_env("PORT_GPU_VENDOR")
+        dlss: dlss_env_from_host()
+        d3d12_trace: match read_opt_env("PORT_D3D12_TRACE") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_D3D12_TRACE")
+        }
+        d3d12_behaviors: read_opt_env("PORT_D3D12_BEHAVIORS")
+        dpapi_keychain: match read_opt_env("PORT_DPAPI_KEYCHAIN") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
+        d3d11_disabled: match read_opt_env("PORT_D3D11") {
+            .Some(v) => !(parse_env_bool(v) ?? true)
+            .None => false
+        }
+        gl_programmable: match read_opt_env("PORT_GL_PROGRAMMABLE") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
+        dxr_enabled: match read_opt_env("PORT_DXR") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
+        cs_implicit_uav_barrier: match read_opt_env("PORT_CS_IMPLICIT_UAV_BARRIER") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        vsync: match read_opt_env_with_alias("PORT_VSYNC", "AW2_VSYNC") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        shader_pso_opt_v2: match read_opt_env_with_alias("PORT_SHADER_PSO_OPT_V2", "AW2_SHADER_PSO_OPT_V2") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        frame_breakdown: read_opt_env("PORT_FRAME_BREAKDOWN")
+        frame_breakdown_range: read_opt_env("PORT_FRAME_BREAKDOWN_RANGE")
+        frame_breakdown_pc_hz: match read_opt_env("PORT_FRAME_BREAKDOWN_PC_HZ") {
+            .Some(v) => (try std.num.parse_u64(v)).ok()
+            .None => .None
+        }
+        prewarm_shaders: match read_opt_env("PORT_PREWARM_SHADERS") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
+        prewarm_shaders_mode: read_opt_env("PORT_PREWARM_SHADERS")
+        pso_manifest: read_opt_env("PORT_PSO_MANIFEST")
+        pso_record_recipes: match read_opt_env("PORT_RECORD_PSO_RECIPES") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_RECORD_PSO_RECIPES")
+        }
+        control_dir: read_opt_env("PORT_CONTROL_DIR")
+        present_capture: match read_opt_env("PORT_PRESENT_CAPTURE") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_PRESENT_CAPTURE")
+        }
+        present_capture_at: match read_opt_env("PORT_PRESENT_CAPTURE_AT") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_PRESENT_CAPTURE_AT")
+        }
+        stall_ms: match read_opt_env("PORT_STALL_MS") {
+            .Some(v) => (try std.num.parse_u64(v)).ok()
+            .None => .None
+        }
+        log_dir: match read_opt_env("PORT_LOG_DIR") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_LOG_DIR")
+        }
+        child_env: std.sys.Env.var("PORT_CHILD_ENV")
+        child_win_dir: read_opt_env("PORT_CHILD_WIN_DIR")
+        child_exit_file: read_opt_env("PORT_CHILD_EXIT_FILE")
+        child_depth: match read_opt_env("PORT_CHILD_DEPTH") {
+            .Some(v) => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                match parsed {
+                    .Some(n) => .Some(if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() })
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+    }
+}
+
+
+priv fn hex_val_byte(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn child_env_rd_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > buf.len() { return .None }
+    .Some(
+        buf[off].to_u32()
+            | (buf[off + 1u64].to_u32() << 8u32)
+            | (buf[off + 2u64].to_u32() << 16u32)
+            | (buf[off + 3u64].to_u32() << 24u32),
+    )
+}
+
+/// Decode a hex-encoded `PORT_CHILD_ENV` payload (`u32_le count`, followed by
+/// `count` `(u32_le klen, k_utf8, u32_le vlen, v_utf8)` entries).
+pub fn decode_child_env_hex(encoded: str) -> Option<Vec<(str, str)>> {
+    let n = encoded.len()
+    if (n & 1u64) != 0u64 || n < 8u64 { return .None }
+    let blen = n / 2u64
+    let raw: Vec<u8> = Vec.with_capacity(blen)
+    for i in 0u64..blen {
+        let .Some(hi) = hex_val_byte(encoded.byte(i * 2u64)) else { return .None }
+        let .Some(lo) = hex_val_byte(encoded.byte(i * 2u64 + 1u64)) else { return .None }
+        raw.push(((hi.to_u32() << 4u32) | lo.to_u32()).to_u8())
+    }
+    let slice = raw.view_of()
+    let .Some(cnt) = child_env_rd_u32_le(slice, 0u64) else { return .None }
+    if cnt > 4096u32 { return .None }
+    let off: u64 = 4u64
+    let out: Vec<(str, str)> = Vec.with_capacity(cnt.to_u64())
+    for _ in 0u32..cnt {
+        let .Some(kl_u) = child_env_rd_u32_le(slice, off) else { return .None }
+        off += 4u64
+        let kl = kl_u.to_u64()
+        if kl > blen || off + kl > blen { return .None }
+        let .Ok(k) = try std.text.from_utf8_slice(slice[off..(off + kl)]) else { return .None }
+        off += kl
+        let .Some(vl_u) = child_env_rd_u32_le(slice, off) else { return .None }
+        off += 4u64
+        let vl = vl_u.to_u64()
+        if vl > blen || off + vl > blen { return .None }
+        let .Ok(v) = try std.text.from_utf8_slice(slice[off..(off + vl)]) else { return .None }
+        off += vl
+        out.push((move k, move v))
+    }
+    if off != blen { return .None }
+    .Some(move out)
+}
+
+/// Return the bundle resources root for `bundle_contents`:
+/// `<App>.app/Contents/Resources` for nested macOS bundles, or `<App>.app`
+/// itself for flat iOS bundles.
+pub fn bundle_resources_dir(bundle_contents: str) -> str {
+    if path_basename(bundle_contents) == "Contents" {
+        std.path.join(bundle_contents, "Resources")
+    } else {
+        bundle_contents.clone()
+    }
+}
+
+/// Detect whether `exe_raw` lives inside either a nested macOS `.app` bundle
+/// (`<App>.app/Contents/MacOS/<exec>`, returning `<App>.app/Contents`) or a
+/// flat iOS `.app` bundle (`<App>.app/<exec>`, returning `<App>.app`).
+pub fn detect_bundle_contents_for_exe_path(exe_raw: str) -> Option<str> needs { std.sys.Fs } {
+    if exe_raw.is_empty() { return .None }
+    let resolved = match (try std.sys.Fs.resolve(exe_raw)) {
+        .Ok(r) => r
+        .Err(_) => std.path.normalize(exe_raw)
+    }
+    let .Ok(exe_dir) = try std.path.parent(resolved) else { return .None }
+    let exe_dir_name = path_basename(exe_dir)
+    if exe_dir_name == "MacOS" {
+        if (try std.path.parent(exe_dir)) is .Ok(contents) && path_basename(contents) == "Contents" {
+            let plist = std.path.join(contents, "Info.plist")
+            let res_dir = std.path.join(contents, "Resources")
+            let has_plist = (try std.sys.Fs.lstat(plist)) is .Ok(st) && st.kind == .File
+            let has_res = (try std.sys.Fs.lstat(res_dir)) is .Ok(st) && st.kind == .Dir
+            if has_plist || has_res {
+                return .Some(contents)
+            }
+        }
+    }
+    if exe_dir_name.len() > 4u64 && exe_dir_name.ends_with(".app") {
+        let plist = std.path.join(exe_dir, "Info.plist")
+        let game_dir = std.path.join(exe_dir, "Game")
+        let has_plist = (try std.sys.Fs.lstat(plist)) is .Ok(st) && st.kind == .File
+        let has_game = (try std.sys.Fs.lstat(game_dir)) is .Ok(st) && st.kind == .Dir
+        if has_plist || has_game {
+            return .Some(exe_dir)
+        }
+    }
+    .None
+}
+
+
+pub const STATIC_EXE_BASE_PLIST_KEY: str = "PortStaticExeBase"
+pub const STATIC_EXE_BASE_MIN: u64 = 1u64 << 32
+pub const STATIC_EXE_BASE_MAX: u64 = 1u64 << 47
+pub const STATIC_EXE_BASE_ALIGN_MASK: u64 = 0xFFFFu64
+
+/// Strictly parse a `PortStaticExeBase` plist string: `0x`/`0X`-prefixed hex,
+/// 64 KiB-aligned, and in `[1 << 32, 1 << 47)` (matching `port-factory`).
+pub fn parse_plist_static_exe_base(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("0x") && !trimmed.starts_with("0X") {
+        return .None
+    }
+    let .Ok(val) = (try parse_hex_u64(trimmed, STATIC_EXE_BASE_PLIST_KEY)) else {
+        return .None
+    }
+    if val < STATIC_EXE_BASE_MIN || val >= STATIC_EXE_BASE_MAX || (val & STATIC_EXE_BASE_ALIGN_MASK) != 0u64 {
+        return .None
+    }
+    .Some(val)
+}
+
+
+/// Resolve the virtual `C:\\` root from environment variables using the
+/// exact precedence of `win32_rt_base.resolve_drive_c_from`.
+pub fn resolve_drive_c_from(
+    translator_home: Option<str>,
+    legacy_drive_c: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if translator_home is .Some(v) && !v.is_empty() {
+        return .Some(v.clone())
+    }
+    if legacy_drive_c is .Some(v) && !v.is_empty() {
+        return .Some(v.clone())
+    }
+    if home is .Some(h) && !h.is_empty() {
+        return .Some(std.path.join(h, "Translator"))
+    }
+    .None
+}
+
+/// Resolve the virtual `C:\` host root with explicit precedence:
+/// `--drive-c` > `TRANSLATOR_HOME` > `AW2_DRIVE_C` > `<HOME>/Translator` > `fallback`.
+pub fn resolve_drive_c(explicit: Option<str>, env: RunnerEnv, fallback: str) -> str {
+    if explicit is .Some(d) && !d.trim().is_empty() {
+        return d.trim()
+    }
+    if resolve_drive_c_from(env.translator_home, env.legacy_drive_c, env.home) is .Some(d) {
+        return d
+    }
+    fallback.clone()
+}
+
+
+pub layer SnapshotEnv(move vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for pair in vars {
+            if pair.0 == name {
+                return .Some(pair.1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for pair in vars {
+            if pair.0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(pair.1)
+                return .Some(move b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}

@@ -176,92 +176,6 @@ priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
 // 1. CLI parsing, help/version, env precedence, and run limits
 // ---------------------------------------------------------------------------
 
-test "cli parses flags, guest args, help, version, and rejects invalid inputs" {
-    assert parse_args(["--help"])? is .Help
-    assert parse_args(["-h"])? is .Help
-    assert parse_args(["--version"])? is .Version
-    assert parse_args(["-V"])? is .Version
-    assert format_version() == "port-runner 0.2.0 (blood)\n"
-    assert format_help().contains("--pe <path>")
-    assert format_help().contains("--jit")
-
-    let act = parse_args([
-        "--pe", "app.exe",
-        "--drive-c", "/tmp/dc",
-        "--ops-report",
-        "--no-run",
-        "--max-steps", "5000",
-        "--timeout-secs", "10",
-        "--verbose",
-        "--jit",
-        "--", "--guest-flag", "hello world",
-    ])?
-    let .Run(cfg) = act else { assert false }
-    assert cfg.pe_path == .Some("app.exe")
-    assert cfg.drive_c == .Some("/tmp/dc")
-    assert cfg.ops_report
-    assert cfg.no_run
-    assert cfg.max_steps == .Some(5000u64)
-    assert cfg.timeout_secs == .Some(10u64)
-    assert cfg.verbose
-    assert cfg.jit == .Some(true)
-    let act_nojit = parse_args(["--pe", "app.exe", "--jit", "--no-jit"])?
-    let .Run(cfg_nojit) = act_nojit else { assert false }
-    assert cfg_nojit.jit == .Some(false)
-    assert cfg.guest_args.len() == 2u64
-    assert cfg.guest_args[0] == "--guest-flag"
-    assert cfg.guest_args[1] == "hello world"
-
-    assert (try parse_args(["--pe"])).is_err()
-    assert (try parse_args(["--max-steps", "0"])).is_err()
-    assert (try parse_args(["--timeout-secs", "abc"])).is_err()
-    assert (try parse_args(["--unknown-flag"])).is_err()
-
-    let cmd = format_win_cmdline("C:\\Game\\app.exe", ["plain", "two words", "a\"b"])
-    assert cmd == "C:\\Game\\app.exe plain \"two words\" \"a\\\"b\""
-}
-
-test "env drive-c precedence, mount parsing, and run limits" {
-    let e1 = RunnerEnv {
-        translator_home: .Some("/t-home")
-        legacy_drive_c: .Some("/legacy")
-        home: .Some("/home")
-    }
-    assert resolve_drive_c(.Some("/cli"), e1, "/fb") == "/cli"
-    assert resolve_drive_c(.None, e1, "/fb") == "/t-home"
-    let e2 = RunnerEnv { legacy_drive_c: .Some("/legacy"), home: .Some("/home") }
-    assert resolve_drive_c(.None, e2, "/fb") == "/legacy"
-    let e3 = RunnerEnv { home: .Some("/home") }
-    assert resolve_drive_c(.None, e3, "/fb") == "/home/Translator"
-    assert resolve_drive_c(.None, RunnerEnv {}, "/fb") == "/fb"
-
-    let parts = split_mounts_env("D=/mnt/d; E:\\ = /mnt/e,")
-    assert parts.len() == 2u64
-    let .Some(m0) = parse_mount_spec(parts[0]) else { assert false }
-    assert m0.win_prefix == "D:\\" && m0.host_root == "/mnt/d"
-    let .Some(m1) = parse_mount_spec(parts[1]) else { assert false }
-    assert m1.win_prefix == "E:\\" && m1.host_root == "/mnt/e"
-    assert parse_mount_spec("bad-no-eq").is_none()
-
-    let lim = RunLimits.new(.Some(100u64), .Some(2u64), 1000u64)
-    assert lim.next_burst(1000u64) == 100u64
-    assert lim.check(1000u64 + 2_000_000_000u64) is .Timeout
-    lim.record_steps(100u64)
-    assert lim.check(1000u64) is .StepLimit
-    assert resolve_effective_max_steps(.Some(123u64), .Some(10u64), true, true, true) == 123u64
-    assert resolve_effective_max_steps(.None, .None, true, false, false) == UNLIMITED_MAX_STEPS
-    assert resolve_effective_max_steps(.None, .None, false, true, false) == UNLIMITED_MAX_STEPS
-    assert resolve_effective_max_steps(.None, .None, false, false, true) == UNLIMITED_MAX_STEPS
-    assert resolve_effective_max_steps(.None, .Some(5u64), false, false, false) == UNLIMITED_MAX_STEPS
-    assert resolve_effective_max_steps(.None, .None, false, false, false) == DEFAULT_MAX_STEPS
-    let unlim = RunLimits.new(.Some(UNLIMITED_MAX_STEPS), .None, 0u64)
-    unlim.record_steps(UNLIMITED_MAX_STEPS)
-    assert unlim.check(0u64) is .None && unlim.remaining_steps() == UNLIMITED_MAX_STEPS
-    assert win32_exit_to_u8(0u32) == 0u8
-    assert win32_exit_to_u8(42u32) == 42u8
-    assert win32_exit_to_u8(0x100u32) == EXIT_ERROR
-}
-
 // ---------------------------------------------------------------------------
 // 2. Disjoint VA bands, DllRegistry registration (0 collisions), `_fmode`, forwards
 // ---------------------------------------------------------------------------
@@ -442,7 +356,7 @@ test "synthetic PE32+ executes ExitProcess(42) and returns exit code 42" {
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], port_runner_config.RunnerEnv {})
         assert out.exit_code == 42u8
         assert out.steps >= 3u64
         assert out.host_calls >= 1u64
@@ -515,7 +429,7 @@ test "synthetic PE32+ calls ucrtbase!strlen then kernel32!ExitProcess" {
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], port_runner_config.RunnerEnv {})
         assert out.exit_code == 11u8
         assert out.host_calls >= 2u64
     }
@@ -566,13 +480,13 @@ test "synthetic PE32+ ops-report --no-run and honest unimplemented import failur
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let rep = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--ops-report", "--no-run"], RunnerEnv {})
+        let rep = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--ops-report", "--no-run"], port_runner_config.RunnerEnv {})
         assert rep.exit_code == EXIT_OK
         assert rep.stdout.contains("ops-report")
         assert rep.stdout.contains("0/1 resolved")
         assert rep.stdout.contains("TotallyMissingApi")
 
-        let run = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        let run = run_args(["--pe", pe_path, "--drive-c", drive_c], port_runner_config.RunnerEnv {})
         assert run.exit_code == EXIT_UNIMPL
         assert run.stderr.contains("UNIMPLEMENTED kernel32.dll!TotallyMissingApi")
     }
@@ -616,7 +530,7 @@ test "synthetic PE32+ hardware SIGSEGV is caught cleanly by port_signals fault t
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-jit"], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-jit"], port_runner_config.RunnerEnv {})
         assert out.exit_code == EXIT_FAULT
         assert out.stderr.contains("FAULT")
     }
@@ -650,11 +564,11 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         shader_tools.DxcDylibSys,
         win32_vulkan.MoltenVkSys,
     } {
-        let h = run_args(["--help"], RunnerEnv {})
+        let h = run_args(["--help"], port_runner_config.RunnerEnv {})
         assert h.exit_code == EXIT_OK && h.stdout.contains("Usage: port-runner")
-        let v = run_args(["--version"], RunnerEnv {})
+        let v = run_args(["--version"], port_runner_config.RunnerEnv {})
         assert v.exit_code == EXIT_OK && v.stdout.contains("port-runner")
-        let u = run_args([], RunnerEnv {})
+        let u = run_args([], port_runner_config.RunnerEnv {})
         assert u.exit_code == EXIT_USAGE && u.stderr.contains("--pe")
 
         // Verify ImageMapper shared-DLL export catalogs (`advapi32` = 4+21, `kernelbase` = 191+19)
@@ -732,7 +646,7 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         let rep_path = std.path.join(tmp.path(), "report.json")
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
-        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-run", "--report-json", rep_path.clone()], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-run", "--report-json", rep_path.clone()], port_runner_config.RunnerEnv {})
         assert out.exit_code == EXIT_OK
         let js = std.sys.Fs.read_text(rep_path)?
         assert js.contains("\"schema_version\":1")
@@ -930,7 +844,7 @@ test "mid-burst SIGSEGV preserves exact faulting RIP, registers, and step count"
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-jit"], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-jit"], port_runner_config.RunnerEnv {})
         assert out.exit_code == EXIT_FAULT
         assert out.steps == 3u64
         assert out.stderr.contains("1007")
@@ -1121,7 +1035,7 @@ test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_p
         let (pe1, _) = build_synthetic_pe(code.view_of(), [("kernel32.dll", ["LoadLibraryA"])], ro.view_of())
         let pe1_path = std.path.join(game, "loadlib.exe")
         std.sys.Fs.write(pe1_path, pe1)?
-        let out1 = run_args(["--pe", pe1_path, "--drive-c", drive_c.clone()], RunnerEnv {})
+        let out1 = run_args(["--pe", pe1_path, "--drive-c", drive_c.clone()], port_runner_config.RunnerEnv {})
         assert out1.exit_code == 0u8
 
         // 2. LdrLoadDll rejects raw host / traversal `search_path` and resolves VFS `search_path`.
@@ -1145,7 +1059,7 @@ test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_p
         let (pe2, _) = build_synthetic_pe(code2.view_of(), [("ntdll.dll", ["LdrLoadDll"])], ro2.view_of())
         let pe2_path = std.path.join(game, "ldrload.exe")
         std.sys.Fs.write(pe2_path, pe2)?
-        let out2 = run_args(["--pe", pe2_path, "--drive-c", drive_c.clone()], RunnerEnv {})
+        let out2 = run_args(["--pe", pe2_path, "--drive-c", drive_c.clone()], port_runner_config.RunnerEnv {})
         assert out2.exit_code == 0u8
 
         // 3. LoadLibraryA with guest RSP near `stack_limit` fails cleanly instead of untrapped fault.
@@ -1168,7 +1082,7 @@ test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_p
         let (pe3, _) = build_synthetic_pe(code3.view_of(), [("kernel32.dll", ["LoadLibraryA"])], ro3.view_of())
         let pe3_path = std.path.join(game, "lowrsp.exe")
         std.sys.Fs.write(pe3_path, pe3)?
-        let out3 = run_args(["--pe", pe3_path, "--drive-c", drive_c], RunnerEnv {})
+        let out3 = run_args(["--pe", pe3_path, "--drive-c", drive_c], port_runner_config.RunnerEnv {})
         assert out3.exit_code == EXIT_FAULT
     }
 }
@@ -1276,54 +1190,17 @@ test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and -
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out_interp = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--no-jit"], RunnerEnv {})
+        let out_interp = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--no-jit"], port_runner_config.RunnerEnv {})
         assert out_interp.exit_code == 9u8
         assert out_interp.host_calls >= 3u64
 
-        let out_jit = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--jit"], RunnerEnv {})
+        let out_jit = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--jit"], port_runner_config.RunnerEnv {})
         assert out_jit.exit_code == 9u8
         assert out_jit.host_calls >= 3u64
 
-        let out_env_jit = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv { jit: .Some(true) })
+        let out_env_jit = run_args(["--pe", pe_path, "--drive-c", drive_c], port_runner_config.RunnerEnv { jit: .Some(true) })
         assert out_env_jit.exit_code == 9u8
         assert out_env_jit.host_calls >= 3u64
-    }
-}
-
-test "cli parses aot flags, ignores -psn_, and enforces bundle read-only containment" {
-    let parsed = parse_args([
-        "-psn_0_123456",
-        "--prewarm-aot",
-        "--emit-static-o", "/tmp/out-obj",
-        "--static-platform", "macos",
-        "--aot-dir", "/tmp/aot",
-        "--aot-max-blocks", "0",
-        "--aot-only",
-        "--no-aot",
-        "--aot",
-        "--pe", "app.exe",
-    ])?
-    let .Run(cfg) = parsed else {
-        assert false
-        return
-    }
-    assert cfg.prewarm_aot
-    assert cfg.emit_static_o == .Some("/tmp/out-obj")
-    assert cfg.static_platform == .Some("macos")
-    assert cfg.aot_dir == .Some("/tmp/aot")
-    assert cfg.aot_max_blocks == .Some(0u64)
-    assert cfg.aot_only == .Some(true)
-    assert cfg.aot == .Some(true)
-    assert cfg.pe_path == .Some("app.exe")
-
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("pr-bundle-ro-")?
-        defer { let _ = (try tmp.close()).is_ok() }
-        let contents = std.path.join(tmp.path(), "Demo.app/Contents")
-        std.sys.Fs.make_dir_all(std.path.join(contents, "Resources"))?
-        assert is_path_same_or_inside(contents, contents)
-        assert is_path_same_or_inside(contents, std.path.join(contents, "Resources/AotCache"))
-        assert !is_path_same_or_inside(contents, std.path.join(tmp.path(), "Container/drive_c"))
     }
 }
 
@@ -1371,14 +1248,14 @@ test "prewarm-aot and aot-only round-trip on synthetic PE" {
         let aot_dir = std.path.join(tmp.path(), "aot")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let pre = run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], RunnerEnv {})
+        let pre = run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], port_runner_config.RunnerEnv {})
         assert pre.exit_code == 0u8
         assert pre.stderr.contains("[aot] prewarmed demo.exe")
         assert !std.sys.Fs.exists(drive_c)?
 
         let run = run_args(
             ["--pe", pe_path, "--drive-c", drive_c, "--aot-only", "-v"],
-            RunnerEnv { aot_fallback_dir: .Some(aot_dir) },
+            port_runner_config.RunnerEnv { aot_fallback_dir: .Some(aot_dir) },
         )
         assert run.exit_code == 42u8
         assert run.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
@@ -1390,36 +1267,6 @@ test "prewarm-aot and aot-only round-trip on synthetic PE" {
 // ---------------------------------------------------------------------------
 // 5. Wave 2 integration regression tests
 // ---------------------------------------------------------------------------
-
-test "PORT_AOT=0|1|2, --interp, help doc text, and static AOT stem disambiguation" {
-    assert parse_env_aot_mode("0") == .Some(0u8)
-    assert parse_env_aot_mode("false") == .Some(0u8)
-    assert parse_env_aot_mode("1") == .Some(1u8)
-    assert parse_env_aot_mode("true") == .Some(1u8)
-    assert parse_env_aot_mode("2") == .Some(2u8)
-    assert parse_env_aot_mode(" 2 ") == .Some(2u8)
-    assert parse_env_aot_mode("3").is_none()
-    assert parse_env_aot_mode("bogus").is_none()
-
-    let .Run(cfg_interp) = parse_args(["--pe", "a.exe", "--interp"])? else {
-        assert false
-        return
-    }
-    assert cfg_interp.jit == .Some(false)
-    let help = format_help()
-    assert help.contains("4,000,000")
-    assert !help.contains("1,000,000")
-    assert help.contains("PORT_CHILD_PROCESS")
-    assert help.contains("--interp")
-
-    let used: Set<str> = Set.new()
-    let s1 = unique_static_aot_stem("foo bar.dll", 0u64, mut used)
-    let s2 = unique_static_aot_stem("foo+bar.dll", 3u64, mut used)
-    let s3 = unique_static_aot_stem("foo?bar.dll", 3u64, mut used)
-    assert s1 == "foo_bar.dll"
-    assert s2 == "foo_bar.dll_3"
-    assert s3 == "foo_bar.dll_4"
-}
 
 test "build_ops_report counts WineStub entries separately from unresolved_list" {
     let reg = win32_abi_core.DllRegistry.new()
@@ -1483,7 +1330,7 @@ test "load_dll routing precedence honors builtins and TSV DLLs before disk unles
 test "ensure_hook_buffer_meta retires old buffer on growth without freeing it until destroy" {
     provide { port_guest_mem.GuestMemSys } {
         let ps = host_page_bytes()
-        let lim = RunLimits.new(.None, .None, 0u64)
+        let lim = port_runner_config.RunLimits.new(.None, .None, 0u64)
         let meta = make_empty_meta(0u64, 0u64, 0u64, "C:\\Game", [], false, true, false, false, lim)
         meta.hook_vas.push(0x2000u64)
         meta.hook_vas.push(0x1000u64)
@@ -1634,18 +1481,18 @@ test "PORT_CHILD_PROCESS=1 keeps read-only disk AOT and skips prewarm writes" {
 
         let skip_pre = run_args(
             ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", child_aot_dir.clone()],
-            RunnerEnv { child_process: true },
+            port_runner_config.RunnerEnv { child_process: true },
         )
         assert skip_pre.exit_code == 0u8
         assert !std.sys.Fs.exists(child_aot_dir)?
 
-        let pre = run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], RunnerEnv {})
+        let pre = run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], port_runner_config.RunnerEnv {})
         assert pre.exit_code == 0u8
 
         let before_cnt = std.sys.Fs.list(aot_dir)?.len()
         let child_run = run_args(
             ["--pe", pe_path, "--drive-c", drive_c, "--aot-only", "-v"],
-            RunnerEnv { aot_dir: .Some(aot_dir.clone()), aot_mode: .Some(2u8), child_process: true },
+            port_runner_config.RunnerEnv { aot_dir: .Some(aot_dir.clone()), aot_mode: .Some(2u8), child_process: true },
         )
         assert child_run.exit_code == 7u8
         assert child_run.stderr.contains("disk=1")
@@ -1742,7 +1589,7 @@ test "secur32/sspicli SSPI mirrors, uxtheme #17 removal, strict builtin data RVA
         std.sys.Fs.write(ret_path, ret_pe)?
         let ok_out = run_args(
             ["--pe", ret_path.clone(), "--drive-c", dc_path.clone(), "--no-run"],
-            RunnerEnv { repo_root: .Some(empty_dir.path().clone()) },
+            port_runner_config.RunnerEnv { repo_root: .Some(empty_dir.path().clone()) },
         )
         assert ok_out.exit_code == EXIT_OK
         assert !ok_out.stderr.contains("warning:")
@@ -1754,7 +1601,7 @@ test "secur32/sspicli SSPI mirrors, uxtheme #17 removal, strict builtin data RVA
         std.sys.write_text(bad_wine, "bad\theader\n")?
         let warn_out = run_args(
             ["--pe", ret_path, "--drive-c", dc_path, "--no-run"],
-            RunnerEnv { repo_root: .Some(empty_dir.path().clone()) },
+            port_runner_config.RunnerEnv { repo_root: .Some(empty_dir.path().clone()) },
         )
         assert warn_out.exit_code == EXIT_OK
         assert warn_out.stderr.contains("versioned_forwards.tsv")
@@ -1893,13 +1740,13 @@ test "DONT_RESOLVE_DLL_REFERENCES skips DllMain and builtin d3d12 beats bundled 
         let pe_path = std.path.join(game, "prec.exe")
         std.sys.Fs.write(pe_path, pe)?
 
-        let out_def = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone()], RunnerEnv {})
+        let out_def = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone()], port_runner_config.RunnerEnv {})
         assert out_def.exit_code == 0u8
 
         // With `d3d12.dll=guest-only`, `LoadLibraryA("d3d12.dll")` tries the invalid disk bytes and fails (exit 1).
         let out_guest = run_args(
             ["--pe", pe_path, "--drive-c", drive_c],
-            RunnerEnv { builtin_overrides: .Some("d3d12.dll=guest-only") },
+            port_runner_config.RunnerEnv { builtin_overrides: .Some("d3d12.dll=guest-only") },
         )
         assert out_guest.exit_code == 1u8
     }
@@ -2041,12 +1888,12 @@ test "wave 3 CLI flags, removable mount prefix, CPU topology, PE32 skip, AOT str
         assert ms2.host_root == "/tmp/s"
 
         // CPU topology resolution
-        assert resolve_effective_cpu_count(16u32, 0u32, RunnerEnv { num_cpus: .Some(6u32) }, .None) == 6u32
-        assert resolve_effective_cpu_count(16u32, 0u32, RunnerEnv { cpu_mode: .Some("cap"), cpu_max_cores: .Some(8u32) }, .None) == 8u32
-        assert resolve_effective_cpu_count(16u32, 0u32, RunnerEnv { cpu_mode: .Some("p_cores") }, .None) == 16u32
-        assert resolve_effective_cpu_count(32u32, 24u32, RunnerEnv { cpu_mode: .Some("p_cores") }, .None) == 24u32
-        assert resolve_effective_cpu_count(32u32, 24u32, RunnerEnv { cpu_mode: .Some("p_cores"), cpu_max_cores: .Some(16u32) }, .None) == 16u32
-        assert resolve_effective_cpu_count(32u32, 24u32, RunnerEnv { cpu_mode: .Some("all") }, .None) == 32u32
+        assert resolve_effective_cpu_count(16u32, 0u32, port_runner_config.RunnerEnv { num_cpus: .Some(6u32) }, .None) == 6u32
+        assert resolve_effective_cpu_count(16u32, 0u32, port_runner_config.RunnerEnv { cpu_mode: .Some("cap"), cpu_max_cores: .Some(8u32) }, .None) == 8u32
+        assert resolve_effective_cpu_count(16u32, 0u32, port_runner_config.RunnerEnv { cpu_mode: .Some("p_cores") }, .None) == 16u32
+        assert resolve_effective_cpu_count(32u32, 24u32, port_runner_config.RunnerEnv { cpu_mode: .Some("p_cores") }, .None) == 24u32
+        assert resolve_effective_cpu_count(32u32, 24u32, port_runner_config.RunnerEnv { cpu_mode: .Some("p_cores"), cpu_max_cores: .Some(16u32) }, .None) == 16u32
+        assert resolve_effective_cpu_count(32u32, 24u32, port_runner_config.RunnerEnv { cpu_mode: .Some("all") }, .None) == 32u32
 
         // AOT skip helper
         let skips = parse_aot_skip_stems(.Some("foo,Bar.dll"))
@@ -2083,7 +1930,7 @@ test "wave 3 CLI flags, removable mount prefix, CPU topology, PE32 skip, AOT str
         pe32[0x99] = 0x01u8
         let pe32_path = std.path.join(tmp.path(), "app32.exe")
         std.sys.Fs.write(pe32_path, pe32)?
-        let skip_out = run_args(["--pe", pe32_path, "--prewarm-aot", "--aot-dir", std.path.join(tmp.path(), "aot")], RunnerEnv {})
+        let skip_out = run_args(["--pe", pe32_path, "--prewarm-aot", "--aot-dir", std.path.join(tmp.path(), "aot")], port_runner_config.RunnerEnv {})
         assert skip_out.exit_code == EXIT_OK
         assert skip_out.stderr.contains("skipping non-PE32+")
         assert skip_out.stdout.contains("SKIPPED")
@@ -2095,12 +1942,12 @@ test "wave 3 CLI flags, removable mount prefix, CPU topology, PE32 skip, AOT str
         let aot_dir = std.path.join(tmp.path(), "aot-empty")
         let strict_out = run_args(
             ["--pe", ret_path.clone(), "--drive-c", dc.clone(), "--aot-dir", aot_dir.clone()],
-            RunnerEnv { aot: .Some(true), aot_strict: .Some("fail") },
+            port_runner_config.RunnerEnv { aot: .Some(true), aot_strict: .Some("fail") },
         )
         assert strict_out.exit_code == EXIT_AOT_STRICT
         let skip_strict_out = run_args(
             ["--pe", ret_path.clone(), "--drive-c", dc.clone(), "--aot-dir", aot_dir],
-            RunnerEnv { aot: .Some(true), aot_strict: .Some("fail"), aot_skip: .Some("ret") },
+            port_runner_config.RunnerEnv { aot: .Some(true), aot_strict: .Some("fail"), aot_skip: .Some("ret") },
         )
         assert skip_strict_out.exit_code == EXIT_OK
 
@@ -2111,7 +1958,7 @@ test "wave 3 CLI flags, removable mount prefix, CPU topology, PE32 skip, AOT str
         }
         let strike_out = run_args(
             ["--pe", ret_path, "--drive-c", dc, "--aot-dir", strike_dir],
-            RunnerEnv { aot: .Some(true), aot_mode: .Some(2u8) },
+            port_runner_config.RunnerEnv { aot: .Some(true), aot_mode: .Some(2u8) },
         )
         assert strike_out.exit_code == EXIT_OK
         assert strike_out.stderr.contains("disabling disk AOT")
@@ -2122,7 +1969,7 @@ priv fn make_test_runner_handle(
     root: str,
     cpu_count: u32,
     interp_loops: bool,
-    limits: RunLimits,
+    limits: port_runner_config.RunLimits,
 ) -> (RunnerHandle, std.sync.Channel<SpawnMsg>) needs {
     port_guest_mem.GuestMemSys,
 } fails {
@@ -2257,22 +2104,22 @@ test "pinned static AOT v7 descriptor gates on STATIC_AOT_MOD_IS_PINNED with ent
 test "maybe_reexec_preferred_base gates on opt-in, low range, static_exe_base, and retry cap" {
     provide { port_guest_mem.GuestMemSys, OutputSink.Discard } {
         let (pe_bytes, _) = build_synthetic_pe([0xC3u8], [], [])
-        assert maybe_reexec_preferred_base(pe_bytes.view_of(), false, .None, RunnerEnv { allow_base_reexec: true }, false).is_none()
-        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .None, RunnerEnv { allow_base_reexec: false }, false).is_none()
-        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .None, RunnerEnv { allow_base_reexec: true, no_base_retry: true }, false).is_none()
-        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .Some(0x1_4000_0000u64), RunnerEnv { allow_base_reexec: true }, false).is_none()
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), false, .None, port_runner_config.RunnerEnv { allow_base_reexec: true }, false).is_none()
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .None, port_runner_config.RunnerEnv { allow_base_reexec: false }, false).is_none()
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .None, port_runner_config.RunnerEnv { allow_base_reexec: true, no_base_retry: true }, false).is_none()
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .Some(0x1_4000_0000u64), port_runner_config.RunnerEnv { allow_base_reexec: true }, false).is_none()
         // At 16 attempts, never re-execs even when the preferred window is occupied.
         assert maybe_reexec_preferred_base(
             pe_bytes.view_of(),
             true,
             .None,
-            RunnerEnv { allow_base_reexec: true, base_retry_attempt: PREFERRED_BASE_RETRY_MAX_ATTEMPTS },
+            port_runner_config.RunnerEnv { allow_base_reexec: true, base_retry_attempt: PREFERRED_BASE_RETRY_MAX_ATTEMPTS },
             false,
         ).is_none()
         // ImageBase >= 0x1_7F00_0000 is outside the low ASLR retry window.
         let hi_pe = pe_bytes.clone()
         wr64(mut hi_pe, 0x98u64 + 24u64, 0x1_8000_0000u64)
-        assert maybe_reexec_preferred_base(hi_pe.view_of(), true, .None, RunnerEnv { allow_base_reexec: true }, false).is_none()
+        assert maybe_reexec_preferred_base(hi_pe.view_of(), true, .None, port_runner_config.RunnerEnv { allow_base_reexec: true }, false).is_none()
     }
 }
 
@@ -2308,7 +2155,7 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
         let tmp = std.r#test.TempDir.with_prefix("pr-convoy-")?
         defer { let _ = (try tmp.close()).is_ok() }
         let now = std.sys.Clock.now()
-        let lim = RunLimits.new(.Some(1_000_000u64), .None, now)
+        let lim = port_runner_config.RunLimits.new(.Some(1_000_000u64), .None, now)
         let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 32u32, true, lim)?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
@@ -2515,7 +2362,7 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
         let pe_path = std.path.join(tmp.path(), "fault.exe")
         let dc = std.path.join(tmp.path(), "dc")
         std.sys.Fs.write(pe_path, fault_pe)?
-        let out = run_args(["--pe", pe_path, "--drive-c", dc.clone(), "--jit", "--no-aot"], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", dc.clone(), "--jit", "--no-aot"], port_runner_config.RunnerEnv {})
         assert out.exit_code == EXIT_FAULT
         assert out.stderr.contains("FAULT ")
 
@@ -2527,12 +2374,12 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
         std.sys.Fs.write(ret_path, ret_pe)?
         let pre = run_args(
             ["--pe", ret_path.clone(), "--prewarm-aot", "--no-aot-lse2", "--aot-dir", aot_dir.clone()],
-            RunnerEnv { jit_lse2: .Some(false), aot_lse2: .Some(false) },
+            port_runner_config.RunnerEnv { jit_lse2: .Some(false), aot_lse2: .Some(false) },
         )
         assert pre.exit_code == EXIT_OK
         let run_fb = run_args(
             ["--pe", ret_path, "--drive-c", dc, "--aot-only", "-v"],
-            RunnerEnv { aot_dir: .Some(aot_dir), jit_lse2: .Some(true) },
+            port_runner_config.RunnerEnv { aot_dir: .Some(aot_dir), jit_lse2: .Some(true) },
         )
         assert run_fb.exit_code == 7u8
         assert run_fb.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
@@ -2596,20 +2443,20 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
     provide { std.sys.Env.Test, port_guest_mem.GuestMemSys } {
         std.sys.Env.Test.set("PORT_AOT_OPT", "")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "")
-        let e_empty = RunnerEnv.from_host()
+        let e_empty = runner_env_from_host()
         assert e_empty.aot_opt.is_none() && e_empty.aot_lse2.is_none() && e_empty.jit_lse2.is_none()
         assert resolve_aot_flags_with_default(cfg_def, e_empty, false) == f_none
         assert resolve_aot_flags_with_default(cfg_def, e_empty, true) == f_lse2
         assert resolve_aot_flags(cfg_def, e_empty).lse2_tso == host_has_lse2_tso()
-        let cfg_static = RunnerConfig { emit_static_o: .Some("/tmp/out") }
+        let cfg_static = port_runner_config.RunnerConfig { emit_static_o: .Some("/tmp/out") }
         assert !resolve_aot_flags(cfg_static, e_empty).lse2_tso
-        assert resolve_aot_flags(RunnerConfig { emit_static_o: .Some("/tmp/out"), aot_lse2: .Some(true) }, e_empty).lse2_tso
+        assert resolve_aot_flags(port_runner_config.RunnerConfig { emit_static_o: .Some("/tmp/out"), aot_lse2: .Some(true) }, e_empty).lse2_tso
 
         let truthy: [str; 5] = ["1", "true", "TRUE", "yes", " on "]
         for v in truthy {
             std.sys.Env.Test.set("PORT_AOT_OPT", v)
             std.sys.Env.Test.set("PORT_AOT_LSE2", v)
-            let e_on = RunnerEnv.from_host()
+            let e_on = runner_env_from_host()
             assert resolve_aot_flags_with_default(cfg_def, e_on, false) == f_both
             assert resolve_aot_flags(cfg_static, e_on) == f_both
         }
@@ -2617,25 +2464,25 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         for v in falsy {
             std.sys.Env.Test.set("PORT_AOT_OPT", v)
             std.sys.Env.Test.set("PORT_AOT_LSE2", v)
-            let e_off = RunnerEnv.from_host()
+            let e_off = runner_env_from_host()
             assert resolve_aot_flags_with_default(cfg_def, e_off, true) == f_none
         }
         std.sys.Env.Test.set("PORT_AOT_OPT", "bogus")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "bogus")
-        let e_bogus = RunnerEnv.from_host()
+        let e_bogus = runner_env_from_host()
         assert resolve_aot_flags_with_default(cfg_def, e_bogus, false) == f_none
         assert resolve_aot_flags_with_default(cfg_def, e_bogus, true) == f_lse2
         // CLI overrides explicit PORT_AOT_OPT=0 / PORT_AOT_LSE2=0.
         std.sys.Env.Test.set("PORT_AOT_OPT", "0")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "0")
-        let e_zero = RunnerEnv.from_host()
+        let e_zero = runner_env_from_host()
         assert resolve_aot_flags(cfg_both, e_zero) == f_both
         assert resolve_aot_flags(cfg_opt, e_zero) == f_opt
         // Explicit `Some(false)` overrides `PORT_AOT_OPT=1` / `PORT_AOT_LSE2=1`.
         std.sys.Env.Test.set("PORT_AOT_OPT", "1")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "1")
-        let e_one = RunnerEnv.from_host()
-        assert resolve_aot_flags(RunnerConfig { aot_opt: .Some(false), aot_lse2: .Some(false) }, e_one) == f_none
+        let e_one = runner_env_from_host()
+        assert resolve_aot_flags(port_runner_config.RunnerConfig { aot_opt: .Some(false), aot_lse2: .Some(false) }, e_one) == f_none
         assert !resolve_aot_flags(cfg_no_lse2, e_one).lse2_tso
         std.sys.Env.Test.set("PORT_AOT_OPT", "")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "")
@@ -2833,7 +2680,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
 
         let pre_opt = run_args(
             ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-opt", "--no-aot-lse2", "--aot-dir", opt_dir.clone()],
-            RunnerEnv { aot_opt: .Some(false) },
+            port_runner_config.RunnerEnv { aot_opt: .Some(false) },
         )
         assert pre_opt.exit_code == EXIT_OK
         let (ret_ro_base, ret_ro_end, ret_ro_bytes) = extract_pe_rdata_ro(mapped_pe, ret_pe.view_of())
@@ -2848,7 +2695,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
 
         let run_clean = run_args(
             ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
-            RunnerEnv { aot_fallback_dir: .Some(opt_dir) },
+            port_runner_config.RunnerEnv { aot_fallback_dir: .Some(opt_dir) },
         )
         assert run_clean.exit_code == 13u8
         assert run_clean.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
@@ -2857,7 +2704,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
 
         let pre_lse = run_args(
             ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-lse2", "--aot-dir", lse_dir.clone()],
-            RunnerEnv {},
+            port_runner_config.RunnerEnv {},
         )
         assert pre_lse.exit_code == EXIT_OK
         let lse_ro_jit = x86_aot_cache.jit_opts_with_ro_rva(
@@ -2873,14 +2720,14 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         // Explicit `--no-aot-lse2` or `PORT_AOT_LSE2=0` skips `lse2_tso=true` `.aot`.
         let run_lse_skip = run_args(
             ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "--no-aot-lse2", "-v"],
-            RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()), jit_lse2: .Some(true) },
+            port_runner_config.RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()), jit_lse2: .Some(true) },
         )
         assert run_lse_skip.exit_code == 13u8
         assert run_lse_skip.stderr.contains("[aot] loaded modules=0 (static=0 disk=0)")
 
         let run_lse_env_skip = run_args(
             ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
-            RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()), aot_lse2: .Some(false) },
+            port_runner_config.RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()), aot_lse2: .Some(false) },
         )
         assert run_lse_env_skip.exit_code == 13u8
         assert run_lse_env_skip.stderr.contains("[aot] loaded modules=0 (static=0 disk=0)")
@@ -2889,7 +2736,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
             // Default on LSE2+LRCPC2 hosts loads `lse2_tso=true` `.aot` automatically.
             let run_lse_def = run_args(
                 ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
-                RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()) },
+                port_runner_config.RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()) },
             )
             assert run_lse_def.exit_code == 13u8
             assert run_lse_def.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
@@ -2899,7 +2746,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
 
             let run_lse_ok = run_args(
                 ["--pe", pe_path.clone(), "--drive-c", dc, "--aot-only", "--aot-lse2", "-v"],
-                RunnerEnv { aot_fallback_dir: .Some(lse_dir), aot_lse2: .Some(false) },
+                port_runner_config.RunnerEnv { aot_fallback_dir: .Some(lse_dir), aot_lse2: .Some(false) },
             )
             assert run_lse_ok.exit_code == 13u8
             assert run_lse_ok.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
@@ -2908,7 +2755,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
 
         let emit_both = run_args(
             ["--pe", pe_path, "--emit-static-o", obj_dir.clone(), "--aot-opt", "--aot-lse2"],
-            RunnerEnv {},
+            port_runner_config.RunnerEnv {},
         )
         assert emit_both.exit_code == EXIT_OK
         let obj_bytes = std.sys.Fs.read(std.path.join(obj_dir, "ret13.exe.aot.o"))?
@@ -3103,7 +2950,7 @@ test "PortStaticExeBase bundle plist parsing, validation, CLI override, and laun
                 pe_bytes.view_of(),
                 true,
                 .Some(0x81_4000_0000u64),
-                RunnerEnv { allow_base_reexec: true },
+                port_runner_config.RunnerEnv { allow_base_reexec: true },
                 false,
             ).is_none()
         }
@@ -3112,7 +2959,7 @@ test "PortStaticExeBase bundle plist parsing, validation, CLI override, and laun
             plist_path,
             make_test_info_plist("\t<key>PortStaticAOTModules</key>\n\t<string>1</string>\n\t<key>PortStaticExeBase</key>\n\t<string>0x8140000000</string>\n"),
         )?
-        let b_env = RunnerEnv {
+        let b_env = port_runner_config.RunnerEnv {
             bundle_contents: .Some(bc.clone())
             headless: .Some(true)
             aot: .Some(false)
@@ -3139,7 +2986,7 @@ test "PortStaticExeBase bundle plist parsing, validation, CLI override, and laun
             plist_path,
             make_test_info_plist("\t<key>PortStaticExeBase</key>\n\t<string>0x8140001000</string>\n"),
         )?
-        let bad_env = RunnerEnv {
+        let bad_env = port_runner_config.RunnerEnv {
             bundle_contents: .Some(bc)
             headless: .Some(true)
             aot: .Some(false)
@@ -3221,7 +3068,7 @@ test "ops-report --no-run --report-json matches unresolved list and excludes Win
         std.sys.Fs.make_dir_all(path_dirname(wine_tsv))?
         std.sys.write_text(wine_tsv, "module\tsymbol\tordinal\troute\ttarget\nfakewinestub.dll\tStubOnly\t-\tstub\t=\n")?
         let drive_c = std.path.join(tmp.path(), "drive_c")
-        let env = RunnerEnv { repo_root: .Some(repo_dir) }
+        let env = port_runner_config.RunnerEnv { repo_root: .Some(repo_dir) }
 
         let (pe_bytes, _) = build_synthetic_pe(
             [0xC3u8],
@@ -3519,7 +3366,7 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
 
         let tmp = std.r#test.TempDir.with_prefix("pr-sft-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let lim = RunLimits.new(.Some(1_000_000u64), .None, std.sys.Clock.now())
+        let lim = port_runner_config.RunLimits.new(.Some(1_000_000u64), .None, std.sys.Clock.now())
         let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 4u32, false, lim)?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
@@ -3893,11 +3740,11 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
 // Wave G1 hot-path regression tests (P0.1, P0.2, P0.3, P0.6, P2.1)
 // ---------------------------------------------------------------------------
 
-priv fn wake_bucket_waiters_test(b: WakeBucket) -> u32 {
+priv fn wake_bucket_waiters_test(b: port_runner_config.WakeBucket) -> u32 {
     b.waiters.load(.Acquire)
 }
 
-priv fn wake_table_waiters_test(t: std.sync.Shared<WakeBucket256>, idx: u64) -> u32 {
+priv fn wake_table_waiters_test(t: std.sync.Shared<port_runner_config.WakeBucket256>, idx: u64) -> u32 {
     std.sync.Shared.with(t) { v => wake_bucket_waiters_test(wake_bucket_256_get(v, idx)) }
 }
 
@@ -4022,7 +3869,7 @@ test "hashed CV wake bucket: 16-waiter wake-one, wake-all, collision isolation, 
     } {
         let tmp = std.r#test.TempDir.with_prefix("pr-cv-bucket-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let lim = port_runner_config.RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
         let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 4u32, true, lim)?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
@@ -4213,7 +4060,7 @@ test "RunnerAtomics visibility, single-Shared RunnerHandle, fast-leaf histogram,
     } {
         let tmp = std.r#test.TempDir.with_prefix("pr-atomics-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let lim = port_runner_config.RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
         let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, lim)?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
@@ -4312,36 +4159,6 @@ test "ops-report filters .text scan to sorted non-overlapping .pdata ranges clam
     let (rep_clamped, _) = build_ops_report("clamped.exe", pe_bytes.view_of(), reg)
     assert rep_clamped.contains("decoded_instructions: 2 (")
     assert rep_clamped.contains("decode_errors=0")
-}
-
-test "AOT prewarm filter skips only actual builtins, force_empty, non-exec, and PORT_AOT_SKIP" {
-    let empty_skip: Set<str> = Set.new()
-    let skip_set = parse_aot_skip_stems(.Some("skip_me, OtherMod.dll"))
-
-    // Actual mapped builtins (`is_builtin == true`) are skipped.
-    assert should_skip_aot_prewarm_module(empty_skip, true, false, true, "eossdk-win64-shipping.dll")
-    assert should_skip_aot_prewarm_module(empty_skip, true, false, true, "ntdll.dll")
-    // Real shipped guest DLLs (`is_builtin == false`) are NEVER skipped even if listed
-    // in default middleware builtin overrides (e.g. when no builtin implementation loaded).
-    let guest_mw: [str; 6] = [
-        "cohtml_icuuc.dll",
-        "libcurl.dll",
-        "zlib1.dll",
-        "v8_zlib.dll",
-        "nvcloth_x64.dll",
-        "libprotobuf.dll",
-    ]
-    for dll in guest_mw {
-        assert !should_skip_aot_prewarm_module(empty_skip, false, false, true, dll)
-    }
-    assert !should_skip_aot_prewarm_module(empty_skip, false, false, true, "plain_app.dll")
-    // `force_empty` and `!has_exec` are always skipped.
-    assert should_skip_aot_prewarm_module(empty_skip, false, true, true, "empty.dll")
-    assert should_skip_aot_prewarm_module(empty_skip, false, false, false, "res_only.dll")
-    // Explicit `PORT_AOT_SKIP` matches stem or full name case-insensitively.
-    assert should_skip_aot_prewarm_module(skip_set, false, false, true, "SKIP_ME.DLL")
-    assert should_skip_aot_prewarm_module(skip_set, false, false, true, "othermod.dll")
-    assert !should_skip_aot_prewarm_module(skip_set, false, false, true, "keep_me.dll")
 }
 
 test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXCore, 23 fast thunks, pcmap, strict" {
@@ -4477,7 +4294,7 @@ test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXC
         std.sys.Fs.write(pe_file, ret_pe)?
         let pw_out = run_args(
             ["--pe", pe_file, "--drive-c", dc, "--aot-dir", aot_dir.clone(), "--prewarm-aot"],
-            RunnerEnv { aot_pcmap: true },
+            port_runner_config.RunnerEnv { aot_pcmap: true },
         )
         assert pw_out.exit_code == EXIT_OK
         let pcmap_dir = std.path.join(aot_dir, x86_aot_cache.PCMAP_SUBDIR)
@@ -4579,9 +4396,9 @@ test "crypt32 dpapi forwarding eat extras dxgi output trap label and formatting"
 test "PORT_PIN_YMM_HI defaults false and bypasses unpinned disk AOT cache" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("PORT_PIN_YMM_HI", "")
-        assert !RunnerEnv.from_host().pin_ymm_hi
+        assert !runner_env_from_host().pin_ymm_hi
         std.sys.Env.Test.set("PORT_PIN_YMM_HI", "1")
-        assert RunnerEnv.from_host().pin_ymm_hi
+        assert runner_env_from_host().pin_ymm_hi
         std.sys.Env.Test.set("PORT_PIN_YMM_HI", "")
     }
     provide {
@@ -4621,15 +4438,15 @@ test "PORT_PIN_YMM_HI defaults false and bypasses unpinned disk AOT cache" {
         let dc = std.path.join(tmp.path(), "dc")
         let aot_dir = std.path.join(tmp.path(), "aot")
         std.sys.Fs.write(pe_path, ret_pe)?
-        assert run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], RunnerEnv {}).exit_code == EXIT_OK
+        assert run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], port_runner_config.RunnerEnv {}).exit_code == EXIT_OK
 
-        let run_norm = run_args(["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-dir", aot_dir.clone(), "-v"], RunnerEnv {})
+        let run_norm = run_args(["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-dir", aot_dir.clone(), "-v"], port_runner_config.RunnerEnv {})
         assert run_norm.exit_code == 19u8
         assert run_norm.stderr.contains("aot_hits=1")
 
         let run_pin = run_args(
             ["--pe", pe_path, "--drive-c", dc, "--aot-dir", aot_dir, "-v"],
-            RunnerEnv { pin_ymm_hi: true },
+            port_runner_config.RunnerEnv { pin_ymm_hi: true },
         )
         assert run_pin.exit_code == 19u8
         assert run_pin.stderr.contains("PORT_PIN_YMM_HI=1 enabled: bypassing AOT cache")
@@ -4677,7 +4494,7 @@ test "code_inv ring replays range invalidations and falls back to clear on untra
 
         let tmp = std.r#test.TempDir.with_prefix("pr-codeinv-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.Some(100_000u64), .None, 0u64))?
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, port_runner_config.RunLimits.new(.Some(100_000u64), .None, 0u64))?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
             destroy_runner_state(h)
@@ -4809,7 +4626,7 @@ test "acquire_guest_lock_unlocked wakes via wake bucket on host lock release" {
     } {
         let tmp = std.r#test.TempDir.with_prefix("pr-lockwake-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.Some(100_000u64), .Some(5u64), std.sys.Clock.now()))?
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, port_runner_config.RunLimits.new(.Some(100_000u64), .Some(5u64), std.sys.Clock.now()))?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
             destroy_runner_state(h)
@@ -4849,14 +4666,14 @@ test "acquire_guest_lock_unlocked wakes via wake bucket on host lock release" {
 }
 
 test "PORT_DXR env parsing and FFX DXGI swapchain forwarding" {
-    assert !RunnerEnv {}.dxr_enabled
-    let env_unset = provide { SteamSnapshotEnv([]) } { RunnerEnv.from_host() }
+    assert !port_runner_config.RunnerEnv {}.dxr_enabled
+    let env_unset = provide { port_runner_config.SnapshotEnv([]) } { runner_env_from_host() }
     assert !env_unset.dxr_enabled
-    let env_zero = provide { SteamSnapshotEnv([("PORT_DXR", "0")]) } { RunnerEnv.from_host() }
+    let env_zero = provide { port_runner_config.SnapshotEnv([("PORT_DXR", "0")]) } { runner_env_from_host() }
     assert !env_zero.dxr_enabled
-    let env_one = provide { SteamSnapshotEnv([("PORT_DXR", "1")]) } { RunnerEnv.from_host() }
+    let env_one = provide { port_runner_config.SnapshotEnv([("PORT_DXR", "1")]) } { runner_env_from_host() }
     assert env_one.dxr_enabled
-    let env_true = provide { SteamSnapshotEnv([("PORT_DXR", "true")]) } { RunnerEnv.from_host() }
+    let env_true = provide { port_runner_config.SnapshotEnv([("PORT_DXR", "true")]) } { runner_env_from_host() }
     assert env_true.dxr_enabled
 
     provide {
@@ -4888,7 +4705,7 @@ test "PORT_DXR env parsing and FFX DXGI swapchain forwarding" {
     } {
         let tmp = std.r#test.TempDir.with_prefix("pr-dxr-ffx-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let (h0, ch0) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        let (h0, ch0) = make_test_runner_handle(tmp.path(), 1u32, false, port_runner_config.RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
         defer {
             close_and_drop_spawn_ch(move ch0)
             destroy_runner_state(h0)
@@ -4904,7 +4721,7 @@ test "PORT_DXR env parsing and FFX DXGI swapchain forwarding" {
             assert !s0.dxr_enabled
             put_ext_lazy_with(ext0, move s0) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         }
-        let (h1, ch1) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        let (h1, ch1) = make_test_runner_handle(tmp.path(), 1u32, false, port_runner_config.RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
         let ext1 = new_ext_handle()
         defer {
             close_and_drop_spawn_ch(move ch1)
@@ -4918,57 +4735,6 @@ test "PORT_DXR env parsing and FFX DXGI swapchain forwarding" {
             assert s1.dxr_enabled
             put_ext_lazy_with(ext1, move s1) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         }
-    }
-}
-
-priv fn release_wake_bucket_shared(move s: std.sync.Shared<WakeBucket>) {
-    std.sync.Shared.release_with(move s) { move b => close_wake_bucket(move b) }
-}
-
-priv fn wake_count_waiter(
-    move b: std.sync.Shared<WakeBucket>,
-    move woke: std.sync.Shared<std.sync.Atomic<u32>>,
-    key: u64,
-    epoch: u64,
-    timeout_ns: u64,
-) {
-    defer release_wake_bucket_shared(move b)
-    defer std.sync.Shared.release_atomic(move woke)
-    std.sync.Shared.with(b) { wb => wake_bucket_wait_key(wb, key, epoch, timeout_ns) }
-    std.sync.Shared.with(woke) { a => let _ = a.fetch_add(1u32, .SeqCst) }
-}
-
-test "wake_bucket_notify_one_key and notify_count_key wake exact waiter counts" {
-    provide { std.tasks.PoolTasks } {
-        let b = std.sync.Shared.new(new_wake_bucket())
-        defer release_wake_bucket_shared(move b)
-        assert !(std.sync.Shared.with(b) { wb => wake_bucket_notify_one_key(wb, 7u64) })
-        assert (std.sync.Shared.with(b) { wb => wake_bucket_notify_count_key(wb, 7u64, 3u32) }) == 0u32
-
-        let woke = std.sync.Shared.new_atomic(0u32)
-        defer std.sync.Shared.release_atomic(move woke)
-        let ep = std.sync.Shared.with(b) { wb => wake_bucket_load_epoch(wb) }
-        scope {
-            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for _ in 0u64..4u64 {
-                tasks.push_linear(fork {
-                    let bs = std.sync.Shared.share(b)
-                    let ws = std.sync.Shared.share(woke)
-                    wake_count_waiter(move bs, move ws, 7u64, ep, 2_000_000_000u64)
-                })
-            }
-            while (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) < 4u32 {
-                sleep_brief_ns(100_000u64)
-            }
-            assert std.sync.Shared.with(b) { wb => wake_bucket_notify_one_key(wb, 7u64) }
-            assert (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) == 3u32
-            assert (std.sync.Shared.with(b) { wb => wake_bucket_notify_count_key(wb, 7u64, 2u32) }) == 2u32
-            assert (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) == 1u32
-            assert (std.sync.Shared.with(b) { wb => wake_bucket_notify_count_key(wb, 7u64, 99u32) }) == 1u32
-            assert (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) == 0u32
-            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
-        }
-        assert (std.sync.Shared.with(woke) { a => a.load(.SeqCst) }) == 4u32
     }
 }
 
@@ -5004,7 +4770,7 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
 
         let tmp = std.r#test.TempDir.with_prefix("pr-g4ps-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, port_runner_config.RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
         defer {
             close_and_drop_spawn_ch(move ch)
             destroy_runner_state(h)
@@ -5035,7 +4801,7 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
         let rep_path = std.path.join(tmp.path(), "rep.json")
         provide { OutputSink.Discard } {
             let ds_empty = make_diag_state(
-                RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+                port_runner_config.RunnerConfig {}, port_runner_config.RunnerEnv {}, "demo", "demo.exe", tmp.path(),
                 .None, "jit", 1u32, 0u64, .Some(rep_empty_path.clone()), .None, false,
             )
             install_diag_state(h, move ds_empty)
@@ -5043,7 +4809,7 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
 
             d3d12_pipeline.set_stage_cache_dirs(.Some(d3d12_pipeline.default_stage_cache_dir_from_pso_dir(tmp.path())), .None)
             let ds_cfg = make_diag_state(
-                RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+                port_runner_config.RunnerConfig {}, port_runner_config.RunnerEnv {}, "demo", "demo.exe", tmp.path(),
                 .None, "jit", 1u32, 0u64, .Some(rep_cfg_path.clone()), .None, false,
             )
             install_diag_state(h, move ds_cfg)
@@ -5063,7 +4829,7 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
                 }
             }
             let ds = make_diag_state(
-                RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+                port_runner_config.RunnerConfig {}, port_runner_config.RunnerEnv {}, "demo", "demo.exe", tmp.path(),
                 .None, "jit", 1u32, 0u64, .Some(rep_path.clone()), .None, false,
             )
             install_diag_state(h, move ds)
@@ -5154,7 +4920,7 @@ test "sharded call counts aggregate across 64 shards, boxed RunnerJitSlot round-
         assert std.mem.size_of<Vec<RunnerJitSlot>>() == 24u64
         let tmp = std.r#test.TempDir.with_prefix("pr-g5p-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, port_runner_config.RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
         defer {
             close_and_drop_spawn_ch(move ch)
             destroy_runner_state(h)
@@ -5229,7 +4995,7 @@ test "sharded call counts aggregate across 64 shards, boxed RunnerJitSlot round-
         let _ = dispatch_d3d12_create_pso_unlocked(h, ext_pso, 0u64, .Graphics, 0u64, 0u64, 0u64, 0u64, 0x1000u64)
         let rep_path = std.path.join(tmp.path(), "rep-pso-notrace.json")
         let ds = make_diag_state(
-            RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+            port_runner_config.RunnerConfig {}, port_runner_config.RunnerEnv {}, "demo", "demo.exe", tmp.path(),
             .None, "jit", 1u32, 0u64, .Some(rep_path.clone()), .None, false,
         )
         install_diag_state(h, move ds)
@@ -5275,7 +5041,7 @@ test "diag_bridge persists milestones, stub hits, watchdog backoff, and clears p
     } {
         let tmp = std.r#test.TempDir.with_prefix("pr-diag-wb-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, port_runner_config.RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
         defer {
             close_and_drop_spawn_ch(move ch)
             destroy_runner_state(h)
@@ -5287,8 +5053,8 @@ test "diag_bridge persists milestones, stub hits, watchdog backoff, and clears p
         provide { TestStderrSink(std.sync.Mutex.new(cap.share())) } {
             let t0 = std.sys.Clock.now()
             let ds = make_diag_state(
-                RunnerConfig { stub_report: true },
-                RunnerEnv { stall_ms: .Some(1_000u64) },
+                port_runner_config.RunnerConfig { stub_report: true },
+                port_runner_config.RunnerEnv { stall_ms: .Some(1_000u64) },
                 "demo", "demo.exe", tmp.path(),
                 .None, "jit", 1u32, t0, .Some(rep_path.clone()), .None, false,
             )
@@ -6131,9 +5897,9 @@ test "KUSER_SHARED_DATA shadow reads succeed and writes/RMW/straddle/exec fault 
         let (rd_pe, _) = build_synthetic_pe(rd_code.view_of(), [("kernel32.dll", move k32_syms)], [])
         let rd_path = std.path.join(tmp.path(), "kuser_read.exe")
         std.sys.Fs.write(rd_path, rd_pe)?
-        let r_jit = run_args(["--pe", rd_path.clone(), "--drive-c", drive_c.clone(), "--jit"], RunnerEnv {})
+        let r_jit = run_args(["--pe", rd_path.clone(), "--drive-c", drive_c.clone(), "--jit"], port_runner_config.RunnerEnv {})
         assert r_jit.exit_code == 10u8
-        let r_int = run_args(["--pe", rd_path, "--drive-c", drive_c.clone(), "--no-jit"], RunnerEnv {})
+        let r_int = run_args(["--pe", rd_path, "--drive-c", drive_c.clone(), "--no-jit"], port_runner_config.RunnerEnv {})
         assert r_int.exit_code == 10u8
 
         // Reject writes, non-atomic RMW, LOCK RMW, cross-end straddle reads, and execute faults.
@@ -6148,10 +5914,10 @@ test "KUSER_SHARED_DATA shadow reads succeed and writes/RMW/straddle/exec fault 
             let (pe, _) = build_synthetic_pe(code.view_of(), [], [])
             let fp = std.path.join(tmp.path(), fname)
             std.sys.Fs.write(fp, pe)?
-            let oj = run_args(["--pe", fp.clone(), "--drive-c", drive_c.clone(), "--jit"], RunnerEnv {})
+            let oj = run_args(["--pe", fp.clone(), "--drive-c", drive_c.clone(), "--jit"], port_runner_config.RunnerEnv {})
             assert oj.exit_code == EXIT_FAULT
             assert oj.stderr.contains("0xc0000005")
-            let oi = run_args(["--pe", fp, "--drive-c", drive_c.clone(), "--no-jit"], RunnerEnv {})
+            let oi = run_args(["--pe", fp, "--drive-c", drive_c.clone(), "--no-jit"], port_runner_config.RunnerEnv {})
             assert oi.exit_code == EXIT_FAULT
             assert oi.stderr.contains("0xc0000005")
         }
@@ -6187,7 +5953,7 @@ test "runner parity: 30 win10 ssns, istream band, aot-opt default, hpage locks, 
     assert resolve_dispatch_va(ghs_va) == .Some(.RunnerSynth(SYNTH_GET_HGLOBAL_FROM_STREAM))
     assert dispatch_target_label(.RunnerSynth(SYNTH_GET_HGLOBAL_FROM_STREAM)) == "ole32.dll!GetHGlobalFromStream"
 
-    let e_def = RunnerEnv {}
+    let e_def = port_runner_config.RunnerEnv {}
     assert e_def.d3d12_trace.is_none()
     assert !e_def.interp_hw_tso
     assert !e_def.dpapi_keychain
@@ -6196,9 +5962,9 @@ test "runner parity: 30 win10 ssns, istream band, aot-opt default, hpage locks, 
     assert e_def.pso_record_recipes.is_none()
 
     provide { port_guest_mem.GuestMemSys, x86_jit_exec.JitExecSyms, RunnerSyms } {
-        assert !resolve_aot_flags(RunnerConfig {}, e_def).opt_region
-        assert resolve_aot_flags(RunnerConfig { emit_static_o: .Some("/tmp/out") }, e_def).opt_region
-        assert !resolve_aot_flags(RunnerConfig { emit_static_o: .Some("/tmp/out"), aot_opt: .Some(false) }, e_def).opt_region
+        assert !resolve_aot_flags(port_runner_config.RunnerConfig {}, e_def).opt_region
+        assert resolve_aot_flags(port_runner_config.RunnerConfig { emit_static_o: .Some("/tmp/out") }, e_def).opt_region
+        assert !resolve_aot_flags(port_runner_config.RunnerConfig { emit_static_o: .Some("/tmp/out"), aot_opt: .Some(false) }, e_def).opt_region
 
         lock_hpages_ordered(0u64, 0u64)
         unlock_hpages_ordered(0u64, 0u64)
@@ -6222,66 +5988,6 @@ test "runner parity: 30 win10 ssns, istream band, aot-opt default, hpage locks, 
         assert st_pin.sys_helpers() != 0u64
         assert st_pin.avx512_helper() == 0u64
         st_pin.release()
-    }
-}
-
-test "g23_rwire filetime conversion and set_last_write_time_ft" {
-    assert w1_filetime_to_unix_ns(W1_EPOCH_DIFF_100NS) == .Some(0i64)
-    assert w1_filetime_to_unix_ns(W1_EPOCH_DIFF_100NS + 10_000_000u64) == .Some(1_000_000_000i64)
-    assert w1_filetime_to_unix_ns(W1_EPOCH_DIFF_100NS - 10_000_000u64) == .Some(-1_000_000_000i64)
-    assert w1_filetime_to_unix_ns(std.u64.MAX).is_none()
-    assert w1_filetime_to_unix_ns(0u64).is_none()
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("g23-ft")?
-        defer { let _ = try td.close() }
-        let fp = std.path.join(td.path(), "sample.txt")
-        std.sys.write_text(fp, "hi")?
-        let ft = W1_EPOCH_DIFF_100NS + 1_700_000_000u64 * 10_000_000u64
-        let .Some(ns) = w1_filetime_to_unix_ns(ft) else {
-            assert false
-            return
-        }
-        std.sys.Fs.set_times(fp, .Omit, .At { value: std.time.Timestamp { ns } })?
-        let st = std.sys.Fs.stat(fp)?
-        assert st.modified.ns == ns
-    }
-}
-
-test "g23_rwire flat ios and nested macos app bundle discovery" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("g23-bundle")?
-        defer { let _ = try td.close() }
-        let mac_app = std.path.join(td.path(), "MacGame.app")
-        let mac_contents = std.path.join(mac_app, "Contents")
-        let mac_bin_dir = std.path.join(mac_contents, "MacOS")
-        let mac_res = std.path.join(mac_contents, "Resources")
-        std.sys.Fs.make_dir_all(mac_bin_dir)?
-        std.sys.Fs.make_dir_all(mac_res)?
-        let mac_exe = std.path.join(mac_bin_dir, "port-runner")
-        std.sys.write_text(mac_exe, "")?
-        let .Some(det_mac) = detect_bundle_contents_for_exe_path(mac_exe) else {
-            assert false
-            return
-        }
-        assert det_mac.ends_with("MacGame.app/Contents")
-        assert bundle_resources_dir(det_mac).ends_with("MacGame.app/Contents/Resources")
-
-        let ios_app = std.path.join(td.path(), "IosGame.app")
-        std.sys.Fs.make_dir_all(std.path.join(ios_app, "Game"))?
-        let ios_exe = std.path.join(ios_app, "PortHost")
-        std.sys.write_text(ios_exe, "")?
-        let .Some(det_ios) = detect_bundle_contents_for_exe_path(ios_exe) else {
-            assert false
-            return
-        }
-        assert det_ios.ends_with("IosGame.app")
-        assert bundle_resources_dir(det_ios) == det_ios
-
-        let bare_dir = std.path.join(td.path(), "Empty.app")
-        std.sys.Fs.make_dir_all(bare_dir)?
-        let bare_exe = std.path.join(bare_dir, "PortHost")
-        std.sys.write_text(bare_exe, "")?
-        assert detect_bundle_contents_for_exe_path(bare_exe).is_none()
     }
 }
 
@@ -6453,7 +6159,7 @@ test "w25_uga_reentrant_window_long_and_gpu_bridge_upscaler" {
     } {
         let tmp = std.r#test.TempDir.with_prefix("pr-w25-uga-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let lim = port_runner_config.RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
         let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
@@ -6557,86 +6263,6 @@ test "w25_uga_reentrant_window_long_and_gpu_bridge_upscaler" {
     }
 }
 
-test "w30_fix cs_implicit_uav_barrier knob precedence and snapshot" {
-    let empty: Vec<(str, str)> = []
-    let env = provide { SteamSnapshotEnv(empty) } {
-        RunnerEnv.from_host()
-    }
-    assert env.cs_implicit_uav_barrier.is_none()
-    let snap0 = build_knobs_env_snapshot(env)
-    assert !dcb_has_pair(snap0.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "0")
-    assert !dcb_has_pair(snap0.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
-
-    apply_single_knob_to_env("PORT_CS_IMPLICIT_UAV_BARRIER", "true", mut env)
-    assert env.cs_implicit_uav_barrier == .Some(true)
-    let snap1 = build_knobs_env_snapshot(env)
-    assert dcb_has_pair(snap1.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
-
-    let env_off = provide { SteamSnapshotEnv([("PORT_CS_IMPLICIT_UAV_BARRIER", "0")]) } {
-        RunnerEnv.from_host()
-    }
-    assert env_off.cs_implicit_uav_barrier == .Some(false)
-    apply_single_knob_to_env("PORT_CS_IMPLICIT_UAV_BARRIER", "true", mut env_off)
-    assert env_off.cs_implicit_uav_barrier == .Some(false)
-    let snap2 = build_knobs_env_snapshot(env_off)
-    assert dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "0")
-    assert !dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
-}
-
-test "w34b vsync knob alias precedence and snapshot" {
-    let empty: Vec<(str, str)> = []
-    let env = provide { SteamSnapshotEnv(empty) } {
-        RunnerEnv.from_host()
-    }
-    assert env.vsync.is_none()
-    let snap0 = build_knobs_env_snapshot(env)
-    assert !dcb_has_pair(snap0.view_of(), "PORT_VSYNC", "0")
-    assert !dcb_has_pair(snap0.view_of(), "PORT_VSYNC", "1")
-
-    // game.toml applies only when env is unset (supports canonical and AW2_ alias).
-    apply_single_knob_to_env("PORT_VSYNC", "false", mut env)
-    assert env.vsync == .Some(false)
-    let snap1 = build_knobs_env_snapshot(env)
-    assert dcb_has_pair(snap1.view_of(), "PORT_VSYNC", "0")
-    apply_single_knob_to_env("PORT_VSYNC", "true", mut env)
-    assert env.vsync == .Some(false)
-
-    let empty2: Vec<(str, str)> = []
-    let env_alias_knob = provide { SteamSnapshotEnv(empty2) } {
-        RunnerEnv.from_host()
-    }
-    apply_single_knob_to_env("AW2_VSYNC", "0", mut env_alias_knob)
-    assert env_alias_knob.vsync == .Some(false)
-
-    // AW2_VSYNC env applies when PORT_VSYNC is absent and beats game.toml.
-    let env_aw2 = provide { SteamSnapshotEnv([("AW2_VSYNC", "0")]) } {
-        RunnerEnv.from_host()
-    }
-    assert env_aw2.vsync == .Some(false)
-    apply_single_knob_to_env("PORT_VSYNC", "1", mut env_aw2)
-    assert env_aw2.vsync == .Some(false)
-    let snap_aw2 = build_knobs_env_snapshot(env_aw2)
-    assert dcb_has_pair(snap_aw2.view_of(), "PORT_VSYNC", "0")
-
-    // PORT_VSYNC beats AW2_VSYNC in both directions and beats game.toml.
-    let env_on = provide { SteamSnapshotEnv([("AW2_VSYNC", "0"), ("PORT_VSYNC", "1")]) } {
-        RunnerEnv.from_host()
-    }
-    assert env_on.vsync == .Some(true)
-    apply_single_knob_to_env("PORT_VSYNC", "0", mut env_on)
-    assert env_on.vsync == .Some(true)
-    let snap_on = build_knobs_env_snapshot(env_on)
-    assert dcb_has_pair(snap_on.view_of(), "PORT_VSYNC", "1")
-    assert !dcb_has_pair(snap_on.view_of(), "PORT_VSYNC", "0")
-
-    let env_off = provide { SteamSnapshotEnv([("AW2_VSYNC", "1"), ("PORT_VSYNC", "off")]) } {
-        RunnerEnv.from_host()
-    }
-    assert env_off.vsync == .Some(false)
-    apply_single_knob_to_env("AW2_VSYNC", "1", mut env_off)
-    assert env_off.vsync == .Some(false)
-}
-
 test "w34b pso build stats accumulate and format lib_w and lib_c" {
     let q = new_fence_wait_queue()
     let bs = d3d12_pipeline.PsoBuildStats {
@@ -6662,72 +6288,11 @@ test "w34b pso build stats accumulate and format lib_w and lib_c" {
     assert line == "[gpu-pso] #7 kind=gfx 175ms (lo=3 lib=150 pso=20 sh=1/2 arc=0) bytes=4096 ok=true lib_w=100 lib_c=50"
 }
 
-test "w35 shader_pso_opt_v2 knob alias precedence and snapshot" {
-    let empty: Vec<(str, str)> = []
-    let env = provide { SteamSnapshotEnv(empty) } {
-        RunnerEnv.from_host()
-    }
-    assert env.shader_pso_opt_v2.is_none()
-    let snap0 = build_knobs_env_snapshot(env)
-    assert !dcb_has_pair(snap0.view_of(), "PORT_SHADER_PSO_OPT_V2", "0")
-    assert !dcb_has_pair(snap0.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
-
-    // game.toml applies only when env is unset (supports canonical and AW2_ alias).
-    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "true", mut env)
-    assert env.shader_pso_opt_v2 == .Some(true)
-    let snap1 = build_knobs_env_snapshot(env)
-    assert dcb_has_pair(snap1.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
-    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "false", mut env)
-    assert env.shader_pso_opt_v2 == .Some(true)
-
-    let empty2: Vec<(str, str)> = []
-    let env_alias_knob = provide { SteamSnapshotEnv(empty2) } {
-        RunnerEnv.from_host()
-    }
-    apply_single_knob_to_env("AW2_SHADER_PSO_OPT_V2", "1", mut env_alias_knob)
-    assert env_alias_knob.shader_pso_opt_v2 == .Some(true)
-
-    // AW2_SHADER_PSO_OPT_V2 env applies when PORT_SHADER_PSO_OPT_V2 is absent and beats game.toml.
-    let env_aw2 = provide { SteamSnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "1")]) } {
-        RunnerEnv.from_host()
-    }
-    assert env_aw2.shader_pso_opt_v2 == .Some(true)
-    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "0", mut env_aw2)
-    assert env_aw2.shader_pso_opt_v2 == .Some(true)
-    let snap_aw2 = build_knobs_env_snapshot(env_aw2)
-    assert dcb_has_pair(snap_aw2.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
-
-    // PORT_SHADER_PSO_OPT_V2 beats AW2_SHADER_PSO_OPT_V2 in both directions and beats game.toml.
-    let env_off = provide { SteamSnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "1"), ("PORT_SHADER_PSO_OPT_V2", "0")]) } {
-        RunnerEnv.from_host()
-    }
-    assert env_off.shader_pso_opt_v2 == .Some(false)
-    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "1", mut env_off)
-    assert env_off.shader_pso_opt_v2 == .Some(false)
-    let snap_off = build_knobs_env_snapshot(env_off)
-    assert dcb_has_pair(snap_off.view_of(), "PORT_SHADER_PSO_OPT_V2", "0")
-    assert !dcb_has_pair(snap_off.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
-
-    let env_on = provide { SteamSnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "0"), ("PORT_SHADER_PSO_OPT_V2", "on")]) } {
-        RunnerEnv.from_host()
-    }
-    assert env_on.shader_pso_opt_v2 == .Some(true)
-    apply_single_knob_to_env("AW2_SHADER_PSO_OPT_V2", "0", mut env_on)
-    assert env_on.shader_pso_opt_v2 == .Some(true)
-}
-
-test "w34c dlss45 summary line formats only when attempted or evaluated" {
-    assert format_dlss45_summary_line(0u64, false).is_none()
-    assert format_dlss45_summary_line(0u64, true) == .Some("[dlss45] summary evals=0")
-    assert format_dlss45_summary_line(42u64, true) == .Some("[dlss45] summary evals=42")
-    assert format_dlss45_summary_line(3u64, false) == .Some("[dlss45] summary evals=3")
-}
-
 test "w36 hkcu user.reg persistence resolve flush clean skip volatile and symlink" {
-    let empty_env = RunnerEnv {}
-    let env_th = RunnerEnv { translator_home: .Some("/t-home/") }
-    let env_leg = RunnerEnv { legacy_drive_c: .Some("/legacy") }
-    let env_home = RunnerEnv { home: .Some("/home") }
+    let empty_env = port_runner_config.RunnerEnv {}
+    let env_th = port_runner_config.RunnerEnv { translator_home: .Some("/t-home/") }
+    let env_leg = port_runner_config.RunnerEnv { legacy_drive_c: .Some("/legacy") }
+    let env_home = port_runner_config.RunnerEnv { home: .Some("/home") }
 
     assert resolve_user_reg_path(.None, empty_env, "/exe_dir", false, false).is_none()
     assert resolve_user_reg_path(.Some("   "), empty_env, "/exe_dir", false, false).is_none()
@@ -6760,7 +6325,7 @@ test "w36 hkcu user.reg persistence resolve flush clean skip volatile and symlin
         std.sys.Fs.make_dir_all(pfx)?
         let user_reg = std.path.join(pfx, "user.reg")
 
-        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let lim = port_runner_config.RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
         let (h, spawn_ch) = make_test_runner_handle(pfx, 2u32, true, lim)?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)

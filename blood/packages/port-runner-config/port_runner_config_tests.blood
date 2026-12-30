@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Pure unit tests extracted from `port-runner/port_runner_tests.blood` so
+/// CLI, env/knob, run-limit, AOT-filter, bundle-discovery, FILETIME, and
+/// `WakeBucket` checks execute without compiling `port-runner`'s full graph.
+namespace port_runner_config
+
+priv fn dcb_has_pair(pairs: [(str, str)], key: str, val: str) -> bool {
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key && pairs[i].1 == val { return true }
+    }
+    false
+}
+
+priv fn release_wake_bucket_shared(move s: std.sync.Shared<WakeBucket>) {
+    std.sync.Shared.release_with(move s) { move b => close_wake_bucket(move b) }
+}
+
+priv fn wake_count_waiter(
+    move b: std.sync.Shared<WakeBucket>,
+    move woke: std.sync.Shared<std.sync.Atomic<u32>>,
+    key: u64,
+    epoch: u64,
+    timeout_ns: u64,
+) {
+    defer release_wake_bucket_shared(move b)
+    defer std.sync.Shared.release_atomic(move woke)
+    std.sync.Shared.with(b) { wb => wake_bucket_wait_key(wb, key, epoch, timeout_ns) }
+    std.sync.Shared.with(woke) { a => let _ = a.fetch_add(1u32, .SeqCst) }
+}
+
+
+test "cli parses flags, guest args, help, version, and rejects invalid inputs" {
+    assert parse_args(["--help"])? is .Help
+    assert parse_args(["-h"])? is .Help
+    assert parse_args(["--version"])? is .Version
+    assert parse_args(["-V"])? is .Version
+    assert format_version() == "port-runner 0.2.0 (blood)\n"
+    assert format_help().contains("--pe <path>")
+    assert format_help().contains("--jit")
+
+    let act = parse_args([
+        "--pe", "app.exe",
+        "--drive-c", "/tmp/dc",
+        "--ops-report",
+        "--no-run",
+        "--max-steps", "5000",
+        "--timeout-secs", "10",
+        "--verbose",
+        "--jit",
+        "--", "--guest-flag", "hello world",
+    ])?
+    let .Run(cfg) = act else { assert false }
+    assert cfg.pe_path == .Some("app.exe")
+    assert cfg.drive_c == .Some("/tmp/dc")
+    assert cfg.ops_report
+    assert cfg.no_run
+    assert cfg.max_steps == .Some(5000u64)
+    assert cfg.timeout_secs == .Some(10u64)
+    assert cfg.verbose
+    assert cfg.jit == .Some(true)
+    let act_nojit = parse_args(["--pe", "app.exe", "--jit", "--no-jit"])?
+    let .Run(cfg_nojit) = act_nojit else { assert false }
+    assert cfg_nojit.jit == .Some(false)
+    assert cfg.guest_args.len() == 2u64
+    assert cfg.guest_args[0] == "--guest-flag"
+    assert cfg.guest_args[1] == "hello world"
+
+    assert (try parse_args(["--pe"])).is_err()
+    assert (try parse_args(["--max-steps", "0"])).is_err()
+    assert (try parse_args(["--timeout-secs", "abc"])).is_err()
+    assert (try parse_args(["--unknown-flag"])).is_err()
+
+    let cmd = format_win_cmdline("C:\\Game\\app.exe", ["plain", "two words", "a\"b"])
+    assert cmd == "C:\\Game\\app.exe plain \"two words\" \"a\\\"b\""
+}
+
+
+test "env drive-c precedence, mount parsing, and run limits" {
+    let e1 = RunnerEnv {
+        translator_home: .Some("/t-home")
+        legacy_drive_c: .Some("/legacy")
+        home: .Some("/home")
+    }
+    assert resolve_drive_c(.Some("/cli"), e1, "/fb") == "/cli"
+    assert resolve_drive_c(.None, e1, "/fb") == "/t-home"
+    let e2 = RunnerEnv { legacy_drive_c: .Some("/legacy"), home: .Some("/home") }
+    assert resolve_drive_c(.None, e2, "/fb") == "/legacy"
+    let e3 = RunnerEnv { home: .Some("/home") }
+    assert resolve_drive_c(.None, e3, "/fb") == "/home/Translator"
+    assert resolve_drive_c(.None, RunnerEnv {}, "/fb") == "/fb"
+
+    let parts = split_mounts_env("D=/mnt/d; E:\\ = /mnt/e,")
+    assert parts.len() == 2u64
+    let .Some(m0) = parse_mount_spec(parts[0]) else { assert false }
+    assert m0.win_prefix == "D:\\" && m0.host_root == "/mnt/d"
+    let .Some(m1) = parse_mount_spec(parts[1]) else { assert false }
+    assert m1.win_prefix == "E:\\" && m1.host_root == "/mnt/e"
+    assert parse_mount_spec("bad-no-eq").is_none()
+
+    let lim = RunLimits.new(.Some(100u64), .Some(2u64), 1000u64)
+    assert lim.next_burst(1000u64) == 100u64
+    assert lim.check(1000u64 + 2_000_000_000u64) is .Timeout
+    lim.record_steps(100u64)
+    assert lim.check(1000u64) is .StepLimit
+    assert resolve_effective_max_steps(.Some(123u64), .Some(10u64), true, true, true) == 123u64
+    assert resolve_effective_max_steps(.None, .None, true, false, false) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .None, false, true, false) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .None, false, false, true) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .Some(5u64), false, false, false) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .None, false, false, false) == DEFAULT_MAX_STEPS
+    let unlim = RunLimits.new(.Some(UNLIMITED_MAX_STEPS), .None, 0u64)
+    unlim.record_steps(UNLIMITED_MAX_STEPS)
+    assert unlim.check(0u64) is .None && unlim.remaining_steps() == UNLIMITED_MAX_STEPS
+    assert win32_exit_to_u8(0u32) == 0u8
+    assert win32_exit_to_u8(42u32) == 42u8
+    assert win32_exit_to_u8(0x100u32) == EXIT_ERROR
+}
+
+
+test "cli parses aot flags, ignores -psn_, and enforces bundle read-only containment" {
+    let parsed = parse_args([
+        "-psn_0_123456",
+        "--prewarm-aot",
+        "--emit-static-o", "/tmp/out-obj",
+        "--static-platform", "macos",
+        "--aot-dir", "/tmp/aot",
+        "--aot-max-blocks", "0",
+        "--aot-only",
+        "--no-aot",
+        "--aot",
+        "--pe", "app.exe",
+    ])?
+    let .Run(cfg) = parsed else {
+        assert false
+        return
+    }
+    assert cfg.prewarm_aot
+    assert cfg.emit_static_o == .Some("/tmp/out-obj")
+    assert cfg.static_platform == .Some("macos")
+    assert cfg.aot_dir == .Some("/tmp/aot")
+    assert cfg.aot_max_blocks == .Some(0u64)
+    assert cfg.aot_only == .Some(true)
+    assert cfg.aot == .Some(true)
+    assert cfg.pe_path == .Some("app.exe")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-bundle-ro-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let contents = std.path.join(tmp.path(), "Demo.app/Contents")
+        std.sys.Fs.make_dir_all(std.path.join(contents, "Resources"))?
+        assert is_path_same_or_inside(contents, contents)
+        assert is_path_same_or_inside(contents, std.path.join(contents, "Resources/AotCache"))
+        assert !is_path_same_or_inside(contents, std.path.join(tmp.path(), "Container/drive_c"))
+    }
+}
+
+
+test "PORT_AOT=0|1|2, --interp, help doc text, and static AOT stem disambiguation" {
+    assert parse_env_aot_mode("0") == .Some(0u8)
+    assert parse_env_aot_mode("false") == .Some(0u8)
+    assert parse_env_aot_mode("1") == .Some(1u8)
+    assert parse_env_aot_mode("true") == .Some(1u8)
+    assert parse_env_aot_mode("2") == .Some(2u8)
+    assert parse_env_aot_mode(" 2 ") == .Some(2u8)
+    assert parse_env_aot_mode("3").is_none()
+    assert parse_env_aot_mode("bogus").is_none()
+
+    let .Run(cfg_interp) = parse_args(["--pe", "a.exe", "--interp"])? else {
+        assert false
+        return
+    }
+    assert cfg_interp.jit == .Some(false)
+    let help = format_help()
+    assert help.contains("4,000,000")
+    assert !help.contains("1,000,000")
+    assert help.contains("PORT_CHILD_PROCESS")
+    assert help.contains("--interp")
+
+    let used: Set<str> = Set.new()
+    let s1 = unique_static_aot_stem("foo bar.dll", 0u64, mut used)
+    let s2 = unique_static_aot_stem("foo+bar.dll", 3u64, mut used)
+    let s3 = unique_static_aot_stem("foo?bar.dll", 3u64, mut used)
+    assert s1 == "foo_bar.dll"
+    assert s2 == "foo_bar.dll_3"
+    assert s3 == "foo_bar.dll_4"
+}
+
+
+test "AOT prewarm filter skips only actual builtins, force_empty, non-exec, and PORT_AOT_SKIP" {
+    let empty_skip: Set<str> = Set.new()
+    let skip_set = parse_aot_skip_stems(.Some("skip_me, OtherMod.dll"))
+
+    // Actual mapped builtins (`is_builtin == true`) are skipped.
+    assert should_skip_aot_prewarm_module(empty_skip, true, false, true, "eossdk-win64-shipping.dll")
+    assert should_skip_aot_prewarm_module(empty_skip, true, false, true, "ntdll.dll")
+    // Real shipped guest DLLs (`is_builtin == false`) are NEVER skipped even if listed
+    // in default middleware builtin overrides (e.g. when no builtin implementation loaded).
+    let guest_mw: [str; 6] = [
+        "cohtml_icuuc.dll",
+        "libcurl.dll",
+        "zlib1.dll",
+        "v8_zlib.dll",
+        "nvcloth_x64.dll",
+        "libprotobuf.dll",
+    ]
+    for dll in guest_mw {
+        assert !should_skip_aot_prewarm_module(empty_skip, false, false, true, dll)
+    }
+    assert !should_skip_aot_prewarm_module(empty_skip, false, false, true, "plain_app.dll")
+    // `force_empty` and `!has_exec` are always skipped.
+    assert should_skip_aot_prewarm_module(empty_skip, false, true, true, "empty.dll")
+    assert should_skip_aot_prewarm_module(empty_skip, false, false, false, "res_only.dll")
+    // Explicit `PORT_AOT_SKIP` matches stem or full name case-insensitively.
+    assert should_skip_aot_prewarm_module(skip_set, false, false, true, "SKIP_ME.DLL")
+    assert should_skip_aot_prewarm_module(skip_set, false, false, true, "othermod.dll")
+    assert !should_skip_aot_prewarm_module(skip_set, false, false, true, "keep_me.dll")
+}
+
+
+test "wake_bucket_notify_one_key and notify_count_key wake exact waiter counts" {
+    provide { std.tasks.PoolTasks } {
+        let b = std.sync.Shared.new(new_wake_bucket())
+        defer release_wake_bucket_shared(move b)
+        assert !(std.sync.Shared.with(b) { wb => wake_bucket_notify_one_key(wb, 7u64) })
+        assert (std.sync.Shared.with(b) { wb => wake_bucket_notify_count_key(wb, 7u64, 3u32) }) == 0u32
+
+        let woke = std.sync.Shared.new_atomic(0u32)
+        defer std.sync.Shared.release_atomic(move woke)
+        let ep = std.sync.Shared.with(b) { wb => wake_bucket_load_epoch(wb) }
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..4u64 {
+                tasks.push_linear(fork {
+                    let bs = std.sync.Shared.share(b)
+                    let ws = std.sync.Shared.share(woke)
+                    wake_count_waiter(move bs, move ws, 7u64, ep, 2_000_000_000u64)
+                })
+            }
+            while (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) < 4u32 {
+                sleep_brief_ns(100_000u64)
+            }
+            assert std.sync.Shared.with(b) { wb => wake_bucket_notify_one_key(wb, 7u64) }
+            assert (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) == 3u32
+            assert (std.sync.Shared.with(b) { wb => wake_bucket_notify_count_key(wb, 7u64, 2u32) }) == 2u32
+            assert (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) == 1u32
+            assert (std.sync.Shared.with(b) { wb => wake_bucket_notify_count_key(wb, 7u64, 99u32) }) == 1u32
+            assert (std.sync.Shared.with(b) { wb => wb.waiters.load(.SeqCst) }) == 0u32
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert (std.sync.Shared.with(woke) { a => a.load(.SeqCst) }) == 4u32
+    }
+}
+
+
+test "g23_rwire filetime conversion and set_last_write_time_ft" {
+    assert w1_filetime_to_unix_ns(W1_EPOCH_DIFF_100NS) == .Some(0i64)
+    assert w1_filetime_to_unix_ns(W1_EPOCH_DIFF_100NS + 10_000_000u64) == .Some(1_000_000_000i64)
+    assert w1_filetime_to_unix_ns(W1_EPOCH_DIFF_100NS - 10_000_000u64) == .Some(-1_000_000_000i64)
+    assert w1_filetime_to_unix_ns(std.u64.MAX).is_none()
+    assert w1_filetime_to_unix_ns(0u64).is_none()
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("g23-ft")?
+        defer { let _ = try td.close() }
+        let fp = std.path.join(td.path(), "sample.txt")
+        std.sys.write_text(fp, "hi")?
+        let ft = W1_EPOCH_DIFF_100NS + 1_700_000_000u64 * 10_000_000u64
+        let .Some(ns) = w1_filetime_to_unix_ns(ft) else {
+            assert false
+            return
+        }
+        std.sys.Fs.set_times(fp, .Omit, .At { value: std.time.Timestamp { ns } })?
+        let st = std.sys.Fs.stat(fp)?
+        assert st.modified.ns == ns
+    }
+}
+
+
+test "g23_rwire flat ios and nested macos app bundle discovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("g23-bundle")?
+        defer { let _ = try td.close() }
+        let mac_app = std.path.join(td.path(), "MacGame.app")
+        let mac_contents = std.path.join(mac_app, "Contents")
+        let mac_bin_dir = std.path.join(mac_contents, "MacOS")
+        let mac_res = std.path.join(mac_contents, "Resources")
+        std.sys.Fs.make_dir_all(mac_bin_dir)?
+        std.sys.Fs.make_dir_all(mac_res)?
+        let mac_exe = std.path.join(mac_bin_dir, "port-runner")
+        std.sys.write_text(mac_exe, "")?
+        let .Some(det_mac) = detect_bundle_contents_for_exe_path(mac_exe) else {
+            assert false
+            return
+        }
+        assert det_mac.ends_with("MacGame.app/Contents")
+        assert bundle_resources_dir(det_mac).ends_with("MacGame.app/Contents/Resources")
+
+        let ios_app = std.path.join(td.path(), "IosGame.app")
+        std.sys.Fs.make_dir_all(std.path.join(ios_app, "Game"))?
+        let ios_exe = std.path.join(ios_app, "PortHost")
+        std.sys.write_text(ios_exe, "")?
+        let .Some(det_ios) = detect_bundle_contents_for_exe_path(ios_exe) else {
+            assert false
+            return
+        }
+        assert det_ios.ends_with("IosGame.app")
+        assert bundle_resources_dir(det_ios) == det_ios
+
+        let bare_dir = std.path.join(td.path(), "Empty.app")
+        std.sys.Fs.make_dir_all(bare_dir)?
+        let bare_exe = std.path.join(bare_dir, "PortHost")
+        std.sys.write_text(bare_exe, "")?
+        assert detect_bundle_contents_for_exe_path(bare_exe).is_none()
+    }
+}
+
+
+test "w30_fix cs_implicit_uav_barrier knob precedence and snapshot" {
+    let empty: Vec<(str, str)> = []
+    let env = provide { SnapshotEnv(empty) } {
+        RunnerEnv.from_host()
+    }
+    assert env.cs_implicit_uav_barrier.is_none()
+    let snap0 = build_knobs_env_snapshot(env)
+    assert !dcb_has_pair(snap0.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "0")
+    assert !dcb_has_pair(snap0.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
+
+    apply_single_knob_to_env("PORT_CS_IMPLICIT_UAV_BARRIER", "true", mut env)
+    assert env.cs_implicit_uav_barrier == .Some(true)
+    let snap1 = build_knobs_env_snapshot(env)
+    assert dcb_has_pair(snap1.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
+
+    let env_off = provide { SnapshotEnv([("PORT_CS_IMPLICIT_UAV_BARRIER", "0")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_off.cs_implicit_uav_barrier == .Some(false)
+    apply_single_knob_to_env("PORT_CS_IMPLICIT_UAV_BARRIER", "true", mut env_off)
+    assert env_off.cs_implicit_uav_barrier == .Some(false)
+    let snap2 = build_knobs_env_snapshot(env_off)
+    assert dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "0")
+    assert !dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
+}
+
+
+test "w34b vsync knob alias precedence and snapshot" {
+    let empty: Vec<(str, str)> = []
+    let env = provide { SnapshotEnv(empty) } {
+        RunnerEnv.from_host()
+    }
+    assert env.vsync.is_none()
+    let snap0 = build_knobs_env_snapshot(env)
+    assert !dcb_has_pair(snap0.view_of(), "PORT_VSYNC", "0")
+    assert !dcb_has_pair(snap0.view_of(), "PORT_VSYNC", "1")
+
+    // game.toml applies only when env is unset (supports canonical and AW2_ alias).
+    apply_single_knob_to_env("PORT_VSYNC", "false", mut env)
+    assert env.vsync == .Some(false)
+    let snap1 = build_knobs_env_snapshot(env)
+    assert dcb_has_pair(snap1.view_of(), "PORT_VSYNC", "0")
+    apply_single_knob_to_env("PORT_VSYNC", "true", mut env)
+    assert env.vsync == .Some(false)
+
+    let empty2: Vec<(str, str)> = []
+    let env_alias_knob = provide { SnapshotEnv(empty2) } {
+        RunnerEnv.from_host()
+    }
+    apply_single_knob_to_env("AW2_VSYNC", "0", mut env_alias_knob)
+    assert env_alias_knob.vsync == .Some(false)
+
+    // AW2_VSYNC env applies when PORT_VSYNC is absent and beats game.toml.
+    let env_aw2 = provide { SnapshotEnv([("AW2_VSYNC", "0")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_aw2.vsync == .Some(false)
+    apply_single_knob_to_env("PORT_VSYNC", "1", mut env_aw2)
+    assert env_aw2.vsync == .Some(false)
+    let snap_aw2 = build_knobs_env_snapshot(env_aw2)
+    assert dcb_has_pair(snap_aw2.view_of(), "PORT_VSYNC", "0")
+
+    // PORT_VSYNC beats AW2_VSYNC in both directions and beats game.toml.
+    let env_on = provide { SnapshotEnv([("AW2_VSYNC", "0"), ("PORT_VSYNC", "1")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_on.vsync == .Some(true)
+    apply_single_knob_to_env("PORT_VSYNC", "0", mut env_on)
+    assert env_on.vsync == .Some(true)
+    let snap_on = build_knobs_env_snapshot(env_on)
+    assert dcb_has_pair(snap_on.view_of(), "PORT_VSYNC", "1")
+    assert !dcb_has_pair(snap_on.view_of(), "PORT_VSYNC", "0")
+
+    let env_off = provide { SnapshotEnv([("AW2_VSYNC", "1"), ("PORT_VSYNC", "off")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_off.vsync == .Some(false)
+    apply_single_knob_to_env("AW2_VSYNC", "1", mut env_off)
+    assert env_off.vsync == .Some(false)
+}
+
+
+test "w35 shader_pso_opt_v2 knob alias precedence and snapshot" {
+    let empty: Vec<(str, str)> = []
+    let env = provide { SnapshotEnv(empty) } {
+        RunnerEnv.from_host()
+    }
+    assert env.shader_pso_opt_v2.is_none()
+    let snap0 = build_knobs_env_snapshot(env)
+    assert !dcb_has_pair(snap0.view_of(), "PORT_SHADER_PSO_OPT_V2", "0")
+    assert !dcb_has_pair(snap0.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+
+    // game.toml applies only when env is unset (supports canonical and AW2_ alias).
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "true", mut env)
+    assert env.shader_pso_opt_v2 == .Some(true)
+    let snap1 = build_knobs_env_snapshot(env)
+    assert dcb_has_pair(snap1.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "false", mut env)
+    assert env.shader_pso_opt_v2 == .Some(true)
+
+    let empty2: Vec<(str, str)> = []
+    let env_alias_knob = provide { SnapshotEnv(empty2) } {
+        RunnerEnv.from_host()
+    }
+    apply_single_knob_to_env("AW2_SHADER_PSO_OPT_V2", "1", mut env_alias_knob)
+    assert env_alias_knob.shader_pso_opt_v2 == .Some(true)
+
+    // AW2_SHADER_PSO_OPT_V2 env applies when PORT_SHADER_PSO_OPT_V2 is absent and beats game.toml.
+    let env_aw2 = provide { SnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "1")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_aw2.shader_pso_opt_v2 == .Some(true)
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "0", mut env_aw2)
+    assert env_aw2.shader_pso_opt_v2 == .Some(true)
+    let snap_aw2 = build_knobs_env_snapshot(env_aw2)
+    assert dcb_has_pair(snap_aw2.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+
+    // PORT_SHADER_PSO_OPT_V2 beats AW2_SHADER_PSO_OPT_V2 in both directions and beats game.toml.
+    let env_off = provide { SnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "1"), ("PORT_SHADER_PSO_OPT_V2", "0")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_off.shader_pso_opt_v2 == .Some(false)
+    apply_single_knob_to_env("PORT_SHADER_PSO_OPT_V2", "1", mut env_off)
+    assert env_off.shader_pso_opt_v2 == .Some(false)
+    let snap_off = build_knobs_env_snapshot(env_off)
+    assert dcb_has_pair(snap_off.view_of(), "PORT_SHADER_PSO_OPT_V2", "0")
+    assert !dcb_has_pair(snap_off.view_of(), "PORT_SHADER_PSO_OPT_V2", "1")
+
+    let env_on = provide { SnapshotEnv([("AW2_SHADER_PSO_OPT_V2", "0"), ("PORT_SHADER_PSO_OPT_V2", "on")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_on.shader_pso_opt_v2 == .Some(true)
+    apply_single_knob_to_env("AW2_SHADER_PSO_OPT_V2", "0", mut env_on)
+    assert env_on.shader_pso_opt_v2 == .Some(true)
+}
+
+
+test "w34c dlss45 summary line formats only when attempted or evaluated" {
+    assert format_dlss45_summary_line(0u64, false).is_none()
+    assert format_dlss45_summary_line(0u64, true) == .Some("[dlss45] summary evals=0")
+    assert format_dlss45_summary_line(42u64, true) == .Some("[dlss45] summary evals=42")
+    assert format_dlss45_summary_line(3u64, false) == .Some("[dlss45] summary evals=3")
+}
+

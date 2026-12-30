@@ -442,12 +442,12 @@ test "dlss_host_discovery_policy_and_native_45" {
         assert ngx_discover_dll(h, ext, .RayReconstruction).is_none()
 
         // Explicit symlinked override must also be refused.
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sym_file.clone()) })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss_dll: .Some(sym_file.clone()) })
         assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
         // Explicit directory override must be refused.
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(bad_sym_dir.clone()) })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss_dll: .Some(bad_sym_dir.clone()) })
         assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
-        set_ext_dlss_cfg(ext, DlssEnvConfig.empty())
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig.empty())
 
         // 3. UE `Binaries/Win64` climbs to `Engine/` root; `game_dir` and `legacy_game_dir` follow in order.
         set_ext_ngx_paths(ext, ue_exe, game_dir, legacy_dir)
@@ -464,29 +464,29 @@ test "dlss_host_discovery_policy_and_native_45" {
         set_ext_ngx_paths(ext, ue_exe, game_dir, "") // force cache invalidation via legacy_game_dir change
         assert ngx_discover_dll(h, ext, .SuperResolution) == .Some(exe_sr.clone())
 
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(explicit_sr.clone()) })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss_dll: .Some(explicit_sr.clone()) })
         assert ngx_discover_dll(h, ext, .SuperResolution) == .Some(explicit_sr.clone())
 
         // 5. Tri-state `auto` / `1` / `0` policy.
         set_ext_ngx_paths(ext, flat_exe, "", "") // no DLLs discoverable
-        set_ext_dlss_cfg(ext, DlssEnvConfig.empty())
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig.empty())
         assert !ngx_kind_enabled(h, ext, .FrameGeneration)
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlssg: .Some("1") })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlssg: .Some("1") })
         assert ngx_kind_enabled(h, ext, .FrameGeneration)
         set_ext_ngx_paths(ext, ue_exe, game_dir, legacy_dir) // DLLs discoverable
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlssg: .Some("0") })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlssg: .Some("0") })
         assert !ngx_kind_enabled(h, ext, .FrameGeneration)
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlssg: .Some("auto") })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlssg: .Some("auto") })
         assert ngx_kind_enabled(h, ext, .FrameGeneration)
 
         // 6. `try_use_native_dlss45` rejects non-rrlite mock, presets 1..11, `PORT_DLSS=0`, `PORT_DLSS45=0`.
-        set_ext_dlss_cfg(ext, DlssEnvConfig.empty())
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig.empty())
         assert !ngx_try_use_native_dlss45(h, ext, 0u32)  // mock PE has no rrlite tables
         assert !ngx_try_use_native_dlss45(h, ext, 5u32)  // preset outside {0, 12, 13}
         assert !ngx_try_use_native_dlss45(h, ext, 11u32)
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(false) })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss45: .Some(false) })
         assert !ngx_try_use_native_dlss45(h, ext, 13u32)
-        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss: .Some("0") })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss: .Some("0") })
         assert !ngx_try_use_native_dlss45(h, ext, 13u32)
 
         // When gated real DLL env var is set, cross-check sibling `310.7+` vs `310.1` `nvngx_dlss.dll`.
@@ -494,20 +494,20 @@ test "dlss_host_discovery_policy_and_native_45" {
             let ver_dir = path_dirname(fg_env)
             let sr_cur = std.path.join(ver_dir, "nvngx_dlss.dll")
             if ngx_is_real_dll(sr_cur) {
-                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_cur.clone()) })
+                set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss_dll: .Some(sr_cur.clone()) })
                 assert ngx_try_use_native_dlss45(h, ext, 0u32)
                 assert ngx_try_use_native_dlss45(h, ext, 12u32)
                 assert ngx_try_use_native_dlss45(h, ext, 13u32)
                 assert !ngx_try_use_native_dlss45(h, ext, 5u32)
-                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_cur.clone()), dlss45: .Some(false) })
+                set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss_dll: .Some(sr_cur.clone()), dlss45: .Some(false) })
                 assert !ngx_try_use_native_dlss45(h, ext, 13u32)
-                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_cur), dlss: .Some("0") })
+                set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss_dll: .Some(sr_cur), dlss: .Some("0") })
                 assert !ngx_try_use_native_dlss45(h, ext, 13u32)
             }
             let parent_dir = path_dirname(ver_dir)
             let sr_310_1 = std.path.join(parent_dir, "310.1.0.0/nvngx_dlss.dll")
             if ngx_is_real_dll(sr_310_1) {
-                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_310_1) })
+                set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss_dll: .Some(sr_310_1) })
                 assert !ngx_try_use_native_dlss45(h, ext, 0u32)
                 assert !ngx_try_use_native_dlss45(h, ext, 13u32)
             }
@@ -777,7 +777,7 @@ test "dlss_host_load_bypass_builtin_and_present_pacing" {
             assert ngx_call_guest(h, ext, fn_dm, empty_args) == .Ok(1u64)
 
             // 3. Direct `RunnerNgxDllHostHook` create / evaluate / release round-trip.
-            set_ext_dlss_cfg(ext, DlssEnvConfig {
+            set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig {
                 dlss_dll: .Some(sr_path.clone())
                 dlssg_dll: .Some(fg_path.clone())
                 dlss: .Some("1")
@@ -881,7 +881,7 @@ test "dlss_host_load_bypass_builtin_and_present_pacing" {
             assert dur_on is .Some(d) && d > 0.0 && std.f64.is_finite(d)
 
             // Same queued job with `PORT_DLSSG_PACING=0` on headless swapchain returns `.None`.
-            set_ext_dlss_cfg(ext, DlssEnvConfig {
+            set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig {
                 dlss_dll: .Some(sr_path.clone())
                 dlssg_dll: .Some(fg_path.clone())
                 dlss: .Some("1")
@@ -1015,7 +1015,7 @@ test "dlss_host_real_dlssg_dll_smoke" {
             close_ext_handle(move ext)
             close_runner_handle(move h)
         }
-        let lim = RunLimits.new(.Some(2_000_000u64), .Some(10_000_000_000u64), std.sys.Clock.now())
+        let lim = port_runner_config.RunLimits.new(.Some(2_000_000u64), .Some(10_000_000_000u64), std.sys.Clock.now())
         with_meta(h) { mut m =>
             m.teb_va = teb_va
             m.stack_limit = stack_limit
@@ -1063,7 +1063,7 @@ test "dlss_host_real_dlssg_dll_smoke" {
             0u64
         }
         assert dev_va != 0u64
-        set_ext_dlss_cfg(ext, DlssEnvConfig {
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig {
             dlssg_dll: .Some(dll_path.clone())
             dlssg: .Some("1")
         })
