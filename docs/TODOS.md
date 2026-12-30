@@ -304,6 +304,19 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 ## Win32, Input & Audio (`blood/packages/win32-*`, `wwise-*`)
 
+- [x] **Close remaining branch parity gaps (D3D12 multi-slice clears, `ntdll` `RT_VERSION`, EMF clipboard, HID padding, `SHLD`/`SHRD` parity tests).**
+      Fixed multi-slice `ClearDepthStencilView` (full and partial) and added
+      per-slice deferral + tile-budgeted standalone RTV clear batching (`<= 8`
+      attachments, `<= 32` B/px) plus placed 3D volume grow/return aliasing
+      coverage in `d3d12-cmdlist`; added synthetic `ntdll.dll` `RT_VERSION` in
+      `port-builtin-pe`; added `CF_ENHMETAFILE`/`CF_DSPENHMETAFILE` validation
+      and `DeleteEnhMetaFile` retirement in
+      `win32-user-gdi-advapi`/`port-runner`/`win32-user32-b`/`win32-shard-user32`;
+      trimmed zero-padded shorter HID report IDs and accepted native wire lengths
+      in `win32-input`; and expanded `SHLD`/`SHRD` (masked `CL`, flags, JIT vs
+      interp parity) and odd-aligned wide-string tests. Run
+      `ntdll_version_clipboard`. See
+      [D3D12 multi-slice clears, synthetic `ntdll` version, EMF clipboard, and HID padding](STATUS.md#d3d12-multi-slice-clears-synthetic-ntdll-version-emf-clipboard-and-hid-padding).
 - [x] **Support local NDR32 sequences and tighten Win64 SEH dispatch.**
       Run `ndr_sequences` (conformant/varying arrays, strings, 8-byte element
       alignment, array-syntax attributes, and cross-process secure `ncalrpc`),

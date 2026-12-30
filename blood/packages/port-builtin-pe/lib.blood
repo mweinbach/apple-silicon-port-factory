@@ -39,6 +39,10 @@ priv const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040
 priv const MAX_ORDINAL: u32 = 65_535
 priv const MAX_EAT_FUNCTIONS: u64 = 0x1_0000
 priv const MAX_I32_U64: u64 = 0x7FFF_FFFF
+/// Size of the synthetic `ntdll.dll` `RT_VERSION` (`VS_VERSION_INFO`) resource
+/// directory tree (`3 * 24` directory/entry bytes + `16` data entry + `92` payload).
+/// Placed in `.rdata` after `export_end` so it stays outside `DataDirectory[0]`.
+priv const NTDLL_VERSION_RSRC_SIZE: u64 = 180
 
 /// Errors returned by synthetic PE32+ synthesis, placement, and thunk helpers.
 @derive(Copy, Eq, Show)
@@ -341,6 +345,8 @@ priv struct PlannedLayout {
     fwd_strings: Vec<(str, u64)>
     fwd_rvas: Map<str, u32>
     export_end: u64
+    version_rva: u64
+    rdata_end: u64
     text: u64
     n_code: u64
     text_end: u64
@@ -510,8 +516,10 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
     }
 
     let export_end = strings
-    let text = align_up(export_end, PAGE_SIZE)?
     let is_ntdll = pe_image.normalize_dll_name(dll_name) == "ntdll.dll"
+    let version_rva = if is_ntdll { align_up(export_end, 4)? } else { 0 }
+    let rdata_end = if is_ntdll { add_u64(version_rva, NTDLL_VERSION_RSRC_SIZE)? } else { export_end }
+    let text = align_up(rdata_end, PAGE_SIZE)?
     let n_code: u64 = 0
     if is_ntdll {
         for i in 0u64..exps.len() {
@@ -556,12 +564,50 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
         fwd_strings: move fwd_strings
         fwd_rvas: move fwd_rvas
         export_end
+        version_rva
+        rdata_end
         text
         n_code
         text_end
         mrdata
         size
     }
+}
+
+priv fn write_ntdll_version_resource(mut img: [u8], root: u64) fails { BuiltinPeError } {
+    // 3-level IMAGE_RESOURCE_DIRECTORY: RT_VERSION (16) -> ID 1 -> neutral language (0).
+    let ids: [u32; 3] = [16u32, 1u32, 0u32]
+    for i in 0u64..3u64 {
+        let dir = root + i * 24
+        w16(mut img, dir + 14, 1u16)? // NumberOfIdEntries = 1
+        w32(mut img, dir + 16, ids[i])?
+        let next = ((i + 1) * 24).to_u32()
+        w32(mut img, dir + 20, if i == 2 { next } else { next | 0x8000_0000u32 })?
+    }
+    let data = root + 72
+    let block = data + 16
+    w32(mut img, data, block.to_u32())?
+    w32(mut img, data + 4, 92u32)?
+    w16(mut img, block, 92u16)? // wLength
+    w16(mut img, block + 2, 52u16)? // wValueLength (sizeof(VS_FIXEDFILEINFO))
+    let key: [u8] = b"VS_VERSION_INFO"
+    for i in 0u64..key.len() {
+        w16(mut img, block + 6 + 2 * i, key[i].to_u16())?
+    }
+    // Advertise the same compatibility version as RtlGetVersion and the PEB,
+    // with zero vendor identity.
+    let fixed = block + 40
+    let ver_ms = (win32_abi_core.OS_MAJOR << 16u32) | win32_abi_core.OS_MINOR
+    let ver_ls = win32_abi_core.OS_BUILD << 16u32
+    w32(mut img, fixed, 0xFEEF_04BDu32)? // VS_FFI_SIGNATURE
+    w32(mut img, fixed + 4, 0x0001_0000u32)? // VS_FFI_STRUCVERSION
+    w32(mut img, fixed + 8, ver_ms)? // dwFileVersionMS
+    w32(mut img, fixed + 12, ver_ls)? // dwFileVersionLS
+    w32(mut img, fixed + 16, ver_ms)? // dwProductVersionMS
+    w32(mut img, fixed + 20, ver_ls)? // dwProductVersionLS
+    w32(mut img, fixed + 24, 0x3Fu32)? // VS_FFI_FILEFLAGSMASK
+    w32(mut img, fixed + 32, 0x0004_0004u32)? // VOS_NT_WINDOWS32
+    w32(mut img, fixed + 36, 2u32)? // VFT_DLL
 }
 
 priv fn write_section_header(
@@ -649,6 +695,11 @@ pub fn build_with_options(
     let dir_size = plan.export_end - plan.rdata
     w32(mut img, oh + 112, plan.rdata.to_u32())?
     w32(mut img, oh + 116, dir_size.to_u32())?
+    // DataDirectory[2] = resource table (`ntdll.dll` neutral RT_VERSION leaf)
+    if plan.is_ntdll {
+        w32(mut img, oh + 128, plan.version_rva.to_u32())?
+        w32(mut img, oh + 132, NTDLL_VERSION_RSRC_SIZE.to_u32())?
+    }
 
     // ---- Section headers --------------------------------------------------
     let sh = oh + SIZEOF_OPTIONAL_HEADER64.to_u64()
@@ -656,10 +707,12 @@ pub fn build_with_options(
     let text_chars = pe_image.consts.IMAGE_SCN_CNT_CODE
         | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
         | pe_image.consts.IMAGE_SCN_MEM_READ
-    write_section_header(mut img, sh, 0, b".rdata", plan.rdata, dir_size, rdata_chars)?
+    let rdata_vsize = plan.rdata_end - plan.rdata
+    write_section_header(mut img, sh, 0, b".rdata", plan.rdata, rdata_vsize, rdata_chars)?
     write_section_header(mut img, sh, 1, b".text", plan.text, plan.n_code * THUNK_SIZE, text_chars)?
     if plan.is_ntdll {
         write_section_header(mut img, sh, 2, b".mrdata", plan.mrdata, PAGE_SIZE, rdata_chars)?
+        write_ntdll_version_resource(mut img, plan.version_rva)?
     }
 
     // ---- IMAGE_EXPORT_DIRECTORY -------------------------------------------

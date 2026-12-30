@@ -58,7 +58,11 @@ int main(void) {
     CHECK(lookup(self, &info, 2, &out) == (LONG)0xc000008b && out == &resources.type);
     info.type = (ULONG_PTR)L"abc";
     CHECK(lookup(self, &info, 1, &out) == (LONG)0xc000008a && out == &resources.type);
-    CHECK(lookup(ntdll, NULL, 0, &out) == (LONG)0xc0000089 && out == &resources.type);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    CHECK(k32 != NULL);
+    CHECK(lookup(k32, NULL, 0, &out) == (LONG)0xc0000089 && out == &resources.type);
+    const dir *nt_root = NULL;
+    CHECK(!lookup(ntdll, NULL, 0, &nt_root) && nt_root != NULL);
     CHECK(GetLastError() == 0x12345678);
     puts("PASS resource_directory");
     return 0;

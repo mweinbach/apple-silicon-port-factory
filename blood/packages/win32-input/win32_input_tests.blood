@@ -1391,3 +1391,69 @@ test "virtual slot-0 gamepad override, rumble callback routing, and tick" {
         start_for_host_surface()
     }
 }
+
+test "HidD trims zero-padded shorter report IDs and accepts native wire size" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        // Multi-ID collection: ID 0x31 = 77 payload bytes (78 Windows bytes),
+        // ID 0x39 = 546 payload bytes (547 Windows bytes) for both Output and Feature.
+        let desc: [u8; 37] = [
+            0x06, 0x00, 0xFF,       // Usage Page (Vendor 0xFF00)
+            0x09, 0x01,             // Usage (0x01)
+            0xA1, 0x01,             // Collection (Application)
+            0x85, 0x31,             //   Report ID (0x31)
+            0x75, 0x08,             //   Report Size (8)
+            0x95, 0x4D,             //   Report Count (77)
+            0x09, 0x02,             //   Usage (0x02)
+            0x91, 0x02,             //   Output (Data,Var,Abs)
+            0x09, 0x03,             //   Usage (0x03)
+            0xB1, 0x02,             //   Feature (Data,Var,Abs)
+            0x85, 0x39,             //   Report ID (0x39)
+            0x75, 0x08,             //   Report Size (8)
+            0x96, 0x22, 0x02,       //   Report Count (546)
+            0x09, 0x04,             //   Usage (0x04)
+            0x91, 0x02,             //   Output (Data,Var,Abs)
+            0x09, 0x05,             //   Usage (0x05)
+            0xB1, 0x02,             //   Feature (Data,Var,Abs)
+            0xC0,                   // End Collection
+        ]
+        let hid = HidState.new()
+        let dev = hid.register_device(HidDeviceInfo.new(0x054C, 0x0CE6, 0x0100, "S", "Pad", "1"), desc)?
+        let buf = base + 17
+        let rep = Vec.zeroed_u8(547)
+        rep[0] = 0x31u8
+        for i in 1u64..78u64 { rep[i] = 0x5Au8 }
+        assert guest_write_exact(buf, rep.view_of())
+
+        // Zero-padded collection-sized report 0x31 trims to 78 bytes.
+        assert hidd_set_output_report(mut hid, dev, buf, 547)
+        let .Some(r0) = hid.pop_output_report(dev) else { assert false; return }
+        assert r0.len() == 78 && r0[0] == 0x31u8 && r0[77] == 0x5Au8
+
+        // Native-sized report 0x31 succeeds; one byte short fails.
+        assert hidd_set_output_report(mut hid, dev, buf, 78)
+        let .Some(r1) = hid.pop_output_report(dev) else { assert false; return }
+        assert r1.len() == 78
+        assert !hidd_set_output_report(mut hid, dev, buf, 77)
+        assert get_last_error() == ERROR_INVALID_USER_BUFFER
+
+        // Non-zero trailing byte preserves full 547-byte vendor extension.
+        port_guest_mem.wr_u8(buf + 546, 0x01u8)?
+        assert hidd_set_output_report(mut hid, dev, buf, 547)
+        let .Some(r2) = hid.pop_output_report(dev) else { assert false; return }
+        assert r2.len() == 547 && r2[546] == 0x01u8
+
+        // Feature report trims on write log and still reads back zero-padded to 547 bytes.
+        port_guest_mem.wr_u8(buf + 546, 0x00u8)?
+        assert hidd_set_feature(mut hid, dev, buf, 547)
+        let .Some(f0) = hid.pop_written_feature_report(dev) else { assert false; return }
+        assert f0.len() == 78 && f0[0] == 0x31u8 && f0[77] == 0x5Au8
+        let fbuf = base + 1025
+        port_guest_mem.fill(fbuf, 0xEEu8, 547)?
+        port_guest_mem.wr_u8(fbuf, 0x31u8)?
+        assert hidd_get_feature(hid, dev, fbuf, 547)
+        assert port_guest_mem.rd_u8(fbuf + 77)? == 0x5Au8
+        assert port_guest_mem.rd_u8(fbuf + 546)? == 0x00u8
+    }
+}

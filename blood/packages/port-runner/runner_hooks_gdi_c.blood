@@ -470,14 +470,20 @@ priv fn w26_on_xthread_send_exit(
 priv fn w26_drain_retired_clipboard(
     h: RunnerHandle,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
-    let retired = with_uga_slot_mut_mt(h) { mut uga =>
-        win32_user_gdi_advapi.t4_drain_retired_clipboard_handles(mut uga)
-    } ?? []
-    if retired.is_empty() { return }
+    let (retired, retired_emf) = with_uga_slot_mut_mt(h) { mut uga =>
+        (
+            win32_user_gdi_advapi.t4_drain_retired_clipboard_handles(mut uga),
+            win32_user_gdi_advapi.t4_drain_retired_clipboard_emf_handles(mut uga),
+        )
+    } ?? ([], [])
+    if retired.is_empty() && retired_emf.is_empty() { return }
     let saved = win32_rt_base.tls_get_last_error()
     let rep = port_wave_abi.WaveHostRep.zero()
     for i in 0u64..retired.len() {
         let _ = wave_call_export(h, "kernel32.dll", "GlobalFree", [retired[i]], mut rep)
+    }
+    for i in 0u64..retired_emf.len() {
+        let _ = wave_call_export(h, "gdi32.dll", "DeleteEnhMetaFile", [retired_emf[i]], mut rep)
     }
     win32_rt_base.tls_set_last_error(saved)
 }

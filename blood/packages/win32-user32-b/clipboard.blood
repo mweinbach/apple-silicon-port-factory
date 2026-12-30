@@ -15,6 +15,7 @@ priv const CLIP_STORAGE_GLOBAL: u8 = 0u8
 priv const CLIP_STORAGE_BITMAP: u8 = 1u8
 priv const CLIP_STORAGE_PALETTE: u8 = 2u8
 priv const CLIP_STORAGE_OPAQUE: u8 = 3u8
+priv const CLIP_STORAGE_ENHMETAFILE: u8 = 4u8
 
 @derive(Copy, Default, Eq, Show)
 pub struct RetiredClipboardHandle {
@@ -104,7 +105,7 @@ pub fn macos_to_win_newlines(s: str) -> str {
 priv fn clipboard_storage(fmt: u32) -> u8 {
     if fmt == 2u32 || fmt == 0x82u32 { return CLIP_STORAGE_BITMAP }
     if fmt == 9u32 { return CLIP_STORAGE_PALETTE }
-    if fmt == 14u32 || fmt == 0x8Eu32 { return CLIP_STORAGE_OPAQUE }
+    if fmt == 14u32 || fmt == 0x8Eu32 { return CLIP_STORAGE_ENHMETAFILE }
     if fmt == 1u32
         || (fmt >= 3u32 && fmt <= 8u32)
         || (fmt >= 10u32 && fmt <= 13u32)
@@ -128,6 +129,8 @@ pub fn clipboard_release_retired(retired: Vec<RetiredClipboardHandle>) needs { p
             }
         } else if r.storage == CLIP_STORAGE_BITMAP || r.storage == CLIP_STORAGE_PALETTE {
             let _ = User32BHost.gdi_delete_object(r.handle)
+        } else if r.storage == CLIP_STORAGE_ENHMETAFILE {
+            User32BHost.gdi_delete_enh_meta_file(r.handle)
         }
     }
     set_last_error(saved)
@@ -450,7 +453,9 @@ pub fn clipboard_set_data(mut s: User32BState, fmt: u32, h: u64) -> u64 needs { 
         .Some(0u64)
     }
     let storage = clipboard_storage(fmt)
-    let graphic: u32 = if h != 0u64 && (storage == CLIP_STORAGE_BITMAP || storage == CLIP_STORAGE_PALETTE) {
+    let graphic: u32 = if h != 0u64
+        && (storage == CLIP_STORAGE_BITMAP || storage == CLIP_STORAGE_PALETTE || storage == CLIP_STORAGE_ENHMETAFILE)
+    {
         User32BHost.gdi_get_object_type(h)
     } else {
         0u32
@@ -480,6 +485,8 @@ pub fn clipboard_set_data(mut s: User32BState, fmt: u32, h: u64) -> u64 needs { 
         graphic == 7u32
     } else if storage == CLIP_STORAGE_PALETTE {
         graphic == 5u32
+    } else if storage == CLIP_STORAGE_ENHMETAFILE {
+        graphic == 13u32
     } else {
         true
     }

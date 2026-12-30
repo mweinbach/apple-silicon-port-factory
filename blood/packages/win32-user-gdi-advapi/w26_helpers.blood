@@ -68,10 +68,31 @@ priv fn w26_remove_range(mut queue: Vec<Msg>, start: u64, end: u64) {
     }
 }
 
-/// Record a tagged opaque clipboard handle for deferred `GlobalFree` by the
-/// runner once `SLOT_UGA` is released.
-priv fn w26_retire_clipboard_handle(mut ext: UgaBootExt, h: u64, keep: u64) {
-    if h == 0u64 || h == keep || (h & HANDLE_TAG_MASK) == 0u64 { return }
+priv fn w26_is_emf_clipboard_fmt(fmt: u32) -> bool {
+    fmt == 14u32 || fmt == 0x8Eu32
+}
+
+/// Record a retired opaque clipboard handle for deferred cleanup by the runner
+/// once `SLOT_UGA` is released (`DeleteEnhMetaFile` for `CF_ENHMETAFILE` /
+/// `CF_DSPENHMETAFILE`, `GlobalFree` for other tagged handles).
+priv fn w26_retire_clipboard_handle_for_fmt(mut ext: UgaBootExt, fmt: u32, h: u64, keep: u64) {
+    if h == 0u64 || h == keep { return }
+    let is_emf = w26_is_emf_clipboard_fmt(fmt)
+    if !is_emf && (h & HANDLE_TAG_MASK) == 0u64 { return }
+    for k in ext.clipboard_formats.keys_view() {
+        if w26_is_emf_clipboard_fmt(k) == is_emf {
+            if ext.clipboard_formats.get_view(k) is .Some(other) && other.opaque_handle == h {
+                return
+            }
+        }
+    }
+    if is_emf {
+        for existing in ext.clipboard_retired_emf_handles.view_of() {
+            if existing == h { return }
+        }
+        ext.clipboard_retired_emf_handles.push(h)
+        return
+    }
     for existing in ext.clipboard_retired_handles.view_of() {
         if existing == h { return }
     }
@@ -79,20 +100,31 @@ priv fn w26_retire_clipboard_handle(mut ext: UgaBootExt, h: u64, keep: u64) {
 }
 
 /// Remove `fmt` from `clipboard_formats`, staging any guest VA and retiring
-/// any tagged opaque handle distinct from `keep`.
+/// any owned opaque handle distinct from `keep`.
 priv fn w26_clear_clipboard_format(mut ext: UgaBootExt, fmt: u32, keep: u64) {
     if ext.clipboard_formats.remove(fmt) is .Some(old) {
         if old.guest_va != 0u64 && old.guest_alloc_len != 0u64 {
             ext.clipboard_stale_vas.push((old.guest_va, old.guest_alloc_len))
         }
-        w26_retire_clipboard_handle(mut ext, old.opaque_handle, keep)
+        w26_retire_clipboard_handle_for_fmt(mut ext, fmt, old.opaque_handle, keep)
     }
+}
+
+/// Return `true` iff the clipboard is currently open.
+pub fn t4_clipboard_is_open(state: UserGdiAdvapiState) -> bool {
+    state.ext.clipboard_open
 }
 
 /// Drain tagged opaque clipboard handles queued for `GlobalFree`.
 pub fn t4_drain_retired_clipboard_handles(mut state: UserGdiAdvapiState) -> Vec<u64> {
     if state.ext.clipboard_retired_handles.is_empty() { return [] }
     std.mem.replace(mut state.ext.clipboard_retired_handles, [])
+}
+
+/// Drain retired `CF_ENHMETAFILE` / `CF_DSPENHMETAFILE` handles queued for `DeleteEnhMetaFile`.
+pub fn t4_drain_retired_clipboard_emf_handles(mut state: UserGdiAdvapiState) -> Vec<u64> {
+    if state.ext.clipboard_retired_emf_handles.is_empty() { return [] }
+    std.mem.replace(mut state.ext.clipboard_retired_emf_handles, [])
 }
 
 /// Drain queued `SendInput` `MOUSEEVENTF_MOVE` samples.

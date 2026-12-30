@@ -1007,6 +1007,25 @@ priv fn uga_gdi_pre_dispatch(
         }
         return .None
     }
+    if id == W25_ID_SET_CLIPBOARD_DATA {
+        let fmt = (rcx & 0xFFFF_FFFFu64).to_u32()
+        if (fmt == 14u32 || fmt == 0x8Eu32) && rdx != 0u64 {
+            let is_open = with_uga_slot_mt(h) { uga =>
+                win32_user_gdi_advapi.t4_clipboard_is_open(uga)
+            } ?? false
+            if is_open {
+                let saved = win32_rt_base.tls_get_last_error()
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let rc = wave_call_export(h, "gdi32.dll", "GetObjectType", [rdx], mut rep)
+                win32_rt_base.tls_set_last_error(saved)
+                if rc != port_wave_abi.WAVE_HOST_OK || (rep.r0 & 0xFFFF_FFFFu64) != 13u64 {
+                    win32_rt_base.tls_set_last_error(87u32) // ERROR_INVALID_PARAMETER
+                    return .Some(0u64)
+                }
+            }
+        }
+        return .None
+    }
     if id == W25_ID_GET_CLIPBOARD_DATA {
         let fmt = (rcx & 0xFFFF_FFFFu64).to_u32()
         let (is_del, owner) = with_uga_slot_mt(h) { uga =>

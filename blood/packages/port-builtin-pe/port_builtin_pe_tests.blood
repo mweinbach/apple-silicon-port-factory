@@ -404,6 +404,40 @@ test "ntdll emits mrdata slot dispatcher disp32 and un-deduplicated syscall stub
     for k in 0u64..THUNK_SIZE {
         assert rtl_stub[k] == placeholder[k]
     }
+
+    // Synthetic neutral-language RT_VERSION (16 / 1 / 0) sits outside DataDirectory[0].
+    let exp_dir = pe.headers.dir(0)
+    let rsrc_dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_RESOURCE)
+    assert rsrc_dir.rva >= exp_dir.rva + exp_dir.size
+    assert rsrc_dir.size.to_u64() == NTDLL_VERSION_RSRC_SIZE
+    let rsrc = pe.bytes_at(rsrc_dir.rva, rsrc_dir.size.to_u64())?
+    assert port_bytes.read_u32_le(rsrc, 16)? == 16u32 // RT_VERSION
+    assert port_bytes.read_u32_le(rsrc, 20)? == (24u32 | 0x8000_0000u32)
+    assert port_bytes.read_u32_le(rsrc, 40)? == 1u32 // ID 1
+    assert port_bytes.read_u32_le(rsrc, 44)? == (48u32 | 0x8000_0000u32)
+    assert port_bytes.read_u32_le(rsrc, 64)? == 0u32 // neutral language
+    assert port_bytes.read_u32_le(rsrc, 68)? == 72u32 // IMAGE_RESOURCE_DATA_ENTRY
+    let data_rva = port_bytes.read_u32_le(rsrc, 72)?
+    assert data_rva == rsrc_dir.rva + 88u32
+    assert port_bytes.read_u32_le(rsrc, 76)? == 92u32
+    let ver = pe.bytes_at(data_rva, 92)?
+    assert port_bytes.read_u16_le(ver, 0)? == 92u16
+    assert port_bytes.read_u16_le(ver, 2)? == 52u16
+    assert port_bytes.read_u32_le(ver, 40)? == 0xFEEF_04BDu32
+    assert port_bytes.read_u32_le(ver, 44)? == 0x0001_0000u32
+    let want_ms = (win32_abi_core.OS_MAJOR << 16u32) | win32_abi_core.OS_MINOR
+    let want_ls = win32_abi_core.OS_BUILD << 16u32
+    assert port_bytes.read_u32_le(ver, 48)? == want_ms
+    assert port_bytes.read_u32_le(ver, 52)? == want_ls
+    assert port_bytes.read_u32_le(ver, 56)? == want_ms
+    assert port_bytes.read_u32_le(ver, 60)? == want_ls
+    assert port_bytes.read_u32_le(ver, 72)? == 0x0004_0004u32 // VOS_NT_WINDOWS32
+    assert port_bytes.read_u32_le(ver, 76)? == 2u32 // VFT_DLL
+
+    // Other builtin DLLs do not emit DataDirectory[2].
+    let other = build("kernel32.dll", base, [ImageExport.code("Sleep", 0x6000)])?
+    let other_pe = pe_image.Pe.parse_mapped(other.bytes)?
+    assert other_pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_RESOURCE) == pe_image.DataDirectory { rva: 0, size: 0 }
 }
 
 test "x64 direct jump stub mode embeds indirect jump and target" {

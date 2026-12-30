@@ -817,32 +817,60 @@ priv fn set_report_impl(
         set_last_error(ERROR_INVALID_USER_BUFFER)
         return false
     }
-    let expected = match state.devices.get(raw) {
-        .Some(dev) => dev.preparsed.win_byte_len(kind).to_u64()
+    let rid_buf: [u8; 1] = [0u8]
+    if !guest_read_exact(buf_va, mut rid_buf[0u64..1u64]) {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return false
+    }
+    let rid = rid_buf[0]
+    let (expected, has_ids, wire_opt) = match state.devices.get(raw) {
+        .Some(dev) => (
+            dev.preparsed.win_byte_len(kind).to_u64(),
+            dev.preparsed.has_report_ids,
+            dev.preparsed.report_byte_len(kind, rid),
+        )
         .None => {
             set_last_error(ERROR_INVALID_HANDLE)
             return false
         }
     }
-    if expected == 0 || buf_len.to_u64() < expected {
+    if expected == 0 {
         set_last_error(ERROR_INVALID_USER_BUFFER)
         return false
     }
-    let data = Vec.zeroed_u8(expected)
+    let win_wire_opt: Option<u64> = match wire_opt {
+        .Some(w) => .Some(if has_ids { w.to_u64() } else { w.to_u64() + 1u64 })
+        .None => .None
+    }
+    let read_len: u64 = if buf_len.to_u64() >= expected {
+        expected
+    } else if has_ids && win_wire_opt is .Some(wl) && buf_len.to_u64() == wl {
+        wl
+    } else {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return false
+    }
+    let .Some(win_wire_len) = win_wire_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    let data = Vec.zeroed_u8(read_len)
     if !guest_read_exact(buf_va, mut data.view_of_mut()) {
         set_last_error(ERROR_INVALID_USER_BUFFER)
         return false
     }
-    let rid = data[0]
-    let valid_rid = match state.devices.get(raw) {
-        .Some(dev) => dev.preparsed.has_report_id(kind, rid)
-        .None => false
+    // Windows callers pass a collection-sized buffer even for a shorter report ID.
+    // Trim trailing zero padding to the descriptor's per-ID length while preserving
+    // native-sized buffers and any non-zero extension bytes.
+    let send_len = if read_len == expected && win_wire_len < expected {
+        let all_zero = for i in win_wire_len..expected {
+            if data[i] != 0u8 { break false }
+        } else { true }
+        if all_zero { win_wire_len } else { expected }
+    } else {
+        read_len
     }
-    if !valid_rid {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return false
-    }
-    let snapshot = clone_bytes(data.view_of())
+    let snapshot = clone_bytes(data.view_of()[0u64..send_len])
     let ok = state.devices.get_mut(raw) { dev =>
         match kind {
             .Output => {

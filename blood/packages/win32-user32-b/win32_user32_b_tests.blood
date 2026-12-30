@@ -13,6 +13,7 @@ priv const MOCK_DESKTOP_HWND: u64 = 0x0001_0010u64
 priv const MOCK_DC: u64 = 0x0002_1000u64
 priv const MOCK_MEM_DC: u64 = 0x0002_2000u64
 priv const MOCK_BMP: u64 = 0x0003_1000u64
+priv const MOCK_EMF: u64 = 0x0003_2000u64
 priv const MOCK_BRUSH: u64 = 0x0004_1000u64
 priv const MOCK_PEN: u64 = 0x0005_1000u64
 priv const MOCK_FONT: u64 = 0x0006_1000u64
@@ -249,6 +250,7 @@ priv layer MockHost(tid: u32, heap_va: u64, res_va: u64, res_len: u64, allow_acl
         else if h == MOCK_PEN { 1u32 }
         else if h == MOCK_FONT { 6u32 }
         else if h == MOCK_BMP { 7u32 }
+        else if h == MOCK_EMF { 13u32 }
         else { 0u32 }
     }
     fn gdi_get_stock_object(_idx: i32) -> u64 { MOCK_BRUSH }
@@ -268,6 +270,7 @@ priv layer MockHost(tid: u32, heap_va: u64, res_va: u64, res_len: u64, allow_acl
     fn gdi_select_object(hdc: u64, _h: u64) -> u64 { if hdc == MOCK_DC || hdc == MOCK_MEM_DC { MOCK_BRUSH } else { 0u64 } }
     fn gdi_delete_object(_h: u64) -> bool { true }
     fn gdi_delete_meta_file(_h: u64) {}
+    fn gdi_delete_enh_meta_file(_h: u64) {}
     fn gdi_save_dc(hdc: u64) -> i32 { if hdc == MOCK_DC || hdc == MOCK_MEM_DC { 1i32 } else { 0i32 } }
     fn gdi_restore_dc(_hdc: u64, _saved: i32) -> bool { true }
     fn gdi_pat_blt(hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _r: u32) -> bool { hdc == MOCK_DC || hdc == MOCK_MEM_DC }
@@ -642,6 +645,24 @@ priv fn t_run_accel_hooks_dpi_clip() needs { port_guest_mem.GuestMemSys, win32_r
         assert u32b_enum_clipboard_formats(mut s, 0x0205u32) == 0u32
         assert wr_u32(va + 0x300u64, 0x0205u32)
         assert u32b_get_priority_clipboard_format(mut s, va + 0x300u64, 1i32) == 0x0205i32
+
+        // CF_ENHMETAFILE (14) and CF_DSPENHMETAFILE (0x8E) validate OBJ_ENHMETAFILE (13)
+        // and retire once through CLIP_STORAGE_ENHMETAFILE without touching LastError.
+        set_last_error(0u32)
+        assert clipboard_set_data(mut s, 14u32, MOCK_BMP) == 0u64
+        assert get_last_error() == ERR_INVALID_PARAMETER
+        assert clipboard_set_data(mut s, 0x8Eu32, 0x9999u64) == 0u64
+        assert get_last_error() == ERR_INVALID_PARAMETER
+        assert clipboard_set_data(mut s, 14u32, MOCK_EMF) == MOCK_EMF
+        assert clipboard_set_data(mut s, 0x8Eu32, MOCK_EMF) == MOCK_EMF
+        let retired_emf = clipboard_clear_all_formats(mut s.clipboard)
+        assert retired_emf.len() == 1u64
+        assert retired_emf[0].storage == CLIP_STORAGE_ENHMETAFILE
+        assert retired_emf[0].handle == MOCK_EMF
+        set_last_error(0x1234u32)
+        clipboard_release_retired(retired_emf)
+        assert get_last_error() == 0x1234u32
+
         assert clipboard_close(mut s) == WIN32_TRUE
         assert u32b_add_clipboard_format_listener(mut s, MOCK_HWND) == WIN32_TRUE
         assert u32b_add_clipboard_format_listener(mut s, MOCK_HWND) == WIN32_FALSE

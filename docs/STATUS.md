@@ -77,6 +77,38 @@ are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_cove
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
 
+### D3D12 multi-slice clears, synthetic `ntdll` version, EMF clipboard, and HID padding
+
+In `d3d12-cmdlist`, `ClearDepthStencilView` now clears every slice of a multi-slice
+DSV (both full-target and partial-rect paths, clamped to available slices at the
+target mip, merging depth-only and stencil-only clears per slice). Full-target
+`ClearRenderTargetView` and `ClearDepthStencilView` calls up to `64` slices defer
+as per-slice entries (flushing on conflicting format/plane/flags) so bound slices
+fold into `LoadAction.Clear`, and standalone RTV flushes batch compatible
+single-sample slices in FIFO order (matching mip extent, up to `8` attachments and
+`32` bytes/pixel tile budget, keeping distinct resources placed on the same heap
+separated). `d3d12-cmdlist` tests verify multi-slice DSV full/partial readbacks,
+measured render-pass reduction (`16 -> 4` standalone passes for `8× RGBA8` +
+`4× 3D RGBA8` + `4× RGBA32F`; `+11 -> +3` with MRT draw folding), and placed 3D
+volume grow/return/suffix `ResourceBarrier.Aliasing` round-trips under
+`MTL_DEBUG_LAYER=1`.
+
+In `port-builtin-pe`, synthetic `ntdll.dll` now emits a `180`-byte neutral-language
+`RT_VERSION` (`16` / `1` / `0`) `VS_VERSION_INFO` resource directory in `.rdata`
+outside `DataDirectory[0]` (pointed to by `DataDirectory[2]`), advertising the
+same `win32_abi_core` `10.0.19045.0` version as `RtlGetVersion` and the PEB with
+no vendor identity. In `win32-user-gdi-advapi`, `port-runner`, `win32-user32-b`, and
+`win32-shard-user32`, `CF_ENHMETAFILE` (`14`) and `CF_DSPENHMETAFILE` (`0x8E`)
+validate `GetObjectType(h) == 13` (`OBJ_ENHMETAFILE`), keep handles aliased
+across both formats alive until the last reference is removed, and release
+retired handles via `DeleteEnhMetaFile` instead of `GlobalFree`. In
+`win32-input`, `HidD_SetOutputReport` and `HidD_SetFeature` accept native
+per-report-ID wire lengths on multi-ID collections and trim trailing zero padding
+from collection-sized buffers while preserving non-zero extensions (and returning
+zero-padded buffers from `HidD_GetFeature`). Run the `ntdll_version_clipboard` OS
+guest alongside `port-builtin-pe`, `win32-user32-b`, `win32-input`, and
+`x86-{interp,exec,jit-exec}` unit tests.
+
 ### Local RPC NDR32 sequences and Win64 SEH dispatch
 
 The local NDR32 `/Oif` interpreter (`win32-rpcrt4-core`, with `NdrConvert2` in
