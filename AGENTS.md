@@ -347,6 +347,16 @@ Before you finish a change or commit:
 
 ---
 
+## Agent & swarm model routing
+
+Avoid inheriting the heaviest (`xhigh`) reasoning tier for every background monitor, read-only
+scout, or mechanical edit. See [`.agents/model-routing.md`](.agents/model-routing.md) for the
+tiered model-selection guide (`flash_lite`/`flash` for `@monitor`, scouts, and docs; `medium`/`high`
+for scoped implementation and review; `xhigh` reserved for multi-package architecture and deep
+CPU/NaN/Metal debugging), plus the harness-level setting required for built-in `@monitor` defaults.
+
+---
+
 ## Doc map
 
 Check `docs/WHATS_NEXT.md` and `docs/TODOS.md` when looking for active priorities or picking up the
