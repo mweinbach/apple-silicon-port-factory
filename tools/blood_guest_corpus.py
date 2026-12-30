@@ -119,6 +119,7 @@ class TestCase:
     markers: tuple[str, ...] = ()
     default_timeout: float = DEFAULT_TIMEOUT_SECS
     companions: tuple[CompanionDll, ...] = ()
+    sidecars: tuple[Path, ...] = ()
     needs_removable: bool = False
     exe_cases: tuple[str, ...] = ()  # renamed exe copies (zero_natural410)
     extra_kind: str = ""  # "", "cpu_topo", "wrong_arch_pe32"
@@ -285,6 +286,7 @@ def _manifest_cases_for_suite(
                 werror=entry.get("werror", False),
                 markers=tuple(entry.get("markers", ())),
                 default_timeout=float(entry.get("default_timeout", DEFAULT_TIMEOUT_SECS)),
+                sidecars=tuple(tests_dir / rel for rel in entry.get("sidecars", ())),
                 companions=companions,
                 needs_removable=entry.get("needs_removable", False),
                 exe_cases=tuple(entry.get("exe_cases", ())),
@@ -2582,6 +2584,10 @@ def _tail_text(text: str, max_lines: int = 40, max_chars: int = 4096) -> str:
 
 def _expected_outputs(case: TestCase) -> list[str]:
     outs = [f"{case.exe_stem}.exe"]
+    for path in case.sidecars:
+        if path.name in outs or any(c.output_name == path.name for c in case.companions):
+            raise ValueError(f"{case.name}: duplicate output {path.name}")
+        outs.append(path.name)
     for comp in case.companions:
         outs.append(comp.output_name)
     if case.build_kind == "paired_ime":
@@ -2636,6 +2642,9 @@ def _compute_cache_key(
     for hname, htext in case.extra_headers:
         feed(f"hdr:{hname}", htext.encode("utf-8"))
     feed("src", src_bytes)
+    for path in case.sidecars:
+        feed("sidecar_name", path.name.encode("utf-8"))
+        feed("sidecar_data", path.read_bytes())
     for comp in case.companions:
         feed("comp_out", comp.output_name.encode("utf-8"))
         feed("comp_opt", comp.opt_flag.encode("utf-8"))
@@ -2700,6 +2709,8 @@ def _build_into_dir(
 ) -> None:
     if case.header_kind != "none":
         (build_dir / "check.h").write_bytes(headers[case.header_kind])
+    for path in case.sidecars:
+        shutil.copyfile(path, build_dir / path.name)
     for hname, htext in (*case.extra_headers, *dynamic_headers):
         (build_dir / hname).write_text(htext, encoding="utf-8")
 

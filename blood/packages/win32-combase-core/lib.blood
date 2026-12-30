@@ -591,6 +591,9 @@ pub service CombaseCoreHost default CombaseCoreHost.Unavailable {
     fn in_send_message_ex() -> u32
     fn is_window_alive_on_thread(hwnd: u64, tid: u32) -> bool
     fn is_child_window(parent: u64, child: u64) -> bool
+    // An active section 12 entry supplies the absolute guest DLL path and
+    // its threading model (0 = both, 1 = STA, 2 = MTA). None permits fallback.
+    fn runtime_class_path(name: str) -> Result<Option<(str, u32)>, i32>
     fn load_library_ex(path: str, flags: u32) -> u64
     fn free_library(hmod: u64)
     fn get_proc_address(hmod: u64, name: str) -> u64
@@ -695,6 +698,7 @@ pub layer CombaseCoreHost.Unavailable: CombaseCoreHost needs { port_guest_mem.Gu
     fn in_send_message_ex() -> u32 { 0u32 }
     fn is_window_alive_on_thread(_hwnd: u64, _tid: u32) -> bool { false }
     fn is_child_window(_parent: u64, _child: u64) -> bool { false }
+    fn runtime_class_path(_name: str) -> Result<Option<(str, u32)>, i32> { .Ok(.None) }
     fn load_library_ex(_path: str, _flags: u32) -> u64 { 0u64 }
     fn free_library(_hmod: u64) {}
     fn get_proc_address(_hmod: u64, _name: str) -> u64 { 0u64 }
@@ -933,6 +937,7 @@ pub struct CombaseCoreState {
     priv server_refs: u32
 
     priv ro_factories: Vec<RoFactoryGroup>
+    priv runtime_modules: Map<str, u64>
     priv next_ro_cookie: u64
     priv ro_error_flags: u32
     priv next_ro_ref_id: u64
@@ -1007,6 +1012,7 @@ pub fn CombaseCoreState.new() -> CombaseCoreState needs { port_guest_mem.GuestMe
         ps_clsids: Map.new()
         server_refs: 0u32
         ro_factories: Vec.new()
+        runtime_modules: Map.new()
         next_ro_cookie: 0x2000u64
         ro_error_flags: RO_ERROR_REPORTING_USESETERRORINFO
         next_ro_ref_id: 1u64
@@ -1079,6 +1085,7 @@ pub fn CombaseCoreState.destroy(mut state: CombaseCoreState) needs { port_guest_
     state.mta_cookies.clear()
     state.ps_clsids.clear()
     state.server_refs = 0u32
+    state.runtime_modules.clear()
     state.ro_factories.clear()
     state.allowed_unmarshalers.clear()
     state.ctx_objs.clear()

@@ -34,6 +34,7 @@ pub struct ActCtxSection {
     pub byte_len: u64
     pub strings: Map<str, ActCtxSpan>
     pub guids: Vec<ActCtxGuidEntry>
+    pub global_offset: u64 = 0u64
     pub global_len: u64
 }
 
@@ -83,6 +84,7 @@ pub struct ActCtxManifest {
     pub compatibility: Vec<Guid16>
     pub dlls: ActCtxSection
     pub classes: ActCtxSection
+    pub winrt: ActCtxSection
     pub libraries: ActCtxSection
 }
 
@@ -98,6 +100,7 @@ pub fn actctx_manifest_empty(path: str, appdir: str) -> ActCtxManifest {
         compatibility: []
         dlls: actctx_section_empty()
         classes: actctx_section_empty()
+        winrt: actctx_section_empty()
         libraries: actctx_section_empty()
     }
 }
@@ -118,6 +121,12 @@ priv struct ActCtxLibrary {
     major: u16
     minor: u16
     flags: u16
+}
+
+priv struct RuntimeClass {
+    name: str
+    file: u64
+    model: u32
 }
 
 priv struct ActCtxClass {
@@ -617,6 +626,9 @@ pub fn actctx_manifest_parse(
 
     let result = actctx_manifest_empty(path, appdir)
     let parents: Vec<str> = []
+    let runtime: Vec<RuntimeClass> = []
+    let runtime_file: Option<u64> = .None
+    let seen_runtime: Map<str, bool> = Map.new()
     let classes: Vec<ActCtxClass> = []
     let libraries: Vec<ActCtxLibrary> = []
     let budget: u64 = 4u64 * ACTCTX_MAX_MANIFEST
@@ -700,7 +712,33 @@ pub fn actctx_manifest_parse(
                     if actctx_find_attr(attrs, "loadFrom").is_some() {
                         return .Err(STATUS_NOT_SUPPORTED)
                     }
+                    if parents.len() == 1u64 && (ns == "urn:schemas-microsoft-com:asm.v1"
+                        || ns == "urn:schemas-microsoft-com:asm.v2" || ns == "urn:schemas-microsoft-com:asm.v3")
+                    { runtime_file = .Some(result.files.len()) }
                     result.files.push(move fname)
+                } else if local_name == "activatableClass" {
+                    // Only a direct child of an assembly file in the WinRT
+                    // namespace registers a class. Never reuse a previous file.
+                    if ns == "urn:schemas-microsoft-com:winrt.v1" && parent == "file" && parents.len() == 2u64
+                        && runtime_file is .Some(file)
+                    {
+                        let .Some(name) = actctx_find_attr(attrs, "name") else {
+                            return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                        }
+                        let mode = actctx_ascii_upper_str(actctx_find_attr(attrs, "threadingModel") ?? "")
+                        let model = if mode == "BOTH" { 0u32 } else if mode == "STA" { 1u32 }
+                            else if mode == "MTA" { 2u32 } else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+                        let norm = actctx_ascii_upper_str(name)
+                        if name.trim().is_empty() || name.len() > 65532u64 || seen_runtime.contains(norm)
+                            || !actctx_local_module(result.files[file])
+                        { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+                        let .Some(rest) = checked_sub64(budget, name.len()) else {
+                            return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                        }
+                        budget = rest
+                        seen_runtime.insert(move norm, true)
+                        runtime.push(RuntimeClass { name: move name, file, model })
+                    }
                 } else if parent == "file" && local_name == "windowClass" {
                     let vopt = actctx_find_attr(attrs, "versioned")
                     match vopt {
@@ -779,13 +817,13 @@ pub fn actctx_manifest_parse(
                     || local_name == "comInterfaceExternalProxyStub"
                     || local_name == "clrClass"
                     || local_name == "clrSurrogate"
-                    || local_name == "activatableClass"
                 {
                     return .Err(STATUS_NOT_SUPPORTED)
                 }
                 parents.push(local_name.clone())
             }
             .End => {
+                if parents.len() == 2u64 { runtime_file = .None }
                 if (try parents.pop()).is_err() {
                     return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
                 }
@@ -830,6 +868,7 @@ pub fn actctx_manifest_parse(
     }
     result.dlls = actctx_build_string_section(result.files, [])
     result.classes = actctx_build_string_section([], classes)
+    result.winrt = actctx_build_runtime_section(result.files, runtime)
     result.libraries = actctx_build_library_section(libraries)
     .Ok(move result)
 }
@@ -915,6 +954,64 @@ priv fn actctx_build_string_section(
     sec
 }
 
+// Manifest files are names beneath this assembly, never alternate drives,
+// absolute paths, traversal components, wildcards or stream names.
+priv fn actctx_local_module(s: str) -> bool {
+    if s.is_empty() || s.len() >= 32768u64 { return false }
+    let start = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '\\' {
+            if start == i || s.byte(i - 1u64) == '.' || s.byte(i - 1u64) == ' ' { return false }
+            start = i + 1u64
+        } else if c <= 31u8 || c == ':' || c == '*' || c == '?' || c == '|' || c == '<' || c == '>' || c == '"' {
+            return false
+        }
+    }
+    start < s.len() && s.byte(s.len() - 1u64) != '.' && s.byte(s.len() - 1u64) != ' '
+}
+
+// Section 12 uses the string section header and index, then one shared
+// WCHAR module name per declaring file. All offsets are section-relative.
+// Layout reference: Wine 12.0-rc2 dlls/ntdll/actctx.c, activatable_class_data.
+priv fn actctx_build_runtime_section(files: [str], runtime: [RuntimeClass]) -> ActCtxSection {
+    let sec = actctx_section_empty()
+    let count = runtime.len()
+    if count == 0u64 { return move sec }
+    let header = 44u64
+    let key_size = 24u64
+    let strings = header + count * key_size
+    actctx_resize_zero(mut sec.bytes, strings)
+    let modules: Map<u64, (u64, u64)> = Map.new()
+    for item in runtime {
+        if !modules.contains(item.file) {
+            let pos = sec.bytes.len()
+            let len = actctx_append_wide(mut sec.bytes, files[item.file])
+            modules.insert(item.file, (pos, len))
+        }
+    }
+    sec.global_offset = strings
+    sec.global_len = sec.bytes.len() - strings
+    actctx_put_fields(mut sec.bytes, 0u64,
+        [0x64487353u64, header, 0u64, 0u64, 0u64, count, header, 0u64, 0u64, strings, sec.global_len])
+    actctx_align4(mut sec.bytes)
+    for i in 0u64..count {
+        let r = runtime[i]
+        let .Some((module, length)) = modules.lookup(r.file) else { return actctx_section_empty() }
+        let norm = actctx_ascii_upper_str(r.name)
+        let hash = actctx_hash_upper(norm)
+        let key = sec.bytes.len()
+        let size = actctx_append_wide(mut sec.bytes, r.name)
+        actctx_align4(mut sec.bytes)
+        let data = sec.bytes.len()
+        actctx_resize_zero(mut sec.bytes, data + 20u64)
+        actctx_put_fields(mut sec.bytes, data, [20u64, 0u64, length, module, r.model.to_u64()])
+        actctx_put_fields(mut sec.bytes, header + i * key_size, [hash.to_u64(), key, size, data, 20u64, 1u64])
+        sec.strings.insert(move norm, ActCtxSpan { offset: data, size: 20u64 })
+    }
+    move sec
+}
+
 priv fn actctx_build_library_section(libraries: [ActCtxLibrary]) -> ActCtxSection {
     let sec = actctx_section_empty()
     actctx_resize_zero(mut sec.bytes, 40u64)
@@ -928,6 +1025,7 @@ priv fn actctx_build_library_section(libraries: [ActCtxLibrary]) -> ActCtxSectio
     }
     actctx_align4(mut sec.bytes)
     let start = sec.bytes.len()
+    sec.global_offset = 40u64
     sec.global_len = start - 40u64
     actctx_put_fields(
         mut sec.bytes,

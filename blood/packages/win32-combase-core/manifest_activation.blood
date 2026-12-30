@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Application-local runtime classes. A loaded DLL must outlive every
+/// interface returned to guest code, including after the context is popped.
+namespace win32_combase_core
+
+priv fn runtime_server(path: str) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let .Some(st) = CombaseCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let known = st.runtime_modules.get_cloned_str(path)
+    CombaseCoreStateLease.put(move st)
+    if known is .Some(entry) { return .Ok(entry) }
+
+    // Loading a PE can run DllMain. Keep both loading and balancing any
+    // duplicate reference acquired by a concurrent lookup outside the lease.
+    let module = CombaseCoreHost.load_library_ex(path, 0u32)
+    if module == 0u64 { return .Err(REGDB_E_CLASSNOTREG) }
+    let entry = CombaseCoreHost.get_proc_address(module, "DllGetActivationFactory")
+    if entry == 0u64 || !CombaseCoreHost.is_module_code_live(module, entry) {
+        CombaseCoreHost.free_library(module)
+        return .Err(CLASS_E_CLASSNOTAVAILABLE)
+    }
+    let .Some(st2) = CombaseCoreStateLease.take() else {
+        CombaseCoreHost.free_library(module)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let prior = st2.runtime_modules.get_cloned_str(path)
+    if prior.is_none() { st2.runtime_modules.insert(path.clone(), entry) }
+    CombaseCoreStateLease.put(move st2)
+    if prior.is_some() { CombaseCoreHost.free_library(module) }
+    .Ok(prior ?? entry)
+}
+
+priv fn redirected_class_entry(name: u64) -> Result<Option<u64>, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease, win32_rt_base.GuestIo
+} {
+    let class_name = hstring_to_str_lossy(name)
+    if class_name.is_empty() { return .Ok(.None) }
+    let .Some(st) = CombaseCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let registered = find_ro_factory_callback(st, class_name).is_some()
+    let apartment = current_apartment_id(st)
+    CombaseCoreStateLease.put(move st)
+    if registered { return .Ok(.None) }
+    let (path, model) = match CombaseCoreHost.runtime_class_path(class_name) {
+        .Ok(.None) => return .Ok(.None)
+        .Ok(.Some(server)) => move server
+        .Err(hr) => return .Err(hr)
+    }
+    if model != 0u32 {
+        let .Some(apt) = apartment else { return .Err(CO_E_NOTINITIALIZED) }
+        // A cross-apartment call would require a marshaled proxy.
+        if apt.is_mta != (model == 2u32) { return .Err(RPC_E_WRONG_THREAD) }
+    }
+    match runtime_server(path) {
+        .Ok(va) => .Ok(.Some(va))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn query_redirected_factory(
+    entry: u64, name: u64, iid: Guid,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease, win32_rt_base.GuestIo
+} {
+    let .Some(tmp) = CombaseCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let scratch = alloc_scratch(mut tmp, 8u64)
+    CombaseCoreStateLease.put(move tmp)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(scratch, 0u64)
+    let result = invoke_fn_unlocked(entry, [name, scratch])
+    let factory = guest_rd_u64(scratch) ?? 0u64
+    if CombaseCoreStateLease.take() is .Some(done) {
+        free_scratch(mut done, scratch)
+        CombaseCoreStateLease.put(move done)
+    }
+    let .Some(raw) = result else { return .Err(E_NOTIMPL) }
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    if factory == 0u64 { return .Err(E_NOINTERFACE) }
+    defer { let _ = com_call_release_unlocked(factory) }
+    com_call_qi_unlocked(factory, iid)
+}
+
+priv fn try_runtime_activation(
+    name: u64, iid_va: u64, out_va: u64, create: bool,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease, win32_rt_base.GuestIo
+} {
+    if out_va == 0u64 || !guest_wr_u64(out_va, 0u64) { return .Handled(res_i32(E_POINTER)) }
+    let iid = if create { IID_IACTIVATION_FACTORY } else {
+        let .Some(g) = guest_read_guid_checked(iid_va) else { return .Handled(res_i32(E_INVALIDARG)) }
+        g
+    }
+    let entry = match redirected_class_entry(name) {
+        .Err(err) => return .Handled(res_i32(err))
+        .Ok(.None) => return .Fallback
+        .Ok(.Some(v)) => v
+    }
+    let obj = match query_redirected_factory(entry, name, iid) {
+        .Ok(p) => p
+        .Err(e) => return .Handled(res_i32(e))
+    }
+    if create {
+        defer { let _ = com_call_release_unlocked(obj) }
+        let .Ok(method) = com_read_slot(obj, 6u64) else { return .Handled(res_i32(E_NOTIMPL)) }
+        let .Some(rc) = invoke_fn_unlocked(method, [obj, out_va]) else { return .Handled(res_i32(E_NOTIMPL)) }
+        let hr = (rc & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        if hr < 0i32 { let _ = guest_wr_u64(out_va, 0u64) }
+        return .Handled(res_i32(hr))
+    }
+    if !guest_wr_u64(out_va, obj) {
+        let _ = com_call_release_unlocked(obj)
+        return .Handled(res_i32(E_POINTER))
+    }
+    .Handled(res_i32(S_OK))
+}

@@ -958,6 +958,31 @@ test "win32_ntdll_b atoms, resources, security descriptors, SIDs, AVL, and PE ch
     }
 }
 
+test "registration-free classes require a direct file and a local module" {
+    provide { NtdllBHost.Unavailable } {
+        assert actctx_local_module("lib\\widget.dll")
+        assert actctx_local_module("subdir/one.dll")
+        for path in ["", "C:\\file.dll", "\\\\host\\shared.dll", "../other.dll", "sub/../other.dll",
+                     "./lib.dll", "foo//other.dll", "bad.\\a.dll", "bad /a.dll", "file.dll:stream", "*.dll"] {
+            assert !actctx_local_module(path)
+        }
+        let asm = "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'"
+        let ns = " xmlns:r='urn:schemas-microsoft-com:winrt.v1'>"
+        let class = "<r:activatableClass name='Example.Valid' threadingModel='both'/>"
+        let header = "${asm}${ns}"
+        let xml = "${header}<file name='a.dll'>${class}</file></assembly>"
+        let .Ok(manifest) = actctx_manifest_parse(std.bytes.of_str(xml), "C:\\App\\test.manifest", "C:\\App\\") else {
+            assert false; return
+        }
+        assert manifest.winrt.strings.contains("EXAMPLE.VALID")
+        let text = "${header}${class}<file name='b.dll'><activatableClass name='Example.Bad'/></file></assembly>"
+        let .Ok(absent) = actctx_manifest_parse(std.bytes.of_str(text), "m", "app") else { assert false; return }
+        assert absent.winrt.strings.is_empty()
+        let repeated = "${header}<file name='lib.dll'>${class}${class}</file></assembly>"
+        assert actctx_manifest_parse(std.bytes.of_str(repeated), "m", "dir").is_err()
+    }
+}
+
 test "win32_ntdll_b activation contexts, sections, queries, and teardown" {
     provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         run_test_4()

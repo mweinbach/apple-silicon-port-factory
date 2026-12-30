@@ -77,6 +77,27 @@ are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_cove
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
 
+### Registration-free WinRT activation
+
+An explicit `CreateActCtxA/W` file manifest can bind WinRT runtime classes to
+guest DLLs. The ntdll activation stack owns the section 12 records and their
+file strings. `FindActCtxSectionStringW` can retain a context while a caller
+reads its records. COM looks up the current context on every request, including
+after a DLL is loaded. A nested null frame hides the outer binding.
+
+`RoGetActivationFactory` and `RoActivateInstance` resolve the declared file
+relative to the manifest and call its `DllGetActivationFactory` with the guest
+HSTRING. A guest server can call back into COM while the factory, interface
+query and release run. The loader keeps a reference per resolved server path
+until guest process teardown. STA and MTA declarations require a compatible
+apartment. A mismatched apartment gets `RPC_E_WRONG_THREAD`. This path covers
+explicit activation contexts and in-process servers. It does not supply
+cross-apartment proxies or infer a DLL name for an unregistered class.
+
+The `activation` OS guest checks factory identity, reference counts and an
+unaligned context stack. `activation_context` checks the keyed data, nested
+declarations, loader failures, apartment restrictions and instance creation.
+
 ### I/O completion ports and wait packets
 
 Unnamed NT ports and Win32 completion ports share the same queue in the runner.

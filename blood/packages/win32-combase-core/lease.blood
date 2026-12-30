@@ -833,6 +833,10 @@ pub fn try_dispatch_unlocked_io(
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }
+    // DllMain, DllGetActivationFactory and QueryInterface may all enter
+    // combase again. The outer call must not own the state lease here.
+    if id == 116u32 { return try_runtime_activation(a.rcx, 0u64, a.rdx, true) } // RoActivateInstance
+    if id == 121u32 { return try_runtime_activation(a.rcx, a.rdx, a.r8, false) } // RoGetActivationFactory
     if id == 27u32 {
         return .Handled(res_i32(co_get_treat_as_class(a.rcx, a.rdx)))
     }

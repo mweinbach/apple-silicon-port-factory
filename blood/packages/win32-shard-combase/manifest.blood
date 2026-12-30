@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Win64 registration-free WinRT lookup via the guest's native keyed-data
+/// API. The ntdll shard retains its context only until both strings are copied.
+/// Reference: ACTIVATION_CONTEXT_SECTION_KEYED_DATA and
+/// ACTIVATION_CONTEXT_DETAILED_INFORMATION, Windows SDK winnt.h.
+namespace win32_shard_combase
+
+priv fn wb_manifest_server(name: str) -> Result<Option<(str, u32)>, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if name.is_empty() || name.len() > 32766u64 { return .Ok(.None) }
+    let name_bytes = name.len() * 2u64 + 2u64
+    let .Some(sc) = wb_scratch_alloc(112u64 + name_bytes) else { return .Err(WB_E_OUTOFMEMORY) }
+    defer wb_scratch_free(sc)
+    let ustr = sc.0
+    let data = sc.0 + 16u64
+    let used = sc.0 + 96u64
+    let text = sc.0 + 112u64
+    let .Some(n) = wb_stage_utf16z(text, name_bytes, name) else { return .Err(WB_E_INVALIDARG) }
+    port_guest_mem.GuestMemSys.wr_u16(ustr, (n * 2u64).to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(ustr + 2u64, (n * 2u64 + 2u64).to_u16())
+    port_guest_mem.GuestMemSys.wr_u64(ustr + 8u64, text)
+    port_guest_mem.GuestMemSys.wr_u32(data, 72u32)
+    let .Some(found) = wb_dispatch_dll("ntdll.dll", "RtlFindActivationContextSectionString",
+        [1u64, 0u64, 12u64, ustr, data]) else { return .Ok(.None) }
+    let rc = wb_i32_lo(found)
+    if rc == -0x3FEA_FFF8i32 { return .Ok(.None) } // STATUS_SXS_KEY_NOT_FOUND
+    if rc != 0i32 { return .Err(WB_E_FAIL) }
+    let ctx = port_guest_mem.GuestMemSys.rd_u64(data + 56u64)
+    if ctx == 0u64 { return .Err(WB_E_FAIL) }
+    defer { let _ = wb_dispatch_dll("ntdll.dll", "RtlReleaseActivationContext", [ctx]) }
+
+    let record = port_guest_mem.GuestMemSys.rd_u64(data + 8u64)
+    let base = port_guest_mem.GuestMemSys.rd_u64(data + 40u64)
+    let size = port_guest_mem.GuestMemSys.rd_u32(data + 48u64).to_u64()
+    let .Ok(end) = try std.u64.checked_add(base, size) else { return .Err(WB_E_FAIL) }
+    if base == 0u64 || record < base || size < 20u64 || record > end - 20u64
+        || port_guest_mem.GuestMemSys.rd_u32(data + 16u64) < 20u32
+        || !wb_probe_span(record, 20u64, false) || port_guest_mem.GuestMemSys.rd_u32(record) != 20u32 {
+        return .Err(WB_E_FAIL)
+    }
+    let model = port_guest_mem.GuestMemSys.rd_u32(record + 16u64)
+    if model > 2u32 { return .Err(WB_E_FAIL) }
+    let len = port_guest_mem.GuestMemSys.rd_u32(record + 8u64).to_u64()
+    let off = port_guest_mem.GuestMemSys.rd_u32(record + 12u64).to_u64()
+    if len == 0u64 || (len & 1u64) != 0u64 || len > 65532u64 || off + len + 2u64 > size {
+        return .Err(WB_E_FAIL)
+    }
+    let .Some(module) = wb_read_wstr_n(base + off, len / 2u64) else { return .Err(WB_E_FAIL) }
+
+    // Resolve against the manifest's directory. Loading a bare basename
+    // would also search unrelated directories on the process DLL path.
+    let cap = 65_616u64 // 64-byte detailed header and one maximum-length path
+    let .Some(paths) = wb_scratch_alloc(cap) else { return .Err(WB_E_OUTOFMEMORY) }
+    defer wb_scratch_free(paths)
+    let buf = paths.0
+    let .Some(hr) = wb_dispatch_dll("ntdll.dll", "RtlQueryInformationActivationContext",
+        [0u64, ctx, 0u64, 2u64, buf, cap, used]) else { return .Err(WB_E_FAIL) }
+    if wb_i32_lo(hr) != 0i32 { return .Err(WB_E_FAIL) }
+    let chars = port_guest_mem.GuestMemSys.rd_u32(buf + 16u64).to_u64()
+    let path = port_guest_mem.GuestMemSys.rd_u64(buf + 40u64)
+    if chars == 0u64 || chars >= 32768u64 || path < buf || path > buf + cap - chars * 2u64 {
+        return .Err(WB_E_FAIL)
+    }
+    let .Some(manifest) = wb_read_wstr_n(path, chars) else { return .Err(WB_E_FAIL) }
+    let dir = 0u64
+    for i in 0u64..manifest.len() {
+        if manifest.byte(i) == '/' || manifest.byte(i) == '\\' { dir = i + 1u64 }
+    }
+    if dir == 0u64 { return .Err(WB_E_FAIL) }
+    let parent = manifest[0u64..dir]
+    .Ok(.Some(("${parent}${module}", model)))
+}

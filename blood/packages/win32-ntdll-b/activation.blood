@@ -127,6 +127,9 @@ priv fn actctx_free_manifest_sections(
     if m.classes.base_va != 0u64 {
         let _ = state_heap_free(mut st, m.classes.base_va)
     }
+    if m.winrt.base_va != 0u64 {
+        let _ = state_heap_free(mut st, m.winrt.base_va)
+    }
     if m.libraries.base_va != 0u64 {
         let _ = state_heap_free(mut st, m.libraries.base_va)
     }
@@ -143,6 +146,10 @@ pub fn actctx_install_manifest(
         return .Err(STATUS_NO_MEMORY)
     }
     if !actctx_publish_section_bytes(mut st, mut manifest.classes) {
+        actctx_free_manifest_sections(mut st, manifest)
+        return .Err(STATUS_NO_MEMORY)
+    }
+    if !actctx_publish_section_bytes(mut st, mut manifest.winrt) {
         actctx_free_manifest_sections(mut st, manifest)
         return .Err(STATUS_NO_MEMORY)
     }
@@ -628,6 +635,7 @@ priv fn actctx_publish_key(
     base: u64,
     byte_len: u64,
     global_len: u64,
+    global_offset: u64,
     span: ActCtxSpan,
     data: u64,
     size: u64,
@@ -642,7 +650,7 @@ priv fn actctx_publish_key(
     buf_wr_u64(mut out, 8u64, base + span.offset)
     buf_wr_u32(mut out, 16u64, low_u32(span.size))
     if global_len != 0u64 {
-        buf_wr_u64(mut out, 24u64, base + 40u64)
+        buf_wr_u64(mut out, 24u64, base + global_offset)
         buf_wr_u32(mut out, 32u64, low_u32(global_len))
     }
     buf_wr_u64(mut out, 40u64, base)
@@ -664,6 +672,11 @@ priv fn actctx_publish_key(
             e
         }
     }
+}
+
+priv fn actctx_string_span(section: ActCtxSection, text: str) -> Option<(u64, u64, u64, u64, ActCtxSpan)> {
+    let .Some(sp) = section.strings.lookup(text) else { return .None }
+    .Some((section.base_va, section.byte_len, section.global_len, section.global_offset, sp))
 }
 
 pub fn rtl_find_activation_context_section_string(
@@ -698,34 +711,16 @@ pub fn rtl_find_activation_context_section_string(
     let .Some(entry) = st.actctx_contexts.get_view(id) else {
         return STATUS_INVALID_HANDLE
     }
-    let found = false
-    let base: u64 = 0u64
-    let byte_len: u64 = 0u64
-    let global_len: u64 = 0u64
-    let span = ActCtxSpan {}
-    if kind == 2u32 {
-        if entry.manifest.dlls.strings.lookup(text) is .Some(sp) {
-            base = entry.manifest.dlls.base_va
-            byte_len = entry.manifest.dlls.byte_len
-            global_len = entry.manifest.dlls.global_len
-            span = sp
-            found = true
-        }
-    } else if kind == 3u32 {
-        if entry.manifest.classes.strings.lookup(text) is .Some(sp) {
-            base = entry.manifest.classes.base_va
-            byte_len = entry.manifest.classes.byte_len
-            global_len = entry.manifest.classes.global_len
-            span = sp
-            found = true
-        }
-    } else {
-        return STATUS_SXS_KEY_NOT_FOUND
+    // Copy the small span and offsets, so no map view outlives the read
+    // when publication takes an optional reference on this context.
+    let hit: Option<(u64, u64, u64, u64, ActCtxSpan)> = match kind {
+        2u32 => actctx_string_span(entry.manifest.dlls, text)
+        3u32 => actctx_string_span(entry.manifest.classes, text)
+        12u32 => actctx_string_span(entry.manifest.winrt, text)
+        _ => .None
     }
-    if !found {
-        return STATUS_SXS_KEY_NOT_FOUND
-    }
-    actctx_publish_key(mut st, id, flags, base, byte_len, global_len, span, data, size)
+    let .Some((base, len, global, off, span)) = hit else { return STATUS_SXS_KEY_NOT_FOUND }
+    actctx_publish_key(mut st, id, flags, base, len, global, off, span, data, size)
 }
 
 pub fn rtl_find_activation_context_section_guid(
@@ -762,7 +757,8 @@ pub fn rtl_find_activation_context_section_guid(
     let base = entry.manifest.libraries.base_va
     let byte_len = entry.manifest.libraries.byte_len
     let global_len = entry.manifest.libraries.global_len
-    actctx_publish_key(mut st, id, flags, base, byte_len, global_len, span, data, size)
+    let off = entry.manifest.libraries.global_offset
+    actctx_publish_key(mut st, id, flags, base, byte_len, global_len, off, span, data, size)
 }
 
 priv fn actctx_add_record_string(mut out: Vec<u8>, base: u64, field: u64, text: str) -> u64 {
