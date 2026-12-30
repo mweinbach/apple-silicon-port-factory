@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Linkless `aspf_z_*` C-ABI service and pure helpers for `port-zlib`.
+///
+/// Symbols resolve at final link time against `port-zlib` (`native/zlib_shim.c`
+/// + `-lz`), preserving a single global `z_stream` handle table.
+namespace port_zlib_abi
+
+pub const WINDOW_BITS_RAW: i32 = -15
+pub const ADLER32_INIT: u32 = 1
+
+pub shareable extern service Zlib {
+    fn compress_bound(src_len: u64) -> u64 = "aspf_z_compress_bound"
+    fn compress2(@ptr mut dst: [u8], mut out_len: u64, @ptr src: [u8], src_len: u64, level: i32) -> i32 = "aspf_z_compress2"
+    fn uncompress(@ptr mut dst: [u8], mut out_len: u64, @ptr src: [u8], src_len: u64) -> i32 = "aspf_z_uncompress"
+    fn crc32(crc: u32, @ptr buf: [u8], len: u32) -> u32 = "aspf_z_crc32"
+    fn adler32(adler: u32, @ptr buf: [u8], len: u32) -> u32 = "aspf_z_adler32"
+    fn version() -> Option<str> = "aspf_z_version"
+
+    fn inflate_new(window_bits: i32, mut out_rc: i32) -> u64 = "aspf_z_inflate_new"
+    fn inflate_set_dict(strm: u64, @ptr dict: [u8], len: u32) -> i32 = "aspf_z_inflate_set_dict"
+    fn inflate_reset(strm: u64, window_bits: i32) -> i32 = "aspf_z_inflate_reset"
+    fn inflate_reset_keep(strm: u64) -> i32 = "aspf_z_inflate_reset_keep"
+    fn inflate_step(
+        strm: u64,
+        @ptr in_buf: [u8], in_len: u32, mut in_consumed: u32,
+        @ptr mut out_buf: [u8], out_len: u32, mut out_written: u32,
+        flush: i32, mut out_adler: u32
+    ) -> i32 = "aspf_z_inflate_step"
+    fn inflate_free(strm: u64) -> i32 = "aspf_z_inflate_free"
+
+    fn deflate_new(level: i32, window_bits: i32, mem_level: i32, strategy: i32, mut out_rc: i32) -> u64 = "aspf_z_deflate_new"
+    fn deflate_set_dict(strm: u64, @ptr dict: [u8], len: u32) -> i32 = "aspf_z_deflate_set_dict"
+    fn deflate_set_gzip_header(
+        strm: u64, text: i32, mtime: u32, os: i32,
+        @ptr name_z: Option<[u8]>, @ptr comment_z: Option<[u8]>
+    ) -> i32 = "aspf_z_deflate_set_gzip_header"
+    fn deflate_clear_gzip_header(strm: u64) -> i32 = "aspf_z_deflate_clear_gzip_header"
+    fn deflate_params(
+        strm: u64, level: i32, strategy: i32,
+        @ptr mut out_buf: [u8], out_len: u32, mut out_written: u32
+    ) -> i32 = "aspf_z_deflate_params"
+    fn deflate_reset(strm: u64) -> i32 = "aspf_z_deflate_reset"
+    fn deflate_step(
+        strm: u64,
+        @ptr in_buf: [u8], in_len: u32, mut in_consumed: u32,
+        @ptr mut out_buf: [u8], out_len: u32, mut out_written: u32,
+        flush: i32, mut out_adler: u32
+    ) -> i32 = "aspf_z_deflate_step"
+    fn deflate_free(strm: u64) -> i32 = "aspf_z_deflate_free"
+
+    fn stream_stats(strm: u64, mut total_in: u64, mut total_out: u64, mut adler: u32) -> i32 = "aspf_z_stream_stats"
+}
+
+pub fn version() -> str needs { Zlib } {
+    Zlib.version() ?? ""
+}
+
+pub fn compress_bound(src_len: u64) -> u64 needs { Zlib } {
+    Zlib.compress_bound(src_len)
+}
+
+pub fn adler32_from(adler: u32, data: [u8]) -> u32 needs { Zlib } {
+    if data.is_empty() { return adler }
+    let acc = adler
+    let off: u64 = 0u64
+    let n = data.len()
+    let chunk_max: u64 = 0x4000_0000u64
+    while off < n {
+        let take = std.num.min(n - off, chunk_max)
+        acc = Zlib.adler32(acc, data[off..(off + take)], take.to_u32())
+        off += take
+    }
+    acc
+}
+
+pub fn adler32(data: [u8]) -> u32 needs { Zlib } {
+    adler32_from(ADLER32_INIT, data)
+}

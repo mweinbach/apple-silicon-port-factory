@@ -124,7 +124,7 @@ pub fn mszip_decompress_block(
     compressed: [u8],
     expected_uncomp: u64,
     prev_history: [u8],
-) -> Result<Vec<u8>, i32> needs { port_zlib.Zlib } {
+) -> Result<Vec<u8>, i32> needs { port_zlib_abi.Zlib } {
     if expected_uncomp > CB_MAX_CHUNK || compressed.len() < 2u64 {
         return .Err(FDIERROR_CORRUPT_CABINET)
     }
@@ -135,17 +135,17 @@ pub fn mszip_decompress_block(
         return .Ok([])
     }
     let rc: i32 = 0
-    let raw = port_zlib.Zlib.inflate_new(port_zlib.WINDOW_BITS_RAW, mut rc)
+    let raw = port_zlib_abi.Zlib.inflate_new(port_zlib_abi.WINDOW_BITS_RAW, mut rc)
     if raw == 0u64 || rc != Z_OK {
-        if raw != 0u64 { let _ = port_zlib.Zlib.inflate_free(raw) }
+        if raw != 0u64 { let _ = port_zlib_abi.Zlib.inflate_free(raw) }
         return .Err(FDIERROR_ALLOC_FAIL)
     }
     if prev_history.len() > 0u64 {
         let dstart = sat_sub_u64(prev_history.len(), CB_MAX_CHUNK)
         let dict = prev_history[dstart..prev_history.len()]
-        let drc = port_zlib.Zlib.inflate_set_dict(raw, dict, dict.len().to_u32())
+        let drc = port_zlib_abi.Zlib.inflate_set_dict(raw, dict, dict.len().to_u32())
         if drc != Z_OK {
-            let _ = port_zlib.Zlib.inflate_free(raw)
+            let _ = port_zlib_abi.Zlib.inflate_free(raw)
             return .Err(FDIERROR_CORRUPT_CABINET)
         }
     }
@@ -156,17 +156,17 @@ pub fn mszip_decompress_block(
     let written: u32 = 0u32
     let adler: u32 = 0u32
     let irc = if payload.len() == 0u64 {
-        port_zlib.Zlib.inflate_step(
+        port_zlib_abi.Zlib.inflate_step(
             raw, dummy, 0u32, mut consumed, mut out.view_of_mut(), expected_uncomp.to_u32(), mut written,
             Z_FINISH, mut adler,
         )
     } else {
-        port_zlib.Zlib.inflate_step(
+        port_zlib_abi.Zlib.inflate_step(
             raw, payload, payload.len().to_u32(), mut consumed, mut out.view_of_mut(), expected_uncomp.to_u32(), mut written,
             Z_FINISH, mut adler,
         )
     }
-    let _ = port_zlib.Zlib.inflate_free(raw)
+    let _ = port_zlib_abi.Zlib.inflate_free(raw)
     if (irc == Z_STREAM_END || irc == Z_OK) && written.to_u64() == expected_uncomp {
         .Ok(move out)
     } else {
@@ -175,12 +175,12 @@ pub fn mszip_decompress_block(
 }
 
 /// Compress one block (`<= 32 KiB`) into MSZIP format (`'C','K'` + raw DEFLATE).
-pub fn mszip_compress_block(uncompressed: [u8]) -> Option<Vec<u8>> needs { port_zlib.Zlib } {
+pub fn mszip_compress_block(uncompressed: [u8]) -> Option<Vec<u8>> needs { port_zlib_abi.Zlib } {
     if uncompressed.len() > CB_MAX_CHUNK { return .None }
     let rc: i32 = 0
-    let raw = port_zlib.Zlib.deflate_new(-1, port_zlib.WINDOW_BITS_RAW, 8, Z_DEFAULT_STRATEGY, mut rc)
+    let raw = port_zlib_abi.Zlib.deflate_new(-1, port_zlib_abi.WINDOW_BITS_RAW, 8, Z_DEFAULT_STRATEGY, mut rc)
     if raw == 0u64 || rc != Z_OK {
-        if raw != 0u64 { let _ = port_zlib.Zlib.deflate_free(raw) }
+        if raw != 0u64 { let _ = port_zlib_abi.Zlib.deflate_free(raw) }
         return .None
     }
     let cap = uncompressed.len() + 128u64
@@ -190,17 +190,17 @@ pub fn mszip_compress_block(uncompressed: [u8]) -> Option<Vec<u8>> needs { port_
     let written: u32 = 0u32
     let adler: u32 = 0u32
     let drc = if uncompressed.len() == 0u64 {
-        port_zlib.Zlib.deflate_step(
+        port_zlib_abi.Zlib.deflate_step(
             raw, dummy, 0u32, mut consumed, mut body.view_of_mut(), cap.to_u32(), mut written,
             Z_FINISH, mut adler,
         )
     } else {
-        port_zlib.Zlib.deflate_step(
+        port_zlib_abi.Zlib.deflate_step(
             raw, uncompressed, uncompressed.len().to_u32(), mut consumed, mut body.view_of_mut(), cap.to_u32(), mut written,
             Z_FINISH, mut adler,
         )
     }
-    let _ = port_zlib.Zlib.deflate_free(raw)
+    let _ = port_zlib_abi.Zlib.deflate_free(raw)
     if drc != Z_STREAM_END { return .None }
     let w = written.to_u64()
     let out = std.bytes.Bytes.with_capacity(2u64 + w)
@@ -230,7 +230,7 @@ pub fn cab_dll_get_version(info_va: u64) needs { port_guest_mem.GuestMemSys } {
 // Windows Compression API (CABINET.30/33/35/40/43/45)
 // ---------------------------------------------------------------------------
 
-priv fn mszip_compress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> needs { port_zlib.Zlib } {
+priv fn mszip_compress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> needs { port_zlib_abi.Zlib } {
     if raw {
         if input.len() > CB_MAX_CHUNK { return .Err(ERROR_INVALID_PARAMETER) }
         return match mszip_compress_block(input) {
@@ -255,15 +255,15 @@ priv fn mszip_compress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> ne
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
-priv fn mszip_decompress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> needs { port_zlib.Zlib } {
+priv fn mszip_decompress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> needs { port_zlib_abi.Zlib } {
     if raw {
         if input.len() < 2u64 || input[0u64] != 'C' || input[1u64] != 'K' {
             return .Err(ERROR_INVALID_DATA)
         }
         let rc: i32 = 0
-        let z = port_zlib.Zlib.inflate_new(port_zlib.WINDOW_BITS_RAW, mut rc)
+        let z = port_zlib_abi.Zlib.inflate_new(port_zlib_abi.WINDOW_BITS_RAW, mut rc)
         if z == 0u64 || rc != Z_OK {
-            if z != 0u64 { let _ = port_zlib.Zlib.inflate_free(z) }
+            if z != 0u64 { let _ = port_zlib_abi.Zlib.inflate_free(z) }
             return .Err(ERROR_OUTOFMEMORY)
         }
         let payload = input[2u64..input.len()]
@@ -273,17 +273,17 @@ priv fn mszip_decompress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> 
         let written: u32 = 0u32
         let adler: u32 = 0u32
         let irc = if payload.len() == 0u64 {
-            port_zlib.Zlib.inflate_step(
+            port_zlib_abi.Zlib.inflate_step(
                 z, dummy, 0u32, mut consumed, mut out.view_of_mut(), CB_MAX_CHUNK.to_u32(), mut written,
                 Z_FINISH, mut adler,
             )
         } else {
-            port_zlib.Zlib.inflate_step(
+            port_zlib_abi.Zlib.inflate_step(
                 z, payload, payload.len().to_u32(), mut consumed, mut out.view_of_mut(), CB_MAX_CHUNK.to_u32(), mut written,
                 Z_FINISH, mut adler,
             )
         }
-        let _ = port_zlib.Zlib.inflate_free(z)
+        let _ = port_zlib_abi.Zlib.inflate_free(z)
         if irc != Z_STREAM_END && irc != Z_OK { return .Err(ERROR_INVALID_DATA) }
         return .Ok(clone_u8_slice(out.view_of()[0u64..written.to_u64()]))
     }
@@ -349,7 +349,7 @@ pub fn cab_compress(
     dst_va: u64,
     dst_size: u64,
     out_size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     if out_size_va == 0u64 || (src_size > 0u64 && src_va == 0u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -431,7 +431,7 @@ pub fn cab_decompress(
     dst_va: u64,
     dst_size: u64,
     out_size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     if out_size_va == 0u64 || src_va == 0u64 || src_size == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -889,7 +889,7 @@ priv fn decompress_folder_range(
     mut cab_paths: Vec<str>,
     fol_idx: u64,
     need_end: u64,
-) -> Result<Vec<u8>, i32> needs { port_zlib.Zlib, Middleware1Host } {
+) -> Result<Vec<u8>, i32> needs { port_zlib_abi.Zlib, Middleware1Host } {
     if fol_idx >= cabs[0u64].folders.len() { return .Err(FDIERROR_CORRUPT_CABINET) }
     let comp_kind = cabs[0u64].folders[fol_idx].comp_type & TCOMP_MASK_TYPE
     let out = std.bytes.Bytes.new()
@@ -992,7 +992,7 @@ pub fn cab_extract(
     mut st: Middleware1State,
     dest_va: u64,
     cab_name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     if dest_va == 0u64 || cab_name_va == 0u64 { return E_INVALIDARG_U32 }
     let .Some(cab_path) = guest_rd_cstr_opt(cab_name_va) else { return E_INVALIDARG_U32 }
     let perf_va = dest_va + SESS_OFF_ERROR

@@ -1014,7 +1014,7 @@ globalize_static_aot_symbols() {
         return 0
     fi
     local local_syms=""
-    local_syms="$(printf '%s\n' "$nm_out" | awk 'NF >= 2 && $(NF-1) == "t" && ($NF == "_port_static_aot_register_desc" || $NF == "_port_static_aot_host_xfer") { print $NF }' | sort -u)"
+    local_syms="$(printf '%s\n' "$nm_out" | awk 'NF >= 2 && $(NF-1) == "t" && ($NF == "_port_static_aot_register_desc" || $NF == "_port_static_aot_host_xfer" || $NF ~ /^_aspf_(z|bc)_/) { print $NF }' | sort -u)"
     if [ -z "$local_syms" ]; then
         return 0
     fi
@@ -1023,11 +1023,12 @@ globalize_static_aot_symbols() {
         echo "[build_ios_staticlibs] warning: llvm-objcopy not found; leaving localized static AOT symbols in $(basename "$archive") as local 't' (set LLVM_OBJCOPY or install llvm/swiftly)" >&2
         return 0
     fi
-    echo "[build_ios_staticlibs] globalizing static AOT symbols in $(basename "$archive") via ${objcopy_bin}" >&2
-    "$objcopy_bin" \
-        --globalize-symbol=_port_static_aot_register_desc \
-        --globalize-symbol=_port_static_aot_host_xfer \
-        "$archive"
+    echo "[build_ios_staticlibs] globalizing static AOT and shared C-ABI symbols in $(basename "$archive") via ${objcopy_bin}" >&2
+    local sym_file=""
+    sym_file="$(mktemp "${TMPDIR:-/tmp}/aspf-globalize.XXXXXX")"
+    printf '%s\n' "$local_syms" > "$sym_file"
+    "$objcopy_bin" --globalize-symbols="$sym_file" "$archive"
+    rm -f "$sym_file"
     xcrun ranlib "$archive"
 }
 

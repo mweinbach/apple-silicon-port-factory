@@ -56,12 +56,12 @@ pub struct ZlibStreamEntry {
 }
 
 /// Release the underlying `port_zlib` stream handle (used on `End` and `.destroy()`).
-pub fn zlib_close_raw(entry: ZlibStreamEntry) needs { port_zlib.Zlib } {
+pub fn zlib_close_raw(entry: ZlibStreamEntry) needs { port_zlib_abi.Zlib } {
     if entry.raw == 0u64 { return }
     if entry.is_deflate {
-        let _ = port_zlib.Zlib.deflate_free(entry.raw)
+        let _ = port_zlib_abi.Zlib.deflate_free(entry.raw)
     } else {
-        let _ = port_zlib.Zlib.inflate_free(entry.raw)
+        let _ = port_zlib_abi.Zlib.inflate_free(entry.raw)
     }
 }
 
@@ -73,11 +73,11 @@ priv fn check_zlib_version_and_size(version_va: u64, stream_size: i32) -> bool n
     first == '1'
 }
 
-priv fn sync_stats_from_raw(raw: u64, strm_va: u64) needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+priv fn sync_stats_from_raw(raw: u64, strm_va: u64) needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
     let total_in: u64 = 0u64
     let total_out: u64 = 0u64
     let adler: u32 = 0u32
-    let rc = port_zlib.Zlib.stream_stats(raw, mut total_in, mut total_out, mut adler)
+    let rc = port_zlib_abi.Zlib.stream_stats(raw, mut total_in, mut total_out, mut adler)
     if rc == Z_OK {
         let _ = guest_wr_u32(strm_va + ZS_OFF_TOTAL_IN, low_u32(total_in))
         let _ = guest_wr_u32(strm_va + ZS_OFF_TOTAL_OUT, low_u32(total_out))
@@ -86,15 +86,15 @@ priv fn sync_stats_from_raw(raw: u64, strm_va: u64) needs { port_guest_mem.Guest
 }
 
 /// `zlibVersion`: returns an interned NUL-terminated host `libz` version string.
-pub fn zlib_version(mut st: Middleware1State) -> u64 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
-    let v = port_zlib.version()
+pub fn zlib_version(mut st: Middleware1State) -> u64 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
+    let v = port_zlib_abi.version()
     let text = if v.is_empty() { "1.2.12" } else { v }
     intern_guest_cstr(mut st, text)
 }
 
 /// `Cr_z_compressBound`: upper bound on compressed size for `source_len` bytes.
-pub fn zlib_compress_bound(source_len: u32) -> u32 needs { port_zlib.Zlib } {
-    low_u32(port_zlib.compress_bound(source_len.to_u64()))
+pub fn zlib_compress_bound(source_len: u32) -> u32 needs { port_zlib_abi.Zlib } {
+    low_u32(port_zlib_abi.compress_bound(source_len.to_u64()))
 }
 
 /// `Cr_z_adler32`: Adler-32 checksum over guest buffer (`NULL` returns `1`).
@@ -102,9 +102,9 @@ pub fn zlib_adler32(
     adler: u32,
     buf_va: u64,
     len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     if buf_va == 0u64 {
-        return port_zlib.ADLER32_INIT
+        return port_zlib_abi.ADLER32_INIT
     }
     if len == 0u32 {
         return adler
@@ -121,7 +121,7 @@ pub fn zlib_adler32(
         let .Ok(_) = (try port_guest_mem.read_into(buf_va + off, mut scratch.items.slice_mut(0u64, take))) else {
             break
         }
-        acc = port_zlib.Zlib.adler32(acc, scratch.view_of()[0u64..take], take.to_u32())
+        acc = port_zlib_abi.Zlib.adler32(acc, scratch.view_of()[0u64..take], take.to_u32())
         off += take
     }
     acc
@@ -134,7 +134,7 @@ pub fn zlib_inflate_init2(
     window_bits: i32,
     version_va: u64,
     stream_size: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
     if !check_zlib_version_and_size(version_va, stream_size) {
         return Z_VERSION_ERROR
     }
@@ -142,17 +142,17 @@ pub fn zlib_inflate_init2(
         return Z_STREAM_ERROR
     }
     let rc: i32 = 0
-    let raw = port_zlib.Zlib.inflate_new(window_bits, mut rc)
+    let raw = port_zlib_abi.Zlib.inflate_new(window_bits, mut rc)
     if raw == 0u64 || rc != Z_OK {
         if raw != 0u64 {
-            let _ = port_zlib.Zlib.inflate_free(raw)
+            let _ = port_zlib_abi.Zlib.inflate_free(raw)
         }
         let _ = guest_wr_u64(strm_va + ZS_OFF_STATE, 0u64)
         return if rc != Z_OK { rc } else { Z_MEM_ERROR }
     }
     let id = alloc_handle(mut st)
     if id == 0u64 {
-        let _ = port_zlib.Zlib.inflate_free(raw)
+        let _ = port_zlib_abi.Zlib.inflate_free(raw)
         let _ = guest_wr_u64(strm_va + ZS_OFF_STATE, 0u64)
         return Z_MEM_ERROR
     }
@@ -177,7 +177,7 @@ pub fn zlib_deflate_init2(
     strategy: i32,
     version_va: u64,
     stream_size: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
     if !check_zlib_version_and_size(version_va, stream_size) {
         return Z_VERSION_ERROR
     }
@@ -185,17 +185,17 @@ pub fn zlib_deflate_init2(
         return Z_STREAM_ERROR
     }
     let rc: i32 = 0
-    let raw = port_zlib.Zlib.deflate_new(level, window_bits, mem_level, strategy, mut rc)
+    let raw = port_zlib_abi.Zlib.deflate_new(level, window_bits, mem_level, strategy, mut rc)
     if raw == 0u64 || rc != Z_OK {
         if raw != 0u64 {
-            let _ = port_zlib.Zlib.deflate_free(raw)
+            let _ = port_zlib_abi.Zlib.deflate_free(raw)
         }
         let _ = guest_wr_u64(strm_va + ZS_OFF_STATE, 0u64)
         return if rc != Z_OK { rc } else { Z_MEM_ERROR }
     }
     let id = alloc_handle(mut st)
     if id == 0u64 {
-        let _ = port_zlib.Zlib.deflate_free(raw)
+        let _ = port_zlib_abi.Zlib.deflate_free(raw)
         let _ = guest_wr_u64(strm_va + ZS_OFF_STATE, 0u64)
         return Z_MEM_ERROR
     }
@@ -214,7 +214,7 @@ priv fn zlib_step_common(
     strm_va: u64,
     flush: i32,
     want_deflate: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     if strm_va == 0u64 || !guest_span_ok(strm_va, WIN_ZSTREAM_LEN) {
         return Z_STREAM_ERROR
     }
@@ -264,14 +264,14 @@ priv fn zlib_step_common(
         let written: u32 = 0u32
         let adler: u32 = 0u32
         let rc = if want_deflate {
-            port_zlib.Zlib.deflate_step(
+            port_zlib_abi.Zlib.deflate_step(
                 entry.raw,
                 in_buf.view_of(), take_in.to_u32(), mut consumed,
                 mut out_buf.view_of_mut(), take_out.to_u32(), mut written,
                 eff_flush, mut adler,
             )
         } else {
-            port_zlib.Zlib.inflate_step(
+            port_zlib_abi.Zlib.inflate_step(
                 entry.raw,
                 in_buf.view_of(), take_in.to_u32(), mut consumed,
                 mut out_buf.view_of_mut(), take_out.to_u32(), mut written,
@@ -339,7 +339,7 @@ pub fn zlib_inflate(
     st: Middleware1State,
     strm_va: u64,
     flush: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     zlib_step_common(st, strm_va, flush, false)
 }
 
@@ -348,7 +348,7 @@ pub fn zlib_deflate(
     st: Middleware1State,
     strm_va: u64,
     flush: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     zlib_step_common(st, strm_va, flush, true)
 }
 
@@ -356,7 +356,7 @@ pub fn zlib_deflate(
 pub fn zlib_inflate_end(
     mut st: Middleware1State,
     strm_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
     if strm_va == 0u64 || !guest_span_ok(strm_va, WIN_ZSTREAM_LEN) {
         return Z_STREAM_ERROR
     }
@@ -365,17 +365,17 @@ pub fn zlib_inflate_end(
     let .Some(entry) = st.zlib_streams.remove(id) else { return Z_STREAM_ERROR }
     let _ = guest_wr_u64(strm_va + ZS_OFF_STATE, 0u64)
     if entry.is_deflate {
-        let _ = port_zlib.Zlib.deflate_free(entry.raw)
+        let _ = port_zlib_abi.Zlib.deflate_free(entry.raw)
         return Z_STREAM_ERROR
     }
-    port_zlib.Zlib.inflate_free(entry.raw)
+    port_zlib_abi.Zlib.inflate_free(entry.raw)
 }
 
 /// `Cr_z_deflateEnd`.
 pub fn zlib_deflate_end(
     mut st: Middleware1State,
     strm_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
     if strm_va == 0u64 || !guest_span_ok(strm_va, WIN_ZSTREAM_LEN) {
         return Z_STREAM_ERROR
     }
@@ -384,10 +384,10 @@ pub fn zlib_deflate_end(
     let .Some(entry) = st.zlib_streams.remove(id) else { return Z_STREAM_ERROR }
     let _ = guest_wr_u64(strm_va + ZS_OFF_STATE, 0u64)
     if !entry.is_deflate {
-        let _ = port_zlib.Zlib.inflate_free(entry.raw)
+        let _ = port_zlib_abi.Zlib.inflate_free(entry.raw)
         return Z_STREAM_ERROR
     }
-    port_zlib.Zlib.deflate_free(entry.raw)
+    port_zlib_abi.Zlib.deflate_free(entry.raw)
 }
 
 priv fn read_cstr_z_opt(va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
@@ -405,7 +405,7 @@ pub fn zlib_deflate_set_header(
     st: Middleware1State,
     strm_va: u64,
     head_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
     if strm_va == 0u64 || !guest_span_ok(strm_va, WIN_ZSTREAM_LEN) {
         return Z_STREAM_ERROR
     }
@@ -414,7 +414,7 @@ pub fn zlib_deflate_set_header(
     let .Some(entry) = st.zlib_streams.lookup(id) else { return Z_STREAM_ERROR }
     if !entry.is_deflate { return Z_STREAM_ERROR }
     if head_va == 0u64 {
-        return port_zlib.Zlib.deflate_clear_gzip_header(entry.raw)
+        return port_zlib_abi.Zlib.deflate_clear_gzip_header(entry.raw)
     }
     if !guest_span_ok(head_va, WIN_GZ_HEADER_LEN) {
         return Z_STREAM_ERROR
@@ -429,12 +429,12 @@ pub fn zlib_deflate_set_header(
     let text_flag: i32 = if text != 0 { 1 } else { 0 }
     match name_z {
         .None => match comment_z {
-            .None => port_zlib.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .None, .None)
-            .Some(cb) => port_zlib.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .None, .Some(cb.view_of()))
+            .None => port_zlib_abi.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .None, .None)
+            .Some(cb) => port_zlib_abi.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .None, .Some(cb.view_of()))
         }
         .Some(nb) => match comment_z {
-            .None => port_zlib.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .Some(nb.view_of()), .None)
-            .Some(cb) => port_zlib.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .Some(nb.view_of()), .Some(cb.view_of()))
+            .None => port_zlib_abi.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .Some(nb.view_of()), .None)
+            .Some(cb) => port_zlib_abi.Zlib.deflate_set_gzip_header(entry.raw, text_flag, mtime, os, .Some(nb.view_of()), .Some(cb.view_of()))
         }
     }
 }

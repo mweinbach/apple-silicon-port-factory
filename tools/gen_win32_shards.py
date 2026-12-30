@@ -33,6 +33,25 @@ BANNER = (
 )
 
 
+
+def ordered_unique(items: list[str]) -> list[str]:
+    out: list[str] = []
+    for it in items:
+        if it not in out:
+            out.append(it)
+    return out
+
+
+def shard_extra_needs(shard: dict) -> list[str]:
+    return ordered_unique([s for p in shard["packages"] for s in p.get("extra_needs", [])])
+
+
+def eager_extra_needs(shard: dict) -> list[str]:
+    return ordered_unique(
+        [s for p in shard["packages"] if p.get("eager_data") for s in p.get("extra_needs", [])]
+    )
+
+
 def slot_const(pkg: dict) -> str:
     return f"SLOT_{pkg['short'].upper()}"
 
@@ -126,6 +145,8 @@ def render_package_blood(shard: dict) -> str:
         '        Dep { name: "win32_rt_base", allow_ffi: true }',
         '        Dep { name: "port_wave_abi", allow_ffi: true }',
     ]
+    for ed in shard.get("abi_deps", []):
+        lines.append(f'        Dep {{ name: "{ed}", allow_ffi: true }}')
     for p in pkgs:
         lines.append(f'        Dep {{ name: "{p["mod"]}", allow_ffi: true }}')
     lines.extend(["    ]", "}", ""])
@@ -138,6 +159,9 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
     desc = shard["description"]
     pkgs = shard["packages"]
     has_ole32_b = any(p["va_pred"] == "ole32_b_ranges" for p in pkgs)
+    x_needs = shard_extra_needs(shard)
+    mem_needs = ", ".join(["port_guest_mem.GuestMemSys", *x_needs])
+    disp_needs = ", ".join(["port_guest_mem.GuestMemSys", "port_wave_abi.WaveHostSys", *x_needs])
     mask = spec["band_prefix_mask"]
     val = spec["band_prefix_val"]
     stride = spec["band_stride"]
@@ -219,7 +243,7 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
             "    }",
             "}",
             "",
-            "priv fn destroy_table(tbl: port_wave_abi.ShardPkgTable) needs { port_guest_mem.GuestMemSys } {",
+            f"priv fn destroy_table(tbl: port_wave_abi.ShardPkgTable) needs {{ {mem_needs} }} {{",
             "    tbl.begin_destroy()",
         ]
     )
@@ -239,7 +263,7 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
             "    let _ = tbl.take<port_wave_abi.FlatExportTable>(SLOT_EXPORTS)",
             "}",
             "",
-            "priv fn create_impl() -> u64 needs { port_guest_mem.GuestMemSys } {",
+            f"priv fn create_impl() -> u64 needs {{ {mem_needs} }} {{",
             "    let .Some(tbl) = build_shard_table() else { return 0u64 }",
             "    port_wave_abi.shared_table_create(move tbl)",
             "}",
@@ -300,7 +324,7 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
             "    h: u64,",
             "    req_ptr: u64,",
             "    rep_ptr: u64,",
-            ") -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {",
+            f") -> i32 needs {{ {disp_needs} }} {{",
             "    if h == 0u64 || req_ptr == 0u64 || rep_ptr == 0u64 {",
             "        return port_wave_abi.WAVE_DISPATCH_INVALID",
             "    }",
@@ -336,7 +360,7 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
             "    }",
             "}",
             "",
-            "priv fn destroy_impl(h: u64) needs { port_guest_mem.GuestMemSys } {",
+            f"priv fn destroy_impl(h: u64) needs {{ {mem_needs} }} {{",
             "    if h == 0u64 { return }",
             "    let .Some(sh) = port_wave_abi.shared_table_destroy(h) else { return }",
             "    sh.with { tbl => destroy_table(tbl) }",
@@ -368,7 +392,7 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
             "/// Create a shard instance backed by per-package `std.hot` slots (`0` on failure).",
             f'@export("{pfx}_create")',
             f"pub fn {pfx}_create() -> u64 {{",
-            "    provide { port_guest_mem.GuestMemSys } { create_impl() }",
+            f"    provide {{ {mem_needs} }} {{ create_impl() }}",
             "}",
             "",
             "/// Return the number of flattened export records for `h` (`0` if invalid/busy).",
@@ -394,7 +418,7 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
             "/// Dispatch one `WaveCallReq` at `req_ptr` and write `WaveCallReply` to `rep_ptr`.",
             f'@export("{pfx}_dispatch")',
             f"pub fn {pfx}_dispatch(h: u64, req_ptr: u64, rep_ptr: u64) -> i32 {{",
-            "    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {",
+            f"    provide {{ {disp_needs} }} {{",
             "        dispatch_impl(h, req_ptr, rep_ptr)",
             "    }",
             "}",
@@ -402,7 +426,7 @@ def render_lib_blood(spec: dict, shard: dict) -> str:
             "/// Destroy all initialized package states and invalidate shard handle `h`.",
             f'@export("{pfx}_destroy")',
             f"pub fn {pfx}_destroy(h: u64) {{",
-            "    provide { port_guest_mem.GuestMemSys } { destroy_impl(h) }",
+            f"    provide {{ {mem_needs} }} {{ destroy_impl(h) }}",
             "}",
             "",
         ]
@@ -447,6 +471,10 @@ def render_register_blood(shard: dict) -> str:
     ns = shard["namespace"]
     pkgs = shard["packages"]
     eager = [p for p in pkgs if p["eager_data"]]
+    e_needs = eager_extra_needs(shard)
+    s_needs = shard_extra_needs(shard)
+    eager_mem_needs = ", ".join(["port_guest_mem.GuestMemSys", *e_needs])
+    build_mem_needs = ", ".join(["port_guest_mem.GuestMemSys", *s_needs])
     has_fixed_16 = any(p.get("data_size_mode") == "fixed_16" for p in eager)
     reg_needs_mem = any(p["reg_args"] in ("reg_mut_st", "mut_st_reg") for p in eager)
     ann_needs_mem = any(p.get("data_exports_mut", False) for p in eager)
@@ -472,7 +500,7 @@ def render_register_blood(shard: dict) -> str:
                 "    }",
                 "}",
                 "",
-                "priv fn destroy_eager(mut e: EagerStates) needs { port_guest_mem.GuestMemSys } {",
+                f"priv fn destroy_eager(mut e: EagerStates) needs {{ {eager_mem_needs} }} {{",
             ]
         )
         for p in reversed(eager):
@@ -551,7 +579,7 @@ def render_register_blood(shard: dict) -> str:
 
         lines.extend(
             [
-                "priv fn build_shard_table() -> Option<port_wave_abi.ShardPkgTable> needs { port_guest_mem.GuestMemSys } {",
+                f"priv fn build_shard_table() -> Option<port_wave_abi.ShardPkgTable> needs {{ {build_mem_needs} }} {{",
                 "    let e = empty_eager()",
                 "    if !init_eager(mut e) {",
                 "        destroy_eager(mut e)",
@@ -605,7 +633,7 @@ def render_register_blood(shard: dict) -> str:
                 "    true",
                 "}",
                 "",
-                "priv fn build_shard_table() -> Option<port_wave_abi.ShardPkgTable> needs { port_guest_mem.GuestMemSys } {",
+                f"priv fn build_shard_table() -> Option<port_wave_abi.ShardPkgTable> needs {{ {build_mem_needs} }} {{",
                 "    let reg = win32_abi_core.DllRegistry.new()",
                 "    if !register_all(mut reg) {",
                 "        return .None",
@@ -745,7 +773,11 @@ def render_dispatch_blood(shard: dict) -> str:
         nk = p["new_kind"]
         sc = slot_const(p)
         gio = bool(p.get("needs_guest_io", False))
-        body_needs = f"port_guest_mem.GuestMemSys, {mod}.{host}" + (", win32_rt_base.GuestIo" if gio else "")
+        p_xneeds = p.get("extra_needs", [])
+        body_needs_parts = ["port_guest_mem.GuestMemSys", f"{mod}.{host}", *p_xneeds]
+        if gio:
+            body_needs_parts.append("win32_rt_base.GuestIo")
+        body_needs = ", ".join(body_needs_parts)
 
         lines.extend(
             [
@@ -1001,6 +1033,8 @@ def render_dispatch_blood(shard: dict) -> str:
         ]
         if gio:
             pkg_needs.append("    win32_rt_base.GuestIo,")
+        for xn in p.get("extra_needs", []):
+            pkg_needs.append(f"    {xn},")
         if reent_sl:
             sl_layer = reent_sl["layer"]
             sl_cases = reent_sl["cases"]
@@ -1229,6 +1263,8 @@ def render_dispatch_blood(shard: dict) -> str:
     ]
     if any_guest_io:
         slot_needs.append("    win32_rt_base.GuestIo,")
+    for xn in shard_extra_needs(shard):
+        slot_needs.append(f"    {xn},")
     lines.extend(
         [
             "priv fn dispatch_by_slot(",
@@ -1277,6 +1313,8 @@ def render_host_bridge_stub(shard: dict) -> str:
         ]
         if p.get("needs_guest_io", False):
             br_needs.append("    win32_rt_base.GuestIo,")
+        for xn in p.get("extra_needs", []):
+            br_needs.append(f"    {xn},")
         if p.get("unleased_hook", False):
             lines.extend(
                 [

@@ -60,7 +60,7 @@ priv fn dispatch_cryptdll(
     mut st: Win32T3CryptoSec2State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     match id {
         13u32 => ret_i32(cd_build_integrity_vect(mut st, a.rcx, a.rdx))
         14u32 => ret_i32(cd_build_vect(mut st, a.rcx, a.rdx))
@@ -506,7 +506,7 @@ priv fn dispatch_slc_sppc(
 priv fn dispatch_tbs(
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     match id {
         288u32 => ret_i32(tbs_get_device_id_with_timeout(a.rcx, low_u32(a.rdx), a.r8, a.r9))
         289u32 => ret_i32(tbs_get_device_id_string(a.rcx, low_u32(a.rdx), a.r8, a.r9))
@@ -626,7 +626,7 @@ priv fn dispatch_internal_sspi(
     mut st: Win32T3CryptoSec2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     match slot {
         INT_KERB_SP_INIT => ret_i32(kerb_sp_initialize(mut st))
         INT_KERB_SP_SHUTDOWN => ret_i32(kerb_sp_shutdown(mut st))
@@ -655,7 +655,7 @@ priv fn dispatch_internal_cd_cksum(
     mut st: Win32T3CryptoSec2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     match slot {
         INT_CD_RNG_BUILTIN => cd_rng_builtin_generate(a.rcx, low_u32(a.rdx))
         INT_CD_CK_NOT_IMPL => ret_i32(STATUS_NOT_IMPLEMENTED)
@@ -689,7 +689,7 @@ priv fn dispatch_internal_cd_cipher(
     mut st: Win32T3CryptoSec2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     match slot {
         INT_CD_CRYPT_FINISH => ret_i32(cd_crypt_finish(mut st, a.rcx))
         INT_CD_AES_INIT => ret_i32(cd_aes_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, false))
@@ -740,7 +740,7 @@ pub fn dispatch_internal_with_host(
     mut st: Win32T3CryptoSec2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if st.destroyed || slot >= INT_CD_END { return .None }
     if slot < INT_CD_FIRST {
         return .Some(dispatch_internal_sspi(mut st, slot, a))
@@ -760,7 +760,7 @@ pub fn dispatch_by_id_with_host(
     mut st: Win32T3CryptoSec2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     if id < 13u32 { return .Some(dispatch_amsi(mut st, id, a)) }
     if id < 24u32 { return .Some(dispatch_cryptdll(mut st, id, a)) }
@@ -781,7 +781,7 @@ pub fn dispatch_by_id(
     mut st: Win32T3CryptoSec2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi } {
     provide { CryptoSec2Host.Unavailable } {
         dispatch_by_id_with_host(mut st, id, a)
     }
@@ -794,7 +794,7 @@ pub fn dispatch_va_at_with_host(
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if export_id_from_va_at(base, stride, va) is .Some(id) {
         return dispatch_by_id_with_host(mut st, id, a)
     }
@@ -810,7 +810,7 @@ pub fn dispatch_va_at(
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi } {
     provide { CryptoSec2Host.Unavailable } {
         dispatch_va_at_with_host(mut st, base, stride, va, a)
     }
@@ -821,7 +821,7 @@ pub fn dispatch_va_with_host(
     mut st: Win32T3CryptoSec2State,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
@@ -830,7 +830,7 @@ pub fn dispatch_va(
     mut st: Win32T3CryptoSec2State,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi } {
     provide { CryptoSec2Host.Unavailable } {
         dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
     }
@@ -840,7 +840,7 @@ pub fn dispatch_token_with_host(
     mut st: Win32T3CryptoSec2State,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     dispatch_va_at_with_host(mut st, st.dispatch_base, st.dispatch_stride, va, a)
 }
 
@@ -848,7 +848,7 @@ pub fn dispatch_token(
     mut st: Win32T3CryptoSec2State,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi } {
     provide { CryptoSec2Host.Unavailable } {
         dispatch_va_at_with_host(mut st, st.dispatch_base, st.dispatch_stride, va, a)
     }
@@ -859,7 +859,7 @@ pub fn dispatch_by_name_with_host(
     dll: str,
     name: str,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     let .Some(id) = export_id_by_name(dll, name) else { return .None }
     dispatch_by_id_with_host(mut st, id, a)
 }
@@ -869,7 +869,7 @@ pub fn dispatch_by_name(
     dll: str,
     name: str,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi } {
     provide { CryptoSec2Host.Unavailable } {
         dispatch_by_name_with_host(mut st, dll, name, a)
     }
