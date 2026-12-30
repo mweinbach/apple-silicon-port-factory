@@ -1000,18 +1000,28 @@ PY
 
         pop_queue_item() {
             local qfile="$1"
-            local lockdir="$2"
+            local lockfile="$2"
             local outvar="$3"
             local item=""
-            while ! mkdir "$lockdir" 2>/dev/null; do
-                sleep 0.02
-            done
-            if [ -s "$qfile" ]; then
-                IFS= read -r item < "$qfile" || item=""
-                tail -n +2 "$qfile" > "${qfile}.next"
-                mv -f "${qfile}.next" "$qfile"
-            fi
-            rmdir "$lockdir" 2>/dev/null || true
+            item="$(python3 -B - "$qfile" "$lockfile" <<'PY'
+import fcntl, sys
+
+qfile, lockfile = sys.argv[1], sys.argv[2]
+with open(lockfile, "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    try:
+        with open(qfile, "r+", encoding="utf-8") as qf:
+            lines = qf.readlines()
+            if lines:
+                sys.stdout.write(lines[0].rstrip("\r\n"))
+                qf.seek(0)
+                qf.writelines(lines[1:])
+                qf.truncate()
+                qf.flush()
+    except FileNotFoundError:
+        pass
+PY
+)"
             eval "${outvar}=\"\$item\""
         }
 
