@@ -382,25 +382,18 @@ pub struct ImportCatalog {
     pub routes: port_manifest.dll_map.DllRoutingTable
 }
 
-/// Construct an `ImportCatalog` from pre-loaded components, joining `stubs` by `rust_path`.
+/// Construct an `ImportCatalog` from pre-loaded components, joining `stubs` by canonical DLL and symbol.
 pub fn ImportCatalog.from_parts(
     move apis: factory_catalogs.win32_db.Win32Database,
     stubs: [factory_catalogs.stub_inventory.StubInventoryEntry],
     move routes: port_manifest.dll_map.DllRoutingTable,
 ) -> ImportCatalog {
-    let targets: Map<str, str> = Map.with_capacity(apis.entries.len())
-    for e in apis.entries {
-        let key = file_index_key(e.dll, e.symbol)
-        targets.insert(move key, e.rust_path.clone())
-    }
     let sites: Map<str, Vec<factory_catalogs.stub_inventory.StubInventoryEntry>> = Map.new()
     for site in stubs {
         let key = file_index_key(site.dll, site.api)
-        if targets.get_cloned_str(key) is .Some(rust_path) {
-            let slot = sites.ensure_str(rust_path, [])
-            let vals = sites.values_view_mut()
-            vals[slot].push(site.clone())
-        }
+        let slot = sites.ensure_str(key, [])
+        let vals = sites.values_view_mut()
+        vals[slot].push(site.clone())
     }
     ImportCatalog { apis: move apis, sites: move sites, routes: move routes }
 }
@@ -547,7 +540,7 @@ priv fn resolve_at(
                 .Real => .Real
             }
             let found_sites: Vec<factory_catalogs.stub_inventory.StubInventoryEntry> =
-                if cat.sites.get_view_str(hit.rust_path) is .Some(list) {
+                if cat.sites.get_view_str(file_index_key(hit.dll, hit.symbol)) is .Some(list) {
                     list.to_owned()
                 } else {
                     []

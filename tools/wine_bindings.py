@@ -14,9 +14,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from .wine_exports import DECLARATION, HEADER, ROOT, discover_dlls, parse_spec
+    from .wine_exports import DECLARATION, HEADER, V1_HEADER, ROOT, discover_dlls, parse_spec
 else:
-    from wine_exports import DECLARATION, HEADER, ROOT, discover_dlls, parse_spec
+    from wine_exports import DECLARATION, HEADER, V1_HEADER, ROOT, discover_dlls, parse_spec
 
 # These modules previously shared an entire export directory. Limit the
 # forwards to each requesting module's own public spec. A new API in a donor
@@ -79,14 +79,16 @@ def read_gaps(stream, public):
 
 def providers(stream):
     rows = csv.DictReader(stream, delimiter="\t")
-    if rows.fieldnames != HEADER.split("\t"):
+    if rows.fieldnames not in (HEADER.split("\t"), V1_HEADER.split("\t")):
         raise ValueError("invalid Win32 catalog")
     native = set()
     for row in rows:
-        if (None in row or not row["source_file"] or not row["dll"] or not row["symbol"]
+        provider = row.get("provider") if "provider" in row else (
+            "wine12" if row.get("source_file") == SOURCE else "builtin" if row.get("source_file") else None)
+        if (None in row or provider not in {"wine12", "builtin"} or not row["dll"] or not row["symbol"]
                 or row["impl_kind"] not in {"real", "partial", "stub", "failing"}):
             raise ValueError(f"invalid Win32 catalog row: {row}")
-        if row["source_file"] != SOURCE:
+        if provider != "wine12":
             native.add((PUBLIC_MODULES.get(row["dll"], row["dll"]), row["symbol"]))
     return native
 

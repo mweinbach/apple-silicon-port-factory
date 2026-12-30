@@ -431,7 +431,7 @@ if os.path.isdir("blood/packages"):
                     for idx, text in file_markers:
                         lgpl_hits.append(f"{rel}:{idx}: {text}")
 
-# Scan remaining tracked/staged files outside blood/packages/ (or skipped above) for [5/10].
+# Scan other tracked/staged paths and the remaining text files for [5/10].
 for rel in sorted(path_targets - scanned_path_files):
     data = read_text_bytes(rel)
     if data is not None:
@@ -529,7 +529,7 @@ else
     ok "Zero hardcoded personal /Users/, /Volumes/, or Steam64 IDs"
 fi
 
-# 6. Zero-new-stub regression guard against db/stub_inventory.tsv
+# 6. Reviewed failing and stub providers (a row is a route, not a source macro)
 echo "[6/10] Checking zero-new-stub policy against db/stub_inventory.tsv..."
 if [[ -f db/stub_inventory.tsv ]]; then
     STUB_SCHEMA_OUT="$(python3 -B - <<'PY'
@@ -559,7 +559,7 @@ PY
     if [[ "$STUB_SCHEMA_OUT" == ERR:* ]]; then
         fail "${STUB_SCHEMA_OUT#ERR:}"
     else
-        ok "db/stub_inventory.tsv schema valid (${STUB_SCHEMA_OUT#OK:} row(s); legacy Rust tree archived on legacy-rust)"
+        ok "db/stub_inventory.tsv schema valid (${STUB_SCHEMA_OUT#OK:} export row(s))"
     fi
 else
     fail "db/stub_inventory.tsv is missing (run tools/opsdb.sh stub-sync / port-factory stub-sync)"
@@ -568,7 +568,7 @@ fi
 # 7. Optional catalog drift check
 if [[ $RUN_DOCTOR -eq 1 ]]; then
     echo "[7/10] Running tools/opsdb.sh doctor --repo . ..."
-    if "$ROOT/tools/opsdb.sh" doctor --repo .; then
+    if python3 -B "$ROOT/tools/win32_catalog.py" check && "$ROOT/tools/opsdb.sh" doctor --repo .; then
         ok "All canonical db/*.tsv catalogs are in sync"
     else
         fail "port-factory doctor reported drift (run tools/opsdb.sh doctor --fix --repo .)"

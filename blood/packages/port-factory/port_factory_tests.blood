@@ -110,14 +110,10 @@ priv fn make_test_pe(imports: [(str, Vec<str>)]) -> Vec<u8> fails { port_bytes.B
 }
 
 priv fn seed_minimal_repo(ws: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_txt("$ws/Cargo.toml", "[workspace]\n")?
-    let src = "$ws/crates/win32-rt/src"
-    write_txt("$src/kernel32/file.rs", "pub unsafe extern \"win64\" fn CreateFileW() -> usize { 1 }\n")?
-    write_txt("$src/ntdll.rs", "pub unsafe extern \"win64\" fn NtClose() -> i32 { 0 }\n")?
-    write_txt("$src/advapi32.rs", "pub unsafe extern \"win64\" fn CreateServiceW() -> usize { 1 }\n")?
-    write_txt("$src/d3d12/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D12CreateDevice];\npub unsafe extern \"win64\" fn D3D12CreateDevice() -> i32 { 0 }\n")?
-    write_txt("$src/d3d11/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D11CreateDevice];\npub unsafe extern \"win64\" fn D3D11CreateDevice() -> i32 { 0 }\n")?
-    write_txt("$src/slstub.rs", "pub static EXPORTS: &[crate::Export] = exports![slInit];\npub unsafe extern \"win64\" fn slInit() -> i32 { 0 }\n")?
+    write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+    write_txt("$ws/db/win32_apis.tsv", "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\nntdll.dll\tNtClose\t-\tbuiltin\treal\n")?
+    write_txt("$ws/db/stub_inventory.tsv", "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n")?
+    write_txt("$ws/db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
     for rec in factory_catalogs.ops_db.ops_catalog() {
         let p = "$ws/${rec.source_file}"
         if !port_manifest.is_regular_file(p) {
@@ -174,28 +170,10 @@ test "cli parser rejects unknown flags missing values and invalid combinations" 
     assert (try parse_args(["not-a-real-command"])) is .Err(e) && e.message.contains("unknown subcommand")
 }
 
-test "cli rejects unimplemented subcommands with non-zero exit and specific reason" {
+test "CLI rejects retired source generators and missing inputs" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
-        // All 91 canonical subcommands are now ported natively (0 unimplemented).
-        assert UNIMPLEMENTED_COMMANDS.len() == 0
-        assert PARTIAL_MODE_COMMANDS.len() == 0
-        let cmds: [str; 4] = [
-            "aot", "aot-crate", "scaffold-op", "scaffold-dll",
-        ]
-        for c in cmds {
-            assert unimplemented_reason(c).is_none()
-            let out_help = run_args([c.clone(), "--help"])
-            assert out_help.exit_code == 0
-            assert out_help.stdout.contains("usage: port-factory $c")
-            let out = run_args([c.clone(), "--json"])
-            assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
-            assert out.stderr.is_empty()
-            let env = factory_json.parse_error_envelope(out.stdout)?
-            assert env.schema_version == 1
-            assert env.command == c
-            assert !env.ok
-            assert env.exit_code == factory_json.exit_codes.USAGE_ERROR
-            assert env.error is .Some(msg) && !msg.contains("not implemented") && msg.contains("usage:")
+        for c in ["scaffold-op", "scaffold-dll", "aot", "aot-crate"] {
+            assert (try parse_args([c.clone()])).is_err()
         }
 
         // Wired commands reject missing prerequisites/args honestly (and list-owned uses local-cache).
@@ -280,8 +258,8 @@ test "doctor fix repairs clean drift and refuses when blocking error exists" {
 test "win32 audit and audit game on synthetic PE report resolved vs unresolved honestly" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
         let ws = "/repo"
-        write_txt("$ws/Cargo.toml", "[workspace]\n")?
-        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\n"
+        write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tbuiltin\treal\n"
         write_txt("$ws/db/win32_apis.tsv", win_tsv)?
         write_txt("$ws/db/stub_inventory.tsv", "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n")?
 
@@ -424,15 +402,7 @@ test "live repo compatibility stats status and check commands succeed" {
 
         // Read-only --check commands against the live repository.
         let ss = run_args(["stub-sync", "--check", "--repo", ".."])
-        if factory_catalogs.stub_inventory.has_crates_dir("..") {
-            std.r#test.assert_msg(ss.exit_code == 0, "stub-sync --check failed: ${ss.stdout}\n${ss.stderr}")
-        } else {
-            std.r#test.assert_msg(
-                ss.exit_code == factory_json.exit_codes.RUNTIME_ERROR && ss.stderr.contains("legacy-rust"),
-                "expected legacy-rust error from stub-sync without crates/: ${ss.stdout}\n${ss.stderr}",
-            )
-        }
-
+        assert ss.exit_code == 0
         let sb = run_args(["stub-backlog", "--check", "--repo", ".."])
         std.r#test.assert_msg(sb.exit_code == 0, "stub-backlog --check failed: ${sb.stdout}\n${sb.stderr}")
 
@@ -451,7 +421,7 @@ test "live repo compatibility stats status and check commands succeed" {
     }
 }
 
-test "sync check commands detect drift and reject new stubs without writing" {
+test "sync checks refuse corrupt input and reject newly failing providers" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
         let ws = "/ws"
         seed_minimal_repo(ws)?
@@ -460,19 +430,23 @@ test "sync check commands detect drift and reject new stubs without writing" {
         // win32-sync --check detects drift without mutating disk.
         let win_path = "$ws/db/win32_apis.tsv"
         let orig_win = std.sys.Fs.read_text(win_path)?
-        write_txt(win_path, "${orig_win}drift\tline\n")?
+        let unsorted = factory_catalogs.replace_first(orig_win, "\n", "\r\n")
+        write_txt(win_path, unsorted)?
         assert run_args(["win32-sync", "--check", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
-        assert std.sys.Fs.read_text(win_path)? == "${orig_win}drift\tline\n"
+        assert std.sys.Fs.read_text(win_path)? == unsorted
+        // Canonicalization preserves all rows. The tool must never invent an export.
         assert run_args(["win32-sync", "--repo", ws.clone()]).exit_code == 0
-        assert std.sys.Fs.read_text(win_path)? == orig_win
+        assert std.sys.Fs.read_text(win_path)? != unsorted
+        write_txt(win_path, orig_win)?
 
-        // stub-sync rejects a newly introduced stub!() and never overwrites db/stub_inventory.tsv.
+        // New failing exports require explicit baseline review.
         let stub_path = "$ws/db/stub_inventory.tsv"
         let orig_stub = std.sys.Fs.read_text(stub_path)?
-        write_txt("$ws/crates/probe/src/lib.rs", "pub fn bad() { stub!(\"no\"); }\n")?
+        let limited = factory_catalogs.replace_first(orig_win, "real", "failing")
+        write_txt(win_path, limited)?
         assert run_args(["stub-sync", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
         assert std.sys.Fs.read_text(stub_path)? == orig_stub
-        std.sys.Fs.remove("$ws/crates/probe/src/lib.rs")?
+        write_txt(win_path, orig_win)?
 
         // stub-backlog default prints markdown; --check catches drift; --write repairs.
         let bl_path = "$ws/docs/stub-backlog.md"
@@ -499,13 +473,16 @@ test "sync check commands detect drift and reject new stubs without writing" {
     }
 }
 
-test "Blood-only workspace without crates or Cargo.toml runs doctor and preserves TSVs" {
+test "Blood-only workspace with the current provider schema runs doctor and preserves TSVs" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
         let ws = "/bws"
         write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
-        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::kernel32::CloseHandle\tcrates/win32-rt/src/kernel32/file.rs\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tdb/wine12_exports.tsv\n"
-        let stub_tsv = "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\nsteam_api64.dll\tDemo\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t10\t\"d\"\n"
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\nkernel32.dll\tCreateFileW\t-\twine12\treal\n"
+        let stub_tsv = "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n"
         write_txt("$ws/db/win32_apis.tsv", win_tsv)?
+        for r in factory_catalogs.ops_db.ops_catalog() {
+            write_txt("$ws/${r.source_file}", "// seeded provider\n")?
+        }
         write_txt("$ws/db/wine12_exports.tsv", "dll\tsymbol\n")?
         write_txt("$ws/db/stub_inventory.tsv", stub_tsv)?
         write_txt("$ws/db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
@@ -513,15 +490,13 @@ test "Blood-only workspace without crates or Cargo.toml runs doctor and preserve
         write_txt("$ws/db/a64_encodings.tsv", "enc\nADD\n")?
         write_txt("$ws/docs/STATUS.md", "before\n${factory_doctor.doctor.COUNTS_START}\nstale\n${factory_doctor.doctor.COUNTS_END}\nafter\n")?
 
-        // Canonical root and status report Blood-only workspace cleanly without Cargo.toml.
+        // Canonical root and status report Blood-only workspace without requiring source scanning.
         assert has_blood_workspace(ws) && is_canonical_repo_root(ws)
         let st = run_args(["status", "--repo", ws.clone(), "--json"])
         std.r#test.assert_msg(st.exit_code == 0, "status failed: ${st.stderr}")
         let st_env = factory_json.parse_envelope(st.stdout)?
         assert st_env.data.get("workspace") is .Some(w)
             && w.get("has_blood_workspace") is .Some(hb) && hb.as_bool() == .Some(true)
-            && w.get("has_cargo_toml") is .Some(hc) && hc.as_bool() == .Some(false)
-            && w.get("has_win32_rt_src") is .Some(hw) && hw.as_bool() == .Some(false)
         assert run_args(["status", "--repo", ws.clone()]).stdout.contains("present (blood/workspace.blood)")
 
         // Invalid --repo error mentions blood/workspace.blood.
@@ -529,17 +504,17 @@ test "Blood-only workspace without crates or Cargo.toml runs doctor and preserve
         let bad_repo = run_args(["status", "--repo", "/empty_dir"])
         assert bad_repo.exit_code == factory_json.exit_codes.USAGE_ERROR && bad_repo.stderr.contains("blood/workspace.blood")
 
-        // win32-sync and stub-sync fail honestly without mutating existing TSVs.
+        // Both commands consume the reviewed Blood catalog without source scanning.
         let wsync = run_args(["win32-sync", "--repo", ws.clone()])
-        assert wsync.exit_code == factory_json.exit_codes.RUNTIME_ERROR && wsync.stderr.contains("legacy-rust")
+        std.r#test.assert_msg(wsync.exit_code == 0, wsync.stderr)
         assert std.sys.Fs.read_text("$ws/db/win32_apis.tsv")? == win_tsv
 
         let ssync = run_args(["stub-sync", "--repo", ws.clone()])
-        assert ssync.exit_code == factory_json.exit_codes.RUNTIME_ERROR && ssync.stderr.contains("legacy-rust")
+        assert ssync.exit_code == 0
         assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == stub_tsv
 
         let sdiff = run_args(["stub-diff", "--repo", ws.clone(), "--check"])
-        assert sdiff.exit_code == factory_json.exit_codes.RUNTIME_ERROR && sdiff.stderr.contains("legacy-rust")
+        assert sdiff.exit_code == 0
 
         // doctor --fix writes generated TSVs/docs and leaves win32_apis.tsv & stub_inventory.tsv untouched.
         let dfix = run_args(["doctor", "--fix", "--repo", ws.clone()])
@@ -607,8 +582,8 @@ priv fn make_minimal_arm64_exec(platform_id: u32) -> Vec<u8> {
 test "x86-audit wired commands scan readiness runtime app isa and aot coverage" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
         let ws = "/repo"
-        write_txt("$ws/Cargo.toml", "[workspace]\n")?
-        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\nd3d12.dll\tD3D12CreateDevice\t-\tGRAPHICS\treal\twin32_rt::d3d12::D3D12CreateDevice\tcrates/win32-rt/src/d3d12/mod.rs\n"
+        write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tbuiltin\treal\nd3d12.dll\tD3D12CreateDevice\t-\tbuiltin\treal\n"
         write_txt("$ws/db/win32_apis.tsv", win_tsv)?
         write_txt("$ws/db/stub_inventory.tsv", "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n")?
 
@@ -1034,7 +1009,7 @@ test "command registry status and help stay aligned with ported and unimplemente
             && cli.get("ported_commands") is .Some(cp) && cp.as_u64() == .Some(PORTED_COMMANDS.len())
             && cli.get("partial_commands") is .Some(cpr) && cpr.as_u64() == .Some(PARTIAL_MODE_COMMANDS.len())
             && cli.get("unimplemented_commands") is .Some(cu) && cu.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
-        assert PORTED_COMMANDS.len() == 91
+        assert PORTED_COMMANDS.len() == 87
         assert PARTIAL_MODE_COMMANDS.len() == 0
         assert UNIMPLEMENTED_COMMANDS.len() == 0
     }
@@ -1085,8 +1060,8 @@ test "catalog and vfs wired commands vfs-resolve list explain win32-stats stub-d
 
         // Seed minimal repo for win32-stats, stub-diff, and game-profiles.
         let ws = "/ws"
-        write_txt("$ws/Cargo.toml", "[workspace]\n")?
-        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::kernel32::CloseHandle\tcrates/win32-rt/src/kernel32/file.rs\nws2_32.dll\tWSAStartup\t-\tNET_RPC\tpartial\twin32_rt::ws2_32::WSAStartup\tcrates/win32-rt/src/ws2_32.rs\n"
+        write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\nkernel32.dll\tCreateFileW\t-\tbuiltin\treal\nws2_32.dll\tWSAStartup\t-\tbuiltin\tpartial\n"
         write_txt("$ws/db/win32_apis.tsv", win_tsv)?
 
         let w32 = run_args(["win32-stats", "--repo", ws.clone(), "--search", "CreateFile", "--json"])
@@ -1100,15 +1075,16 @@ test "catalog and vfs wired commands vfs-resolve list explain win32-stats stub-d
         // stub-diff: repo baseline vs live workspace scan, two .tsv files, and two .json snapshots.
         let hdr = factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER
         write_txt("$ws/db/stub_inventory.tsv", "$hdr\n")?
-        write_txt("$ws/crates/probe/src/lib.rs", "pub fn alpha() { stub!(\"todo\"); }\n")?
+        write_txt("$ws/db/win32_apis.tsv", factory_catalogs.replace_first(win_tsv, "real", "failing"))?
         let sd_ws = run_args(["stub-diff", "--repo", ws.clone(), "--check", "--json"])
         assert sd_ws.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
         let sd_ws_env = factory_json.parse_error_envelope(sd_ws.stdout)?
         assert sd_ws_env.command == "stub-diff"
+        write_txt("$ws/db/win32_apis.tsv", win_tsv)?
         assert run_args(["stub-diff", "--repo", ws.clone()]).exit_code == 0
 
-        write_txt("/s/a.tsv", "$hdr\nkernel32.dll\tOldFn\tstub\tcrates/a/src/lib.rs\t1\td\n")?
-        write_txt("/s/b.tsv", "$hdr\nkernel32.dll\tNewFn\tstub\tcrates/a/src/lib.rs\t2\td\n")?
+        write_txt("/s/a.tsv", "$hdr\nkernel32.dll\tOldFn\tstub\tblood/packages/a/lib.blood\t1\td\n")?
+        write_txt("/s/b.tsv", "$hdr\nkernel32.dll\tNewFn\tstub\tblood/packages/a/lib.blood\t2\td\n")?
         let sd_tsv = run_args(["stub-diff", "/s/a.tsv", "/s/b.tsv", "--json"])
         assert sd_tsv.exit_code == 0
         let sd_tsv_env = factory_json.parse_envelope(sd_tsv.stdout)?
@@ -1388,11 +1364,7 @@ test "live repo catalog commands win32-stats list explain game-profiles and stub
         assert gp_env.data.get("manifests_count") is .Some(v) && (v.as_u64() ?? 0) >= 1
 
         let sd = run_args(["stub-diff", "--repo", "..", "--check", "--json"])
-        if factory_catalogs.stub_inventory.has_crates_dir("..") {
-            assert sd.exit_code == 0
-        } else {
-            assert sd.exit_code == factory_json.exit_codes.RUNTIME_ERROR && sd.stdout.contains("legacy-rust")
-        }
+        assert sd.exit_code == 0
     }
 }
 
@@ -2466,9 +2438,6 @@ priv layer MockFactoryProcess: std.sys.Process needs { std.sys.Fs } {
         if prog == "/usr/bin/xcrun" || prog.ends_with("/xcrun") {
             return std.sys.Output { status: .Code { code: 0 }, stdout: "xcrun version 70.\n", stderr: "" }
         }
-        if prog.ends_with("/cargo") {
-            return std.sys.Output { status: .Code { code: 0 }, stdout: "cargo 1.85.0\n", stderr: "" }
-        }
         if prog.ends_with("/blood") {
             return std.sys.Output { status: .Code { code: 0 }, stdout: "blood 0.0.20\n", stderr: "" }
         }
@@ -2794,8 +2763,6 @@ test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and stea
         write_txt("/usr/bin/codesign", "x")?
         write_txt("/usr/bin/clang", "x")?
         write_txt("/usr/bin/metal", "x")?
-        write_txt("/fakebin/real_cargo", "x")?
-        std.sys.Fs.symlink("real_cargo", "/fakebin/cargo")?
         write_txt("/fakebin/blood", "x")?
         write_txt("/fakebin/zig", "x")?
 
@@ -2929,7 +2896,7 @@ test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and stea
             if p.id == "zig" && p.status is .Incompatible { saw_zig_incompat = true }
             if p.id == "metallib" && p.status is .Missing { saw_metallib_missing = true }
         }
-        for want_id in ["runtime_sdk", "xcode", "xcrun", "clt_clang", "metal_toolchain", "metallib", "codesign", "cargo", "blood", "zig"] {
+        for want_id in ["runtime_sdk", "xcode", "xcrun", "clt_clang", "metal_toolchain", "metallib", "codesign", "blood", "zig"] {
             assert seen_ids.contains(want_id)
         }
         assert saw_zig_incompat && saw_metallib_missing

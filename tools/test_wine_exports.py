@@ -64,7 +64,7 @@ class CliTests(unittest.TestCase):
         self.spec.parent.mkdir(parents=True)
         self.catalog = root / "win32_apis.tsv"
         self.args = ["--wine", str(root), "--catalog", str(self.catalog)]
-        self.catalog.write_text(audit.HEADER + "\n")
+        self.catalog.write_text(audit.V1_HEADER + "\n")
 
     def bindings(self, *entries):
         with self.catalog.open("a") as stream:
@@ -110,13 +110,18 @@ class CliTests(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             audit.main(self.args + ["--ordinal-limits"])
-        entries = [line.strip() for line in out.getvalue().splitlines() if line.strip().startswith("(")]
-        self.assertEqual(entries, ['("anon.dll", 8),', '("demo.dll", 50),'])
+        entries = [line.strip() for line in out.getvalue().splitlines() if line.strip().startswith("OrdinalLimit {")]
+        self.assertEqual(entries, ['OrdinalLimit { dll: "anon.dll", max_ordinal: 8 },',
+                                   'OrdinalLimit { dll: "demo.dll", max_ordinal: 50 },'])
+        explicit = io.StringIO()
+        with redirect_stdout(explicit):
+            audit.main(self.args + ["--ordinal-limits", "--format", "blood"])
+        self.assertEqual(out.getvalue(), explicit.getvalue())
 
     def test_discovery_rejects_implicit_or_misleading_scope(self):
         self.add_module("demo", "", "2 stdcall Name()\n")
         with redirect_stderr(io.StringIO()):
-            for opts in [["--all-dlls", "demo"], ["--all-dlls", "--since", "old"],
+            for opts in [["--ordinal-limits", "--format", "rust"], ["--all-dlls", "demo"], ["--all-dlls", "--since", "old"],
                          ["--ordinal-limits", "--summary"], ["--ordinal-limits", "--all-dlls"]]:
                 with self.subTest(opts=opts), self.assertRaises(SystemExit):
                     audit.main(self.args + opts)

@@ -75,7 +75,7 @@ class SupplementTests(unittest.TestCase):
             ("windows.storage.dll", "@ stub Retired"),
             ("netutils.dll", "7 stub Name"),
         )
-        stream = io.StringIO(catalog.HEADER + "\n"
+        stream = io.StringIO(catalog.V1_HEADER + "\n"
                             "netapi32.dll\tName\t-\tM\tpartial\tr\ta.rs\n"
                             "netapi32.dll\tOther\t-\tM\treal\tr\ta.rs\n"
                             "windows_storage.dll\tRetired\t-\tM\treal\tr\tb.rs\n"
@@ -84,7 +84,7 @@ class SupplementTests(unittest.TestCase):
         self.assertEqual(render(public, providers), ["netutils.dll\tName\t7\tnetapi32.dll\t="])
         self.assertFalse(render(public, providers | {("netutils.dll", "Name")}))
         with self.assertRaises(ValueError):
-            catalog.providers(io.StringIO(catalog.HEADER + "\na.dll\tName\t-\n"))
+            catalog.providers(io.StringIO(catalog.V1_HEADER + "\na.dll\tName\t-\n"))
 
     def test_only_current_unambiguous_public_rows_can_regenerate(self):
         public = table(("a.dll", "3 stub @"), ("a.dll", "@ stub Example"))

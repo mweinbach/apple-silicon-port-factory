@@ -10,7 +10,7 @@ register/lane bit-for-bit against `x86-runtime`.
 
 Usage:
   python3 tools/debug/x86_oracle.py /tmp/diag/snaps/
-  python3 tools/debug/x86_oracle.py /tmp/diag/snaps/snap_00001_*.json --emit-rust
+  python3 tools/debug/x86_oracle.py /tmp/diag/snaps/snap_00001_*.json
 """
 
 import argparse

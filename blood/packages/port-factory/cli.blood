@@ -6,12 +6,12 @@
 /// error-envelope formatting stay pure and cacheable.
 namespace port_factory
 
-/// CLI semantic version (matches workspace `Cargo.toml`).
+/// CLI semantic version.
 pub const CLI_VERSION: str = "0.1.0"
 
 /// Canonical subcommands currently wired in standalone Blood `port-factory`
 /// (excluding meta-commands `help` and `--version`).
-pub const PORTED_COMMANDS: [str; 91] = [
+pub const PORTED_COMMANDS: [str; 87] = [
     "doctor",
     "win32-sync",
     "win32-audit",
@@ -34,8 +34,6 @@ pub const PORTED_COMMANDS: [str; 91] = [
     "runtime-audit",
     "app-audit",
     "isa-coverage",
-    "aot",
-    "aot-crate",
     "aot-coverage",
     "aot-prewarm",
     "aot-sweep",
@@ -100,8 +98,6 @@ pub const PORTED_COMMANDS: [str; 91] = [
     "launcher",
     "launcher-app",
     "knobs",
-    "scaffold-op",
-    "scaffold-dll",
     "status",
 ]
 
@@ -242,10 +238,6 @@ pub enum Command {
     Bench { args: BenchArgs }
     Launcher { args: LauncherArgs }
     LauncherApp { args: LauncherAppArgs }
-    Aot { args: AotRustArgs }
-    AotCrate { args: AotCrateArgs }
-    ScaffoldOp { args: ScaffoldOpArgs }
-    ScaffoldDll { args: ScaffoldDllArgs }
     Unimplemented { command: str, reason: str }
 }
 
@@ -311,7 +303,7 @@ priv fn cli_error(command: str, exit_code: i32, message: str, opts: GlobalOption
     }
 }
 
-/// Return the canonical subcommand name for aliases matching `crates/port-factory`.
+/// Return the canonical subcommand name for supported compatibility aliases.
 pub fn canonical_command_name(cmd: str) -> str {
     match cmd {
         "sync" => "ops-db"
@@ -349,7 +341,7 @@ pub fn canonical_command_name(cmd: str) -> str {
 }
 
 /// Return the honest, specific reason when `canonical` is a recognized
-/// `crates/port-factory` subcommand whose backend or CLI handler is not yet
+/// subcommand whose backend or CLI handler is not yet
 /// implemented in standalone Blood `port-factory`.
 pub fn unimplemented_reason(_canonical: str) -> Option<str> {
     .None
@@ -366,10 +358,10 @@ pub fn format_help(topic: Option<str>) -> str {
         let name = canonical_command_name(raw)
         return match name {
             "doctor" => "usage: port-factory doctor [--check | --fix] [--repo DIR] [--json [--pretty]]\n\nVerify repository catalogs and docs against canonical generated output.\n  --check   Read-only drift check (default; exit 4 on drift or failure)\n  --fix     Apply planned fixes via apply_fixes only when zero blocking errors exist\n"
-            "win32-sync" => "usage: port-factory win32-sync [--check] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nRegenerate db/win32_apis.tsv by scanning crates/win32-rt/src (returns an error when crates/ is absent; archived on legacy-rust).\n  --check       Verify parity without writing (exit 4 on drift)\n  --tsv PATH    Override output/check TSV path\n"
+            "win32-sync" => "usage: port-factory win32-sync [--check] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nCheck the normalized Blood export catalog or write a formatted copy. Use ./dev catalogs registry for runtime parity.\n"
             "win32-audit" => "usage: port-factory win32-audit <PATH...> [--repo DIR] [--json [--pretty]]\n\nAudit x86-64 PE32+ file(s) or directory(s) against db/win32_apis.tsv and DllRoutingTable.\nExits 3 when unresolved imports remain.\n"
-            "stub-sync" => "usage: port-factory stub-sync [--check] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nScan legacy crates/ workspace stubs, enforce zero-new-stub policy, and sync or check db/stub_inventory.tsv (returns an error when crates/ is absent; archived on legacy-rust).\n  --check       Verify parity without writing (exit 4 on drift or new stubs)\n  --tsv PATH    Override output/check TSV path\n"
-            "stub-backlog" => "usage: port-factory stub-backlog [--write | --check] [--out PATH] [--repo DIR] [--json [--pretty]]\n\nRender index-mode docs/stub-backlog.md from scanned workspace stubs (or db/stub_inventory.tsv when crates/ is absent).\n  --write       Write rendered markdown to disk\n  --check       Verify byte-for-byte parity without writing (exit 4 on drift)\n  --out PATH    Override output/check markdown path\n"
+            "stub-sync" => "usage: port-factory stub-sync [--check] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nProject stub and failing exports from the live Win32 TSV. Added limitations require explicit baseline review.\n"
+            "stub-backlog" => "usage: port-factory stub-backlog [--write | --check] [--out PATH] [--repo DIR] [--json [--pretty]]\n\nRender index-mode docs/stub-backlog.md from failing and stub catalog rows.\n  --write       Write rendered markdown to disk\n  --check       Verify byte-for-byte parity without writing (exit 4 on drift)\n  --out PATH    Override output/check markdown path\n"
             "ops-db" => "usage: port-factory ops-db [--sync | --check] [--stats] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nFormat, sync, check, or inspect db/ops_x86_to_arm64.tsv and catalog_stats.\nAlias: sync (equivalent to ops-db --sync).\n"
             "stats" => "usage: port-factory stats [--search QUERY] [--repo DIR] [--json [--pretty]]\n\nPrint repository catalog totals (ops, win32, stubs, compatibility, game profiles).\n  --search QUERY  Case-insensitive substring filter across catalog entries\n"
             "compatibility" => "usage: port-factory compatibility [--app-id ID] [--store steam|epic|local] [--repo DIR] [--json [--pretty]]\n\nRead and validate db/compatibility.tsv and print a table or schema_version 1 envelope.\n  --app-id ID     Query a specific application identifier\n  --store NAME    Restrict/select storefront (steam, epic, or local)\n"
@@ -398,7 +390,7 @@ pub fn format_help(topic: Option<str>) -> str {
             "ios-devices" => "usage: port-factory ios-devices [--json [--pretty]]\n\nList connected CoreDevice iOS devices via 'xcrun devicectl list devices --json-output ... --timeout 5'.\n"
             "ios-identities" => "usage: port-factory ios-identities [--json [--pretty]]\n\nList macOS Keychain code-signing identities via 'security find-identity -v -p codesigning' and match installed .mobileprovision profiles.\n"
             "ios-install" => "usage: port-factory ios-install <PATH.app> --device <ID> [--launch] [--bundle-id <ID>] [--json [--pretty]]\n\nValidate, install, and optionally launch a signed iOS .app bundle on a physical device via 'xcrun devicectl'.\n"
-            "setup-check" => "usage: port-factory setup-check [--runtime-sdk <DIR>] [--repo <DIR>] [--json [--pretty]]\n\nProbe Runtime SDK, Xcode, xcrun, clang, metal, metallib, codesign, cargo, blood, zig, and optional Metal Shader Converter prerequisites honestly.\n"
+            "setup-check" => "usage: port-factory setup-check [--runtime-sdk <DIR>] [--repo <DIR>] [--json [--pretty]]\n\nProbe Runtime SDK, Xcode, xcrun, clang, metal, metallib, codesign, blood, zig, and optional Metal Shader Converter prerequisites honestly.\n"
             "sdk-info" => "usage: port-factory sdk-info [--runtime-sdk <DIR>] [--repo <DIR>] [--json [--pretty]]\n\nInspect and validate the resolved Runtime SDK (--runtime-sdk, PORT_RUNTIME_SDK, or bundled sibling Runtime/) or report local workspace metadata.\n"
             "sdk-verify" => "usage: port-factory sdk-verify <DIR> [--json [--pretty]]\n\nVerify sdk-manifest.json schema, required entries, unrecorded files, SHA-256 checksums, Mach-O/archive slices, and loader/shader ABI markers (exit 4 on failure).\n"
             "sdk-refresh-manifest" => "usage: port-factory sdk-refresh-manifest <DIR> [--json [--pretty]]\n\nValidate a Runtime SDK directory and atomically rewrite sdk-manifest.json with recomputed file sizes and SHA-256 digests.\n"
@@ -450,10 +442,6 @@ pub fn format_help(topic: Option<str>) -> str {
             "sdk-install-update" => "usage: port-factory sdk-install-update <ARCHIVE.tar.gz> --sha256 <HEX> [--dest <DIR>] [--json [--pretty]]\n\nVerify SHA-256 of a Runtime SDK .tar.gz archive, extract safely via ustar, stage atomically, and swap into place.\n"
             "install-msc" => "usage: port-factory install-msc <PKG> [--dest <DIR>] [--json [--pretty]]\n\nVerify Apple signature and extract an optional Apple Metal Shader Converter .pkg via pkgutil.\n"
             "optimize-assets" => "usage: port-factory optimize-assets <SRC_DIR> [--dry-run | --apply] [--out <DIR> | --in-place] [--manifest <TOML>] [--profile high|compact|lossless|balanced|full] [--hevc-videos | --no-hevc-videos] [--video-max-height N] [--video-bitrate-kbps N] [--max-tex-dim N] [--strip-unused-dlls | --no-strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--force] [--json [--pretty]]\n\nOptimize game payload storage (VideoToolbox KB2v Bink2 transcoding, DDS mip-cap rewriting, unused DLL/locale/DLC pruning). Defaults to safe --dry-run preview. Aliases: storage-opt, opt-assets.\n"
-            "aot" => "usage: port-factory aot <PE_FILE> [--out PATH.rs | -o PATH.rs] [--max-fns N] [--no-win64-attr] [--repo DIR] [--json [--pretty]]\n\nCompile a PE32+ x86-64 binary into a standalone AOT Rust source module with TSO memory helpers, Win32 IAT bindings, callback-root discovery, and basic-block lowering.\n  --out, -o PATH.rs   Write generated Rust source to PATH.rs (default: report only)\n  --max-fns N         Limit emitted functions to N (0 = unlimited)\n  --no-win64-attr     Omit #[cfg_attr(feature = \"win64-abi\", ...)] attributes\n"
-            "aot-crate" => "usage: port-factory aot-crate <PE_FILE> --out <DIR> [--name CRATE] [--repo DIR] [--json [--pretty]]\n\nGenerate a standalone, zero-dependency embeddable Rust crate (Cargo.toml, src/lib.rs, src/sections.bin) from a PE32+ binary with init_embedded_module() and bind_iat_slot().\n  --out, -o DIR       Destination directory for the generated crate\n  --name CRATE        Override Cargo package name (default: aot-<stem>)\n"
-            "scaffold-op" => "usage: port-factory scaffold-op <MNEMONIC> [--category CAT] [--arm64 PATTERN] [--from-pe PE_FILE] [--repo DIR] [--json [--pretty]]\n\nGenerate ready-to-paste OpRecord and aot/lower.rs legacy Rust scaffolding (returns an error when crates/ is absent; archived on legacy-rust).\n  --category CAT      Op category (default: GP_ALU)\n  --arm64 PATTERN     ARM64 instruction pattern comment\n  --from-pe PE_FILE   Scan PE32+ executable sections and scaffold top 3 unmapped mnemonics\n"
-            "scaffold-dll" => "usage: port-factory scaffold-dll <DLL_NAME> [PE_FILES...] [--write] [--repo DIR] [--json [--pretty]]\n\nGenerate a legacy Rust crates/win32-rt/src/misc/<stem>.rs builtin DLL module (returns an error when crates/ is absent; archived on legacy-rust).\n  --write             Write crates/win32-rt/src/misc/<stem>.rs and register `pub mod <stem>;` in misc/mod.rs\n"
             "bench" => "usage: port-factory bench [--mode aot|jit|interp] [--pe <FILE.exe>] [--runner <BIN>] [--only <NAME>...] [--iters N] [--tolerance F] [--baseline <FILE>] [--out <FILE> | --no-out] [--update-baseline] [--no-compare] [--json [--pretty]]\n\nBuild/run Windows x64 guest benchmark workloads via port-runner and compare against a baseline JSON. Alias: benchmark.\n"
             _ => "port-factory: no help available for '$raw'\n\n${format_help(.None)}"
         }
@@ -473,7 +461,7 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("")
     b.push_line("Commands:")
     b.push_line("  doctor [--check|--fix]                Verify (or safely fix) repository catalogs & docs")
-    b.push_line("  win32-sync [--check] [--tsv PATH]     Regenerate or check db/win32_apis.tsv")
+    b.push_line("  win32-sync [--check] [--tsv PATH]     Normalize or check db/win32_apis.tsv")
     b.push_line("  win32-audit <path...>                 Audit PE imports against db/win32_apis.tsv (exit 3 if unresolved)")
     b.push_line("  win32-stats [--search <q>]            Per-category and per-DLL breakdown of db/win32_apis.tsv")
     b.push_line("  stub-sync [--check] [--tsv PATH]      Sync or check db/stub_inventory.tsv (zero-new-stub policy)")
@@ -494,8 +482,6 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  runtime-audit <path...> [--only STR]  Static x86-64 runtime hazard audit (RWX, TLS, MXCSR, atomics)")
     b.push_line("  app-audit <path...>                   Inspect PE subsystem, IPC/UI/net/GPU imports & x86-audit summary")
     b.push_line("  isa-coverage <path...> [--tsv]        Per-binary static ISA coverage (x86-decode-ext)")
-    b.push_line("  aot <pe> [--out PATH.rs] [--max-fns]  Compile PE32+ binary into a standalone AOT Rust module")
-    b.push_line("  aot-crate <pe> --out DIR [--name N]   Generate zero-dependency embeddable AOT Rust crate")
     b.push_line("  aot-coverage <pe> --aot <file.aot>    Measure .pdata function coverage against a v5-v9 .aot cache")
     b.push_line("  aot-prewarm <pe|--manifest M> [..]    Offline-prewarm PE32+/manifest into v9 .aot (+ --aot-pcmap/--verify)")
     b.push_line("  aot-sweep [--aot-dir D] [--max-gb N]  Evict stale/LRU .aot cache files (defaults: 4 GiB, 30 days)")
@@ -560,8 +546,6 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  bench [--mode aot|jit|interp] [opts]  Run guest x64 benchmark via port-runner & compare baseline")
     b.push_line("  launcher [--port PORT] [--no-open]    Start loopback-only (127.0.0.1) read-only HTTP status/UI server")
     b.push_line("  launcher-app [--out PATH.app]         Build, stage, and sign ASPF.app via scripts/build_aspf_app.sh")
-    b.push_line("  scaffold-op <mn> [--from-pe PE]       Generate legacy Rust op scaffold (requires crates/)")
-    b.push_line("  scaffold-dll <dll> [pe...] [--write]  Generate legacy Rust DLL scaffold (requires crates/)")
     b.push_line("  knobs [--filter <q>]                  Show resolved runtime knob registry")
     b.push_line("  status                                Show honest local workspace, catalog & subsystem status")
     b.push_line("")
@@ -894,10 +878,6 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "bench" => parse_bench(rest, eoo, cmd_hints)?
         "launcher" => parse_launcher(rest, eoo, cmd_hints)?
         "launcher-app" => parse_launcher_app(rest, eoo, cmd_hints)?
-        "aot" => parse_aot(rest, eoo, cmd_hints)?
-        "aot-crate" => parse_aot_crate(rest, eoo, cmd_hints)?
-        "scaffold-op" => parse_scaffold_op(rest, eoo, cmd_hints)?
-        "scaffold-dll" => parse_scaffold_dll(rest, eoo, cmd_hints)?
         _ => {
             fail make_parse_err(cmd_hints, "unknown subcommand '$raw_cmd' (run with --help to see available commands)")
         }

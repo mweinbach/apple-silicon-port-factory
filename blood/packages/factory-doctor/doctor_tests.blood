@@ -9,14 +9,9 @@ priv fn write_txt(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 priv fn seed_minimal_ws(ws: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let src = std.path.join(ws, "crates/win32-rt/src")
-    write_txt("$src/kernel32/file.rs", "pub unsafe extern \"win64\" fn CreateFileW() -> usize { 1 }\n")?
-    write_txt("$src/ntdll.rs", "pub unsafe extern \"win64\" fn NtClose() -> i32 { 0 }\n")?
-    write_txt("$src/advapi32.rs", "pub unsafe extern \"win64\" fn CreateServiceW() -> usize { 1 }\n")?
-    write_txt("$src/d3d12/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D12CreateDevice];\npub unsafe extern \"win64\" fn D3D12CreateDevice() -> i32 { 0 }\n")?
-    write_txt("$src/d3d11/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D11CreateDevice];\npub unsafe extern \"win64\" fn D3D11CreateDevice() -> i32 { 0 }\n")?
-    write_txt("$src/slstub.rs", "pub static EXPORTS: &[crate::Export] = exports![slInit];\npub unsafe extern \"win64\" fn slInit() -> i32 { 0 }\n")?
-    write_txt("$src/misc/demo.rs", "pub static EXTRA_EXPORTS: &[crate::Export] = &[];\npub static ORDINALS: &[(u16, &str)] = &[];\npub extern \"win64\" fn demo_fn() -> usize { 1 }\n")?
+    write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+    write_txt("$ws/db/win32_apis.tsv", "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\n")?
+    write_txt("$ws/db/stub_inventory.tsv", "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n")?
     // Seed placeholder source files referenced by ops_catalog() so check_source_links passes.
     for rec in factory_catalogs.ops_db.ops_catalog() {
         let p = std.path.join(ws, rec.source_file)
@@ -31,30 +26,11 @@ priv fn seed_minimal_ws(ws: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     write_txt(std.path.join(ws, "docs/STATUS.md"), "before\n$COUNTS_START\nstale\n$COUNTS_END\nafter\n")?
 }
 
-test "catalog source errors checks files traversal rust paths and cfg test" {
+test "catalog source links require existing workspace files and reject traversal" {
     provide { std.sys.MemFs } {
-        let ws = "/ws"
-        let src = "crates/win32-rt/src/example/mod.rs"
-        write_txt(
-            "$ws/$src",
-            "fn Working() { Removed(); } // Removed\nexports![Removed];\nstatic EXTRA_EXPORTS: &[Export] = &[Export { name: \"?decorated\", ptr: Working }];\n#[cfg(test)]\npub fn TestOnly() {}\n",
-        )?
-        write_txt("$ws/crates/win32-rt/src/example/child.rs", "pub fn Public() {}\nfn Private() {}\n")?
-
-        let errs = catalog_source_errors(
-            ws,
-            [src, "crates/deleted.rs", "../outside.rs", "/etc/passwd"],
-            [
-                "win32_rt::example::Working",
-                "win32_rt::example::EXTRA_EXPORTS[?decorated]",
-                "win32_rt::example::EXTRA_EXPORTS[missing]",
-                "win32_rt::example::Removed",
-                "win32_rt::example::TestOnly",
-                "win32_rt::old_module::Working",
-                "win32_rt::../bad::Working",
-            ],
-        )
-        assert errs.len() == 8
+        write_txt("/ws/blood/a.blood", "// fixture")?
+        assert catalog_source_errors("/ws", ["blood/a.blood"]).is_empty()
+        assert catalog_source_errors("/ws", ["blood/../bad", "/outside", "missing.blood"]).len() == 3
     }
 }
 
@@ -83,24 +59,24 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
         let ws = "/ws"
         seed_minimal_ws(ws)?
 
-        // 1. Missing generated files and drifted STATUS.md detected without modifying disk.
-        let r_missing = check_workspace_catalogs(ws)?
+        // 1. Missing derived files and drifted STATUS.md detected without modifying disk.
+        let r_missing = check_workspace_catalogs(ws)
         assert r_missing.has_drift()
-        assert !r_missing.has_blocking_errors()
+        std.r#test.assert_msg(!r_missing.has_blocking_errors(), r_missing.format_summary())
         assert r_missing.find_check("ops_x86_to_arm64.tsv") is .Some(c) && c.status is .Missing { .. }
-        assert r_missing.find_check("win32_apis.tsv") is .Some(c) && c.status is .Missing { .. }
+        assert r_missing.find_check("win32_apis.tsv") is .Some(c) && c.status is .Ok
         assert r_missing.find_check("game_profiles.tsv") is .Some(c) && c.status is .Missing { .. }
-        assert r_missing.find_check("stub_inventory.tsv") is .Some(c) && c.status is .Missing { .. }
+        assert r_missing.find_check("stub_inventory.tsv") is .Some(c) && c.status is .Ok
         assert r_missing.find_check("docs/stub-backlog.md") is .Some(c) && c.status is .Missing { .. }
         assert r_missing.find_check("docs/STATUS.md") is .Some(c) && c.status is .Drifted { .. }
         assert r_missing.find_check("shader_formats.tsv") is .Some(c) && c.status is .Missing { .. }
         assert r_missing.find_check("isa_coverage.tsv") is .Some(c) && c.status is .Skipped { .. }
         assert !std.sys.Fs.exists("$ws/db/ops_x86_to_arm64.tsv")?
 
-        // 2. apply_fixes writes all 7 fixable files; re-check passes with 0 drift.
+        // 2. apply_fixes writes the fixable files; re-check passes with 0 drift.
         let written = apply_fixes(r_missing)?
-        assert written.len() == 7
-        let r_clean = check_workspace_catalogs(ws)?
+        assert written.len() == 5
+        let r_clean = check_workspace_catalogs(ws)
         assert !r_clean.has_drift()
         r_clean.ensure_clean()?
         assert r_clean.passed_count() == 10
@@ -112,7 +88,7 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
         let orig_ops = std.sys.Fs.read_text(ops_path)?
         let mutated_ops = "${orig_ops}STALE_DRIFT_SENTINEL\tdummy\n"
         write_txt(ops_path, mutated_ops)?
-        let r_drift = check_workspace_catalogs(ws)?
+        let r_drift = check_workspace_catalogs(ws)
         assert r_drift.drifted_names() == ["ops_x86_to_arm64.tsv"]
         assert std.sys.Fs.read_text(ops_path)? == mutated_ops
         assert r_drift.format_summary().contains("STALE_DRIFT_SENTINEL")
@@ -124,7 +100,7 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
         let sf_path = "$ws/db/shader_formats.tsv"
         let orig_sf = std.sys.Fs.read_text(sf_path)?
         write_txt(sf_path, "wrong header\n")?
-        let r_drift_sf = check_workspace_catalogs(ws)?
+        let r_drift_sf = check_workspace_catalogs(ws)
         assert r_drift_sf.drifted_names() == ["shader_formats.tsv"]
         assert r_drift_sf.find_check("shader_formats.tsv") is .Some(c) && c.status is .Drifted { .. }
         let fixed_sf = apply_fixes(r_drift_sf)?
@@ -132,7 +108,7 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
         assert std.sys.Fs.read_text(sf_path)? == orig_sf
 
         write_txt("$ws/db/isa_coverage.tsv", "code\tvariant\tmnemonic\tencoding\tcpuid_features\tcatalog_family\tlowering\tadvertised\texclusion_reason\nonly_two\tcols\n")?
-        let r_bad_isa = check_workspace_catalogs(ws)?
+        let r_bad_isa = check_workspace_catalogs(ws)
         assert r_bad_isa.find_check("isa_coverage.tsv") is .Some(c) && c.status is .Failed
         std.sys.Fs.remove("$ws/db/isa_coverage.tsv")?
 
@@ -143,18 +119,18 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
         let backlog_path = "$ws/docs/stub-backlog.md"
         let orig_backlog = std.sys.Fs.read_text(backlog_path)?
         write_txt(backlog_path, "# stale backlog\n")?
-        let r_docs = check_workspace_catalogs(ws)?
+        let r_docs = check_workspace_catalogs(ws)
         assert r_docs.drifted_names().len() == 2
         let fixed_docs = apply_fixes(r_docs)?
         assert fixed_docs.len() == 2
         assert std.sys.Fs.read_text(status_path)? == orig_status
         assert std.sys.Fs.read_text(backlog_path)? == orig_backlog
 
-        // 5. Introducing a new stub!() blocks apply_fixes and leaves stub_inventory.tsv untouched.
+        // 5. Introducing a new failing route blocks apply_fixes and leaves stub_inventory.tsv untouched.
         let stub_path = "$ws/db/stub_inventory.tsv"
         let baseline_stub = std.sys.Fs.read_text(stub_path)?
-        write_txt("$ws/crates/synth-probe/src/lib.rs", "pub fn new_bad_stub() {\n    stub!(\"forbidden\");\n}\n")?
-        let r_stub = check_workspace_catalogs(ws)?
+        write_txt("$ws/db/win32_apis.tsv", "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tbuiltin\tfailing\n")?
+        let r_stub = check_workspace_catalogs(ws)
         assert r_stub.find_check("stub_policy") is .Some(c) && c.status is .Failed && c.blocking
         assert (try apply_fixes(r_stub)) is .Err(.FixBlocked { .. })
         assert std.sys.Fs.read_text(stub_path)? == baseline_stub
@@ -163,7 +139,7 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
 
 test "doctor verifies live repository catalogs with zero drift" {
     provide { std.sys.SystemFs } {
-        let report = check_workspace_catalogs("..")?
+        let report = check_workspace_catalogs("..")
         let summary = report.format_summary()
         std.r#test.assert_msg(!report.has_drift(), "live repo doctor reported drift:\n$summary")
         report.ensure_clean()?
@@ -290,80 +266,82 @@ test "isa_coverage check verifies live db and rejects synthetic defects" {
     }
 }
 
-test "doctor validates Blood-only workspace without crates or Cargo.toml" {
+test "doctor checks Blood-only catalogs and rejects stale registry receipts" {
     provide { std.sys.MemFs } {
         let ws = "/blood-ws"
         write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
         let win_hdr = factory_catalogs.win32_db.WIN32_TSV_HEADER
-        let win_tsv = "$win_hdr\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::kernel32::CloseHandle\tcrates/win32-rt/src/kernel32/file.rs\nkernel32.dll\tCreateFileW\t1\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tdb/wine12_exports.tsv\nkernel32.dll\tCreateFileW\t2\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tdb/wine12_exports.tsv\n"
+        let win_tsv = "$win_hdr\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\nkernel32.dll\tCreateFileW\t1\twine12\treal\nkernel32.dll\tCreateFileW\t2\twine12\treal\n"
         write_txt("$ws/db/win32_apis.tsv", win_tsv)?
         write_txt("$ws/db/wine12_exports.tsv", "dll\tsymbol\n")?
         write_txt("$ws/db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
         write_txt("$ws/db/a64_emitter_matches.tsv", "word\n0x1\n")?
         write_txt("$ws/db/a64_encodings.tsv", "enc\nADD\n")?
         write_txt("$ws/docs/STATUS.md", "before\n$COUNTS_START\nstale\n$COUNTS_END\nafter\n")?
-
         let stub_hdr = factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER
-        let five_stubs = "$stub_hdr\nsteam_api64.dll\tA\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t10\t\"a\"\nsteam_api64.dll\tB\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t20\t\"b\"\nsteam_api64.dll\tC\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t30\t\"c\"\nsteam_api64.dll\tD\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t40\t\"d\"\nsteam_api64.dll\tE\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t50\t\"e\"\n"
-        write_txt("$ws/db/stub_inventory.tsv", five_stubs)?
-
+        let empty = "$stub_hdr\n"
+        write_txt("$ws/db/stub_inventory.tsv", empty)?
+        for rec in factory_catalogs.ops_db.ops_catalog() {
+            write_txt("$ws/${rec.source_file}", "// placeholder\n")?
+        }
         // 1. Seed generated files via apply_fixes; win32_apis.tsv and stub_inventory.tsv are never overwritten.
-        let r0 = check_workspace_catalogs(ws)?
-        assert !r0.has_blocking_errors()
-        assert r0.find_check("source_links") is .Some(sl) && sl.status is .Ok && sl.message.contains("legacy-rust")
-        assert r0.find_check("win32_apis.tsv") is .Some(wc) && wc.status is .Ok && wc.message.contains("legacy-rust")
-        assert r0.find_check("stub_inventory.tsv") is .Some(sc) && sc.status is .Ok && sc.message.contains("legacy-rust")
-        assert r0.find_check("stub_policy") is .Some(sp) && sp.status is .Ok && sp.message.contains("legacy-rust")
+        let r0 = check_workspace_catalogs(ws)
+        std.r#test.assert_msg(!r0.has_blocking_errors(), r0.format_summary())
+        assert r0.find_check("source_links") is .Some(sl) && sl.status is .Ok && sl.ok
+        assert r0.find_check("win32_apis.tsv") is .Some(wc) && wc.status is .Ok && wc.ok
+        assert r0.find_check("stub_inventory.tsv") is .Some(sc) && sc.status is .Ok && sc.ok
+        assert r0.find_check("stub_policy") is .Some(sp) && sp.status is .Ok && sp.ok
         let written = apply_fixes(r0)?
         assert written.len() == 5
         assert std.sys.Fs.read_text("$ws/db/win32_apis.tsv")? == win_tsv
-        assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == five_stubs
+        assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == empty
 
-        // 2. 5-row stub_inventory.tsv passes with 0 failures without crates/ or Cargo.toml.
-        let r5 = check_workspace_catalogs(ws)?
+        // 2. A clean catalog passes after explicit repair of derived files.
+        let r5 = check_workspace_catalogs(ws)
         assert !r5.has_drift() && r5.failed_count() == 0 && r5.passed_count() == 10 && r5.skipped_count() == 1
         assert !std.sys.Fs.exists("$ws/crates")? && !std.sys.Fs.exists("$ws/Cargo.toml")?
-        assert std.sys.Fs.read_text("$ws/docs/STATUS.md")?.contains("Stub inventory — 5 sites across 1 DLLs.")
+        assert std.sys.Fs.read_text("$ws/docs/STATUS.md")?.contains("Explicit limitations — 0 stub/failing rows across 0 DLLs.")
 
-        // 3. Missing non-crates referenced source file still fails source_links.
+        // 3. Missing active referenced source file still fails source_links.
         std.sys.Fs.remove("$ws/db/wine12_exports.tsv")?
-        let r_nolink = check_workspace_catalogs(ws)?
+        let r_nolink = check_workspace_catalogs(ws)
         assert r_nolink.find_check("source_links") is .Some(sl2)
             && sl2.status is .Failed
             && sl2.message.contains("db/wine12_exports.tsv")
         write_txt("$ws/db/wine12_exports.tsv", "dll\tsymbol\n")?
 
-        // 4. 0-row (header-only) stub_inventory.tsv also passes cleanly after docs refresh.
-        let zero_stubs = "$stub_hdr\n"
-        write_txt("$ws/db/stub_inventory.tsv", zero_stubs)?
-        let r_z0 = check_workspace_catalogs(ws)?
-        assert r_z0.find_check("stub_inventory.tsv") is .Some(scz) && scz.status is .Ok
-        assert r_z0.find_check("stub_policy") is .Some(spz) && spz.status is .Ok
-        let _ = apply_fixes(r_z0)?
-        assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == zero_stubs
-        let r_z1 = check_workspace_catalogs(ws)?
-        assert !r_z1.has_drift() && r_z1.failed_count() == 0 && r_z1.passed_count() == 10
+        // 4. A canonical, sorted but nonexistent export must fail review.
+        let reviewed = std.hash.fnv1a(win_tsv)
+        write_txt("$ws/db/win32_registry.tsv", "catalog_fnv1a64\t$reviewed\n")?
+        assert !check_workspace_catalogs(ws).has_drift()
+        let invented = factory_catalogs.replace_first(win_tsv, "CloseHandle", "CloseHandleInvented")
+        write_txt("$ws/db/win32_apis.tsv", invented)?
+        let changed = check_workspace_catalogs(ws)
+        assert changed.find_check("win32_apis.tsv") is .Some(c) && c.status is .Failed && c.blocking
+        assert (try apply_fixes(changed)).is_err()
+        assert std.sys.Fs.read_text("$ws/db/win32_apis.tsv")? == invented
+        write_txt("$ws/db/win32_apis.tsv", win_tsv)?
 
         // 5. Invalid stub_inventory.tsv fails stub_inventory.tsv and stub_policy as blocking.
         write_txt("$ws/db/stub_inventory.tsv", "wrong\theader\n")?
-        let r_bs = check_workspace_catalogs(ws)?
+        let r_bs = check_workspace_catalogs(ws)
         assert r_bs.find_check("stub_inventory.tsv") is .Some(bs) && bs.status is .Failed && bs.blocking
         assert r_bs.find_check("stub_policy") is .Some(bp) && bp.status is .Failed && bp.blocking
-        write_txt("$ws/db/stub_inventory.tsv", zero_stubs)?
+        write_txt("$ws/db/stub_inventory.tsv", empty)?
 
         // 6. Duplicate (dll, symbol, ordinal) and duplicate (dll, ordinal) in win32_apis.tsv fail.
         write_txt(
             "$ws/db/win32_apis.tsv",
-            "$win_hdr\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::k::CloseHandle\tcrates/a.rs\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::k::CloseHandle\tcrates/a.rs\n",
+            "$win_hdr\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\n",
         )?
-        let r_dupsym = check_workspace_catalogs(ws)?
+        let r_dupsym = check_workspace_catalogs(ws)
         assert r_dupsym.find_check("win32_apis.tsv") is .Some(ds) && ds.status is .Failed && ds.blocking
 
         write_txt(
             "$ws/db/win32_apis.tsv",
-            "$win_hdr\nkernel32.dll\tA\t7\tCORE_OS\treal\twin32_rt::k::A\tcrates/a.rs\nkernel32.dll\tB\t7\tCORE_OS\treal\twin32_rt::k::B\tcrates/a.rs\n",
+            "$win_hdr\nkernel32.dll\tA\t7\tbuiltin\treal\nkernel32.dll\tB\t7\tbuiltin\treal\n",
         )?
-        let r_dupord = check_workspace_catalogs(ws)?
+        let r_dupord = check_workspace_catalogs(ws)
         assert r_dupord.find_check("win32_apis.tsv") is .Some(do_c) && do_c.status is .Failed && do_c.blocking
     }
 }

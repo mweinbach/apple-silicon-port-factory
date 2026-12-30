@@ -182,8 +182,12 @@ def copy(name, dest=None):
     shutil.copyfile(regular(Path("."), name), out)
 
 
+# Preserve the seven-column SDK interface, including Wine routing provenance.
+# Keep only the compact catalog checked into the development workspace.
+compat = root / "db/win32_apis.tsv"
+compat.parent.mkdir(parents=True, exist_ok=True)
+subprocess.run([sys.executable, "-B", "tools/win32_catalog.py", "expand", "--out", str(compat)], check=True)
 for name in (
-    "win32_apis",
     "wine12_exports",
     "ops_x86_to_arm64",
     "isa_coverage",

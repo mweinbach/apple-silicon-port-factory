@@ -1,7 +1,7 @@
 /// SIMD (`SSE..AVX2`), `FMA3`, `Crypto/F16C`, `x87`, `Trap`, `MMX`, `XOP`, and `AVX-512` op families.
 namespace factory_catalogs.ops_db
 
-/// Append the 25 entries from `crates/port-factory/src/ops_db/catalog_simd.rs` into `out`.
+/// Append the 25 entries into `out`.
 pub fn push_simd_ops(mut out: Vec<OpRecord>) {
     out.push(OpRecord {
         id: "SIMD_MOV_LOAD_STORE"
@@ -16,7 +16,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "ldr/str q0, [xa] | ins v0.s[0], v1.s[0] | ins v0.d[0], v1.d[0] | dup v0.2d, v1.d[0]"
         semantics: "Legacy SSE preserves YMM bits [255:128]; VEX.128 zeroes YMM upper 128b; VEX.256 processes both 128b lanes"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 160
     })
     out.push(OpRecord {
@@ -32,7 +32,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "fmov s0/d0, wn/xn | umov wn/xn, v0.b/h/s/d[lane] | ins v0.b/h/s/d[lane], wn/xn | ushr+ushl+addv for movmsk"
         semantics: "Zero-latency GPR<->NEON lane transfers, sign-bit mask extraction, and YMM upper-half zeroing"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 128
     })
     out.push(OpRecord {
@@ -48,7 +48,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "dup v0.16b/8h/4s/2d, v1.b/h/s/d[0] | sxtl/uxtl v0.8h/4s/2d, v1.8b/4h/2s"
         semantics: "128-bit and 256-bit element broadcasts and chained NEON sxtl/uxtl lane widening"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/ext.rs"
+        source_file: "blood/packages/x86-jit/lower_bit_cmov.blood"
         verified_vectors: 112
     })
     out.push(OpRecord {
@@ -64,7 +64,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "eor/orr/and v0.16b, v1.16b, v2.16b | bic v0.16b, v2.16b, v1.16b (for pandn !a & b)"
         semantics: "Note operand order reversal on PANDN/ANDNPS -> ARM64 BIC; PTEST sets ZF=(a&b)==0, CF=(!a&b)==0"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 112
     })
     out.push(OpRecord {
@@ -80,7 +80,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "zip1/zip2 | sqxtn+sqxtn2 / sqxtun+sqxtun2 | tbl v0.16b, {v1.16b}, v2.16b | ext v0.16b, v1.16b, v2.16b, #imm | sshr+bsl"
         semantics: "PSHUFB bit 7 zero-masking mapped via BIC+TBL; saturating pack via NEON sqxtn/sqxtun/uqxtn"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 220
     })
     out.push(OpRecord {
@@ -96,7 +96,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "ushr/sshr/shl v0, v1, #imm | ext v0.16b, v1.16b, v_zero, #imm | ushl/sshl v0, v1, v_signed_cnt"
         semantics: "x86 shift counts >= lane width zero (or sign-fill for psraw/psrad) via saturating count clamp before NEON ushl/sshl"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 144
     })
     out.push(OpRecord {
@@ -112,7 +112,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "add/sub | sqadd/uqadd/sqsub/uqsub | addp | uzp1+uzp2+sub | abs"
         semantics: "1:1 NEON lane-wise wrapping & signed/unsigned saturating arithmetic across 8/16/32/64-bit lanes"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 160
     })
     out.push(OpRecord {
@@ -128,7 +128,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "mul | smull+smull2+uzp2 | umull | smin/smax/umin/umax | urhadd | uabdl+uaddlv"
         semantics: "Widening NEON multiplies + uzp2/addp for high-half products and horizontal multiply-accumulate"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 180
     })
     out.push(OpRecord {
@@ -144,7 +144,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "cmeq/cmgt v0.16b/8h/4s/2d, v1, v2"
         semantics: "Produces all-1s (0xFF..FF) or all-0s per lane matching NEON cmeq/cmgt directly"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 96
     })
     out.push(OpRecord {
@@ -160,7 +160,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "fadd/fsub/fmul/fdiv/fsqrt s0/d0 + ins v_dst.s[0]/d[0] | fcmp+bsl for x86 minss/maxss NaN/signed-zero rules"
         semantics: "Preserves bits [127:32] (ss) or [127:64] (sd) of first source; minss/maxss returns second operand on NaN or -0/+0"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 180
     })
     out.push(OpRecord {
@@ -176,7 +176,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "fadd/fsub/fmul/fdiv/fsqrt v0.4s/2d | fcmgt+bsl for min/max | frintn/m/p/z | faddp | fcmeq/fcmgt"
         semantics: "128-bit and 256-bit (dual-128b NEON) packed float/double ops with all 32 AVX comparison predicates"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        source_file: "blood/packages/x86-jit/lower_simd_extra.blood"
         verified_vectors: 240
     })
     out.push(OpRecord {
@@ -192,7 +192,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "scvtf | frintn/frintz + fcvtzs + overflow->0x80000000_00000000 check | fcmp + unordered ZF=PF=CF=1"
         semantics: "Maps out-of-range/NaN float->int to x86 integer indefinite (INT32_MIN/INT64_MIN) instead of ARM64 saturation"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/ops.rs"
+        source_file: "blood/packages/x86-jit/lower_int.blood"
         verified_vectors: 160
     })
     out.push(OpRecord {
@@ -208,7 +208,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "fmadd s0/d0, s1, s2, s3 | fmla v0.4s/2d, v1.4s/2d, v2.4s/2d (with fneg on negated terms)"
         semantics: "Single-rounding IEEE-754 fused multiply-add across all 72 FMA3 mnemonics; scalar forms preserve upper bits of dst"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/ext.rs"
+        source_file: "blood/packages/x86-jit/lower_bit_cmov.blood"
         verified_vectors: 144
     })
     out.push(OpRecord {
@@ -224,7 +224,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "Two-register NEON (lo=v_lo, hi=v_hi) cross-lane tbl / ins / movi"
         semantics: "Cross-128-bit lane permutations, 128-bit lane insertion/extraction, and full YMM0..15 zeroing"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/ext.rs"
+        source_file: "blood/packages/x86-jit/lower_bit_cmov.blood"
         verified_vectors: 80
     })
     out.push(OpRecord {
@@ -240,7 +240,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "Inline VSIB per-lane tbz+umov+sbfm+add(lsl)+ldapr/ldr+ins with element-by-element mask clearing and #UD alias check"
         semantics: "Conditionally gathers 32/64-bit elements using VSIB vector index with restartable per-lane mask clearing, vm64x/VEX.128 upper zeroing, and zero mask on completion"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/mmx_gather.rs"
+        source_file: "blood/packages/x86-jit/lower_mmx.blood"
         verified_vectors: 96
     })
     out.push(OpRecord {
@@ -256,7 +256,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "aese+aesmc+eor (128b & dual-lane 256b VAES) | pmull (128b & dual-lane 256b VPCLMULQDQ) | fcvtl/fcvtn"
         semantics: "Pairs ARM64 aese(v,0)+aesmc(v)^rk to match x86 AES/VAES single-round semantics across 128/256-bit lanes; 128/256-bit CLMUL, F16C & SSE4.2 string compare"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        source_file: "blood/packages/x86-jit/lower_misc_str.blood"
         verified_vectors: 112
     })
     out.push(OpRecord {
@@ -272,7 +272,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "rev64+ext+sha1c/sha1p/sha1m/sha1su1 | zip+sha256h+sha256h2 / sha256su0 / sha256su1"
         semantics: "Hardware ARMv8 FEAT_SHA1/FEAT_SHA256 lowering for all 7 Intel SHA-NI ops; preserves YMM[255:128]; CPUID leaf 7 EBX bit 29 requires both host SHA extensions"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        source_file: "blood/packages/x86-jit/lower_misc_str.blood"
         verified_vectors: 64
     })
     out.push(OpRecord {
@@ -288,7 +288,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "cmlt+shl+and+eor GF(2^8) mod 0x11B mul & x^254 inv | tbl+and+cnt.16b+shl+orr affine transform"
         semantics: "Baseline ARMv8.0 NEON lowering for all Legacy and VEX 128/256-bit GFNI forms; preserves YMM[255:128] on Legacy SSE and zeroes on VEX.128"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        source_file: "blood/packages/x86-jit/lower_misc_str.blood"
         verified_vectors: 48
     })
     out.push(OpRecord {
@@ -304,7 +304,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "uxtl+sxtl+mul.8h+saddlp.4s+addp.4s+add/sqadd | smull+smull2+saddlp.2d+sxtl.2d+add.2d+sqxtn.4s"
         semantics: "Baseline ARMv8.0 NEON lowering for all VEX 128/256-bit AVX-VNNI dot-product ops with exact 64-bit intermediate saturation for vpdpwssds (-32768)^2+(-32768)^2"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        source_file: "blood/packages/x86-jit/lower_misc_str.blood"
         verified_vectors: 64
     })
     out.push(OpRecord {
@@ -320,7 +320,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "Inline ARM64 scalar FP (fadd/fsub/fmul/fdiv/fsqrt/frint*/fcmp/fcvtzs) with isolated FPCR and static TOP tracking for PC=53/24; native Rust soft-float80/transcendental/BCD/env helpers via indirect table (zero relocs, zero interpreter fallback)"
         semantics: "Full 80-bit x87 stack lowered to native ARM64 JIT/AOT in a fixed 16B-aligned slot file shared with MMX; exact PC=24/53/64 and RC=RN/RM/RP/RZ semantics, masked exception flags, and transcendentals/BCD/state save-restore via native Rust helpers"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/x87.rs"
+        source_file: "blood/packages/x86-jit/lower_x87.blood"
         verified_vectors: 256
     })
     out.push(OpRecord {
@@ -336,7 +336,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "Block terminator / padding boundary"
         semantics: "Ends basic block decoding; int3 padding and embedded jump-table bytes between functions are never executed as linear instructions"
         tier: .TrapOrBoundary
-        source_file: "crates/x86-runtime/src/emu/interp.rs"
+        source_file: "blood/packages/x86-interp/lib.blood"
         verified_vectors: 8
     })
     out.push(OpRecord {
@@ -352,7 +352,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "uzp1+uzp2+sqadd/sqsub | uxtl+shl+uminv+ror | ext+dup.b+uabdl+add | fmul+fadd+x86-NaN | 64b pcmpstr | byte-masked [rdi] store"
         semantics: "Native ARM64/NEON lowering for saturating horizontal word ops, dppd, phminposuw, 128/256-bit mpsadbw, REX.W pcmpestr*64, and (v)maskmovdqu"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/mmx_gather.rs"
+        source_file: "blood/packages/x86-jit/lower_mmx.blood"
         verified_vectors: 80
     })
     out.push(OpRecord {
@@ -368,7 +368,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "ldur/stur d0, [x87, #mm*10] + 64-bit NEON kernels + 0xFFFF exponent fill + top=0/valid_mask=0xFF (emms/femms clears valid_mask)"
         semantics: "Native ARM64/NEON MMX execution directly aliased onto architectural X87State physical mantissas, all-valid tags, and EMMS/FEMMS"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/mmx_gather.rs"
+        source_file: "blood/packages/x86-jit/lower_mmx.blood"
         verified_vectors: 180
     })
     out.push(OpRecord {
@@ -384,7 +384,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "Inline NEON shl+ushr+orr (imm8) + zero-reloc helper trampoline (signed i8 variable count), zeroing ymm_hi and zmm_hi"
         semantics: "AMD XOP 128-bit packed 32/64-bit integer rotate by immediate or per-lane signed count with exact VEX/XOP upper-half zeroing"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/avx512.rs"
+        source_file: "blood/packages/x86-jit/lower_avx512.blood"
         verified_vectors: 64
     })
     out.push(OpRecord {
@@ -400,7 +400,7 @@ pub fn push_simd_ops(mut out: Vec<OpRecord>) {
         arm64_pattern: "Inline ARM64 Avx512State::k load/store for kmovw & EVEX vmovq r64,xmm; zero-reloc block trampoline for EVEX 128/256/512 masked/zeroing/broadcast integer & lane ops with fault suppression"
         semantics: "AVX-512F/VL/DQ/opmask integer subset (including EVEX encodings of vpaddd/q, vpmuludq, vpsll/rl{d,q,vq}, vpsrldq, vpshufd, vpermq/d, vpunpck{l,h}{dq,qdq}, vpbroadcastd/q, vmovq) on canonical ZMM0..31 and k0..k7"
         tier: .JitArm64
-        source_file: "crates/x86-runtime/src/emu/jit/avx512.rs"
+        source_file: "blood/packages/x86-jit/lower_avx512.blood"
         verified_vectors: 256
     })
 }

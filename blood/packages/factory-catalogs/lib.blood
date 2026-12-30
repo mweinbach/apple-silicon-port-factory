@@ -1,9 +1,9 @@
 /// Pure-Blood `port-factory` TSV catalog parsers, formatters, validators, and
-/// source scanners (`ops_db`, `win32_db`, `stub_inventory`, `compatibility`,
+/// catalog projections (`ops_db`, `win32_db`, `stub_inventory`, `compatibility`,
 /// and `game_profiles`).
 ///
 /// The library declares `caps: []` and zero FFI. Filesystem readers, writers,
-/// and source scanners declare `needs { std.sys.Fs }` so callers inject the
+/// and catalog projections declare `needs { std.sys.Fs }` so callers inject the
 /// filesystem capability explicitly (e.g. `std.sys.SystemFs` or `std.sys.MemFs`).
 namespace factory_catalogs
 
@@ -287,41 +287,5 @@ pub fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { Cat
         std.sys.write_text(path, content)?
     } catch {
         std.sys.IoError { .. } => fail catalog_err("write $path: I/O error")
-    }
-}
-
-/// List direct `.rs` children of `dir` sorted lexicographically by full path.
-pub fn list_rs_files_flat(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
-    let out: Vec<str> = []
-    for ent in entries {
-        if ent.name.ends_with(".rs") && ent.name.len() > 3 {
-            out.push(std.path.join(dir, ent.name))
-        }
-    }
-    out.sort()
-    out
-}
-
-/// Recursively collect `.rs` files under `dir` sorted deterministically (matching Rust `collect_rs_files`).
-pub fn collect_rs_files_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CatalogError } {
-    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
-    if !exists { return }
-    let entries = try {
-        std.sys.Fs.list(dir)?
-    } catch {
-        std.sys.IoError { .. } => fail catalog_err("reading dir $dir: I/O error")
-    }
-    let paths: Vec<str> = Vec.with_capacity(entries.len())
-    for ent in entries {
-        paths.push(std.path.join(dir, ent.name))
-    }
-    paths.sort()
-    for p in paths {
-        if port_manifest.is_directory(p) {
-            collect_rs_files_recursive(p, mut out)?
-        } else if std.path.extension_view(p) is .Some(ext) && ext == "rs" {
-            out.push(p.clone())
-        }
     }
 }

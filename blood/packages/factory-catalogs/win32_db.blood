@@ -1,14 +1,14 @@
 /// Wine-style Core Windows API mapping database (`db/win32_apis.tsv`),
 /// resolution engine, and PE32+ import auditor.
 ///
-/// Mirrors `crates/port-factory/src/win32_db.rs` and delegates canonical DLL
-/// mapping, API-set/CRT/D3DX forwarding, Wine 12 supplement parsing, and
-/// middleware detection to `port_manifest`. The Rust source scanner lives in
-/// `win32_scanner.blood`.
+/// DLL categories and import normalization are derived from the current Blood
+/// manifest. Provider identity and reviewed limitations are independent of linkage.
 namespace factory_catalogs.win32_db
 
-/// Canonical TSV header for `db/win32_apis.tsv`.
-pub const WIN32_TSV_HEADER: str = "dll\tsymbol\tordinal\tcategory\timpl_kind\trust_path\tsource_file"
+/// Provider captures the registration source. Implementation kind is a separate behavior review.
+pub const WIN32_TSV_HEADER: str = "dll\tsymbol\tordinal\tprovider\timpl_kind"
+/// Read-only import compatibility for catalogs in older SDKs.
+pub const WIN32_V1_HEADER: str = "dll\tsymbol\tordinal\tcategory\timpl_kind\trust_path\tsource_file"
 
 /// Canonical DLL normalization (delegates to `port_manifest.dll_map.canonical_dll`).
 pub fn canonical_dll(dll: str) -> str {
@@ -188,7 +188,7 @@ pub fn Win32Category.for_dll(dll: str) -> Win32Category {
     }
 }
 
-/// Implementation maturity of an exported Win32/middleware API in `crates/win32-rt`.
+/// Reviewed provider classification, independent of export registration.
 @derive(Copy, Eq, Hash, Show)
 pub enum ImplKind {
     Real
@@ -231,7 +231,7 @@ pub struct Win32ApiEntry {
     pub ordinal: Option<u16>
     pub category: Win32Category
     pub impl_kind: ImplKind
-    pub rust_path: str
+    pub provider: str
     pub source_file: str
 }
 
@@ -308,11 +308,12 @@ pub fn Win32Database.from_tsv(text: str) -> Win32Database fails { factory_catalo
     let first_nl = std.text.find_byte_in(text, 0, n, '\n')
     let first_end = if first_nl > 0 && text.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
     let header: view str = text[0..first_end]
-    if header != WIN32_TSV_HEADER {
+    let legacy = header == WIN32_V1_HEADER
+    if !legacy && header != WIN32_TSV_HEADER {
         fail factory_catalogs.catalog_err("invalid win32_apis.tsv header")
     }
 
-    let est_rows = (n / 160) + 1
+    let est_rows = (n / 60) + 1
     let entries: Vec<Win32ApiEntry> = Vec.with_capacity(est_rows)
     let pos = if first_nl < n { first_nl + 1 } else { n }
     let row_no: u64 = 2
@@ -330,18 +331,28 @@ pub fn Win32Database.from_tsv(text: str) -> Win32Database fails { factory_catalo
         let t4 = std.text.find_byte_in(line, t3 + 1, ln, '\t')
         if t4 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
         let t5 = std.text.find_byte_in(line, t4 + 1, ln, '\t')
-        if t5 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
-        let t6 = std.text.find_byte_in(line, t5 + 1, ln, '\t')
-        if t6 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
-        let t7 = std.text.find_byte_in(line, t6 + 1, ln, '\t')
-        if t7 != ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
-
         let dll: view str = line[0..t1]
         let symbol: view str = line[t1 + 1..t2]
         let ordinal_s: view str = line[t2 + 1..t3]
         let kind_s: view str = line[t4 + 1..t5]
-        let rust_path: view str = line[t5 + 1..t6]
-        let source_file: view str = line[t6 + 1..ln]
+        let provider_s: view str = line[t3 + 1..t4]
+        let origin = if legacy {
+            let t6 = if t5 < ln { std.text.find_byte_in(line, t5 + 1, ln, '\t') } else { ln }
+            if t6 == ln || std.text.find_byte_in(line, t6 + 1, ln, '\t') != ln || t6 == t5 + 1 {
+                fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no")
+            }
+            if line[t6 + 1..ln] == port_manifest.wine.FILE {
+                port_manifest.wine.FILE.clone()
+            } else {
+                "db/win32_apis.tsv"
+            }
+        } else {
+            if t5 != ln || (provider_s != "builtin" && provider_s != "wine12") {
+                fail factory_catalogs.catalog_err("invalid Win32 provider or extra column on row $row_no")
+            }
+            if provider_s == "wine12" { port_manifest.wine.FILE.clone() } else { "db/win32_apis.tsv" }
+        }
+        let provider = if origin == port_manifest.wine.FILE { "wine12" } else { "builtin" }
 
         let ordinal: Option<u16> = if ordinal_s == "-" {
             .None
@@ -360,8 +371,8 @@ pub fn Win32Database.from_tsv(text: str) -> Win32Database fails { factory_catalo
             ordinal
             category: Win32Category.for_dll(dll)
             impl_kind
-            rust_path: rust_path.to_owned()
-            source_file: source_file.to_owned()
+            provider: provider.clone()
+            source_file: move origin
         })
         pos = if nl < n { nl + 1 } else { n }
         row_no += 1
@@ -374,7 +385,7 @@ pub fn Win32Database.from_tsv(text: str) -> Win32Database fails { factory_catalo
 
 /// Format the database as canonical `db/win32_apis.tsv`.
 pub fn Win32Database.format_tsv(db: Win32Database) -> str {
-    let b = std.text.Builder.with_capacity(db.entries.len() * 172 + 128)
+    let b = std.text.Builder.with_capacity(db.entries.len() * 68 + 128)
     b.push_str(WIN32_TSV_HEADER)
     b.push_byte('\n')
     for e in db.entries {
@@ -387,13 +398,9 @@ pub fn Win32Database.format_tsv(db: Win32Database) -> str {
             .None => b.push_byte('-')
         }
         b.push_byte('\t')
-        b.push_str(e.category.as_str())
+        b.push_str(e.provider)
         b.push_byte('\t')
         b.push_str(e.impl_kind.as_str())
-        b.push_byte('\t')
-        b.push_str(e.rust_path)
-        b.push_byte('\t')
-        b.push_str(e.source_file)
         b.push_byte('\n')
     }
     b.finish()
@@ -451,7 +458,7 @@ pub fn Win32Database.resolve_index(db: Win32Database, dll: str, name: pe_image.I
                 if lookup_sym_idx(db.by_dll_sym, fb, sym) is .Some(idx) {
                     let entry = db.entries[idx]
                     if (c == "kernel32.dll" || c == "ntdll.dll")
-                        && entry.source_file == port_manifest.wine.FILE
+                        && entry.provider == "wine12"
                         && entry.impl_kind is .Stub
                     {
                         return .None

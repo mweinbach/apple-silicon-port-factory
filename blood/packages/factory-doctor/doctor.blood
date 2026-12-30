@@ -2,7 +2,7 @@
 /// databases and published catalog summaries, reusing `factory_catalogs`
 /// directly (zero duplicated scanner logic).
 ///
-/// Mirrors `crates/port-factory/src/doctor.rs` while reporting structured
+/// Reports structured
 /// `DoctorCheck` records, verifying `db/isa_coverage.tsv` schema, `ops_db`
 /// families, and every `Arm64` mnemonic against live `x86_jit` lowering, plus
 /// `docs/stub-backlog.md` parity using
@@ -344,136 +344,34 @@ priv fn is_safe_workspace_rel_path(rel: str) -> bool {
     true
 }
 
-priv fn is_valid_rust_module_path(module: str) -> bool {
-    if module.is_empty() { return false }
-    let n = module.len()
-    let pos: u64 = 0
-    loop {
-        let next = std.text.find_sub_in(module, pos, n, "::")
-        let end = next ?? n
-        if end == pos { return false }
-        for i in pos..end {
-            if !factory_catalogs.is_ident_byte(module.byte(i)) { return false }
-        }
-        if next.is_none() { break }
-        pos = end + 2
-        if pos >= n { return false }
-    }
-    true
-}
-
-priv fn module_to_rel_dir(module: str) -> str {
-    let b = std.text.Builder.with_capacity(module.len())
-    let n = module.len()
-    let pos: u64 = 0
-    while pos < n {
-        if pos + 1 < n && module.byte(pos) == ':' && module.byte(pos + 1) == ':' {
-            b.push_byte('/')
-            pos += 2
-        } else {
-            let ch = module.byte(pos)
-            if ch < 128 { b.push_byte(ch) }
-            pos += 1
-        }
-    }
-    b.finish()
-}
-
-priv fn load_module_items(root: str, module: str) -> Set<str> needs { std.sys.Fs } {
-    let rel = module_to_rel_dir(module)
-    let base = std.path.join(std.path.join(root, "crates/win32-rt/src"), rel)
-    let file_rs = "$base.rs"
-    let mod_rs = std.path.join(base, "mod.rs")
-    let src = factory_catalogs.read_text_opt(file_rs) ?? (factory_catalogs.read_text_opt(mod_rs) ?? "")
-    let stripped = factory_catalogs.stub_inventory.strip_cfg_test_items(src)
-    let items = factory_catalogs.win32_db.catalog_rust_items(stripped, base)
-    let out: Set<str> = Set.with_capacity(items.len())
-    for item in items {
-        let _ = out.insert_str_view(item)
-    }
-    out
-}
-
-priv fn catalog_source_errors_with_mode(
-    root: str,
-    source_files: [str],
-    rust_paths: [str],
-    check_crates: bool,
-) -> (Vec<str>, u64) needs { std.sys.Fs } {
+/// Every catalog reference must resolve in the active checkout.
+pub fn catalog_source_errors(root: str, files: [str]) -> Vec<str> needs { std.sys.Fs } {
     let errors: Vec<str> = []
-    let skipped_crates: u64 = 0
-
-    let seen_files: Set<str> = Set.new()
-    for f in source_files {
-        let _ = seen_files.insert_str_view(f)
-    }
-    let sorted_files = port_manifest.sorted_set_items(seen_files)
-    for file in sorted_files {
+    let seen: Set<str> = Set.new()
+    for file in files { let _ = seen.insert_str_view(file) }
+    for file in port_manifest.sorted_set_items(seen) {
         if !is_safe_workspace_rel_path(file) {
             errors.push("catalog source_file escapes workspace or is invalid: $file")
-        } else if !check_crates && (file == "crates" || file.starts_with("crates/")) {
-            skipped_crates += 1
-        } else {
-            let full = std.path.join(root, file)
-            if !port_manifest.is_regular_file(full) {
-                errors.push("catalog source_file does not resolve in the workspace: $file")
-            }
+        } else if !port_manifest.is_regular_file(std.path.join(root, file)) {
+            errors.push("catalog source_file does not resolve in the workspace: $file")
         }
     }
-
-    let seen_paths: Set<str> = Set.new()
-    for p in rust_paths {
-        let _ = seen_paths.insert_str_view(p)
-    }
-    let sorted_paths = port_manifest.sorted_set_items(seen_paths)
-
-    let modules: Map<str, Set<str>> = Map.new()
-    for path in sorted_paths {
-        let bracket = std.text.find_byte_in(path, 0, path.len(), '[')
-        let item: view str = path[0..bracket]
-        let .Some(after_crate) = port_manifest.strip_prefix_view(item, "win32_rt::") else {
-            errors.push("invalid Win32 rust_path: $path")
-            continue
-        }
-        let .Some((module_view, _)) = factory_doctor.rsplit_once_view(after_crate, "::") else {
-            errors.push("invalid Win32 rust_path: $path")
-            continue
-        }
-        if !is_valid_rust_module_path(module_view) {
-            errors.push("invalid Win32 rust_path module segment: $path")
-            continue
-        }
-        if !check_crates {
-            continue
-        }
-        let module = module_view.to_owned()
-        if !modules.contains_str(module) {
-            let loaded = load_module_items(root, module)
-            modules.insert(module.clone(), move loaded)
-        }
-        let name_start = 10 + module.len() + 2
-        let name: view str = path[name_start..path.len()]
-        let found = if modules.get_view_str(module) is .Some(set) {
-            set.contains_str(name)
-        } else {
-            false
-        }
-        if !found {
-            errors.push("Win32 rust_path has no matching source item: $path")
-        }
-    }
-
-    (move errors, skipped_crates)
+    errors
 }
 
-/// Verify that every catalog `source_file` resolves inside `root` and every
-/// Win32 `rust_path` maps to a real non-test item in `crates/win32-rt/src`.
-pub fn catalog_source_errors(
-    root: str,
-    source_files: [str],
-    rust_paths: [str],
-) -> Vec<str> needs { std.sys.Fs } {
-    catalog_source_errors_with_mode(root, source_files, rust_paths, true).0
+/// Offline drift detection. Only a full runner can establish registry parity.
+priv fn check_win32_receipt(root: str, db_dir: str, hash: u64) -> Option<str> needs { std.sys.Fs } {
+    let receipt = std.path.join(db_dir, "win32_registry.tsv")
+    let .Some(raw) = factory_catalogs.read_text_opt(receipt) else {
+        if port_manifest.is_regular_file(std.path.join(root, "blood/packages/port-runner/package.blood")) {
+            return .Some("missing db/win32_registry.tsv (run ./dev catalogs registry)")
+        }
+        return .None
+    }
+    if !raw.starts_with("catalog_fnv1a64\t$hash\n") {
+        return .Some("Win32 catalog differs from the reviewed Blood registry receipt. Run ./dev catalogs registry and review the difference.")
+    }
+    .None
 }
 
 /// Check the single `<!-- opsdb:catalog --> ... <!-- /opsdb:catalog -->` region in `text`.
@@ -948,7 +846,7 @@ priv fn check_status_doc_file(
             }
         }
     }
-    let counts = "\n\n- x86-64 operations — $ops_detail.\n- Win32 — $win_detail.\n- Stub inventory — $stub_detail.\n- A64 emitter — $match_rows test words checked against $enc_rows encoding forms.\n\n"
+    let counts = "\n\n- x86-64 operations — $ops_detail.\n- Win32 — $win_detail.\n- Explicit limitations — $stub_detail.\n- A64 emitter — $match_rows test words checked against $enc_rows encoding forms.\n\n"
     match check_status_counts_text(text, counts) {
         .InSync => DoctorCheck {
             name: "docs/STATUS.md", label: "Status Doc", ok: true,
@@ -985,13 +883,13 @@ priv fn check_status_doc_file(
 }
 
 /// Run the full workspace doctor check (read-only) against `root`.
-pub fn check_workspace_catalogs(root: str) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
-    check_catalogs(root, std.path.join(root, "db"), DoctorOptions.workspace())?
+pub fn check_workspace_catalogs(root: str) -> DoctorReport needs { std.sys.Fs } {
+    check_catalogs(root, std.path.join(root, "db"), DoctorOptions.workspace())
 }
 
 /// Check only the canonical TSV databases in `db_dir` against sources under `root` (read-only).
-pub fn check_db_tsvs(root: str, db_dir: str) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
-    check_catalogs(root, db_dir, DoctorOptions.db_only())?
+pub fn check_db_tsvs(root: str, db_dir: str) -> DoctorReport needs { std.sys.Fs } {
+    check_catalogs(root, db_dir, DoctorOptions.db_only())
 }
 
 priv fn load_runtime_win32_db(
@@ -1019,7 +917,7 @@ priv fn validate_win32_db_rows(db: factory_catalogs.win32_db.Win32Database) -> O
     let sym_ords: Vec<Option<u16>> = []
     for i in 0..db.entries.len() {
         let e = db.entries[i]
-        if e.dll.is_empty() || e.symbol.is_empty() || e.rust_path.is_empty() || e.source_file.is_empty() {
+        if e.dll.is_empty() || e.symbol.is_empty() || e.provider.is_empty() || e.source_file.is_empty() {
             return .Some("win32_apis.tsv entry $i has an empty required column")
         }
         if e.dll != cur_dll {
@@ -1061,20 +959,12 @@ pub fn check_catalogs(
     workspace_root: str,
     db_dir: str,
     opts: DoctorOptions,
-) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
-    let has_win32_src = factory_catalogs.win32_db.has_win32_workspace_src(workspace_root)
-    let has_crates = has_win32_src && factory_catalogs.stub_inventory.has_crates_dir(workspace_root)
+) -> DoctorReport needs { std.sys.Fs } {
     let win_tsv_path = std.path.join(db_dir, "win32_apis.tsv")
     let stub_tsv_path = std.path.join(db_dir, "stub_inventory.tsv")
 
     let win_load_err: Option<str> = .None
-    let win_db = if has_win32_src {
-        try {
-            factory_catalogs.win32_db.Win32Database.from_workspace_src(workspace_root)?
-        } catch {
-            e => fail factory_doctor.map_catalog_err(e)
-        }
-    } else {
+    let win_db = {
         match (try load_runtime_win32_db(workspace_root, db_dir)) {
             .Ok(db) => {
                 if validate_win32_db_rows(db) is .Some(err_msg) {
@@ -1090,13 +980,7 @@ pub fn check_catalogs(
     }
 
     let stub_load_err: Option<str> = .None
-    let stubs = if has_crates {
-        try {
-            factory_catalogs.stub_inventory.scan_workspace_stubs(workspace_root)?
-        } catch {
-            e => fail factory_doctor.map_catalog_err(e)
-        }
-    } else {
+    let stubs = {
         match (try load_strict_stub_inventory(stub_tsv_path)) {
             .Ok(entries) => move entries
             .Err(e) => {
@@ -1110,27 +994,16 @@ pub fn check_catalogs(
     let checks: Vec<DoctorCheck> = []
     let catalog_errors: Vec<str> = []
 
-    // 1. Source file links and Win32 rust_path targets
+    // Check all active source references.
     if opts.check_source_links {
         let src_files: Vec<str> = Vec.with_capacity(ops_records.len() + win_db.entries.len() + stubs.len())
         for r in ops_records { src_files.push(r.source_file.clone()) }
         for e in win_db.entries { src_files.push(e.source_file.clone()) }
         for s in stubs { src_files.push(s.file.clone()) }
-        let rust_paths: Vec<str> = Vec.with_capacity(win_db.entries.len())
-        for e in win_db.entries { rust_paths.push(e.rust_path.clone()) }
-
-        let (errs, skipped_crates) = catalog_source_errors_with_mode(workspace_root, src_files, rust_paths, has_crates)
+        let errs = catalog_source_errors(workspace_root, src_files)
         if errs.is_empty() {
-            let link_detail = if has_crates {
-                "${win_db.entries.len()} rust_paths verified"
-            } else {
-                "non-crates links verified ($skipped_crates archived crates/ path(s) skipped)"
-            }
-            let link_msg = if has_crates {
-                "all catalog source_file and win32_rt rust_path references resolve"
-            } else {
-                "all non-crates catalog source_file references resolve (skipped $skipped_crates crates/ path(s); crates/ is archived on legacy-rust)"
-            }
+            let link_detail = "catalog inputs verified"
+            let link_msg = "all active catalog source_file references resolve"
             checks.push(DoctorCheck {
                 name: "source_links", label: "Source Links", ok: true,
                 status: .Ok, detail: move link_detail,
@@ -1233,22 +1106,10 @@ pub fn check_catalogs(
             expected_bytes: .None
             blocking: true
         })
-    } else if has_win32_src {
-        let win_expected = win_db.format_tsv()
-        checks.push(check_generated_file(
-            GeneratedFileSpec {
-                name: "win32_apis.tsv"
-                abs_path: win_tsv_path
-                label: "Win32 Database"
-                detail: win_detail.clone()
-                fix_cmd: "port-factory win32-sync"
-            },
-            win_expected,
-            source_ok,
-        ))
     } else {
         let win_expected = win_db.format_tsv()
         let win_lines = factory_doctor.count_lines(win_expected)
+        let win_check_raw = std.hash.fnv1a(win_expected)
         let win_check = check_generated_file(
             GeneratedFileSpec {
                 name: "win32_apis.tsv"
@@ -1261,7 +1122,14 @@ pub fn check_catalogs(
             false,
         )
         if win_check.status is .Ok {
-            win_check.message = "$win_detail -> $win_tsv_path ($win_lines lines, schema/uniqueness valid; crates/win32-rt/src archived on legacy-rust)"
+            win_check.message = "$win_detail -> $win_tsv_path ($win_lines lines, schema and unique keys. Live registry requires ./dev catalogs registry.)"
+            if check_win32_receipt(workspace_root, db_dir, win_check_raw) is .Some(reason) {
+                win_check.status = .Failed
+                win_check.ok = false
+                win_check.blocking = true
+                win_check.message = reason.clone()
+                catalog_errors.push(reason)
+            }
             win_check.fix_path = .None
         }
         checks.push(move win_check)
@@ -1300,50 +1168,17 @@ pub fn check_catalogs(
         source_ok,
     ))
 
-    // 7. Zero-new-stub regression guard + db/stub_inventory.tsv
+    // 7. No new failing export regression guard + db/stub_inventory.tsv
     let stubs_ok = stub_load_err.is_none()
     let stub_dlls: Set<str> = Set.new()
     for s in stubs {
         let _ = stub_dlls.insert_str_view(s.dll)
     }
-    let stub_detail = "${stubs.len()} sites across ${stub_dlls.len()} DLLs"
-    if has_crates {
-        match (try factory_catalogs.stub_inventory.check_no_new_stubs_against_file(stub_tsv_path, stubs)) {
-            .Ok(_) => {
-                checks.push(DoctorCheck {
-                    name: "stub_policy", label: "Zero-Stub Policy", ok: true,
-                    status: .Ok, detail: "${stubs.len()} site(s)",
-                    message: "no new stub!/failing! sites beyond $stub_tsv_path",
-                    fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: false,
-                })
-            }
-            .Err(e) => {
-                stubs_ok = false
-                catalog_errors.push(e.message.clone())
-                checks.push(DoctorCheck {
-                    name: "stub_policy", label: "Zero-Stub Policy", ok: false,
-                    status: .Failed, detail: "",
-                    message: e.message.clone(),
-                    fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: true,
-                })
-            }
-        }
-        let stub_expected = factory_catalogs.stub_inventory.format_inventory_tsv(stubs)
-        checks.push(check_generated_file(
-            GeneratedFileSpec {
-                name: "stub_inventory.tsv"
-                abs_path: stub_tsv_path
-                label: "Stub Inventory"
-                detail: stub_detail.clone()
-                fix_cmd: "port-factory stub-sync"
-            },
-            stub_expected,
-            source_ok && stubs_ok,
-        ))
-    } else if stub_load_err is .Some(err_msg) {
+    let stub_detail = "${stubs.len()} stub/failing rows across ${stub_dlls.len()} DLLs"
+    if stub_load_err is .Some(err_msg) {
         catalog_errors.push(err_msg.clone())
         checks.push(DoctorCheck {
-            name: "stub_policy", label: "Zero-Stub Policy", ok: false,
+            name: "stub_policy", label: "Export Policy", ok: false,
             status: .Failed, detail: "",
             message: "$stub_tsv_path invalid: $err_msg",
             fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: true,
@@ -1355,19 +1190,34 @@ pub fn check_catalogs(
             fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: true,
         })
     } else {
-        let stub_lines = stubs.len() + 1
+        let current = factory_catalogs.stub_inventory.from_exports(win_db)
+        let added = factory_catalogs.stub_inventory.find_new_stubs(stubs, current)
+        let no_new = added.is_empty()
+        let check_msg = if no_new {
+            "no new stub/failing exports beyond the reviewed inventory"
+        } else {
+            "${added.len()} new stub/failing export(s). First: ${added[0].dll}!${added[0].api}. Review limitations before updating the baseline."
+        }
+        if !no_new {
+            catalog_errors.push(check_msg.clone())
+            stubs_ok = false
+        }
         checks.push(DoctorCheck {
-            name: "stub_policy", label: "Zero-Stub Policy", ok: true,
-            status: .Ok, detail: "${stubs.len()} site(s)",
-            message: "schema valid (${stubs.len()} site(s) in $stub_tsv_path; crates/ source scan skipped, archived on legacy-rust)",
-            fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: false,
+            name: "stub_policy", label: "Export Policy", ok: no_new,
+            status: if no_new { .Ok } else { .Failed }, detail: "${current.len()} export row(s)",
+            message: check_msg, fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: !no_new,
         })
-        checks.push(DoctorCheck {
-            name: "stub_inventory.tsv", label: "Stub Inventory", ok: true,
-            status: .Ok, detail: stub_detail.clone(),
-            message: "$stub_detail -> $stub_tsv_path ($stub_lines lines, TSV schema valid; crates/ archived on legacy-rust)",
-            fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: false,
-        })
+        checks.push(check_generated_file(
+            GeneratedFileSpec {
+                name: "stub_inventory.tsv"
+                abs_path: stub_tsv_path
+                label: "Stub Inventory"
+                detail: stub_detail.clone()
+                fix_cmd: "port-factory stub-sync"
+            },
+            factory_catalogs.stub_inventory.format_inventory_tsv(current),
+            source_ok && no_new,
+        ))
     }
 
     // 8. docs/STATUS.md `<!-- opsdb:catalog -->` section
@@ -1482,7 +1332,7 @@ priv fn mark_written_fixed(mut report: DoctorReport, written: [str]) {
 
 /// Check the full workspace and, when `fix` is true, apply all safe fixes in place.
 pub fn check_or_fix_workspace_catalogs(root: str, fix: bool) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
-    let report = check_workspace_catalogs(root)?
+    let report = check_workspace_catalogs(root)
     if fix {
         let written = apply_fixes(report)?
         mark_written_fixed(mut report, written)
@@ -1492,7 +1342,7 @@ pub fn check_or_fix_workspace_catalogs(root: str, fix: bool) -> DoctorReport nee
 
 /// Check `db_dir` against `root` and, when `fix` is true, apply all safe fixes in place.
 pub fn check_or_fix_db_tsvs(root: str, db_dir: str, fix: bool) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
-    let report = check_db_tsvs(root, db_dir)?
+    let report = check_db_tsvs(root, db_dir)
     if fix {
         let written = apply_fixes(report)?
         mark_written_fixed(mut report, written)

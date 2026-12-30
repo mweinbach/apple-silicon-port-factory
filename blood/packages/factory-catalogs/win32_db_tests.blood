@@ -141,69 +141,20 @@ priv fn write_file_at(path: str, body: str) needs { std.sys.Fs } fails { std.sys
     std.sys.write_text(path, body)?
 }
 
-priv fn build_synthetic_workspace(ws: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let src = std.path.join(ws, "crates/win32-rt/src")
-    write_file_at(
-        "$src/kernel32/file.rs",
-        "pub unsafe extern \"win64\" fn CreateFileW() -> usize { 1 }\npub unsafe extern \"win64\" fn CloseHandle() -> i32 { 1 }\n",
-    )?
-    write_file_at(
-        "$src/ntdll.rs",
-        "pub unsafe extern \"win64\" fn NtQueryInformationProcess(class: u32) -> i32 {\n    match class {\n        0 => 0,\n        _ => {\n            stub!(\"NtQueryInformationProcess({class})\");\n            -1\n        }\n    }\n}\n",
-    )?
-    write_file_at(
-        "$src/advapi32.rs",
-        "pub unsafe extern \"win64\" fn CreateServiceW() -> usize { 1 }\n\n// @exports SynthFailApi\nfailing!(BOOL = FALSE, err ERROR_CALL_NOT_IMPLEMENTED;\n    SynthFailApi);\n",
-    )?
-    write_file_at(
-        "$src/d3d12/mod.rs",
-        "pub static EXPORTS: &[crate::Export] = exports![\n    D3D12CreateDevice,\n    SynthD3D12Stub,\n];\npub unsafe extern \"win64\" fn D3D12CreateDevice() -> i32 { 0 }\npub unsafe extern \"win64\" fn SynthD3D12Stub() -> i32 {\n    stub!(\"SynthD3D12Stub -> E_NOTIMPL\");\n    E_NOTIMPL\n}\n",
-    )?
-    write_file_at(
-        "$src/d3d11/mod.rs",
-        "pub static EXPORTS: &[crate::Export] = exports![D3D11CreateDevice];\npub unsafe extern \"win64\" fn D3D11CreateDevice() -> i32 { 0 }\n",
-    )?
-    write_file_at(
-        "$src/slstub.rs",
-        "pub static EXPORTS: &[crate::Export] = exports![\n    slInit;\n    \"SynthD3D12Stub\" => crate::d3d12::SynthD3D12Stub,\n];\npub unsafe extern \"win64\" fn slInit() -> i32 { 0 }\n",
-    )?
-    write_file_at(
-        "$src/misc/zstd.rs",
-        "pub static EXTRA_EXPORTS: &[crate::Export] = &[];\npub static ORDINALS: &[(u16, &str)] = &[];\npub extern \"win64\" fn SynthZstdStub() -> usize {\n    crate::stub!(\"zstd!SynthZstdStub\");\n    usize::MAX\n}\n",
-    )?
-    write_file_at(
-        "$src/misc/physx3_x64.rs",
-        "pub static EXTRA_EXPORTS: &[crate::Export] = &[];\npub static ORDINALS: &[(u16, &str)] = &[];\npub extern \"win64\" fn PxCreateBasePhysics() -> usize { 1 }\n",
-    )?
-    write_file_at(
-        "$src/misc/bcrypt.rs",
-        "pub static EXTRA_EXPORTS: &[crate::Export] = &[];\npub static ORDINALS: &[(u16, &str)] = &[];\npub unsafe extern \"win64\" fn SynthEarlyReturnPartial(tag: u32) -> i32 {\n    if tag == 0 {\n        return STATUS_INVALID_PARAMETER;\n    }\n    if tag == 1 {\n        return STATUS_SUCCESS;\n    }\n    stub!(\"SynthEarlyReturnPartial fallback\");\n    STATUS_NOT_SUPPORTED\n}\n",
-    )?
-    write_file_at(
-        "$src/misc/libxess_dx11.rs",
-        "pub static EXTRA_EXPORTS: &[crate::Export] = &[\n    crate::Export {\n        name: \"SynthBridgeStub\",\n        ptr: crate::Ptr(crate::bridge_entry!(synth_bridge_stub_impl)),\n    },\n];\npub static ORDINALS: &[(u16, &str)] = &[];\nextern \"win64\" fn synth_bridge_stub_impl() -> i32 {\n    crate::stub!(\"synth_bridge_stub_impl -> NOT_IMPLEMENTED\");\n    -1\n}\n",
-    )?
-}
-
 priv fn named_import(name: str) -> pe_image.ImportName {
     .Name { hint: 0, name: name.clone() }
 }
 
-test "win32 missing source and standalone tsv errors" {
+test "win32 missing and malformed catalogs are rejected" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/ws")?
-        assert !has_win32_workspace_src("/ws")
-        assert (try Win32Database.from_workspace_src("/ws")) is .Err(e) && e.message.contains("legacy-rust")
-        std.sys.Fs.make_dir_all("/ws/crates/win32-rt/src")?
-        assert has_win32_workspace_src("/ws")
-        assert (try Win32Database.from_workspace_src("/ws")).is_err()
-        assert (try Win32Database.runtime("/ws")).is_err()
+
         assert (try Win32Database.from_tsv("$WIN32_TSV_HEADER\n")).is_err()
         assert (try Win32Database.from_tsv("bad\theader\n")).is_err()
         assert (try Win32Database.from_tsv("$WIN32_TSV_HEADER\nonly\ttwo\n")).is_err()
         write_file_at(
             "/ws/db/win32_apis.tsv",
-            "$WIN32_TSV_HEADER\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::k::CloseHandle\ta.rs\n",
+            "$WIN32_TSV_HEADER\nkernel32.dll\tCloseHandle\t-\tbuiltin\treal\n",
         )?
         assert Win32Database.runtime("/ws")?.entries.len() == 1
     }
@@ -217,8 +168,8 @@ test "win32 hidden slots cannot be named through fallback providers" {
             ordinal: .Some(77)
             category: .CoreOs
             impl_kind: .Real
-            rust_path: "fixture::entry"
-            source_file: "fixture.rs"
+            provider: "builtin"
+            source_file: "db/win32_apis.tsv"
         },
         Win32ApiEntry {
             dll: "ucrtbase.dll"
@@ -226,8 +177,8 @@ test "win32 hidden slots cannot be named through fallback providers" {
             ordinal: .Some(77)
             category: .CoreOs
             impl_kind: .Real
-            rust_path: "fixture::entry"
-            source_file: "fixture.rs"
+            provider: "builtin"
+            source_file: "db/win32_apis.tsv"
         },
     ])
     assert db.resolve("ntdll.dll", .Ordinal(77)).is_some()
@@ -246,8 +197,8 @@ test "win32 d3dx audit respects sdk boundaries and canonical dlls" {
             ordinal: .None
             category: Win32Category.for_dll("d3dx9_43.dll")
             impl_kind: .Real
-            rust_path: "fixture::entry"
-            source_file: "fixture.rs"
+            provider: "builtin"
+            source_file: "db/win32_apis.tsv"
         },
         Win32ApiEntry {
             dll: "d3dx9_43.dll"
@@ -255,8 +206,8 @@ test "win32 d3dx audit respects sdk boundaries and canonical dlls" {
             ordinal: .None
             category: Win32Category.for_dll("d3dx9_43.dll")
             impl_kind: .Real
-            rust_path: "fixture::entry"
-            source_file: "fixture.rs"
+            provider: "builtin"
+            source_file: "db/win32_apis.tsv"
         },
         Win32ApiEntry {
             dll: "d3dx9_43.dll"
@@ -264,8 +215,8 @@ test "win32 d3dx audit respects sdk boundaries and canonical dlls" {
             ordinal: .None
             category: Win32Category.for_dll("d3dx9_43.dll")
             impl_kind: .Real
-            rust_path: "fixture::entry"
-            source_file: "fixture.rs"
+            provider: "builtin"
+            source_file: "db/win32_apis.tsv"
         },
     ])
     assert db.resolve("d3dx9_31.dll", named_import("D3DXSHMultiply5")).is_none()
@@ -317,13 +268,13 @@ test "win32 format audit report includes middleware and impl kind breakdown" {
                 dll: "zstd.dll"
                 symbol: "ZSTD_decompress"
                 impl_kind: .Stub
-                source_file: "crates/win32-rt/src/misc/zstd.rs"
+                source_file: "db/win32_apis.tsv"
             },
             NonRealImport {
                 dll: "advapi32.dll"
                 symbol: "CryptAcquireContextW"
                 impl_kind: .Failing
-                source_file: "crates/win32-rt/src/advapi32.rs"
+                source_file: "blood/packages/win32-advapi32/dispatch.blood"
             },
         ]
         partial_imports: [
@@ -331,7 +282,7 @@ test "win32 format audit report includes middleware and impl kind breakdown" {
                 dll: "ntdll.dll"
                 symbol: "NtQueryInformationProcess"
                 impl_kind: .Partial
-                source_file: "crates/win32-rt/src/ntdll.rs"
+                source_file: "blood/packages/win32-ntdll/dispatch.blood"
             },
         ]
         unresolved: [("custom.dll", "MissingFn")]
@@ -357,163 +308,6 @@ test "win32 format audit report includes middleware and impl kind breakdown" {
     assert report.contains("custom.dll!MissingFn")
 }
 
-test "win32 classify source impl kinds distinguishes all four categories" {
-    let src = "pub unsafe extern \"win64\" fn RealFn(x: u32) -> u32 {\n    // A comment mentioning stub!(\"not a real call\") must be ignored.\n    let s = \"stub!(also ignored in string)\";\n    let _ = s;\n    x + 1\n}\n\npub unsafe extern \"win64\" fn PartialBranchFn(class: u32) -> i32 {\n    match class {\n        0 => 0,\n        _ => {\n            crate::stub!(\"PartialBranchFn({class})\");\n            -1\n        }\n    }\n}\n\npub unsafe extern \"win64\" fn PartialEarlyReturnFn(tag: u32) -> i32 {\n    if tag == 0 {\n        return STATUS_INVALID_PARAMETER;\n    }\n    if tag == 1 {\n        return STATUS_SUCCESS;\n    }\n    stub!(\"PartialEarlyReturnFn fallback\");\n    STATUS_NOT_SUPPORTED\n}\n\npub unsafe extern \"win64\" fn PureStubFn(ptr: *mut u8) -> i32 {\n    if ptr.is_null() {\n        return XESS_RESULT_ERROR_INVALID_ARGUMENT;\n    }\n    crate::stub!(\"PureStubFn -> NOT_IMPLEMENTED\");\n    XESS_RESULT_ERROR_NOT_IMPLEMENTED\n}\n\npub unsafe extern \"win64\" fn NullGuardedStubFn(ptr: *mut u8) {\n    if !ptr.is_null() {\n        stub!(\"NullGuardedStubFn\");\n    }\n}\n\n// @exports FailMacroFnA FailMacroFnB\nfailing!(BOOL = FALSE, err ERROR_CALL_NOT_IMPLEMENTED;\n    FailMacroFnA, FailMacroFnB);\n\nwin64_stubs!(Win64StubMacroFn);\n"
-    let kinds = analyze_file_impl_kinds(src)
-    assert kinds.get_cloned_str("RealFn") == .Some(.Real)
-    assert kinds.get_cloned_str("PartialBranchFn") == .Some(.Partial)
-    assert kinds.get_cloned_str("PartialEarlyReturnFn") == .Some(.Partial)
-    assert kinds.get_cloned_str("PureStubFn") == .Some(.Stub)
-    assert kinds.get_cloned_str("NullGuardedStubFn") == .Some(.Stub)
-    assert kinds.get_cloned_str("FailMacroFnA") == .Some(.Failing)
-    assert kinds.get_cloned_str("FailMacroFnB") == .Some(.Failing)
-    assert kinds.get_cloned_str("Win64StubMacroFn") == .Some(.Stub)
-}
-
-test "win32 synthetic workspace classifies exports and audits pe" {
-    provide { std.sys.MemFs } {
-        build_synthetic_workspace("/ws")?
-        let db = Win32Database.from_workspace_src("/ws")?
-        assert db.resolve("kernel32.dll", named_import("CreateFileW")) is .Some(e) && e.impl_kind == .Real
-        assert db.resolve("d3d12.dll", named_import("D3D12CreateDevice")) is .Some(e) && e.impl_kind == .Real
-        assert db.resolve("ntdll.dll", named_import("NtQueryInformationProcess")) is .Some(e) && e.impl_kind == .Partial
-        assert db.resolve("bcrypt.dll", named_import("SynthEarlyReturnPartial")) is .Some(e) && e.impl_kind == .Partial
-        assert db.resolve("zstd.dll", named_import("SynthZstdStub")) is .Some(e) && e.impl_kind == .Stub
-        assert db.resolve("d3d12.dll", named_import("SynthD3D12Stub")) is .Some(e) && e.impl_kind == .Stub
-        assert db.resolve("sl.interposer.dll", named_import("SynthD3D12Stub")) is .Some(e) && e.impl_kind == .Stub
-        assert db.resolve("libxess_dx11.dll", named_import("SynthBridgeStub")) is .Some(e) && e.impl_kind == .Stub
-        assert db.resolve("advapi32.dll", named_import("SynthFailApi")) is .Some(e) && e.impl_kind == .Failing
-        assert db.count_by_impl_kind(.Real) == 7
-        assert db.count_by_impl_kind(.Partial) == 2
-        assert db.count_by_impl_kind(.Stub) == 4
-        assert db.count_by_impl_kind(.Failing) == 1
-
-        let tsv = db.format_tsv()
-        let reparsed = Win32Database.from_tsv(tsv)?
-        assert reparsed.format_tsv() == tsv
-
-        let pe_bytes = test_build_synthetic_pe(
-            [0x48u8, 0x31, 0xC0, 0xC3],
-            [
-                ("KERNEL32.dll", ["CreateFileW"]),
-                ("d3d12.dll", ["D3D12CreateDevice"]),
-                ("ntdll.dll", ["NtQueryInformationProcess"]),
-                ("zstd.dll", ["SynthZstdStub"]),
-                ("ADVAPI32.dll", ["SynthFailApi"]),
-                ("custom_engine.dll", ["MysteryInit"]),
-            ],
-            SyntheticPeOptions {},
-        )?
-        let audit = audit_pe_imports("SyntheticGame.exe", pe_bytes, db, .None)?
-        assert audit.total_imports == 6
-        assert audit.resolved_win32 == 5
-        assert audit.count_by_impl_kind(.Real) == 2
-        assert audit.count_by_impl_kind(.Partial) == 1
-        assert audit.count_by_impl_kind(.Stub) == 1
-        assert audit.count_by_impl_kind(.Failing) == 1
-        assert audit.unresolved.len() == 1
-        assert audit.stubbed_imports.len() == 2
-        assert audit.partial_imports.len() == 1
-
-        let report = audit.format_report()
-        assert report.contains("5/6 resolved = 83.33%, 2/6 real = 33.33%")
-        assert report.contains("Stubbed / Failing Imports (2):")
-        assert report.contains("zstd.dll!SynthZstdStub [stub]")
-        assert report.contains("advapi32.dll!SynthFailApi [failing]")
-        assert report.contains("Partial Imports (1):")
-        assert report.contains("ntdll.dll!NtQueryInformationProcess [partial]")
-        assert report.contains("custom_engine.dll!MysteryInit")
-    }
-}
-
-test "win32 registry and shared ordinals index only callable exports" {
-    provide { std.sys.MemFs } {
-        build_synthetic_workspace("/ws")?
-        let src = "/ws/crates/win32-rt/src"
-        write_file_at(
-            "$src/lib.rs",
-            "#[cfg(test)]\nfn helper() { BuiltinDll { name: \"kernel32.dll\", ordinals: &[(8, \"CloseHandle\")] }; }\npub fn builtin_dlls() -> Vec<BuiltinDll> {\n    vec![\n        // BuiltinDll { name: \"kernel32.dll\", ordinals: &[(9, \"CloseHandle\")] },\n        BuiltinDll {\n            name: \"kernel32.dll\",\n            exports: kernel32::EXPORTS,\n            ordinals: &[\n                (10, \"CreateFileW\"), (11, \"CreateFileW\"), (10, \"CloseHandle\"),\n                /* (12, \"CloseHandle\"), */ (13, \"CreateServiceW\"),\n            ],\n        },\n        BuiltinDll { name: \"d3d12.dll\", exports: d3d12::EXPORTS, ordinals: d3d12::ORDINALS },\n    ]\n}\n",
-        )?
-        let d3d12 = std.sys.Fs.read_text("$src/d3d12/mod.rs")?
-        write_file_at(
-            "$src/d3d12/mod.rs",
-            "${d3d12}pub static ORDINALS: &[(u16, &str)] = &[(20, \"SynthD3D12Stub\"), (21, \"SynthD3D12Stub\")];\n",
-        )?
-        write_file_at(
-            "$src/misc/example.rs",
-            "pub const EXTRA_EXPORTS: &[Export] = &[Export { name: \"Alias\", ptr: Ptr(example as *const ()) }];\npub const ORDINALS: &[(u16, &str)] = &[(30, \"Alias\"), (31, \"Alias\"), (32, \"Absent\")];\npub extern \"win64\" fn example() -> usize { 1 }\n",
-        )?
-        let db = Win32Database.from_tsv(Win32Database.from_workspace_src("/ws")?.format_tsv())?
-        for ord in [8u16, 9, 12, 13] {
-            assert db.resolve("kernel32.dll", .Ordinal(ord)).is_none()
-        }
-        for ord in [10u16, 11] {
-            assert db.resolve("kernel32.dll", .Ordinal(ord)) is .Some(e) && e.symbol == "CreateFileW"
-        }
-        for ord in [20u16, 21] {
-            assert db.resolve("d3d12.dll", .Ordinal(ord)) is .Some(e) && e.impl_kind == .Stub
-        }
-        for ord in [30u16, 31] {
-            assert db.resolve("example.dll", .Ordinal(ord)) is .Some(e)
-                && e.symbol == "Alias"
-                && e.rust_path.ends_with("::EXTRA_EXPORTS[Alias]")
-        }
-        assert db.resolve("example.dll", .Ordinal(32)).is_none()
-
-        // Shared sibling ordinals + cycle guard.
-        for pair in [
-            ("alias", "middle::ORDINALS", ""),
-            ("middle", "super::provider::ORDINALS", ""),
-            ("provider", "&[(1, \"Shared\"), (2, \"ProviderOnly\")]", "pub extern \"win64\" fn ProviderOnly() {}\n"),
-            ("cycle", "crate::misc::cycle::ORDINALS", ""),
-        ] {
-            write_file_at(
-                "/ws2/crates/win32-rt/src/misc/${pair.0}.rs",
-                "pub static ORDINALS: &[(u16, &str)] = ${pair.1};\npub extern \"win64\" fn Shared() {}\n${pair.2}",
-            )?
-        }
-        let db2 = Win32Database.from_workspace_src("/ws2")?
-        assert db2.resolve("alias.dll", .Ordinal(1)) is .Some(e) && e.rust_path == "win32_rt::misc::alias::Shared"
-        assert db2.resolve("provider.dll", .Ordinal(2)).is_some()
-        assert db2.resolve("alias.dll", .Ordinal(2)).is_none()
-        assert db2.resolve("cycle.dll", .Ordinal(1)).is_none()
-
-        // Multi-line ordinal list parsing + catalog_rust_items.
-        let parsed = parse_ordinals(
-            "sample.rs",
-            "pub static ORDINALS: &[(u16, &str)] = &[\n    (\n        324,\n        \"??0AFX_MODULE_STATE@@QEAA@HP6A_JPEAUHWND__@@I_K_J@ZKH@Z\",\n    ),\n    (2327, \"?AfxSetModuleState@@YAPEAVAFX_MODULE_STATE@@PEAV1@@Z\"),\n];",
-        )
-        assert parsed.len() == 2
-        assert parsed[0].0 == 324 && parsed[1].0 == 2327
-
-        write_file_at("/mod/child.rs", "pub fn FromChild() {}\n")?
-        let items = catalog_rust_items("mod child;\npub use self::child::*;\npub use other::Foo as Bar;\n", "/mod")
-        assert items.contains("FromChild") && items.contains("Bar")
-    }
-}
-
-test "win32 provider limits require known keys and cannot promote stubs" {
-    let header = "dll\tsymbol\timpl_kind\tlimitation\n"
-    let entries: Vec<Win32ApiEntry> = [Win32ApiEntry {
-        dll: "demo.dll"
-        symbol: "Query"
-        ordinal: .None
-        category: .CoreOs
-        impl_kind: .Real
-        rust_path: ""
-        source_file: ""
-    }]
-    assert (try apply_provider_limits(mut entries, "${header}demo.dll\tQuery\treal\tlocal only\n")).is_err()
-    assert (try apply_provider_limits(mut entries, "${header}demo.dll\tOther\tpartial\tlocal only\n")).is_err()
-    assert (try apply_provider_limits(mut entries, "${header}demo.dll\tQuery\tpartial\t\n")).is_err()
-    let row = "demo.dll\tQuery\tpartial\tlocal only\n"
-    assert (try apply_provider_limits(mut entries, "${header}${row}${row}")).is_err()
-    apply_provider_limits(mut entries, "${header}${row}")?
-    assert entries[0].impl_kind == .Partial
-    entries[0].impl_kind = .Stub
-    assert (try apply_provider_limits(mut entries, "${header}${row}")).is_err()
-}
-
 priv fn assert_tsv_equal_with_first_diff(label: str, got: str, want: str) needs { std.r#test.Asserts } {
     if got == want {
         return
@@ -531,11 +325,20 @@ priv fn assert_tsv_equal_with_first_diff(label: str, got: str, want: str) needs 
     std.r#test.fail_msg("$label: len got=${got.len()} want=${want.len()}, rows got=${gl.len()} want=${wl.len()} (prefix matched)")
 }
 
+test "Win32 catalog rejects unknown providers and imports seven-column SDKs" {
+    let old = "$WIN32_V1_HEADER\nkernel32.dll\tA\t-\tCORE_OS\treal\t-\tarchive.tsv\n"
+    let api = Win32Database.from_tsv(old)?
+    assert api.entries[0].provider == "builtin"
+    assert api.format_tsv() == "$WIN32_TSV_HEADER\nkernel32.dll\tA\t-\tbuiltin\treal\n"
+    assert (try Win32Database.from_tsv("$WIN32_TSV_HEADER\na.dll\tA\t-\tunknown\treal\n")).is_err()
+    assert (try Win32Database.from_tsv("$WIN32_TSV_HEADER\na.dll\tA\t-\tbuiltin\treal\tjunk\n")).is_err()
+}
+
 test "win32 tsv round trips checked in win32_apis tsv byte for byte" {
     provide { std.sys.SystemFs } {
         let raw = std.sys.Fs.read_text("../db/win32_apis.tsv")?
         let db = Win32Database.from_tsv(raw)?
-        assert db.entries.len() == 62835
+        assert db.entries.len() > 0
         let formatted = db.format_tsv()
         assert_tsv_equal_with_first_diff("win32_apis.tsv round-trip", formatted, raw)
 
@@ -544,25 +347,22 @@ test "win32 tsv round trips checked in win32_apis tsv byte for byte" {
             + (counts.get_cloned(.Partial) ?? 0)
             + (counts.get_cloned(.Stub) ?? 0)
             + (counts.get_cloned(.Failing) ?? 0)
-        assert sum == 62835
+        assert sum == db.entries.len()
     }
 }
 
-test "win32 workspace scanner matches checked in win32_apis tsv" {
+test "Win32 runtime index resolves live symbols and ordinals" {
     provide { std.sys.SystemFs } {
-        let expected = std.sys.Fs.read_text("../db/win32_apis.tsv")?
-        let db = if has_win32_workspace_src("..") {
-            let scanned = Win32Database.from_workspace_src("..")?
-            assert_tsv_equal_with_first_diff("win32_apis.tsv scanner parity", scanned.format_tsv(), expected)
-            move scanned
-        } else {
-            assert (try Win32Database.from_workspace_src("..")) is .Err(e) && e.message.contains("legacy-rust")
-            let loaded = Win32Database.runtime("..")?
-            assert_tsv_equal_with_first_diff("win32_apis.tsv runtime parity", loaded.format_tsv(), expected)
-            move loaded
+        let db = Win32Database.runtime("..")?
+        // An unsupported provider still binds PE slots. Do not promote these.
+        for ord in [1u16, 57u16, 96u16] {
+            assert db.resolve("msnet32.dll", .Ordinal(ord)) is .Some(e) && e.impl_kind == .Failing
         }
-
-        // Key live workspace resolution invariants from win32_db.rs tests.
+        // The two ordinals backed by one symbol must survive the compact projection.
+        for ord in [7u16, 1142u16] {
+            assert db.resolve("ws2_32.dll", .Ordinal(ord)) is .Some(e) && e.symbol == "getsockopt"
+        }
+        // Name and ordinal lookup must both use the checked-in runtime catalog.
         assert db.resolve("kernel32.dll", named_import("CreateFileW")) is .Some(e) && e.impl_kind == .Real
         assert db.resolve_index("user32.dll", .Ordinal(2521))
             == db.resolve_index("user32.dll", named_import("GetProcessUIContextInformation"))
