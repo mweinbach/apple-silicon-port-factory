@@ -167,21 +167,34 @@ topics.
 
 **Critical `BLOOD_DB` isolation rules (`blood 0.0.26`):**
 - Always pass a dedicated `--db <isolated>` (or `BLOOD_DB`) per checkout/worker and per build
-  profile. **Never reuse a `BLOOD_DB` across worktrees** or run concurrent `blood` invocations
-  against the same store (aborts with exit `2`).
+  profile via `scripts/blood_db.sh path <profile> [--slot <name>]` (rather than shared literal paths
+  like `/tmp/aspf-test-db` that collide across parallel agents/worktrees). **Never reuse a
+  `BLOOD_DB` across worktrees** or run concurrent `blood` invocations against the same store (aborts
+  with exit `2`).
 - **Never run `blood test` in the same `BLOOD_DB` after `blood lint`**, and never mix `--release`
   with `--release --opt s --lto off` in one DB (can stall or trigger a retired-K2 refusal, observed
-  in `0.0.25`).
+  in `0.0.25`). Sequential builds with the **identical** profile (such as `port-factory` and
+  `d3d12-replay`, both `--release --opt s`) may share one profile DB (e.g. `opt-s`) to reuse
+  compiled state.
+- Set `BLOOD_CACHE_MAX_GB=32` (or higher on `>= 64 GiB` hosts with free disk): Blood's default
+  `10 GiB` shared object cache (`~/.cache/blood`) thrashes during 19-shard `port-runner` builds.
+- During iteration, prefer scoped `blood check packages/<name>` over workspace-wide
+  `blood check --all-errors` (`57s`, `13.47 GiB` RSS); reserve `--all-errors` for the finish gate.
 - Run strictly **one `packages/<name>` per `blood test` invocation** when executing tests
   (multi-package cohorts cause `memo.a` bloat). Workspace-wide `blood test --list` is plan-only in
   `0.0.26` and finishes cleanly in `~1.6s` (`4,401` tests; `1.64s` / `537 MiB` RSS measured on
   `9f83b6527`; no longer hangs).
-- Never commit `.blood/` stores or `blood/packages/port-runner/prebuilt/` archives.
+- Reclaim retired worktree and stale stores with `scripts/blood_db.sh clean` (called automatically by
+  `scripts/worktree.sh clean` on linked worktrees) or `scripts/blood_db.sh prune`. Never commit
+  `.blood/` stores or `blood/packages/port-runner/prebuilt/` archives.
 
 ```sh
 # Peak RSS figures below were measured on Blood 0.0.26 (9f83b6527).
+# Keep per-checkout/profile stores isolated and avoid 10 GiB shared-cache thrashing:
+export BLOOD_CACHE_MAX_GB=32
+
 # Build & run the universal macOS runner (stages 19 Win32 domain shards + CryptoKit; 46.76 GiB peak RSS)
-scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+scripts/build_port_runner.sh --release --db "$(scripts/blood_db.sh path runner)" -o out/port-runner
 ./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch --prewarm-aot
 ./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch
 ./out/port-runner --pe /path/to/any.exe --ops-report --no-run  # audit instructions + unresolved imports
@@ -190,16 +203,19 @@ scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runn
 scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 
 # Check, lint, and test from blood/ (separate isolated DBs!)
-(cd blood && blood --db /tmp/aspf-check-db check --all-errors)          # 13.47 GiB peak RSS
-(cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/file.blood)
-(cd blood && blood --db /tmp/aspf-test-db test packages/port-manifest)  # one package per call
-(cd blood && blood --db /tmp/aspf-test-db test packages/port-factory)
+(cd blood && blood --db "$(../scripts/blood_db.sh path check)" check packages/<name>)  # fast inner loop
+(cd blood && blood --db "$(../scripts/blood_db.sh path check)" check --all-errors)     # 13.47 GiB RSS, finish gate
+(cd blood && blood --db "$(../scripts/blood_db.sh path lint)" lint packages/<name>/file.blood)
+(cd blood && blood --db "$(../scripts/blood_db.sh path test)" test packages/port-manifest)  # one package per call
+(cd blood && blood --db "$(../scripts/blood_db.sh path test)" test packages/port-factory)
 # For packages/port-runner tests, stage shards first and filter to one test with -k (~20–49 GiB RSS on 0.0.25):
-(cd blood && blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 -k 'tier1')
+(cd blood && blood --db "$(../scripts/blood_db.sh path rtest)" test packages/port-runner --release --timeout 300 -k 'tier1')
 
-# Factory CLI (blood/packages/port-factory) & Diagnostic Toolkit (3.93 GiB peak RSS to build)
-(cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
-export PORT_FACTORY="$PWD/out/port-factory"
+# Factory CLI & offline D3D12 replay share the same `--release --opt s` profile (3.93 / 3.22 GiB RSS)
+OPT_S_DB="$(scripts/blood_db.sh path opt-s)"
+(cd blood && blood --db "$OPT_S_DB" build port_factory.main --release --opt s -o ../out/port-factory)
+(cd blood && blood --db "$OPT_S_DB" build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)
+# tools/opsdb.sh checks $PORT_FACTORY and ./out/port-factory before building in $TMPDIR
 tools/opsdb.sh stats
 tools/opsdb.sh doctor --repo .
 tools/opsdb.sh win32-audit /path/to/game/
@@ -207,9 +223,6 @@ tools/opsdb.sh runtime-audit /path/to/game/        # static MXCSR/x87/AVX-narrow
 tools/opsdb.sh verify-x86 /path/to/game/ --oracle  # offline 4-tier diff verify + Rosetta 2 oracle
 tools/opsdb.sh aot-prewarm /path/to/game.exe
 tools/opsdb.sh scan /path/to/game/ --record
-
-# Build offline D3D12 replay CLI (3.22 GiB peak RSS)
-(cd blood && blood --db /tmp/aspf-replay-db build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)
 
 # Generators, hygiene, and macOS SwiftUI host tests
 for g in tools/gen_*.py; do python3 "$g" --check; done

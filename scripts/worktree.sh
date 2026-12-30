@@ -177,6 +177,25 @@ cmd_clean() {
     clean_local_dir ".blood"
     clean_local_dir "blood/.blood"
     clean_local_dir "blood/packages/port-runner/prebuilt"
+
+    if [[ -x "$WORKTREE_ROOT/scripts/blood_db.sh" ]]; then
+        "$WORKTREE_ROOT/scripts/blood_db.sh" clean --repo "$WORKTREE_ROOT" | sed 's/^/  [info] /'
+    else
+        local tmp_root repo_tag target size
+        tmp_root="${TMPDIR:-/tmp}"
+        tmp_root="${tmp_root%/}"
+        repo_tag="$(printf '%s' "$WORKTREE_ROOT" | cksum | awk '{print $1}')"
+        for target in \
+            "$tmp_root/aspf-db-$repo_tag" \
+            "$tmp_root/aspf-port-factory-db-$repo_tag" \
+            "$tmp_root/aspf-port-factory-db-$repo_tag-port-factory"; do
+            if [[ -e "$target" && ! -L "$target" ]]; then
+                size="$(du -sh "$target" 2>/dev/null | awk '{print $1}')"
+                rm -rf "$target"
+                ok "removed $target (${size:-unknown} reclaimed)"
+            fi
+        done
+    fi
 }
 
 cmd_status() {
@@ -207,6 +226,17 @@ cmd_status() {
             printf '  local    %s (%s)\n' "$rel" "$(du -sh "$p" 2>/dev/null | awk '{print $1}')"
         else
             printf '  absent   %s\n' "$rel"
+        fi
+    done
+    local tmp_root repo_tag ext
+    tmp_root="${ASPF_BLOOD_TMP:-${TMPDIR:-/tmp}}"
+    tmp_root="${tmp_root%/}"
+    repo_tag="$(printf '%s' "$WORKTREE_ROOT" | cksum | awk '{print $1}')"
+    for ext in \
+        "$tmp_root/aspf-db-$repo_tag" \
+        "$tmp_root/aspf-port-factory-db-$repo_tag"; do
+        if [[ -d "$ext" ]]; then
+            printf '  store    %s (%s)\n' "$ext" "$(du -sh "$ext" 2>/dev/null | awk '{print $1}')"
         fi
     done
     if [[ -n "${BLOOD_DB:-}" ]]; then
