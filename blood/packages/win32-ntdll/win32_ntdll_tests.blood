@@ -634,7 +634,8 @@ test "register exports and dispatch round trip with host call stack args" {
         let stride: u64 = 16
         let n = register_exports_table(mut reg, base_thunk, stride)
         assert n == NTDLL_EXPORT_COUNT.to_u64()
-        assert n == 117
+        assert n == 118
+        assert export_id_by_name("RtlPcToFileHeader") == .Some(EXP_RTL_PC_TO_FILE_HEADER)
 
         // Every export resolves to its exact thunk VA and round-trips through `export_id_by_name`.
         for i in 0u64..n {
@@ -1441,6 +1442,17 @@ test "vm register mapped image sections refuse free and query mapped filename" {
         let mbi_va = scratch + 64
         let ret_va = scratch + 128
         let out_va = scratch + 257 // unaligned (+1)
+
+        // This is the same lookup used for builtin DLLs and separately
+        // owned section views. Both endpoints of the range matter. A byte
+        // immediately beyond the reservation has no image or stale result.
+        assert rtl_pc_to_file_header(mut state.vm, img_base, out_va) == img_base
+        assert guest_read_u64(out_va) == .Some(img_base)
+        assert rtl_pc_to_file_header(mut state.vm, img_base + 3u64 * GUEST_PAGE_SIZE - 1u64, 0u64) == img_base
+        assert rtl_pc_to_file_header(mut state.vm, img_base + 3u64 * GUEST_PAGE_SIZE, out_va) == 0u64
+        assert guest_read_u64(out_va) == .Some(0u64)
+        assert rtl_pc_to_file_header(mut state.vm, img_base, img_base) == 0u64
+        assert guest_read_u32(img_base) == .Some(0x0090_5A4Du32)
 
         // MemoryBasicInformation reports MEM_IMAGE, MEM_COMMIT, AllocationBase, and section protections.
         assert nt_query_virtual_memory(

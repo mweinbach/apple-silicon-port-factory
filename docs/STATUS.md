@@ -66,7 +66,7 @@ memory pressure and actual game coverage still require an on-device run.
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 62835 exports across 625 DLLs (58130 real, 3646 partial, 926 stub, 133 failing).
+- Win32 — 62836 exports across 625 DLLs (58131 real, 3646 partial, 926 stub, 133 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
@@ -76,6 +76,20 @@ memory pressure and actual game coverage still require an on-device run.
 are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_coverage.tsv`
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
+
+### File-backed image views
+
+For a PE32+ file, `CreateFileMappingW` with `SEC_IMAGE` validates the headers.
+`MapViewOfFile` creates a private `MEM_IMAGE` view with headers, sections at their
+virtual addresses, zero-filled tails and per-section Windows page protections.
+The VM table owns the view until unmap or teardown. Both `ntdll` and `kernel32`
+resolve `RtlPcToFileHeader` for these views, including ones outside the loader list.
+
+These views do not join the loader list, bind imports, perform loader relocations,
+initialize TLS or invoke an entry point. They use the existing guest code translator.
+The `section_image` guest resumes a fault in the second view's text through a guest
+handler. `section_views` covers isolated writes, rejected files, conflicting bases,
+plain data views, handle lifetime and unmap.
 
 ### Win32 process inheritance and local RPC
 

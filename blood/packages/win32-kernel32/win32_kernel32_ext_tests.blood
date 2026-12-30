@@ -1021,6 +1021,14 @@ test "map view of file ex preserves overlapping MEM_IMAGE and untracked host VM 
         assert guest_write_u32(untracked_va, 0xCAFE_BABEu32)
         assert nt.vm.register_mapped_image(img_va, gran, "\\Device\\HarddiskVolume1\\app.exe")
 
+        // Anonymous memory cannot supply an image and must not allocate
+        // an ordinary mapped section behind the caller's back.
+        let before = nt.vm.allocation_count()
+        assert create_file_mapping_w(mut state, nt, std.u64.MAX, 0u64,
+            win32_ntdll.PAGE_READONLY | win32_ntdll.SEC_IMAGE, 0u32, gran.to_u32(), 0u64) == 0u64
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert nt.vm.allocation_count() == before
+
         let hmap = create_file_mapping_w(mut state, nt, std.u64.MAX, 0u64, win32_ntdll.PAGE_EXECUTE_READWRITE, 0u32, gran.to_u32(), 0u64)
         assert hmap != 0u64
         defer { let _ = close_file_mapping(mut state, hmap) }

@@ -307,6 +307,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
       The `inherited_pipe` guest checks the selected process and pipe handles,
       a full 32-bit exit code and a request/reply after launcher shutdown.
+- [x] **Map a second executable image outside the loader list.** Run
+      `section_image` for guest fault recovery and `section_views` for PE
+      layout, protection, invalid inputs and independent view lifetime.
 - [x] **Handle waitable local ALPC on two guest threads.** The `local_port`
       guest checks connection identity, refusal and acceptance, request/reply
       correlation, listener wakeups, caller context and the final close notice.

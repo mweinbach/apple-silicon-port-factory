@@ -690,6 +690,29 @@ priv fn extent_lower_bound(extents: [VmExtent], off: u64) -> u64 {
     lo
 }
 
+/// Images include the synthetic system DLLs, the main PE and SEC_IMAGE
+/// views. Data views and executable private allocations have no image base.
+pub fn VmTable.image_base_at(t: VmTable, pc: u64) -> Option<u64> {
+    let .Some(idx) = find_alloc_index_containing(t, pc) else { return .None }
+    let a = t.allocs[idx]
+    if a.mem_type != MEM_IMAGE { return .None }
+    .Some(a.base)
+}
+
+/// RtlPcToFileHeader operates on the guest VM map. A section view does not
+/// acquire a loader entry, a reference count or a DLL attach notification.
+pub fn rtl_pc_to_file_header(
+    mut vm: VmTable, pc: u64, base_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = vm.image_base_at(pc) ?? 0u64
+    if base_out != 0u64 {
+        let value: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut value, 0u64, base)
+        if !vm_write_bytes_safe(mut vm, base_out, value) { return 0u64 }
+    }
+    base
+}
+
 priv fn find_alloc_index_at_base(t: VmTable, base: u64) -> Option<u64> {
     for i in 0..t.allocs.len() {
         if t.allocs[i].base == base {

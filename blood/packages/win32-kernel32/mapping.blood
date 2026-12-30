@@ -6,6 +6,7 @@
 /// for open file handles, mapped with `mmap(MAP_SHARED | MAP_PRIVATE)` so multiple
 /// views of the same mapping at distinct addresses share live memory coherently and
 /// `VirtualQuery` reports `MEM_MAPPED` via `win32_ntdll.VmTable.register_mapped`.
+/// File-backed SEC_IMAGE mappings use private PE views owned by the NT VM table.
 namespace win32_kernel32
 
 priv const FM_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
@@ -26,6 +27,7 @@ priv const FM_PAGE_EXECUTE_WRITECOPY: u32 = 0x80u32
 priv const FM_ERR_FILE_NOT_FOUND: u32 = 2u32
 priv const FM_ERR_ACCESS_DENIED: u32 = 5u32
 priv const FM_ERR_ALREADY_EXISTS: u32 = 183u32
+priv const FM_ERR_BAD_EXE_FORMAT: u32 = 193u32
 priv const FM_ERR_FILE_INVALID: u32 = 1006u32
 priv const FM_ERR_MAPPED_ALIGNMENT: u32 = 1132u32
 
@@ -102,6 +104,11 @@ priv fn create_file_mapping_impl(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
+    let image = (fl_protect & win32_ntdll.SEC_IMAGE) != 0u32
+    if image && (fl_protect & 0xFEFF_FF00u32) != 0u32 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
     let req_size = (max_size_high.to_u64() << 32) | max_size_low.to_u64()
     let hflags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
 
@@ -150,6 +157,7 @@ priv fn create_file_mapping_impl(
     let size: u64 = 0u64
     let nt_path: str = ""
     if is_anon {
+        if image { set_last_error_raw(ERROR_INVALID_PARAMETER); return 0u64 }
         if req_size == 0 {
             set_last_error_raw(ERROR_INVALID_PARAMETER)
             return 0
@@ -201,7 +209,21 @@ priv fn create_file_mapping_impl(
                 return 0
             }
         }
-        if req_size == 0 {
+        if image {
+            if req_size > cur_sz {
+                let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                set_last_error_raw(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            size = match win32_ntdll.image_section_size(dup_fd, if req_size == 0u64 { cur_sz } else { req_size }) {
+                .Ok(n) => n
+                .Err(rc) => {
+                    let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                    set_last_error_raw(if rc == win32_ntdll.STATUS_NO_MEMORY { ERROR_NOT_ENOUGH_MEMORY } else { FM_ERR_BAD_EXE_FORMAT })
+                    return 0u64
+                }
+            }
+        } else if req_size == 0 {
             if cur_sz == 0 {
                 let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
                 set_last_error_raw(FM_ERR_FILE_INVALID)
@@ -235,7 +257,7 @@ priv fn create_file_mapping_impl(
         obj_id
         fd
         size
-        protect: base_prot
+        protect: base_prot | (fl_protect & win32_ntdll.SEC_IMAGE)
         writable
         access: default_fm_access(base_prot, writable)
         name: stored_name.clone()
@@ -493,6 +515,30 @@ pub fn map_view_of_file_ex(
     if (offset % FM_ALLOC_GRANULARITY) != 0 {
         set_last_error_raw(FM_ERR_MAPPED_ALIGNMENT)
         return 0
+    }
+    if (obj.protect & win32_ntdll.SEC_IMAGE) != 0u32 {
+        // SEC_IMAGE permissions come from the PE sections. This view is
+        // independent of both the loader list and any already loaded image.
+        if offset != 0u64 || (base_addr % FM_ALLOC_GRANULARITY) != 0u64 {
+            set_last_error_raw(FM_ERR_MAPPED_ALIGNMENT)
+            return 0u64
+        }
+        if num_bytes > obj.size {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        return match nt.vm.map_image_view(obj.fd, obj.nt_path, base_addr, obj.size) {
+            .Ok(p) => p
+            .Err(rc) => {
+                set_last_error_raw(match rc {
+                    err if err == win32_ntdll.STATUS_NO_MEMORY => ERROR_NOT_ENOUGH_MEMORY
+                    err if err == win32_ntdll.STATUS_CONFLICTING_ADDRESSES => ERROR_INVALID_ADDRESS
+                    err if err == win32_ntdll.STATUS_INVALID_PARAMETER => ERROR_INVALID_PARAMETER
+                    _ => FM_ERR_BAD_EXE_FORMAT
+                })
+                0u64
+            }
+        }
     }
     if offset >= obj.size {
         set_last_error_raw(ERROR_INVALID_PARAMETER)

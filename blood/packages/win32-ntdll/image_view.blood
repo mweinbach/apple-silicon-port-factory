@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// File-backed image sections are private guest views, independent of the PE
+/// loader. Map headers and raw sections at RVAs without resolving imports,
+/// staging TLS, calling entry points or changing loader reference counts.
+namespace win32_ntdll
+
+priv const IMAGE_SECTION_INVALID: i32 = -0x3FFF_FF85i32 // STATUS_INVALID_IMAGE_FORMAT
+priv const IMAGE_HEADER_WINDOW: u64 = 0x10_0000u64
+
+priv fn view_section_protect(s: pe_image.Section) -> u32 {
+    if s.is_exec() {
+        if s.is_write() { PAGE_EXECUTE_WRITECOPY }
+        else if s.is_read() { PAGE_EXECUTE_READ }
+        else { PAGE_EXECUTE }
+    } else if s.is_write() {
+        PAGE_WRITECOPY
+    } else if s.is_read() {
+        PAGE_READONLY
+    } else {
+        PAGE_NOACCESS
+    }
+}
+
+/// Check every source and destination span before committing any pages.
+/// The PE parser borrows only the bounded header window. Raw payloads are
+/// copied directly from the read-only file mapping at view creation.
+priv fn validate_image_view(pe: pe_image.Pe, file_size: u64) -> bool {
+    let h = pe.headers
+    let n = h.size_of_image.to_u64()
+    let hdr = h.size_of_headers.to_u64()
+    let align = h.section_alignment.to_u64()
+    if n == 0u64 || n > 0x8000_0000u64 || hdr < 64u64 || hdr > n || hdr > file_size
+        || align == 0u64 || (align & (align - 1u64)) != 0u64
+        || n % align != 0u64 || pe.sections.is_empty() || pe.sections.len() > 96u64
+    { return false }
+    // The headers must describe their own complete section table, not just
+    // point into the rest of a file which the bounded parser could also see.
+    let nt = std.bytes.load_u32_le(pe.data(), 0x3Cu64).to_u64()
+    let table = nt + 24u64 + std.bytes.load_u16_le(pe.data(), nt + 20u64).to_u64()
+    if table + pe.sections.len() * 40u64 > hdr { return false }
+    let end = hdr
+    for i in 0u64..pe.sections.len() {
+        let s = pe.sections[i]
+        let rva = s.rva.to_u64()
+        let raw = s.raw_offset.to_u64()
+        let count = s.raw_size.to_u64()
+        let span = std.num.max(s.mem_size(), s.raw_size).to_u64()
+        if span == 0u64 { continue }
+        if rva < end || rva % align != 0u64 || rva >= n || span > n - rva { return false }
+        if count != 0u64 && (raw < hdr || raw > file_size || count > file_size - raw) { return false }
+        end = rva + span
+    }
+    true
+}
+
+/// Read only a bounded header window before creating a handle. The size
+/// recorded on an image section is its virtual image size, not file length.
+pub fn image_section_size(fd: i32, file_size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if file_size < 64u64 { return .Err(IMAGE_SECTION_INVALID) }
+    let n = std.num.min(file_size, IMAGE_HEADER_WINDOW)
+    let .Ok(src) = (try port_guest_mem.vm_map_fd(fd, 0u64, n, port_guest_mem.PROT_READ,
+        0u64, false, port_guest_mem.MapSharing.Private)) else { return .Err(STATUS_NO_MEMORY) }
+    defer { let _ = guest_vm_free(src, n) }
+    let buf = Vec.zeroed_u8(n)
+    port_guest_mem.GuestMemSys.read_into(src, mut buf.view_of_mut(), n)
+    let .Ok(pe) = (try pe_image.Pe.parse(buf.view_of())) else { return .Err(IMAGE_SECTION_INVALID) }
+    if !validate_image_view(pe, file_size) { return .Err(IMAGE_SECTION_INVALID) }
+    .Ok(pe.headers.size_of_image.to_u64())
+}
+
+/// Win32 file mapping companion to VmTable.register_mapped_image. Unlike a
+/// loader image, the view owns its storage until unmap or address-space teardown.
+pub fn VmTable.map_image_view(
+    mut vm: VmTable, fd: i32, path_nt: str, hint: u64, expected_size: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Ok(file_size) = (try port_guest_mem.fd_size(fd)) else { return .Err(STATUS_INVALID_HANDLE) }
+    if file_size < 64u64 { return .Err(IMAGE_SECTION_INVALID) }
+    let .Some(raw_len) = align_up64(file_size, vm.host_page_size) else { return .Err(STATUS_SECTION_TOO_BIG) }
+    let .Ok(src) = (try port_guest_mem.vm_map_fd(fd, 0u64, raw_len, port_guest_mem.PROT_READ,
+        0u64, false, port_guest_mem.MapSharing.Private)) else { return .Err(STATUS_NO_MEMORY) }
+    defer { let _ = guest_vm_free(src, raw_len) }
+    // Revalidate against the current length before copying any raw data;
+    // the caller may have closed the original handle or changed the file.
+    let n = std.num.min(file_size, IMAGE_HEADER_WINDOW)
+    let buf = Vec.zeroed_u8(n)
+    port_guest_mem.GuestMemSys.read_into(src, mut buf.view_of_mut(), n)
+    let .Ok(pe) = (try pe_image.Pe.parse(buf.view_of())) else { return .Err(IMAGE_SECTION_INVALID) }
+    if !validate_image_view(pe, file_size) { return .Err(IMAGE_SECTION_INVALID) }
+    let h = pe.headers
+    let bytes = h.size_of_image.to_u64()
+    if expected_size != bytes { return .Err(IMAGE_SECTION_INVALID) }
+    let .Some(size) = align_up64(bytes, GUEST_PAGE_SIZE) else { return .Err(STATUS_SECTION_TOO_BIG) }
+    let .Some(host_len) = align_up64(size, vm.host_page_size) else { return .Err(STATUS_SECTION_TOO_BIG) }
+    let .Some(mapped_end) = checked_add64(hint, host_len) else { return .Err(STATUS_CONFLICTING_ADDRESSES) }
+    if hint != 0u64 && mapped_end > 0x0000_8000_0000_0000u64 { return .Err(STATUS_CONFLICTING_ADDRESSES) }
+    let base = if hint == 0u64 {
+        let .Some(v) = reserve_aligned_64k(host_len, vm.host_page_size) else { return .Err(STATUS_NO_MEMORY) }
+        v
+    } else {
+        if hint % ALLOCATION_GRANULARITY != 0u64 || vm.has_overlap(hint, host_len) {
+            return .Err(STATUS_CONFLICTING_ADDRESSES)
+        }
+        // An address hint may fail. Never replace any live host mapping.
+        let .Some(v) = guest_vm_alloc_none(hint, host_len) else { return .Err(STATUS_CONFLICTING_ADDRESSES) }
+        if v != hint {
+            let _ = guest_vm_free(v, host_len)
+            return .Err(STATUS_CONFLICTING_ADDRESSES)
+        }
+        v
+    }
+    let adopted = false
+    defer { if !adopted { let _ = guest_vm_free(base, host_len) } }
+    if vm.has_overlap(base, host_len) { return .Err(STATUS_CONFLICTING_ADDRESSES) }
+    if (try port_guest_mem.vm_protect(base, host_len, port_guest_mem.PROT_RW)).is_err() { return .Err(STATUS_NO_MEMORY) }
+
+    // The reservation is anonymous and zero-filled, including virtual tails.
+    // Guest executable protection is metadata only: host pages are never +X.
+    let hdr = h.size_of_headers.to_u64()
+    if (try port_guest_mem.copy(base, src, hdr)).is_err() { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(header_end) = align_up64(hdr, GUEST_PAGE_SIZE) else { return .Err(IMAGE_SECTION_INVALID) }
+    let extents: Vec<VmExtent> = [VmExtent { offset: 0, len: size, state: MEM_COMMIT, protect: PAGE_NOACCESS }]
+    extents = set_extent_range(extents, 0u64, header_end, MEM_COMMIT, PAGE_READONLY)
+    for i in 0u64..pe.sections.len() {
+        let s = pe.sections[i]
+        let rva = s.rva.to_u64()
+        let span = std.num.max(s.mem_size(), s.raw_size).to_u64()
+        if span == 0u64 { continue }
+        let count = s.raw_size.to_u64()
+        if count != 0u64 && (try port_guest_mem.copy(base + rva, src + s.raw_offset.to_u64(), count)).is_err() {
+            return .Err(STATUS_ACCESS_VIOLATION)
+        }
+        let start = align_down64(rva, GUEST_PAGE_SIZE)
+        let .Some(end) = align_up64(rva + span, GUEST_PAGE_SIZE) else { return .Err(IMAGE_SECTION_INVALID) }
+        extents = set_extent_range(extents, start, end, MEM_COMMIT, view_section_protect(s))
+    }
+    // Match the existing loader's 4 KiB Windows protection accounting on
+    // machines with 16 KiB host pages, including mixed writable subpages.
+    if !sync_host_prot(base, size, extents.view_of(), vm.host_page_size, 0u64, size,
+        false, Set.new(), vm.restrictive_subpage)
+    { return .Err(STATUS_NO_MEMORY) }
+    let generation = take_vm_alloc_gen(mut vm)
+    let alloc = VmAllocation {
+        base, size, host_len
+        alloc_protect: PAGE_EXECUTE_WRITECOPY
+        mem_type: MEM_IMAGE
+        extents: move extents
+        nt_path: path_nt.clone()
+        alloc_gen: generation
+    }
+    insert_alloc_sorted(mut vm, move alloc)
+    adopted = true
+    vm.recompute_subpage_flag()
+    vm.record_code_invalidation(base, host_len)
+    .Ok(base)
+}
