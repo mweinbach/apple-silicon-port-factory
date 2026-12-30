@@ -62,11 +62,26 @@ priv fn route_dispatch_unlocked(
     client: RpcMsg,
     input: [u8],
     signal_id: u64,
+    received: bool,
 ) -> Option<Result<Vec<u8>, i32>> needs {
     port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
     win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
+    if !Rpcrt4BHost.server_available(r.peer.address, r.peer.endpoint) {
+        if received {
+            Rpcrt4BStateLease.put(move st)
+            return .Some(.Err(RPC_SERVER_UNAVAILABLE))
+        }
+        let checked = rpc_check_peer_request(st, r, client)
+        let protection = local_client_protection(st, client.handle)
+        Rpcrt4BStateLease.put(move st)
+        if checked is .Err(status) { return .Some(.Err(status)) }
+        // No state lease is held across the request/reply. The host receives
+        // the NDR bytes and syntax identities, never guest pointers.
+        let .Ok(level) = protection else { return .Some(.Err(RPC_CANNOT_SUPPORT)) }
+        return .Some(ncalrpc_exchange(r, client, input, level))
+    }
     let prep = match route_dispatch_prepare(mut st, r, client, input, signal_id) {
         .Ok(p) => p
         .Err(e) => {
@@ -150,7 +165,7 @@ priv fn transport_send_unlocked(addr: u64) -> Option<Result<(), i32>> needs {
     st.connections.insert(addr, move conn)
     Rpcrt4BStateLease.put(move st)
 
-    let .Some(reply) = route_dispatch_unlocked(route, msg, input.view_of(), sig) else {
+    let .Some(reply) = route_dispatch_unlocked(route, msg, input.view_of(), sig, false) else {
         return .None
     }
 
@@ -243,7 +258,7 @@ pub fn transport_exchange_stub_unlocked_io(stub_va: u64, end_va: u64) -> Option<
     let sig = Rpcrt4BHost.signal_create()
     Rpcrt4BStateLease.put(move st)
 
-    let .Some(reply_res) = route_dispatch_unlocked(route, msg, input.view_of(), sig) else {
+    let .Some(reply_res) = route_dispatch_unlocked(route, msg, input.view_of(), sig, false) else {
         return .None
     }
     let reply = match reply_res {
@@ -321,7 +336,7 @@ pub fn transport_exchange_unlocked_io(
         }
     }
     Rpcrt4BStateLease.put(move st)
-    route_dispatch_unlocked(route, msg, payload, signal_id)
+    route_dispatch_unlocked(route, msg, payload, signal_id, false)
 }
 
 /// Legacy `GuestIo.Direct` wrapper for `transport_exchange_unlocked_io`.

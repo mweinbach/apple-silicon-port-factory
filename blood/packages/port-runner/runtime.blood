@@ -5381,6 +5381,20 @@ priv fn create_process_runner_from_args(
             }
         }
     }
+    let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_RESET_EXPORTS, 0u64, 0u64)
+    defer { let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_RESET_EXPORTS, 0u64, 0u64) }
+    if inherit_handles != 0u32 {
+        let k = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) }
+        let .Some(ks) = k else { win32_rt_base.tls_set_last_error(6u32);return 0u32 }
+        let t = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_NT, ri.nt) }
+        let rc = if t is .Some(ns) {
+            let rc0 = win32_kernel32.stage_local_inheritance(ks, ns, startup_info_va, creation_flags)
+            put_slot_with(h, SLOT_NT, move ns) { ri, x => put_slot_staged(ri.nt, x) }
+            rc0
+        } else { 6u32 }
+        put_slot_with(h, SLOT_K32, move ks) { ri, x => put_slot_staged(ri.k32, x) }
+        if rc != 0u32 { win32_rt_base.tls_set_last_error(rc); return 0u32 }
+    }
     let .Some(ctx) = snapshot_child_spawn_ctx(
         h,
         app_name_va != 0u64,
@@ -17233,6 +17247,10 @@ priv fn run_config_inner(
     k32_cfg.exe_path = exe_win_path.clone()
     let k32_state = win32_kernel32.Kernel32State.new(move k32_cfg)
     k32_state.env = move k32_env
+    if !win32_kernel32.restore_local_inheritance(mut k32_state, mut nt_state) {
+        emit_stderr_line("error: invalid inherited process object table")
+        return RunOutput.with_code(EXIT_ERROR, "inherited handle initialization failed")
+    }
 
     let com_cfg = win32_com_shell.ComShellConfig {
         vfs: win32_rt_base.VfsConfig.new(drive_c, win_dir, .Some(game_dir.clone()))
@@ -17769,6 +17787,7 @@ priv fn run_config_inner(
                         let code_u32 = std.sync.Shared.with(handle.inner) { ri =>
                             ri.meta.try_with { mut m => m.child_exit_code_u32 } ?? .None
                         } ?? main_res.0.to_u32()
+                        let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_PUBLISH_EXIT, code_u32.to_u64(), 0u64)
                         write_child_exit_code_file(ef, code_u32)
                     }
                     emit_timeout_fast_exit_reports(
@@ -17777,6 +17796,7 @@ priv fn run_config_inner(
                     if main_res.0 != EXIT_FAULT {
                         let _ = flush_runner_hkcu_registry(handle, true, verbose)
                     }
+                    let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_FINISH, 0u64, 0u64)
                     RunnerFastExit.exit_now(main_res.0)
                 }
             }
@@ -17794,6 +17814,7 @@ priv fn run_config_inner(
                         let code_u32 = std.sync.Shared.with(handle.inner) { ri =>
                             ri.meta.try_with { mut m => m.child_exit_code_u32 } ?? .None
                         } ?? main_res.0.to_u32()
+                        let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_PUBLISH_EXIT, code_u32.to_u64(), 0u64)
                         write_child_exit_code_file(ef, code_u32)
                     }
                     emit_timeout_fast_exit_reports(
@@ -17802,6 +17823,7 @@ priv fn run_config_inner(
                     if main_res.0 != EXIT_FAULT {
                         let _ = flush_runner_hkcu_registry(handle, true, verbose)
                     }
+                    let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_FINISH, 0u64, 0u64)
                     RunnerFastExit.exit_now(main_res.0)
                 }
             }
@@ -17812,10 +17834,10 @@ priv fn run_config_inner(
     close_and_drop_ext_ch(move ext_ch)
     final_code = run_res.0
     final_reason = run_res.1
-    if eff_exit_file is .Some(ef) {
-        let exact_u32 = with_meta(handle) { mut m => m.child_exit_code_u32 } ?? final_code.to_u32()
-        write_child_exit_code_file(ef, exact_u32)
-    }
+    let exact_u32 = with_meta(handle) { mut m => m.child_exit_code_u32 } ?? final_code.to_u32()
+    let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_PUBLISH_EXIT, exact_u32.to_u64(), 0u64)
+    let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_FINISH, 0u64, 0u64)
+    if eff_exit_file is .Some(ef) { write_child_exit_code_file(ef, exact_u32) }
     if final_code == EXIT_TIMEOUT {
         mark_timeout_exit(handle)
     }

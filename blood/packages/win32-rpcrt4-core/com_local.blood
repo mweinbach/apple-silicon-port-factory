@@ -93,10 +93,13 @@ priv fn local_plan_parse(
     is_async: bool,
 ) -> Result<LocalPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let ver = match ndr_rd_u32(mut st, src.desc, 76u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if ver < 0x20000u32 { return .Err(RPC_X_WRONG_STUB_VERSION) }
+    // A server may supply a minimal public MIDL_STUB_DESC with an
+    // unspecified Version. Accept it only for an explicit Oi2 record.
+    if ver != 0u32 && ver < 0x20000u32 { return .Err(RPC_X_WRONG_STUB_VERSION) }
     let lim = match fmt_open(mut st, src.string) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let kind = match fmt_rd_u8(mut st, src.string, lim, src.offset) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let oi = match fmt_rd_u8(mut st, src.string, lim, src.offset + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ver == 0u32 && (oi & OI2_OI_NEW_INIT) == 0u8 { return .Err(RPC_X_WRONG_STUB_VERSION) }
     if (oi & ~(OI2_OI_RPCFLAGS | OI2_OI_NEW_INIT)) != 0u8 { return .Err(RPC_S_CANNOT_SUPPORT) }
     let pos = src.offset + 2u64
     let has_flags = (oi & OI2_OI_RPCFLAGS) != 0u8
@@ -568,15 +571,44 @@ priv struct LocalServerPrep {
     async_width: u64
 }
 
+priv fn local_manager_target(
+    mut st: Rpcrt4CoreState, msg: RpcTransportMsg, cur: CallFrame, op: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    // Synchronous calls have no cancellation signal. It is the
+    // transport-owned client binding that distinguishes a registered call
+    // from a direct NdrServerCall on a caller-provided RPC_MESSAGE.
+    if cur.client != 0u64 {
+        return Rpcrt4CoreHost.managers_method(cur.service_if, cur.service_obj, op)
+    }
+    if ndr_rd_u32(mut st, msg.interface_va, 0u64)? != 96u32 { return .Err(RPC_X_BAD_STUB_DATA) }
+    let dispatch = ndr_rd_u64(mut st, msg.interface_va, 48u64)?
+    let count = ndr_rd_u32(mut st, dispatch, 0u64)?
+    if op >= count || count > 65536u32 { return .Err(RPC_S_PROCNUM_OUT_OF_RANGE) }
+    let info = ndr_rd_u64(mut st, msg.interface_va, 80u64)?
+    let managers = ndr_rd_u64(mut st, info, 8u64)?
+    let table = if msg.epv != 0u64 { msg.epv } else { managers }
+    if table == 0u64 { return .Err(RPC_S_PROCNUM_OUT_OF_RANGE) }
+    ndr_rd_u64(mut st, table, op.to_u64() * 8u64)
+}
+
 priv fn local_server_prepare(
     mut st: Rpcrt4CoreState,
     address: u64,
     is_async: bool,
     phase: u64,
 ) -> Result<LocalServerPrep, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
-    let .Some(cur) = calls_current(st) else { return .Err(RPC_S_NO_CALL_ACTIVE) }
-    if cur.message != address { return .Err(RPC_S_INVALID_BINDING) }
     let msg = match ndr_msg_load(mut st, address) { .Ok(m) => m, .Err(e) => return .Err(e) }
+    // NdrServerCall2/All are also public server-stub entry points. In a
+    // transport frame use only the registered manager. Outside a frame,
+    // resolve a bounded slot from the caller's RPC_SERVER_INTERFACE.
+    let cur = match calls_current(st) {
+        .Some(frame) => frame
+        .None => {
+            if is_async || msg.token != 0u64 { return .Err(RPC_S_INVALID_BINDING) }
+            CallFrame { message: address, server: msg.handle }
+        }
+    }
+    if cur.message != address { return .Err(RPC_S_INVALID_BINDING) }
     if msg.handle != cur.server
         || msg.representation != 0x10u32
         || msg.length.to_u64() > NDR_LIMIT
@@ -585,7 +617,7 @@ priv fn local_server_prepare(
         return .Err(RPC_X_BAD_STUB_DATA)
     }
     let op = msg.proc_num & 0x7FFFu32
-    let target = match Rpcrt4CoreHost.managers_method(cur.service_if, cur.service_obj, op) {
+    let target = match local_manager_target(mut st, msg, cur, op) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
@@ -700,14 +732,20 @@ priv fn local_server_finish(
     if prep.plan.returns { wr_u64(prep.vals_va, prep.inputs * OI2_MAX_BYTES, ret) }
     if signal_result(st, prep.cur.signal_id) is .Err(e) { return .Err(e) }
     let msg2 = match ndr_msg_load(mut st, address) { .Ok(m) => m, .Err(e) => return .Err(e) }
-    let tgt2 = match Rpcrt4CoreHost.managers_method(prep.cur.service_if, prep.cur.service_obj, prep.op) {
+    let tgt2 = match local_manager_target(mut st, msg2, prep.cur, prep.op) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
     if msg2 != prep.msg || tgt2 != prep.target { return .Err(RPC_X_BAD_STUB_DATA) }
     if oi2_update_phase(mut st, phase, OI2_STUB_MARSHAL) is .Err(e) { return .Err(e) }
     let length = match oi2_wire_size(prep.plan.proc, 0u64, OI2_OUT, prep.vals_va) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if Rpcrt4CoreHost.ndr_stub_get_buffer(prep.stub, length.to_u32(), prep.msg.handle) is .Err(e) { return .Err(e) }
+    // The scratch MIDL_STUB_MESSAGE dies on return. Attach the reply to
+    // RPC_MESSAGE instead, so the transport (or I_RpcFreeBuffer) owns it.
+    let allocation = match Rpcrt4CoreHost.ndr_msg_get_for_stub(0u64, address, prep.msg.handle, length.to_u32()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    local_setup_stub_window(address, prep.stub, prep.plan.proc.desc, allocation.addr, length)
     if oi2_transfer(mut st, prep.plan.proc, prep.stub, prep.vals_va, OI2_OUT, true) is .Err(e) { return .Err(e) }
     .Ok(RPC_S_OK)
 }

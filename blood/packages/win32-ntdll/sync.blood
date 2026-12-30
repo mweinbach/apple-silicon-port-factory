@@ -793,7 +793,9 @@ priv fn try_acquire_handle(
     }
     let now = port_guest_mem.cntvct_ordered()
     let is_proc = state.handles.kind_of(handle) == .Some(.Process)
-    let proc_exited = state.exit_code.is_some()
+    let proc_exited = if is_proc && inherited_parent_descriptor(state, handle) is .Some(fd) {
+        port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_POLL, fd, 0u64) != 0u64
+    } else { state.exit_code.is_some() }
     let outcome: TryAcquireOutcome = .Invalid
     let _ = state.handles.get_mut(handle) { mut obj =>
         match obj {

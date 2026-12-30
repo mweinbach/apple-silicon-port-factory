@@ -48,6 +48,7 @@ pub const RPC_INVALID_TIMEOUT: i32 = 1709
 pub const RPC_OBJECT_NOT_FOUND: i32 = 1710
 pub const RPC_TYPE_ALREADY_REGISTERED: i32 = 1712
 pub const RPC_UNKNOWN_MGR_TYPE: i32 = 1716
+priv const RPC_ACCESS_DENIED: i32 = 5
 pub const RPC_UNKNOWN_IF: i32 = 1717
 pub const RPC_NO_PROTSEQS: i32 = 1719
 pub const RPC_OUT_OF_RESOURCES: i32 = 1721
@@ -248,6 +249,8 @@ pub service Rpcrt4BHost default Rpcrt4BHost.Unavailable {
     fn is_binding_borrowed(binding: u64) -> bool
     fn object_inq_type(object_uuid: [u8; 16]) -> Result<[u8; 16], i32>
     fn endpoint_resolve(binding: u64, spec: u64) -> i32
+    fn local_protection(opaque: u64) -> Result<u32, i32>
+    fn use_authenticated_peer(level: u32) -> i32
     fn server_available(address: str, endpoint: str) -> bool
     fn server_enter(address: str, endpoint: str) -> Result<u64, i32>
     fn server_leave(permit: u64, replied: bool)
@@ -325,6 +328,8 @@ pub layer Rpcrt4BHost.Unavailable: Rpcrt4BHost {
     fn is_binding_borrowed(_binding: u64) -> bool { false }
     fn object_inq_type(_object_uuid: [u8; 16]) -> Result<[u8; 16], i32> { .Err(RPC_OBJECT_NOT_FOUND) }
     fn endpoint_resolve(_binding: u64, _spec: u64) -> i32 { RPC_NOT_REGISTERED }
+    fn local_protection(_c: u64) -> Result<u32, i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn use_authenticated_peer(_level: u32) -> i32 { RPC_CANNOT_SUPPORT }
     fn server_available(_address: str, _endpoint: str) -> bool { false }
     fn server_enter(_address: str, _endpoint: str) -> Result<u64, i32> { .Err(RPC_SERVER_UNAVAILABLE) }
     fn server_leave(_permit: u64, _replied: bool) {}
@@ -365,6 +370,7 @@ priv struct RpcMutexEntry {
 }
 
 priv struct BindingDesc {
+    local_auth_level: u32 = 0u32
     association: u64
     object_text: Vec<u8>
     id: [u8; 16]
@@ -394,6 +400,9 @@ priv struct MgrEntries {
 }
 
 priv struct MgrRegistration {
+    secure_only: bool = false
+    authorize: u64 = 0u64
+    limit: u32 = 0xFFFF_FFFFu32
     spec: u64
     dispatch: MgrEntries
     epv: MgrEntries

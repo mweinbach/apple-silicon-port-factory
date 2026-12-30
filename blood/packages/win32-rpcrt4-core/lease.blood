@@ -1168,6 +1168,22 @@ priv fn op_srv_is_listening_unlocked(
     binding: u64,
 ) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
     if srv_lease_ready() is .Some(early) { return early }
+    if binding != 0u64 {
+        let peer = match Rpcrt4CoreHost.binding_peer(binding) {
+            .Ok(p) => move p
+            .Err(e) => return .Handled(i32_rax(e))
+        }
+        let .Some(state) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+        let hosted_here = server_peer_available(state, peer.endpoint)
+        Rpcrt4CoreStateLease.put(move state)
+        if !hosted_here {
+            let obj = match Rpcrt4CoreHost.binding_object(binding) {
+                .Ok(v) => v
+                .Err(e) => return .Handled(i32_rax(e))
+            }
+            return .Handled(i32_rax(rpc_peer_probe(peer, obj)))
+        }
+    }
     match server_authorize_unlocked(binding, 3u32) {
         .Allowed => {}
         .Denied(e) => return .Handled(i32_rax(e))
@@ -1196,6 +1212,7 @@ priv fn op_srv_stop_unlocked(
     let rc = if !st.srv_waiting {
         RPC_S_NOT_LISTENING
     } else {
+        local_listener_close(mut st)
         st.srv_running = false
         RPC_S_OK
     }
@@ -1352,6 +1369,10 @@ pub fn try_dispatch_unlocked_io(
         148u32 => op_srv_is_listening_unlocked(a.rcx)
         153u32 => op_srv_stop_unlocked(a.rcx)
         155u32 => op_object_inq_type_unlocked(a.rcx, a.rdx)
+        168u32 => match start_rpc_listener_io(a) {
+            .Some(value) => .Handled(value)
+            .None => .StateUnavailable
+        }
         189u32 => match ctx_client_destroy_unlocked(a.rcx) {
             .Some(.Ok(())) => .Handled(i32_rax(RPC_S_OK))
             .Some(.Err(e)) => .Handled(i32_rax(e))

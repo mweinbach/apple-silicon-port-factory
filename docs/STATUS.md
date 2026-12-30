@@ -77,6 +77,28 @@ are catalog metadata (`db/win32_apis.tsv` is the canonical catalog; `db/isa_cove
 exhaustive `iced_x86` regeneration is frozen from `legacy-rust`). Individual API behavior still
 needs a guest test.
 
+### Win32 process inheritance and local RPC
+
+macOS runner processes in one launch tree can exchange data over an inherited,
+synchronous byte-mode named pipe. The child keeps the selected handle values,
+the access masks on self-process handles and a waitable 32-bit parent exit code.
+This covers a launcher handing a listening server to a worker. Connected, message-mode
+and overlapped pipe transfer across processes remain unsupported.
+
+Explicit local `ncalrpc` endpoints use private Unix sockets within that same launch
+tree. A server worker checks the registered interface, operation, input size and
+authorization callback before invoking the manager. Synchronous NDR32 calls and
+listening inquiries are covered. The transport verifies the local peer's effective
+user ID. It does not implement Windows SSPI negotiation or network RPC.
+
+Run the three synthetic guests with a freshly built runner. Use `--mode aot-only`
+to exercise the prewarmed path.
+
+```sh
+python3 tools/blood_guest_corpus.py --runner out/port-runner --suite os --mode jit \
+    -k '^(inherited_pipe|local_rpc|ipc_controls)$'
+```
+
 ### Windows API bindings
 
 The [Wine 12.0-rc2 audit](WINE_BINDINGS.md#local-wine-12-follow-up) covers 594 x64 DLL

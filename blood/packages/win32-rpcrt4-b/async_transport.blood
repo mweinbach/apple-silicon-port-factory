@@ -427,7 +427,6 @@ priv fn route_clone(r: TransportRoute) -> TransportRoute {
 
 priv fn route_negotiate(mut st: Rpcrt4BState, msg: RpcMsg, has_obj: bool, obj: [u8; 16]) -> Result<TransportRoute, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if binding_is_server(st, msg.handle)? { return .Err(RPC_INVALID_BINDING) }
-    if binding_get_auth_opaque(st, msg.handle)? != 0u64 { return .Err(RPC_CANNOT_SUPPORT) }
     if msg.iface == 0u64 { return .Err(RPC_INTERFACE_NOT_FOUND) }
     let if_id = endpoint_read_interface(st, msg.iface)?
     let ep_rc = Rpcrt4BHost.endpoint_resolve(msg.handle, msg.iface)
@@ -436,7 +435,12 @@ priv fn route_negotiate(mut st: Rpcrt4BState, msg: RpcMsg, has_obj: bool, obj: [
         if p0.endpoint.is_empty() { return .Err(ep_rc) }
     }
     let peer = binding_peer(st, msg.handle)?
-    if !Rpcrt4BHost.server_available(peer.address, peer.endpoint) { return .Err(RPC_SERVER_UNAVAILABLE) }
+    if !Rpcrt4BHost.server_available(peer.address, peer.endpoint) {
+        if !peer.address.is_empty() || peer.endpoint.is_empty() || peer.dynamic { return .Err(RPC_SERVER_UNAVAILABLE) }
+        let use_obj = if has_obj { obj } else { binding_object_uuid(st, msg.handle)? }
+        return .Ok(TransportRoute { binding: msg.handle, peer: move peer, if_id, object: use_obj })
+    }
+    if binding_get_auth_opaque(st, msg.handle)? != 0u64 { return .Err(RPC_CANNOT_SUPPORT) }
     let ids = managers_interfaces_io(mut st)?
     let matched = for i in 0u64..ids.len() {
         if endpoint_syntax_matches(ids[i], if_id) { break true }
@@ -451,12 +455,14 @@ priv fn route_validate(st: Rpcrt4BState, r: TransportRoute, msg: RpcMsg) -> Resu
     if msg.handle != r.binding || p.address != r.peer.address || p.endpoint != r.peer.endpoint || p.dynamic != r.peer.dynamic || endpoint_read_interface(st, msg.iface)? != r.if_id {
         return .Err(RPC_INVALID_BINDING)
     }
-    if binding_get_auth_opaque(st, msg.handle)? != 0u64 { return .Err(RPC_CANNOT_SUPPORT) }
+    if binding_get_auth_opaque(st, msg.handle)? != 0u64
+        && Rpcrt4BHost.server_available(p.address, p.endpoint) { return .Err(RPC_CANNOT_SUPPORT) }
     .Ok(())
 }
 
 @derive(Copy)
 priv struct PreparedRouteDispatch {
+    authorize: u64 = 0u64
     permit: u64
     incoming: u64
     msg_va: u64
@@ -481,6 +487,13 @@ priv fn route_dispatch_prepare(
     let sig_rc = Rpcrt4BHost.signal_status(signal_id)
     if sig_rc != RPC_OK { return .Err(sig_rc) }
     let target = mgr_route(mut st, r.if_id, r.object, op)?
+    let registration = mgr_get_live(mut st, target.service)?
+    if input.len() > registration.limit.to_u64() { return .Err(RPC_BAD_STUB_DATA) }
+    let protection = if registration.secure_only {
+        let level = local_client_protection(st, client.handle)?
+        if level < 2u32 { return .Err(RPC_ACCESS_DENIED) }
+        level
+    } else { 0u32 }
     route_validate(st, r, client)?
     let permit = Rpcrt4BHost.server_enter(r.peer.address, r.peer.endpoint)?
     let assoc = match binding_association(st, client.handle) {
@@ -496,6 +509,14 @@ priv fn route_dispatch_prepare(
         .Err(e) => {
             Rpcrt4BHost.server_leave(permit, false)
             return .Err(e)
+        }
+    }
+    if protection != 0u32 {
+        let auth_status = Rpcrt4BHost.use_authenticated_peer(protection)
+        if auth_status != RPC_OK {
+            let _ = binding_discard(mut st, incoming)
+            Rpcrt4BHost.server_leave(permit, false)
+            return .Err(auth_status)
         }
     }
     let msg_va = scratch_alloc(mut st, 80u64)
@@ -540,6 +561,7 @@ priv fn route_dispatch_prepare(
         }
     }
     .Ok(PreparedRouteDispatch {
+        authorize: registration.authorize
         permit, incoming, msg_va, in_va, frame_id,
         target_dispatch: target.dispatch,
         target_spec: target.spec,
@@ -549,6 +571,12 @@ priv fn route_dispatch_prepare(
 priv fn route_dispatch_invoke(prep: PreparedRouteDispatch) -> i32 needs {
     port_guest_mem.GuestMemSys, Rpcrt4BHost
 } {
+    // Security callbacks may call back into rpcrt4; no shard lease is held.
+    if prep.authorize != 0u64 {
+        if !Rpcrt4BHost.valid_callback(prep.authorize) { return RPC_ACCESS_DENIED }
+        let rc = Rpcrt4BHost.call_guest8(prep.authorize, prep.target_spec, prep.incoming, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if low_u32(rc) != 0u32 { return low_u32(rc).cast_signed() }
+    }
     match mgr_interpreter(prep.target_dispatch) {
         .Some(is_async) => Rpcrt4BHost.local_server_dispatch(prep.msg_va, is_async)
         .None => if Rpcrt4BHost.valid_callback(prep.target_dispatch) {
@@ -637,6 +665,16 @@ priv fn transport_negotiate(mut st: Rpcrt4BState, addr: u64, allocate: bool, obj
     } else {
         NIL_UUID
     }
+    // For connectionless manager stubs, callers can allocate the input
+    // before any RPC server has registered the interface. No route exists
+    // until I_RpcSendReceive. Keep allocations pinned to this message only.
+    if allocate && !has_obj && msg.token == 0u64 && !st.connections.contains(addr)
+        && msg.iface != 0u64 && accessible(st, msg.iface, 96u64, false)
+        && raw_rd_u64(msg.iface + 80u64) != 0u64 && raw_rd_u64(msg.iface + 48u64) != 0u64 {
+        let _ = endpoint_read_interface(st, msg.iface)?
+        let _ = ndr_msg_get_for_stub(mut st, 0u64, addr, msg.handle, msg.length)?
+        return .Ok(())
+    }
     let conn = if msg.token == 0u64 {
         let route = route_negotiate(mut st, msg, has_obj, obj)?
         if st.connections.contains(addr) { return .Err(RPC_INVALID_BINDING) }
@@ -680,7 +718,11 @@ priv fn transport_free(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs
         .Some(f) => f.server == msg.handle && f.message == addr
         .None => false
     }
-    if is_srv_frame {
+    // Direct server-call replies are allocated by the NDR stub. They
+    // have no transport connection. Verify both the RPC_MESSAGE address and
+    // the current buffer through ndr_msg_release before touching either.
+    let stub_reply = msg.token == 0u64 && st.ndr_msgs.contains(addr)
+    if is_srv_frame || stub_reply {
         let _ = ndr_msg_release(mut st, 0u64, addr)?
     } else {
         // An RPC_MESSAGE can also point at a caller-owned NDR input.
@@ -702,6 +744,7 @@ priv fn transport_free(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs
         }
     }
     raw_wr_u64(addr + 48u64, 0u64)
+    raw_wr_u32(addr + 24u64, 0u32)
     raw_wr_u64(addr + 16u64, 0u64)
     .Ok(())
 }

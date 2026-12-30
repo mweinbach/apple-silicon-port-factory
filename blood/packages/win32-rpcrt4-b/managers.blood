@@ -122,6 +122,9 @@ priv fn mgr_capture_entries(st: Rpcrt4BState, base: u64, count: u64, is_dispatch
 }
 
 priv fn mgr_entries_live(st: Rpcrt4BState, entries: MgrEntries) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    if entries.base == 0u64 {
+        return entries.is_dispatch && !entries.methods.is_empty() && mgr_builtin_dispatch(entries.methods[0u64])
+    }
     let bytes = entries.methods.len() * 8u64
     if entries.is_heap {
         let .Some(sz) = Rpcrt4BHost.heap_size(entries.base) else { return false }
@@ -144,7 +147,7 @@ priv fn mgr_entries_clone(e: MgrEntries) -> MgrEntries {
 }
 
 priv fn mgr_reg_clone(r: MgrRegistration) -> MgrRegistration {
-    MgrRegistration { spec: r.spec, dispatch: mgr_entries_clone(r.dispatch), epv: mgr_entries_clone(r.epv) }
+    MgrRegistration { secure_only: r.secure_only, authorize: r.authorize, limit: r.limit, spec: r.spec, dispatch: mgr_entries_clone(r.dispatch), epv: mgr_entries_clone(r.epv) }
 }
 
 priv fn mgr_load(st: Rpcrt4BState, spec: u64, ty: [u8; 16], explicit: u64) -> Result<MgrRegistration, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
@@ -154,7 +157,21 @@ priv fn mgr_load(st: Rpcrt4BState, spec: u64, ty: [u8; 16], explicit: u64) -> Re
     mgr_readable(st, table, 24u64)?
     let count = mgr_rd_u32(st, table, 0u64)?.to_u64()
     if count == 0u64 || count > MAX_IF_METHODS { return .Err(RPC_INVALID_ARG) }
-    let dispatch = mgr_capture_entries(st, mgr_rd_u64(st, table, 8u64)?, count, true)?
+    let base = mgr_rd_u64(st, table, 8u64)?
+    // Interpreted interfaces can supply an operation count without a
+    // generated RPC_DISPATCH_FUNCTION array. Use the interpreter for those
+    // entries. Never treat the manager EPV itself as a wire dispatcher.
+    let dispatch = if base == 0u64 {
+        let info = mgr_rd_u64(st, spec, 80u64)?
+        if info == 0u64 { return .Err(RPC_INVALID_ARG) }
+        let _ = mgr_rd_u64(st, info, 0u64)?
+        let .Some(thunk) = Rpcrt4BHost.builtin_thunk(RPCRT4_DLL, "NdrServerCall2") else { return .Err(RPC_CANNOT_SUPPORT) }
+        let methods: Vec<u64> = Vec.with_capacity(count)
+        for _ in 0u64..count { methods.push(thunk) }
+        MgrEntries { base: 0u64, is_heap: false, methods: move methods, is_dispatch: true }
+    } else {
+        mgr_capture_entries(st, base, count, true)?
+    }
     let address = explicit
     if address == 0u64 {
         if ty != NIL_UUID { return .Err(RPC_INVALID_ARG) }
@@ -200,14 +217,18 @@ priv fn op_server_register_if(
     callback: u64,
     security: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
-    if flags != 0u32 || max_rpc_size != 0xFFFF_FFFFu32 || callback != 0u64 || security != 0u64 {
+    if (flags & 0xFFFF_FFF7u32) != 0u32 || security != 0u64 {
         return RPC_CANNOT_SUPPORT
     }
+    if callback != 0u64 && !Rpcrt4BHost.valid_callback(callback) { return RPC_INVALID_ARG }
     let if_id = match mgr_interface_id(st, spec) { .Ok(v) => v, .Err(e) => return e }
     let ty = match mgr_read_uuid(st, ty_va) { .Ok(v) => v, .Err(e) => return e }
     let key = MgrKey { if_id, mgr_id: ty }
     let entry = match mgr_load(st, spec, ty, epv) { .Ok(v) => move v, .Err(e) => return e }
     if mgr_get_live(mut st, key).is_ok() { return RPC_TYPE_ALREADY_REGISTERED }
+    entry.secure_only = (flags & 8u32) != 0u32
+    entry.limit = max_rpc_size
+    entry.authorize = callback
     st.managers.insert(key, move entry)
     RPC_OK
 }

@@ -53,6 +53,7 @@ pub const RPC_S_INVALID_NET_ADDR: i32 = 1707
 pub const RPC_S_NO_ENDPOINT_FOUND: i32 = 1708
 pub const RPC_S_INVALID_TIMEOUT: i32 = 1709
 pub const RPC_S_OBJECT_NOT_FOUND: i32 = 1710
+pub const RPC_S_DUPLICATE_ENDPOINT: i32 = 1740
 pub const RPC_S_ALREADY_REGISTERED: i32 = 1711
 pub const RPC_S_ALREADY_LISTENING: i32 = 1713
 pub const RPC_S_NO_PROTSEQS_REGISTERED: i32 = 1714
@@ -281,6 +282,8 @@ pub service Rpcrt4CoreHost default Rpcrt4CoreHost.Unavailable {
     fn new_guid_bytes() -> Option<Vec<u8>>
     fn switch_to_thread()
     fn sleep_ms(ms: u32)
+    fn has_local_threads() -> bool
+    fn start_local_thread(entry: u64, generation: u64) -> bool
     fn wait_step_ms(ms: u32) -> bool
     fn authz_free_context(ctx: u64) -> bool
 
@@ -379,6 +382,8 @@ pub layer Rpcrt4CoreHost.Unavailable: Rpcrt4CoreHost {
     fn new_guid_bytes() -> Option<Vec<u8>> { .None }
     fn switch_to_thread() {}
     fn sleep_ms(_ms: u32) {}
+    fn has_local_threads() -> bool { false }
+    fn start_local_thread(_entry: u64, _generation: u64) -> bool { false }
     fn wait_step_ms(_ms: u32) -> bool { false }
     fn authz_free_context(_ctx: u64) -> bool { false }
     fn etw_event_register(_guid_bytes: [u8]) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
@@ -729,6 +734,7 @@ pub struct Rpcrt4CoreState {
     // server
     priv listeners: Vec<RpcPeer>
     priv srv_generation: u64
+    priv local_listeners: Vec<LocalListener>
     priv srv_waiting: bool
     priv srv_running: bool
     priv srv_max_calls: u32
@@ -811,6 +817,7 @@ pub fn Rpcrt4CoreState.new() -> Rpcrt4CoreState {
         object_inquiry: 0u64
         listeners: []
         srv_generation: 0u64
+        local_listeners: []
         srv_waiting: false
         srv_running: false
         srv_max_calls: 0u32
@@ -927,6 +934,7 @@ pub fn Rpcrt4CoreState.destroy(mut st: Rpcrt4CoreState) needs { port_guest_mem.G
     st.associations = Map.new()
     st.object_types = Map.new()
     st.object_inquiry = 0u64
+    local_listener_close(mut st)
     st.listeners = []
     st.srv_waiting = false
     st.srv_running = false
@@ -952,4 +960,11 @@ pub fn Rpcrt4CoreState.destroy(mut st: Rpcrt4CoreState) needs { port_guest_mem.G
     st.pipe_active_ops = []
     st.pipe_sessions = Map.new()
 }
+
+
+
+/// These are local, non-exported thread entry points in the synthetic DLL.
+pub const LOCAL_RPC_WORKER: u64 = INTERNAL_BASE + 45u64 * DISPATCH_STRIDE
+
+pub fn has_local_principal(st: Rpcrt4CoreState) -> bool { st.server_principal.is_some() }
 

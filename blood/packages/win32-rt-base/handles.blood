@@ -443,3 +443,22 @@ pub fn HandleTable.handle_count<T>(t: HandleTable<T>) -> u64 {
 pub fn HandleTable.object_count<T>(t: HandleTable<T>) -> u64 {
     t.values.len()
 }
+
+/// Import a handle before the child's own allocation starts. The numeric
+/// value (including its generation) is part of the Win64 process ABI.
+pub fn HandleTable.import_handle<T>(
+    mut t: HandleTable<T>, h: u64, kind: HandleKind, flags: u32, move value: T,
+) -> bool {
+    let .Some((idx, generation)) = decode_handle(h) else { return false }
+    // Bound memory consumed by a sparse launch table even on malformed input.
+    if idx >= 65536u64 || idx < t.slots.len() { return false }
+    let .Ok(object_idx) = try alloc_object_slot(mut t, kind, move value) else { return false }
+    while t.slots.len() < idx {
+        t.free_slots.push(t.slots.len().to_u32())
+        t.slots.push(HandleSlot { generation: 0, object_idx: 0, flags: 0, live: false })
+    }
+    let masked_flags = flags & HANDLE_FLAGS_MASK
+    t.slots.push(HandleSlot { generation: generation, object_idx, flags: masked_flags, live: true })
+    t.live_handles += 1
+    true
+}

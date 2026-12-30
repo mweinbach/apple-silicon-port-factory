@@ -15,6 +15,15 @@ priv fn try_bridge_unlocked_rpcrt4_core(
     win32_rt_base.GuestIo,
     win32_rpcrt4_core.Rpcrt4CoreStateLease,
 } {
+    if req.va == win32_rpcrt4_core.LOCAL_RPC_WORKER {
+        let lease_meta = new_lease_meta()
+        let lease_ctx = LeaseCtx_rpcrt4_b { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+        let rv = provide { SlotLease_rpcrt4_b(move lease_ctx) } {
+            wb_rpc_listen_thread(sh, req.rcx)
+        }
+        std.sync.Shared.release(move lease_meta)
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(rv))
+    }
     let a = win32_rpcrt4_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveRpcrt4CoreHost(sh.share(), true) } {
         win32_rpcrt4_core.try_dispatch_unlocked_io(req.va, a)
@@ -412,5 +421,49 @@ priv fn bridge_t3_winrt_3(
     }
     provide { WaveWinrt3Host(sh.share()) } {
         dispatch_body_t3_winrt_3(mut st, req)
+    }
+}
+
+// The worker enters through a private synthetic callback, like the dispatcher
+// and DNS workers. Never poll, run guest code or call into a sibling package
+// while the RPC core or NDR shard is leased.
+priv fn wb_rpc_listen_thread(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, generation: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_rt_base.GuestIo,
+    win32_rpcrt4_core.Rpcrt4CoreStateLease,
+    win32_rpcrt4_b.Rpcrt4BStateLease,
+} {
+    loop {
+        let .Some(core) = win32_rpcrt4_core.Rpcrt4CoreStateLease.take() else { return 0u64 }
+        let sockets = win32_rpcrt4_core.local_listen_snapshot(core, generation)
+        win32_rpcrt4_core.Rpcrt4CoreStateLease.put(move core)
+        if sockets.is_empty() { return 0u64 }
+        for i in 0u64..sockets.len() {
+            let client = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_ACCEPT_RPC, sockets[i], 50u64)
+            if client == 0u64 { continue }
+            let .Some(st) = win32_rpcrt4_core.Rpcrt4CoreStateLease.take() else {
+                let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_CLOSE, client, 0u64)
+                return 0u64
+            }
+            let endpoint = win32_rpcrt4_core.local_listener_endpoint(st, generation, sockets[i])
+            win32_rpcrt4_core.Rpcrt4CoreStateLease.put(move st)
+            if endpoint is .Some(ep) {
+                let header: [u8; 64] = [0u8; 64]
+                if port_guest_mem.GuestMemSys.local_read(client, 1u32, mut header, 64u64) == 64i32 {
+                    let mgmt = provide { WaveRpcrt4CoreHost(sh.share(), true) } {
+                        win32_rpcrt4_core.serve_local_inquiry_io(ep, client, header)
+                    }
+                    if !mgmt {
+                        let _ = wb_rpc_b_patch_lease()
+                        provide { WaveRpcrt4BHost(sh.share(), true) } {
+                            win32_rpcrt4_b.serve_ncalrpc_unlocked_io(ep, client, header)
+                        }
+                    }
+                }
+            }
+            let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_CLOSE, client, 0u64)
+        }
+        continue()
     }
 }

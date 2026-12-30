@@ -3140,3 +3140,6 @@ uint64_t aspf_static_aot_exe_path(uint8_t *out_buf, uint64_t cap) {
     return (uint64_t)n;
 #endif
 }
+
+// The CLI prepares explicit child descriptors from the same TLS batch.
+#include "local_channels.inc"

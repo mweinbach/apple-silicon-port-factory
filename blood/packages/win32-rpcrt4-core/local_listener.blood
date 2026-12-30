@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace win32_rpcrt4_core
+
+// One serial server thread polls the explicit endpoints for a listening
+// generation. Creating the worker goes through the normal guest thread API.
+priv struct LocalListener {
+    endpoint: str
+    socket: u64
+}
+
+// Management inquiries share the data socket. A completed connect alone
+// does not imply that a running server accepts the management operation.
+// Header layout shared with win32_rpcrt4_b/local_channel.blood. Management
+// probes have a separate version tag and carry only the binding object UUID.
+priv const LOCAL_INQ_LISTENING: u32 = 0x0147_4D4Cu32
+
+priv fn rpc_peer_probe(peer: RpcPeer, obj: UuidKey) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !peer.address.is_empty() || peer.dynamic || peer.endpoint.is_empty() { return RPC_S_SERVER_UNAVAILABLE }
+    let name = std.bytes.of_str(peer.endpoint)
+    let fd = port_guest_mem.GuestMemSys.local_name(port_guest_mem.IPC_DIAL_RPC, 0u64, 0u32, name.view_of(), name.len())
+    if fd <= 0i32 { return RPC_S_SERVER_UNAVAILABLE }
+    let socket = fd.to_u64()
+    defer { let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_CLOSE, socket, 0u64) }
+    let msg: [u8; 64] = [0u8; 64]
+    std.bytes.store_u32_le_slice(mut msg, 0u64, LOCAL_INQ_LISTENING)
+    let uuid = uuid_to_bytes(obj)
+    for i in 0u64..16u64 { msg[36u64 + i] = uuid[i] }
+    if port_guest_mem.GuestMemSys.local_write(socket, msg, msg.len()) != 64i32 { return RPC_S_SERVER_UNAVAILABLE }
+    let reply: [u8; 8] = [0u8; 8]
+    if port_guest_mem.GuestMemSys.local_read(socket, 1u32, mut reply, 8u64) != 8i32 { return RPC_S_SERVER_UNAVAILABLE }
+    std.bytes.load_u32_le(reply, 0u64).cast_signed()
+}
+
+priv fn authorize_local_inquiry(endpoint: str, object: UuidKey) -> i32 needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo,
+} {
+    let peer = RpcPeer { address: "", endpoint: endpoint.clone(), dynamic: false }
+    let binding = match Rpcrt4CoreHost.binding_local(peer, false, object, .None) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    defer Rpcrt4CoreHost.binding_discard(binding)
+    match server_authorize_unlocked(binding, 3u32) {
+        .Allowed => RPC_S_OK
+        .Denied(e) => e
+        .StateUnavailable | .Destroyed => RPC_S_SERVER_UNAVAILABLE
+    }
+}
+
+pub fn serve_local_inquiry_io(endpoint: str, fd: u64, header: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo,
+} {
+    if header.len() != 64u64 || std.bytes.load_u32_le(header, 0u64) != LOCAL_INQ_LISTENING { return false }
+    let status = authorize_local_inquiry(endpoint, uuid_from_slice(header, 36u64))
+    let reply: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut reply, 0u64, status.cast_unsigned())
+    let _ = port_guest_mem.GuestMemSys.local_write(fd, reply, reply.len())
+    true
+}
+
+priv fn local_listener_start(mut st: Rpcrt4CoreState) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !Rpcrt4CoreHost.has_local_threads() { return RPC_S_OK }
+    let activated: Vec<LocalListener> = []
+    for i in 0u64..st.listeners.len() {
+        let p = st.listeners[i]
+        if p.dynamic || !p.address.is_empty() || p.endpoint.is_empty() { continue }
+        let name = std.bytes.of_str(p.endpoint)
+        let fd = port_guest_mem.GuestMemSys.local_name(port_guest_mem.IPC_LISTEN_RPC, 0u64, 0u32, name.view_of(), name.len())
+        if fd <= 0i32 {
+            for j in 0u64..activated.len() {
+                let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_UNLINK_LISTENER, activated[j].socket, 0u64)
+            }
+            return RPC_S_DUPLICATE_ENDPOINT
+        }
+        activated.push(LocalListener { endpoint: p.endpoint.clone(), socket: fd.to_u64() })
+    }
+    st.local_listeners = move activated
+    RPC_S_OK
+}
+
+priv fn local_listener_close(mut st: Rpcrt4CoreState) needs { port_guest_mem.GuestMemSys } {
+    for j in 0u64..st.local_listeners.len() {
+        let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_UNLINK_LISTENER, st.local_listeners[j].socket, 0u64)
+    }
+    st.local_listeners.clear()
+}
+
+pub fn local_listen_snapshot(st: Rpcrt4CoreState, generation: u64) -> Vec<u64> {
+    let sockets: Vec<u64> = []
+    if st.srv_running && generation == st.srv_generation {
+        for i in 0u64..st.local_listeners.len() { sockets.push(st.local_listeners[i].socket) }
+    }
+    move sockets
+}
+
+pub fn local_listener_endpoint(st: Rpcrt4CoreState, generation: u64, fd: u64) -> Option<str> {
+    if st.srv_running && generation == st.srv_generation {
+        for i in 0u64..st.local_listeners.len() {
+            if st.local_listeners[i].socket == fd { return .Some(st.local_listeners[i].endpoint.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn start_rpc_listener_io(
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let wait = low_u32(a.r8) == 0u32
+    let rc = op_srv_listen(mut st, low_u32(a.rcx), low_u32(a.rdx), 1u32)
+    let gen = st.srv_generation
+    let needed = rc == RPC_S_OK && !st.local_listeners.is_empty()
+    Rpcrt4CoreStateLease.put(move st)
+    if rc != RPC_S_OK { return .Some(i32_rax(rc)) }
+    if needed && !Rpcrt4CoreHost.start_local_thread(LOCAL_RPC_WORKER, gen) {
+        if Rpcrt4CoreStateLease.take() is .Some(back) {
+            if back.srv_generation == gen {
+                back.srv_waiting = false
+                back.srv_running = false
+                local_listener_close(mut back)
+            }
+            Rpcrt4CoreStateLease.put(move back)
+        }
+        return .Some(i32_rax(RPC_S_OUT_OF_MEMORY))
+    }
+    if !wait { return .Some(0u64) }
+    loop {
+        let .Some(waiter) = Rpcrt4CoreStateLease.take() else { return .None }
+        let ready = waiter.srv_generation != gen || (!waiter.srv_running && waiter.srv_active == 0u32)
+        if ready && waiter.srv_generation == gen { waiter.srv_waiting = false }
+        Rpcrt4CoreStateLease.put(move waiter)
+        if ready { return .Some(0u64) }
+        if !Rpcrt4CoreHost.wait_step_ms(5u32) { return .Some(i32_rax(RPC_S_CANNOT_SUPPORT)) }
+    }
+}

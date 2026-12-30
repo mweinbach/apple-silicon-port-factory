@@ -496,6 +496,8 @@ pub struct TimerObject {
 priv enum ExtraKernelObject {
     SectionMapped(SectionMapped)
     Process(u32)
+    // One process-exit socket per imported object, shared by NT duplicates.
+    ParentProcess(i32)
     Thread(u64)
 }
 
@@ -776,7 +778,7 @@ priv fn insert_extra_object(
     state.next_extra_id += 1u64
     let kind: win32_rt_base.HandleKind = match extra {
         .SectionMapped(_) => .Section
-        .Process(_) => .Process
+        .Process(_) | .ParentProcess(_) => .Process
         .Thread(_) => .Thread
     }
     state.extra_objects.insert(id, extra)
@@ -964,4 +966,36 @@ priv fn current_pid_u32(state: NtdllState) -> u32 needs { port_guest_mem.GuestMe
 priv fn current_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
     let tid = port_guest_mem.thr_self_id()
     if tid == 0 || tid == std.u64.MAX { 1 } else { tid }
+}
+// A runner in a different process cannot dereference or poll our private
+// NTDLL objects. Preserve the guest handle, mask and shared exit notification.
+pub fn import_parent_process(
+    mut state: NtdllState, guest_h: u64, access: u32, desc: u64,
+) -> bool {
+    let id = state.next_extra_id
+    if desc == 0u64 || desc > 0x7FFF_FFFFu64 { return false }
+    let sec = SectionObject { max_size: 0u64, page_protect: 0u32, extra_id: id }
+    if !state.handles.import_handle(guest_h, .Process, win32_rt_base.HANDLE_FLAG_INHERIT, .Section(sec)) {
+        return false
+    }
+    state.next_extra_id += 1u64
+    state.extra_objects.insert(id, .ParentProcess((desc - 1u64).to_i32()))
+    state.handle_access.insert(guest_h, access)
+    true
+}
+
+pub fn inherited_parent_descriptor(st: NtdllState, h: u64) -> Option<u64> {
+    if lookup_extra_object(st, h) is .Some(.ParentProcess(fd)) { return .Some(fd.to_u64() + 1u64) }
+    .None
+}
+
+pub fn stage_self_process(st: NtdllState, selected: [u64], restricted: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    for h in st.handle_access.keys() {
+        if restricted && !(for present in selected { if present == h { break true } } else { false }) { continue }
+        if ((st.handles.flags(h) ?? 0u32) & win32_rt_base.HANDLE_FLAG_INHERIT) == 0u32 { continue }
+        if lookup_extra_object(st, h) is .Some(.Process(_)) {
+            if port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_EXPORT_PROCESS, h, (st.handle_access.lookup(h) ?? 0u32).to_u64()) == 0u64 { return false }
+        }
+    }
+    true
 }

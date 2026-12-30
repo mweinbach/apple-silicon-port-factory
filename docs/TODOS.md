@@ -304,6 +304,12 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 ## Win32, Input & Audio (`blood/packages/win32-*`, `wwise-*`)
 
+- [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
+      The `inherited_pipe` guest checks the selected process and pipe handles,
+      a full 32-bit exit code and a request/reply after launcher shutdown.
+- [x] **Dispatch a synchronous local RPC from a child runner.** The `local_rpc`
+      guest exercises direct NDR server calls and a guest manager over `ncalrpc`.
+      `ipc_controls` checks handle access, management denial and endpoint reuse.
 - [x] **[Refresh the Wine 11.23 binding reference to Wine 12.0-rc2](WINE_BINDINGS.md).**
       Track changes in x64 export declarations, separate versioned DLL tables, compare the
       runtime registry with the generated catalog and add guest ABI regression programs.

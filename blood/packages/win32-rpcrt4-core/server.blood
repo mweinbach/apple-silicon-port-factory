@@ -223,6 +223,8 @@ priv fn op_srv_listen(
     if st.listeners.is_empty() { return RPC_S_NO_PROTSEQS_REGISTERED }
     if st.srv_waiting { return RPC_S_ALREADY_LISTENING }
     if maximum == 0u32 || maximum < minimum { return RPC_S_MAX_CALLS_TOO_SMALL }
+    let local_rc = local_listener_start(mut st)
+    if local_rc != RPC_S_OK { return local_rc }
     st.srv_max_calls = maximum
     st.srv_generation = wrap_add_u64(st.srv_generation, 1u64)
     st.srv_running = true
@@ -302,6 +304,13 @@ priv fn server_authorize(
 }
 
 priv fn op_srv_is_listening(mut st: Rpcrt4CoreState, binding: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    if binding != 0u64 {
+        let peer = match Rpcrt4CoreHost.binding_peer(binding) { .Ok(p) => move p, .Err(e) => return e }
+        if !server_peer_available(st, peer.endpoint) {
+            let object = match Rpcrt4CoreHost.binding_object(binding) { .Ok(v) => v, .Err(e) => return e }
+            return rpc_peer_probe(peer, object)
+        }
+    }
     if server_authorize(mut st, binding, 3u32) is .Err(e) { return e }
     if st.srv_running { RPC_S_OK } else { RPC_S_NOT_LISTENING }
 }
@@ -309,6 +318,7 @@ priv fn op_srv_is_listening(mut st: Rpcrt4CoreState, binding: u64) -> i32 needs 
 priv fn op_srv_stop(mut st: Rpcrt4CoreState, binding: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if server_authorize(mut st, binding, 4u32) is .Err(e) { return e }
     if !st.srv_waiting { return RPC_S_NOT_LISTENING }
+    local_listener_close(mut st)
     st.srv_running = false
     RPC_S_OK
 }

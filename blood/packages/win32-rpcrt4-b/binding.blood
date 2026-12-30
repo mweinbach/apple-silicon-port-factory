@@ -913,3 +913,14 @@ priv fn op_i_rpc_binding_inq_transport_type(st: Rpcrt4BState, id: u64, out_va: u
     raw_wr_u32(out_va, 4u32) // TRANSPORT_TYPE_LPC
     RPC_OK
 }
+
+/// Resolve authentication while the B state is leased. Host queries use
+/// the opaque auth cookie only. Calling back through the binding table here
+/// would recursively claim the same package lease on a server worker.
+priv fn local_client_protection(st: Rpcrt4BState, id: u64) -> Result<u32, i32> needs { Rpcrt4BHost } {
+    let .Some(desc) = st.bindings.get_view(id) else { return .Err(RPC_INVALID_BINDING) }
+    if desc.server { return .Err(RPC_WRONG_KIND) }
+    if desc.local_auth_level != 0u32 { return .Ok(desc.local_auth_level) }
+    if desc.auth_opaque == 0u64 { return .Ok(0u32) }
+    Rpcrt4BHost.local_protection(desc.auth_opaque)
+}

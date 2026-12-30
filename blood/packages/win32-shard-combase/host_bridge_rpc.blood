@@ -246,6 +246,17 @@ priv layer WaveRpcrt4CoreHost(
         let _ = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, args)
     }
 
+    fn has_local_threads() -> bool { wb_can_invoke_guest() }
+    fn start_local_thread(entry: u64, generation: u64) -> bool {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
+        defer wb_scratch_free(sc)
+        let ht = wb_fwd(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64,
+            [0u64, 0u64, entry, generation, 0u64, sc.0 + 8u64]) ?? 0u64
+        if ht == 0u64 { return false }
+        wb_w25_close_handle(ht)
+        true
+    }
+
     fn wait_step_ms(ms: u32) -> bool {
         if wb_slot_owned_here(sh, SLOT_RPCRT4_CORE) { return false }
         let args: [u64; 1] = [ms.to_u64()]
@@ -1117,6 +1128,29 @@ priv layer WaveRpcrt4BHost(
             .Some(.Ok(v)) => wb_i32_lo(v)
             .Some(.Err(e)) => e
             .None => WB_RPC_EPT_NOT_REGISTERED
+        }
+    }
+
+    fn local_protection(oid: u64) -> Result<u32, i32> {
+        let .Some(auth) = wb_rpc_auth_load(oid) else { return .Err(WB_RPC_INVALID_BINDING) }
+        // Explicit foreign principals and delegated identities are not
+        // representable on the kernel-authenticated local transport.
+        if auth.principal.is_some() || auth.authorization != 0u32 { return .Err(WB_RPC_CANNOT_SUPPORT) }
+        .Ok(auth.level)
+    }
+
+    fn use_authenticated_peer(level: u32) -> i32 {
+        if level < 2u32 || level > 6u32 { return win32_rpcrt4_core.RPC_S_ACCESS_DENIED }
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let ok = !value.is_empty() && win32_rpcrt4_core.has_local_principal(value[0u64])
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    if ok { 0i32 } else { win32_rpcrt4_core.RPC_S_ACCESS_DENIED }
+                }
+                .Reentrant | .Contended | .Invalid => win32_rpcrt4_core.RPC_S_ACCESS_DENIED
+            }
         }
     }
 

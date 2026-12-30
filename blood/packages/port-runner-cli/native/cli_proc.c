@@ -29,6 +29,7 @@
 #define ASPF_CLI_MACOS 1
 #include <mach-o/dyld.h>
 #include <spawn.h>
+#include "../../port-guest-mem/native/local_channels.h"
 #else
 #define ASPF_CLI_MACOS 0
 #endif
@@ -477,6 +478,9 @@ int32_t aspf_cli_spawn_argv(
     if (err == 0) {
         err = wire_stdio_action(&actions, STDERR_FILENO, (int)stderr_fd, O_WRONLY, &tmp_fds[2]);
     }
+    if (err == 0) {
+        err = aspf_mem_child_actions(&actions, &envp);
+    }
     if (err == 0 && cwd_c != NULL) {
         err = posix_spawn_file_actions_addchdir_np(&actions, cwd_c);
     }
@@ -508,6 +512,7 @@ int32_t aspf_cli_spawn_argv(
             (void)close(tmp_fds[i]);
         }
     }
+    aspf_mem_child_actions_done(err == 0);
     if (actions_ok) {
         (void)posix_spawn_file_actions_destroy(&actions);
     }

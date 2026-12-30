@@ -95,6 +95,22 @@ test "tls slot reservations and app identity defaults" {
     }
 }
 
+test "imported process handles preserve generation, ownership and free slots" {
+    let t: HandleTable<u64> = HandleTable.with_capacity(4)
+    let guest = HANDLE_BASE + 2u64 * HANDLE_STRIDE + 0x0100_0000u64
+    assert t.import_handle(guest, .Process, HANDLE_FLAG_INHERIT, 77u64)
+    assert t.flags(guest) == .Some(HANDLE_FLAG_INHERIT)
+    assert t.kind_of(guest) == .Some(.Process)
+    assert !t.is_live(HANDLE_BASE + 2u64 * HANDLE_STRIDE)
+    assert !t.import_handle(guest, .Process, 0u32, 91u64)
+    assert !t.import_handle(CURRENT_PROCESS, .Process, 0u32, 42u64)
+    assert t.handle_count() == 1u64 && t.object_count() == 1u64
+    let .Ok(h) = try t.insert(.File, 8u64) else { assert false; return }
+    assert h < HANDLE_BASE + 2u64 * HANDLE_STRIDE
+    assert (try t.close(guest)).is_ok()
+    assert !t.is_live(guest) && t.is_live(h)
+}
+
 test "handle table insert get dup close stale and invalid" {
     assert HANDLE_BASE == 0x100
     assert CURRENT_PROCESS == 0xFFFF_FFFF_FFFF_FFFF

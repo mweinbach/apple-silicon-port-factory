@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Family-local ncalrpc. Only the fixed-width NDR32 request, object and
+/// interface IDs cross the host boundary. All callbacks, handles, type
+/// metadata, manager registrations and buffers are resolved in the receiver.
+namespace win32_rpcrt4_b
+
+priv const LRPC_FRAME: u64 = 64u64
+priv const LRPC_VERSION: u32 = 0x0143_504Cu32
+
+priv fn lr_put(mut v: Vec<u8>, off: u64, val: u32) {
+    for k in 0u64..4u64 { v[off + k] = ((val >> (k.to_u32() * 8u32)) & 255u32).to_u8() }
+}
+
+priv fn lr_send(fd: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return true }
+    let sent = port_guest_mem.GuestMemSys.local_write(fd, data, data.len())
+    sent > 0i32 && sent.to_u64() == data.len()
+}
+
+priv fn lr_receive(fd: u64, count: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+    if count > NDR_LIMIT { return .Err(RPC_BAD_STUB_DATA) }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let buf: [u8; 4096] = [0u8; 4096]
+    while out.len() < count {
+        let take = std.num.min(count - out.len(), buf.len())
+        let rc = port_guest_mem.GuestMemSys.local_read(fd, 1u32, mut buf, take)
+        if rc < 0i32 || rc.to_u64() != take { return .Err(RPC_CALL_FAILED) }
+        for i in 0u64..take { out.push(buf[i]) }
+    }
+    .Ok(move out)
+}
+
+priv fn rpc_check_peer_request(
+    st: Rpcrt4BState, r: TransportRoute, msg: RpcMsg,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    let p = binding_peer(st, msg.handle)?
+    if msg.handle != r.binding || p.address != r.peer.address || p.endpoint != r.peer.endpoint
+        || endpoint_read_interface(st, msg.iface)? != r.if_id { return .Err(RPC_INVALID_BINDING) }
+
+    if !r.peer.address.is_empty() || r.peer.endpoint.is_empty() || r.peer.dynamic || msg.representation != NDR_LOCAL_REP {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    .Ok(())
+}
+
+priv fn ncalrpc_exchange(
+    r: TransportRoute, msg: RpcMsg, input: [u8], level: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+    if input.len() > NDR_LIMIT || input.len() != msg.length.to_u64() { return .Err(RPC_BAD_STUB_DATA) }
+    let op = rpc_msg_op(msg)?
+    let name = std.bytes.of_str(r.peer.endpoint)
+    let socket = port_guest_mem.GuestMemSys.local_name(port_guest_mem.IPC_DIAL_RPC, 0u64, 0u32, name.view_of(), name.len())
+    if socket <= 0i32 { return .Err(RPC_SERVER_UNAVAILABLE) }
+    let fd = socket.to_u64()
+    defer { let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_CLOSE, fd, 0u64) }
+    let hdr = Vec.zeroed_u8(LRPC_FRAME)
+    lr_put(mut hdr, 0u64, LRPC_VERSION)
+    lr_put(mut hdr, 4u64, msg.length)
+    lr_put(mut hdr, 8u64, op.to_u32())
+    lr_put(mut hdr, 12u64, level)
+    for i in 0u64..20u64 { hdr[16u64 + i] = r.if_id[i] }
+    for i in 0u64..16u64 { hdr[36u64 + i] = r.object[i] }
+    if !lr_send(fd, hdr.view_of()) || !lr_send(fd, input) { return .Err(RPC_CALL_FAILED) }
+    let rep = lr_receive(fd, 8u64)?
+    let status = std.bytes.load_u32_le(rep.view_of(), 0u64)
+    if status != 0u32 { return .Err(status.cast_signed()) }
+    lr_receive(fd, std.bytes.load_u32_le(rep.view_of(), 4u64).to_u64())
+}
+
+priv fn ncalrpc_incoming(
+    endpoint: str, fd: u64, hdr: [u8],
+) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease, win32_rt_base.GuestIo,
+} {
+    if hdr.len() != LRPC_FRAME { return .Err(RPC_BAD_STUB_DATA) }
+    if std.bytes.load_u32_le(hdr, 0u64) != LRPC_VERSION { return .Err(RPC_CANNOT_SUPPORT) }
+    let n = std.bytes.load_u32_le(hdr, 4u64)
+    let op = std.bytes.load_u32_le(hdr, 8u64)
+    let level = std.bytes.load_u32_le(hdr, 12u64)
+    if op > 0x7FFFu32 || level > 6u32 { return .Err(RPC_INVALID_ARG) }
+    let iid: [u8; 20] = [0u8; 20]
+    let object: [u8; 16] = [0u8; 16]
+    for i in 0u64..20u64 { iid[i] = hdr[16u64 + i] }
+    for i in 0u64..16u64 { object[i] = hdr[36u64 + i] }
+    let input = lr_receive(fd, n.to_u64())?
+    let .Some(st) = Rpcrt4BStateLease.take() else { return .Err(RPC_SERVER_UNAVAILABLE) }
+    let resolved = local_binding_for_request(mut st, endpoint, iid, object, op, n, level)
+    let (binding, iface) = match resolved {
+        .Ok(v) => v
+        .Err(e) => {
+            Rpcrt4BStateLease.put(move st)
+            return .Err(e)
+        }
+    }
+    let actual = binding_peer(st, binding)
+    Rpcrt4BStateLease.put(move st)
+    defer {
+        if Rpcrt4BStateLease.take() is .Some(done) {
+            let _ = binding_discard(mut done, binding)
+            Rpcrt4BStateLease.put(move done)
+        }
+    }
+    let peer = actual?
+    let route = TransportRoute {
+        binding, if_id: iid, object, peer: move peer,
+    }
+    let msg = RpcMsg {
+        handle: binding, representation: NDR_LOCAL_REP, iface, length: n, proc_num: op,
+    }
+    let result = route_dispatch_unlocked(route, msg, input.view_of(), 0u64, true)
+    match result { .Some(v) => move v, .None => .Err(RPC_SERVER_UNAVAILABLE) }
+}
+
+priv fn local_binding_for_request(
+    mut st: Rpcrt4BState, endpoint: str, iid: [u8; 20], object: [u8; 16], op: u32, size: u32, level: u32,
+) -> Result<(u64,u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    let target = mgr_route(mut st, iid, object, op.to_u64())?
+    let entry = mgr_get_live(mut st, target.service)?
+    if size > entry.limit { return .Err(RPC_BAD_STUB_DATA) }
+    if entry.secure_only && level < 2u32 { return .Err(RPC_ACCESS_DENIED) }
+    let spec = LocalBindingSpec { dynamic: false, server: false, object }
+    let client = binding_create_local(mut st, "", endpoint, spec, .None)?
+    let .Some(d) = st.bindings.remove(client) else { return .Err(RPC_INVALID_BINDING) }
+    d.local_auth_level = level
+    st.bindings.insert(client, move d)
+    .Ok((client, target.spec))
+}
+
+/// The accept loop, socket reads and manager calls all run outside the lease.
+pub fn serve_ncalrpc_unlocked_io(
+    endpoint: str, fd: u64, hdr: [u8],
+) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease, win32_rt_base.GuestIo } {
+    let result = ncalrpc_incoming(endpoint, fd, hdr)
+    let reply = Vec.zeroed_u8(8u64)
+    match move result {
+        .Ok(bytes) => {
+            lr_put(mut reply, 4u64, bytes.len().to_u32())
+            if lr_send(fd, reply.view_of()) { let _ = lr_send(fd, bytes.view_of()) }
+        }
+        .Err(status) => {
+            lr_put(mut reply, 0u64, status.cast_unsigned())
+            let _ = lr_send(fd, reply.view_of())
+        }
+    }
+}
