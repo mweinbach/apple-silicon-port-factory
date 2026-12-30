@@ -888,39 +888,77 @@ priv fn target_in_rtv_list(tv: d3d12_resources.TargetView, rtvs: [d3d12_resource
     false
 }
 
-priv fn run_standalone_rtv_clear(
-    dev: d3d12_resources.D3d12Device,
+priv const MAX_DEFERRED_CLEAR_SLICES: u32 = 64u32
+priv const MAX_BATCH_RTV_CLEAR_ATTACHMENTS: u64 = 8u64
+priv const MAX_BATCH_RTV_CLEAR_BPP: u32 = 32u32
+
+priv fn available_target_slices(desc: d3d12_types.ResourceDesc, mip: u16, first_slice: u32) -> u32 {
+    let total = if desc.dimension == d3d12_types.DIM_TEXTURE3D {
+        let m = mip.to_u32()
+        if m >= 32u32 { 1u32 } else { std.num.max(desc.depth() >> m, 1u32) }
+    } else {
+        desc.array_size()
+    }
+    if first_slice >= total { 0u32 } else { total - first_slice }
+}
+
+priv fn slices_overlap(a_first: u32, a_count: u32, b_first: u32, b_count: u32) -> bool {
+    let a_lo = a_first.to_u64()
+    let a_hi = a_lo + a_count.to_u64()
+    let b_lo = b_first.to_u64()
+    let b_hi = b_lo + b_count.to_u64()
+    a_lo < b_hi && b_lo < a_hi
+}
+
+priv fn has_pending_rtv_format_conflict(
+    pending: [PendingRtvClear],
+    tv: d3d12_resources.TargetView,
+    eff_slices: u32,
+) -> bool {
+    for i in 0u64..pending.len() {
+        let p = pending[i].view
+        if p.resource == tv.resource
+            && p.mip == tv.mip
+            && slices_overlap(p.first_slice, p.slices, tv.first_slice, eff_slices)
+            && (p.format != tv.format || p.plane != tv.plane || p.flags != tv.flags)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_pending_dsv_format_conflict(
+    pending: [PendingDsvClear],
+    tv: d3d12_resources.TargetView,
+    eff_slices: u32,
+) -> bool {
+    for i in 0u64..pending.len() {
+        let p = pending[i].view
+        if p.resource == tv.resource
+            && p.mip == tv.mip
+            && slices_overlap(p.first_slice, p.slices, tv.first_slice, eff_slices)
+            && (p.format != tv.format || p.plane != tv.plane || p.flags != tv.flags)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_standalone_rtv_clear_batch(
     mut cl: GraphicsCommandList,
-    pc: PendingRtvClear,
+    colors: [port_metal4.RenderPassColorDescV2],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if colors.is_empty() { return }
     end_active_ml_encoder(mut cl, true)
     end_active_encoder_raw(mut cl.state, mut cl.enc)
-    let (tex, _, _, is_3d) = resolve_target_texture(dev, mut cl, pc.view)?
-    let ca = port_metal4.RenderPassColorDescV2 {
-        texture: tex
-        level: pc.view.mip.to_u32()
-        slice: if is_3d { 0u32 } else { pc.view.first_slice }
-        depth_plane: if is_3d { pc.view.first_slice } else { 0u32 }
-        load_action: port_metal4.LOAD_ACTION_CLEAR
-        store_action: port_metal4.STORE_ACTION_STORE
-        _pad: 0u32
-        resolve_texture: port_metal4.Texture.null()
-        resolve_level: 0u32
-        resolve_slice: 0u32
-        resolve_depth_plane: 0u32
-        _pad2: 0u32
-        clear_r: pc.r
-        clear_g: pc.g
-        clear_b: pc.b
-        clear_a: pc.a
-    }
-    let colors: Vec<port_metal4.RenderPassColorDescV2> = [move ca]
     let re = try {
-        cl.cb.render_encoder_v2(colors.view_of(), .None, .None, .None, [], "d3d12-clear-rtv")?
+        cl.cb.render_encoder_v2(colors, .None, .None, .None, [], "d3d12-clear-rtv")?
     } catch {
         e => fail err_from_metal(e)
     }
-    cl.enc.replay.push_render_pass(colors.view_of(), .None, .None, .None, [])
+    cl.enc.replay.push_render_pass(colors, .None, .None, .None, [])
     cl.enc.render_pass_count += 1u64
     let vis = if cl.enc.pending_barrier.visibility != port_metal4.VISIBILITY_NONE {
         cl.enc.pending_barrier.visibility
@@ -934,6 +972,109 @@ priv fn run_standalone_rtv_clear(
     re.end()
     cl.enc.replay.push(.EndEncoder)
     port_metal4.release(re.handle())
+}
+
+priv fn run_standalone_rtv_clears(
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    rtvs: [PendingRtvClear],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if rtvs.is_empty() { return }
+    let batch: Vec<port_metal4.RenderPassColorDescV2> = []
+    let batch_keys: Vec<(u64, u32, u32, u32)> = []
+    let batch_heaps: Vec<(d3d12_resources.ResourceId, d3d12_resources.HeapId)> = []
+    let batch_w: u32 = 0u32
+    let batch_h: u32 = 0u32
+    let batch_samples: u32 = 0u32
+    let batch_bpp: u32 = 0u32
+    for i in 0u64..rtvs.len() {
+        let pc = rtvs[i]
+        let (tex, mw, mh, is_3d) = resolve_target_texture(dev, mut cl, pc.view)?
+        let res = try { dev.get_resource(pc.view.resource)? } catch { e => fail CmdError.from_resource(e) }
+        let desc = res.desc()
+        let samples = desc.sample_count
+        let bpp = std.num.max(d3d12_types.format_info(desc.format).bytes, 1u32)
+        let lvl = pc.view.mip.to_u32()
+        let sl = if is_3d { 0u32 } else { pc.view.first_slice }
+        let dp = if is_3d { pc.view.first_slice } else { 0u32 }
+        let tex_bits = tex.handle().bits()
+        let heap_opt = res.placed_heap()
+
+        let can_join = if batch.is_empty() {
+            true
+        } else if batch.len() >= MAX_BATCH_RTV_CLEAR_ATTACHMENTS
+            || batch_samples != 1u32
+            || samples != 1u32
+            || batch_w != mw
+            || batch_h != mh
+            || batch_bpp + bpp > MAX_BATCH_RTV_CLEAR_BPP
+        {
+            false
+        } else {
+            let dup = for k in 0u64..batch_keys.len() {
+                let bk = batch_keys[k]
+                if bk.0 == tex_bits && bk.1 == lvl && bk.2 == sl && bk.3 == dp {
+                    break true
+                }
+            } else { false }
+            if dup {
+                false
+            } else if heap_opt is .Some(hid) {
+                for k in 0u64..batch_heaps.len() {
+                    let bh = batch_heaps[k]
+                    if bh.1 == hid && bh.0 != pc.view.resource {
+                        break false
+                    }
+                } else { true }
+            } else {
+                true
+            }
+        }
+        if !can_join {
+            run_standalone_rtv_clear_batch(mut cl, batch.view_of())?
+            batch = []
+            batch_keys = []
+            batch_heaps = []
+            batch_bpp = 0u32
+        }
+        if batch.is_empty() {
+            batch_w = mw
+            batch_h = mh
+            batch_samples = samples
+        }
+        batch.push(port_metal4.RenderPassColorDescV2 {
+            texture: tex
+            level: lvl
+            slice: sl
+            depth_plane: dp
+            load_action: port_metal4.LOAD_ACTION_CLEAR
+            store_action: port_metal4.STORE_ACTION_STORE
+            _pad: 0u32
+            resolve_texture: port_metal4.Texture.null()
+            resolve_level: 0u32
+            resolve_slice: 0u32
+            resolve_depth_plane: 0u32
+            _pad2: 0u32
+            clear_r: pc.r
+            clear_g: pc.g
+            clear_b: pc.b
+            clear_a: pc.a
+        })
+        batch_keys.push((tex_bits, lvl, sl, dp))
+        if heap_opt is .Some(hid) {
+            batch_heaps.push((pc.view.resource, hid))
+        }
+        batch_bpp += bpp
+    }
+    run_standalone_rtv_clear_batch(mut cl, batch.view_of())?
+}
+
+priv fn run_standalone_rtv_clear(
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    pc: PendingRtvClear,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    run_standalone_rtv_clears(dev, mut cl, [pc])?
 }
 
 priv fn run_standalone_dsv_clear(
@@ -1010,9 +1151,7 @@ fn flush_all_pending_clears(
     let rtvs = std.mem.replace(mut cl.enc.pending_rtv_clears, move empty_r)
     let empty_d: Vec<PendingDsvClear> = []
     let dsvs = std.mem.replace(mut cl.enc.pending_dsv_clears, move empty_d)
-    for i in 0u64..rtvs.len() {
-        run_standalone_rtv_clear(dev, mut cl, rtvs[i])?
-    }
+    run_standalone_rtv_clears(dev, mut cl, rtvs.view_of())?
     for i in 0u64..dsvs.len() {
         run_standalone_dsv_clear(dev, mut cl, dsvs[i])?
     }
@@ -1038,9 +1177,7 @@ priv fn flush_pending_clears_except(
             }
         }
         cl.enc.pending_rtv_clears = kept_r
-        for i in 0u64..run_r.len() {
-            run_standalone_rtv_clear(dev, mut cl, run_r[i])?
-        }
+        run_standalone_rtv_clears(dev, mut cl, run_r.view_of())?
     }
     if !cl.enc.pending_dsv_clears.is_empty() {
         let empty_d: Vec<PendingDsvClear> = []
@@ -1075,12 +1212,15 @@ priv fn take_pending_rtv_clear(
     let all = std.mem.replace(mut cl.enc.pending_rtv_clears, move empty_r)
     let kept: Vec<PendingRtvClear> = []
     let found: Option<(f64, f64, f64, f64)> = .None
-    while (try all.pop()) is .Ok(pc) {
+    let i: u64 = 0u64
+    while i < all.len() {
+        let pc = all[i]
         if found.is_none() && same_target_view(pc.view, tv) {
             found = .Some((pc.r, pc.g, pc.b, pc.a))
         } else {
-            kept.push(move pc)
+            kept.push(pc)
         }
+        i += 1u64
     }
     cl.enc.pending_rtv_clears = kept
     found
@@ -1095,12 +1235,15 @@ priv fn take_pending_dsv_clear(
     let all = std.mem.replace(mut cl.enc.pending_dsv_clears, move empty_d)
     let kept: Vec<PendingDsvClear> = []
     let found: Option<(bool, bool, f64, u32)> = .None
-    while (try all.pop()) is .Ok(pd) {
+    let i: u64 = 0u64
+    while i < all.len() {
+        let pd = all[i]
         if found.is_none() && same_target_view(pd.view, tv) {
             found = .Some((pd.clear_depth, pd.clear_stencil, pd.depth, pd.stencil))
         } else {
-            kept.push(move pd)
+            kept.push(pd)
         }
+        i += 1u64
     }
     cl.enc.pending_dsv_clears = kept
     found
@@ -2771,43 +2914,65 @@ pub fn CmdRuntime.clear_render_target_view(
         } else {
             (0u32, 0u32, 0u32, 1u32, RECT_CLEAR_KIND_FLOAT)
         }
-        if do_full && tv.slices == 1u32 {
-            if !(rt.cmdlists.slots[idx].value.state.active_encoder is .None) {
-                end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
-            }
-            let _ = take_pending_rtv_clear(mut rt.cmdlists.slots[idx].value, tv)
-            rt.cmdlists.slots[idx].value.enc.pending_rtv_clears.push(PendingRtvClear {
-                view: tv
-                r: color[0].to_f64()
-                g: color[1].to_f64()
-                b: color[2].to_f64()
-                a: color[3].to_f64()
-            })
+        let eff_slices = if tv.slices <= 1u32 {
+            tv.slices
         } else {
+            let r = try { dev.get_resource(tv.resource)? } catch { e => fail CmdError.from_resource(e) }
+            std.num.min(tv.slices, available_target_slices(r.desc(), tv.mip, tv.first_slice))
+        }
+        if do_full && eff_slices <= MAX_DEFERRED_CLEAR_SLICES {
+            if eff_slices > 0u32 {
+                if !(rt.cmdlists.slots[idx].value.state.active_encoder is .None) {
+                    end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
+                }
+                if has_pending_rtv_format_conflict(
+                    rt.cmdlists.slots[idx].value.enc.pending_rtv_clears.view_of(), tv, eff_slices,
+                ) {
+                    flush_all_pending_clears(dev, mut rt.cmdlists.slots[idx].value)?
+                }
+                for i in 0u32..eff_slices {
+                    let layer = tv
+                    layer.first_slice += i
+                    layer.slices = 1u32
+                    let _ = take_pending_rtv_clear(mut rt.cmdlists.slots[idx].value, layer)
+                    rt.cmdlists.slots[idx].value.enc.pending_rtv_clears.push(PendingRtvClear {
+                        view: layer
+                        r: color[0].to_f64()
+                        g: color[1].to_f64()
+                        b: color[2].to_f64()
+                        a: color[3].to_f64()
+                    })
+                }
+            }
+        } else if eff_slices > 0u32 {
             let has_pixels = do_full || (for i in 0u64..rects.len() {
                 let (_, _, cw, ch) = clip_clear_rect(rects[i], mw, mh)
                 if cw > 0u32 && ch > 0u32 { break true }
             } else { false })
             if has_pixels {
-                // Metal load clears and scissored draws address one attachment
-                // slice (or 3D depth plane). Do not fold a range into a single
-                // load action. Drain earlier, possibly overlapping views first.
-                if tv.slices > 1u32 {
+                if eff_slices > 1u32 {
                     flush_all_pending_clears(dev, mut rt.cmdlists.slots[idx].value)?
                 }
-                for i in 0u32..tv.slices {
-                    let layer = tv
-                    layer.first_slice += i
-                    layer.slices = 1u32
-                    if do_full {
-                        run_standalone_rtv_clear(dev, mut rt.cmdlists.slots[idx].value, PendingRtvClear {
+                if do_full {
+                    let batch: Vec<PendingRtvClear> = Vec.with_capacity(eff_slices.to_u64())
+                    for i in 0u32..eff_slices {
+                        let layer = tv
+                        layer.first_slice += i
+                        layer.slices = 1u32
+                        batch.push(PendingRtvClear {
                             view: layer
                             r: color[0].to_f64()
                             g: color[1].to_f64()
                             b: color[2].to_f64()
                             a: color[3].to_f64()
-                        })?
-                    } else {
+                        })
+                    }
+                    run_standalone_rtv_clears(dev, mut rt.cmdlists.slots[idx].value, batch.view_of())?
+                } else {
+                    for i in 0u32..eff_slices {
+                        let layer = tv
+                        layer.first_slice += i
+                        layer.slices = 1u32
                         run_partial_rtv_clear(mut rt.scratch, mut rt.rect_clear_cache, dev, mut rt.cmdlists.slots[idx].value, layer, color, rects, mw, mh, mtl_fmt, sample_count, num_kind)?
                     }
                 }
@@ -2863,40 +3028,76 @@ pub fn CmdRuntime.clear_depth_stencil_view(
         } else {
             (0u32, 0u32, 1u32)
         }
-        if do_full {
-            if !(rt.cmdlists.slots[idx].value.state.active_encoder is .None) {
-                end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
-            }
-            let prev = take_pending_dsv_clear(mut rt.cmdlists.slots[idx].value, tv)
-            let (cd, cs, dv, sv): (bool, bool, f64, u32) = match prev {
-                .Some((pd, ps, pdv, psv)) => (
-                    pd || want_d,
-                    ps || want_s,
-                    if want_d { depth.to_f64() } else { pdv },
-                    if want_s { stencil.to_u32() } else { psv },
-                )
-                .None => (want_d, want_s, depth.to_f64(), stencil.to_u32())
-            }
-            rt.cmdlists.slots[idx].value.enc.pending_dsv_clears.push(PendingDsvClear {
-                view: tv
-                clear_depth: cd
-                clear_stencil: cs
-                depth: dv
-                stencil: sv
-            })
+        let eff_slices = if tv.slices <= 1u32 {
+            tv.slices
         } else {
-            let any_non_empty = for i in 0u64..rects.len() {
+            let r = try { dev.get_resource(tv.resource)? } catch { e => fail CmdError.from_resource(e) }
+            std.num.min(tv.slices, available_target_slices(r.desc(), tv.mip, tv.first_slice))
+        }
+        if do_full && eff_slices <= MAX_DEFERRED_CLEAR_SLICES {
+            if eff_slices > 0u32 {
+                if !(rt.cmdlists.slots[idx].value.state.active_encoder is .None) {
+                    end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
+                }
+                if has_pending_dsv_format_conflict(
+                    rt.cmdlists.slots[idx].value.enc.pending_dsv_clears.view_of(), tv, eff_slices,
+                ) {
+                    flush_all_pending_clears(dev, mut rt.cmdlists.slots[idx].value)?
+                }
+                for i in 0u32..eff_slices {
+                    let layer = tv
+                    layer.first_slice += i
+                    layer.slices = 1u32
+                    let prev = take_pending_dsv_clear(mut rt.cmdlists.slots[idx].value, layer)
+                    let (cd, cs, dv, sv): (bool, bool, f64, u32) = match prev {
+                        .Some((pd, ps, pdv, psv)) => (
+                            pd || want_d,
+                            ps || want_s,
+                            if want_d { depth.to_f64() } else { pdv },
+                            if want_s { stencil.to_u32() } else { psv },
+                        )
+                        .None => (want_d, want_s, depth.to_f64(), stencil.to_u32())
+                    }
+                    rt.cmdlists.slots[idx].value.enc.pending_dsv_clears.push(PendingDsvClear {
+                        view: layer
+                        clear_depth: cd
+                        clear_stencil: cs
+                        depth: dv
+                        stencil: sv
+                    })
+                }
+            }
+        } else if eff_slices > 0u32 {
+            let any_non_empty = do_full || (for i in 0u64..rects.len() {
                 let (_, _, cw, ch) = clip_clear_rect(rects[i], mw, mh)
                 if cw > 0u32 && ch > 0u32 {
                     break true
                 }
             } else {
                 false
-            }
+            })
             if any_non_empty {
-                run_partial_dsv_clear(
-                    mut rt.scratch, mut rt.rect_clear_cache, dev, mut rt.cmdlists.slots[idx].value, tv, want_d, want_s, depth, stencil.to_u32(), rects, mw, mh, sample_count,
-                )?
+                if eff_slices > 1u32 {
+                    flush_all_pending_clears(dev, mut rt.cmdlists.slots[idx].value)?
+                }
+                for i in 0u32..eff_slices {
+                    let layer = tv
+                    layer.first_slice += i
+                    layer.slices = 1u32
+                    if do_full {
+                        run_standalone_dsv_clear(dev, mut rt.cmdlists.slots[idx].value, PendingDsvClear {
+                            view: layer
+                            clear_depth: want_d
+                            clear_stencil: want_s
+                            depth: depth.to_f64()
+                            stencil: stencil.to_u32()
+                        })?
+                    } else {
+                        run_partial_dsv_clear(
+                            mut rt.scratch, mut rt.rect_clear_cache, dev, mut rt.cmdlists.slots[idx].value, layer, want_d, want_s, depth, stencil.to_u32(), rects, mw, mh, sample_count,
+                        )?
+                    }
+                }
             }
         }
     }

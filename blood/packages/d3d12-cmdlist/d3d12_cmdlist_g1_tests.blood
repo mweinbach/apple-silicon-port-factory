@@ -1244,3 +1244,259 @@ test "rtv range clear covers all requested array slices and 3d planes" {
         check_rtv_range_clear(true, true)?
     }
 }
+
+priv fn check_dsv_range_clear(partial: bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (dev, psos, rt) = g1_open()?
+    defer { rt.destroy(); psos.destroy(); dev.destroy() }
+    let flags = d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    let desc = d3d12_resources.texture_2d_desc(40u32, 8u32, 8u32, 1u16, 4u16, 1u32, flags)
+    let tex = g1_make_tex(mut dev, desc, d3d12_resources.STATE_DEPTH_WRITE, "dsv-range")?
+    let heap = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV
+            num_descriptors: 5u32
+            flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+            node_mask: 0u32
+        }, "dsv-range-h")?
+    } catch { e => fail CmdError.from_resource(e) }
+    let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "dsv-range-q")?
+    let alloc = rt.create_command_allocator(dev, .Direct)?
+    let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+    for slot in 0u32..5u32 {
+        let handle = try { dev.get_desc_heap(heap)?.cpu_handle(slot)? } catch { e => fail CmdError.from_resource(e) }
+        let first = if slot < 4u32 { slot } else { 1u32 }
+        let count = if slot < 4u32 { 1u32 } else { 2u32 }
+        let vd = d3d12_resources.DsvDesc {
+            format: 40u32, view_dimension: d3d12_resources.DSV_DIM_TEXTURE2DARRAY,
+            flags: 0u32, mip_slice: 0u32, first_slice: first, slice_count: count,
+        }
+        try { dev.create_dsv(.Some(tex), .Some(vd), handle)? } catch { e => fail CmdError.from_resource(e) }
+        if slot < 4u32 {
+            rt.clear_depth_stencil_view(dev, cmd, handle, CLEAR_FLAG_DEPTH, 0.25f32, 0u8, [])?
+        } else {
+            let rects: Vec<d3d12_types.Rect> = []
+            if partial { rects.push(d3d12_types.Rect { left: 2, top: 1, right: 6, bottom: 7 }) }
+            rt.clear_depth_stencil_view(dev, cmd, handle, CLEAR_FLAG_DEPTH, 0.75f32, 0u8, rects.view_of())?
+        }
+    }
+    rt.transition_all_to(mut dev, cmd, tex, d3d12_resources.STATE_COPY_SOURCE)?
+    let readbacks: Vec<(d3d12_resources.ResourceId, u32, u64)> = []
+    for si in 0u32..4u32 {
+        readbacks.push(g1_stage_sub_readback(mut rt, mut dev, cmd, tex, desc, si)?)
+    }
+    g1_exec_wait(mut rt, mut dev, q, cmd)?
+    let bits_lo = std.f32.to_bits(0.25f32)
+    let bits_hi = std.f32.to_bits(0.75f32)
+    for si in 0u64..4u64 {
+        let (rb, pitch, bytes) = readbacks[si]
+        let raw = g1_read_bytes(dev, rb, bytes)?
+        for y in 0u32..8u32 {
+            for x in 0u32..8u32 {
+                let inside = !partial || (x >= 2u32 && x < 6u32 && y >= 1u32 && y < 7u32)
+                let want = if inside && (si == 1u64 || si == 2u64) { bits_hi } else { bits_lo }
+                let off = y.to_u64() * pitch.to_u64() + x.to_u64() * 4u64
+                assert std.bytes.load_u32_le(raw.view_of(), off) == want
+            }
+        }
+    }
+}
+
+test "dsv range clear covers all requested array slices full and partial" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        check_dsv_range_clear(false)?
+        check_dsv_range_clear(true)?
+    }
+}
+
+test "multi-slice rtv and dsv clear deferral folds into draws and batches standalone flushes" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "coal-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        let rt_flags = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        let arr8_desc = d3d12_resources.texture_2d_desc(28u32, 8u32, 8u32, 1u16, 8u16, 1u32, rt_flags)
+        let arr8 = g1_make_tex(mut dev, arr8_desc, d3d12_resources.STATE_RENDER_TARGET, "coal-arr8")?
+        let vol4_desc = d3d12_resources.texture_3d_desc(28u32, 4u32, 4u32, 4u16, 1u16, rt_flags)
+        let vol4 = g1_make_tex(mut dev, vol4_desc, d3d12_resources.STATE_RENDER_TARGET, "coal-vol4")?
+        // RGBA32F (DXGI 2) is 16 B/px -> 4 slices split into 2 passes under the 32 B/px tile budget.
+        let f32_desc = d3d12_resources.texture_2d_desc(2u32, 4u32, 4u32, 1u16, 4u16, 1u32, rt_flags)
+        let f32_arr = g1_make_tex(mut dev, f32_desc, d3d12_resources.STATE_RENDER_TARGET, "coal-f32")?
+        let dsv_desc = d3d12_resources.texture_2d_desc(40u32, 8u32, 8u32, 1u16, 2u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        let dsv_arr = g1_make_tex(mut dev, dsv_desc, d3d12_resources.STATE_DEPTH_WRITE, "coal-dsv2")?
+
+        let rtv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 6u32 }, "coal-rtv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let dsv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV, num_descriptors: 2u32 }, "coal-dsv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let r_arr8 = try { dev.get_desc_heap(rtv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        let r_s0 = try { dev.get_desc_heap(rtv_h)?.cpu_handle(1u32)? } catch { e => fail CmdError.from_resource(e) }
+        let r_s1 = try { dev.get_desc_heap(rtv_h)?.cpu_handle(2u32)? } catch { e => fail CmdError.from_resource(e) }
+        let r_vol4 = try { dev.get_desc_heap(rtv_h)?.cpu_handle(3u32)? } catch { e => fail CmdError.from_resource(e) }
+        let r_f32 = try { dev.get_desc_heap(rtv_h)?.cpu_handle(4u32)? } catch { e => fail CmdError.from_resource(e) }
+        let d_all = try { dev.get_desc_heap(dsv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        let d_s0 = try { dev.get_desc_heap(dsv_h)?.cpu_handle(1u32)? } catch { e => fail CmdError.from_resource(e) }
+        try {
+            dev.create_rtv(.Some(arr8), .Some(d3d12_resources.RtvDesc { format: 28u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE2DARRAY, mip_slice: 0u32, first_slice: 0u32, slice_count: 8u32 }), r_arr8)?
+            dev.create_rtv(.Some(arr8), .Some(d3d12_resources.RtvDesc { format: 28u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE2DARRAY, mip_slice: 0u32, first_slice: 0u32, slice_count: 1u32 }), r_s0)?
+            dev.create_rtv(.Some(arr8), .Some(d3d12_resources.RtvDesc { format: 28u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE2DARRAY, mip_slice: 0u32, first_slice: 1u32, slice_count: 1u32 }), r_s1)?
+            dev.create_rtv(.Some(vol4), .Some(d3d12_resources.RtvDesc { format: 28u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE3D, mip_slice: 0u32, first_slice: 0u32, slice_count: 4u32 }), r_vol4)?
+            dev.create_rtv(.Some(f32_arr), .Some(d3d12_resources.RtvDesc { format: 2u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE2DARRAY, mip_slice: 0u32, first_slice: 0u32, slice_count: 4u32 }), r_f32)?
+            dev.create_dsv(.Some(dsv_arr), .Some(d3d12_resources.DsvDesc { format: 40u32, view_dimension: d3d12_resources.DSV_DIM_TEXTURE2DARRAY, mip_slice: 0u32, first_slice: 0u32, slice_count: 2u32 }), d_all)?
+            dev.create_dsv(.Some(dsv_arr), .Some(d3d12_resources.DsvDesc { format: 40u32, view_dimension: d3d12_resources.DSV_DIM_TEXTURE2DARRAY, mip_slice: 0u32, first_slice: 0u32, slice_count: 1u32 }), d_s0)?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        // 1. 8-slice RGBA8 array + 4-plane 3D RGBA8 + 4-slice RGBA32F all defer with 0 passes.
+        rt.clear_render_target_view(dev, cmd, r_arr8, [0.0f32, 1.0f32, 0.0f32, 1.0f32], [])?
+        rt.clear_render_target_view(dev, cmd, r_vol4, [0.0f32, 0.0f32, 1.0f32, 1.0f32], [])?
+        rt.clear_render_target_view(dev, cmd, r_f32, [0.5f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 0u64
+
+        // Transition flushes in 1 (arr8) + 1 (vol4) + 2 (f32_arr) = 4 passes (down from 16).
+        rt.transition_all_to(mut dev, cmd, arr8, d3d12_resources.STATE_COPY_SOURCE)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 4u64
+        rt.transition_all_to(mut dev, cmd, vol4, d3d12_resources.STATE_COPY_SOURCE)?
+        rt.transition_all_to(mut dev, cmd, f32_arr, d3d12_resources.STATE_COPY_SOURCE)?
+
+        // Verify all 8 array slices and 4 volume planes hold the cleared color.
+        let (rb7, p7, n7) = g1_stage_sub_readback(mut rt, mut dev, cmd, arr8, arr8_desc, 7u32)?
+        let (rbv, pv, nv) = g1_stage_sub_readback(mut rt, mut dev, cmd, vol4, vol4_desc, 0u32)?
+        let (rbf, pf, nf) = g1_stage_sub_readback(mut rt, mut dev, cmd, f32_arr, f32_desc, 3u32)?
+
+        // 2. MRT draw on slices [0, 1] + DSV slice 0 after full-array clears folds into 1 draw pass
+        //    plus 1 batched RTV flush (slices 2..7) + 1 DSV flush (slice 1) = +3 passes (down from +11).
+        rt.transition_all_to(mut dev, cmd, arr8, d3d12_resources.STATE_RENDER_TARGET)?
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct FOut { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };
+vertex float4 vs_c(uint vid [[vertex_id]]) {
+    float2 p[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+    return float4(p[vid], 0.5, 1.0);
+}
+fragment FOut ps_c() { return { float4(1, 0, 0, 1), float4(1, 1, 0, 1) }; }
+"""
+        let gpso = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Msl { source: msl.clone(), entry: "vs_c" }
+                ps: .Some(.Msl { source: msl, entry: "ps_c" })
+                rasterizer_override: .Some(d3d12_pipeline.RasterState { cull_mode: port_metal4.CULL_NONE })
+                rtv_formats: [28u32, 28u32]
+                dsv_format: 40u32
+                label: "coal-mrt-pso"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+        let before_draw = rt.cmdlist_info(cmd)?.render_pass_count
+        rt.clear_render_target_view(dev, cmd, r_arr8, [0.0f32, 0.0f32, 1.0f32, 1.0f32], [])?
+        rt.clear_depth_stencil_view(dev, cmd, d_all, CLEAR_FLAG_DEPTH, 1.0f32, 0u8, [])?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == before_draw
+        rt.set_pipeline_state_graphics(cmd, gpso)?
+        rt.om_set_render_targets(dev, cmd, [r_s0, r_s1], .Some(d_s0))?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST)?
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 8.0f32, h: 8.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        // Scissor only [0..4, 0..8) so [4..8, 0..8) proves LoadAction.Clear landed on slices 0 & 1.
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 4, bottom: 8 }])?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == before_draw + 3u64
+        rt.transition_all_to(mut dev, cmd, arr8, d3d12_resources.STATE_COPY_SOURCE)?
+        let (rb0, p0, n0) = g1_stage_sub_readback(mut rt, mut dev, cmd, arr8, arr8_desc, 0u32)?
+        let (rb1, p1, n1) = g1_stage_sub_readback(mut rt, mut dev, cmd, arr8, arr8_desc, 1u32)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let raw7 = g1_read_bytes(dev, rb7, n7)?
+        assert g1_rgba_near(raw7.view_of(), p7, 0u32, 0u32, (0u8, 255u8, 0u8, 255u8), 0u32)
+        let rawv = g1_read_bytes(dev, rbv, nv)?
+        assert g1_rgba_near(rawv.view_of(), pv, 0u32, 12u32, (0u8, 0u8, 255u8, 255u8), 0u32)
+        let rawf = g1_read_bytes(dev, rbf, nf)?
+        assert std.bytes.load_u32_le(rawf.view_of(), 0u64) == std.f32.to_bits(0.5f32)
+        let _ = pf
+        let raw0 = g1_read_bytes(dev, rb0, n0)?
+        let raw1 = g1_read_bytes(dev, rb1, n1)?
+        assert g1_rgba_near(raw0.view_of(), p0, 1u32, 1u32, (255u8, 0u8, 0u8, 255u8), 0u32)
+        assert g1_rgba_near(raw0.view_of(), p0, 6u32, 1u32, (0u8, 0u8, 255u8, 255u8), 0u32)
+        assert g1_rgba_near(raw1.view_of(), p1, 1u32, 1u32, (255u8, 255u8, 0u8, 255u8), 0u32)
+        assert g1_rgba_near(raw1.view_of(), p1, 6u32, 1u32, (0u8, 0u8, 255u8, 255u8), 0u32)
+    }
+}
+
+test "placed 3d volume grow return and non-overlapping tail aliasing" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+        let rt_flags = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        let small_desc = d3d12_resources.texture_3d_desc(28u32, 4u32, 4u32, 4u16, 1u16, rt_flags)
+        let large_desc = d3d12_resources.texture_3d_desc(28u32, 32u32, 32u32, 16u16, 1u16, rt_flags)
+        let a_small = try { dev.get_resource_allocation_info(small_desc)? } catch { e => fail CmdError.from_resource(e) }
+        let a_large = try { dev.get_resource_allocation_info(large_desc)? } catch { e => fail CmdError.from_resource(e) }
+        let align = std.num.max(a_small.alignment, a_large.alignment)
+        let suffix_off = ((a_small.size_in_bytes + align - 1u64) / align) * align
+        let tail_off = ((a_large.size_in_bytes + align - 1u64) / align) * align
+        let heap_size = tail_off + ((a_small.size_in_bytes + align - 1u64) / align) * align
+        let heap = try {
+            dev.create_heap(d3d12_types.HeapDesc {
+                size_in_bytes: heap_size
+                properties: d3d12_resources.heap_props_default()
+                alignment: align
+                flags: 0u32
+            }, "vol-alias-heap")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let small = try { dev.create_placed_resource(heap, 0u64, small_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "vol-small")? } catch { e => fail CmdError.from_resource(e) }
+        let large = try { dev.create_placed_resource(heap, 0u64, large_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "vol-large")? } catch { e => fail CmdError.from_resource(e) }
+        let has_suffix = suffix_off + a_small.size_in_bytes <= a_large.size_in_bytes
+        let suffix = try {
+            dev.create_placed_resource(heap, if has_suffix { suffix_off } else { tail_off }, small_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "vol-suffix")?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let rtv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 3u32 }, "vol-alias-rtv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rs = try { dev.get_desc_heap(rtv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        let rl = try { dev.get_desc_heap(rtv_h)?.cpu_handle(1u32)? } catch { e => fail CmdError.from_resource(e) }
+        let rx = try { dev.get_desc_heap(rtv_h)?.cpu_handle(2u32)? } catch { e => fail CmdError.from_resource(e) }
+        try {
+            dev.create_rtv(.Some(small), .Some(d3d12_resources.RtvDesc { format: 28u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE3D, mip_slice: 0u32, first_slice: 0u32, slice_count: 4u32 }), rs)?
+            dev.create_rtv(.Some(large), .Some(d3d12_resources.RtvDesc { format: 28u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE3D, mip_slice: 0u32, first_slice: 0u32, slice_count: 16u32 }), rl)?
+            dev.create_rtv(.Some(suffix), .Some(d3d12_resources.RtvDesc { format: 28u32, view_dimension: d3d12_resources.RTV_DIM_TEXTURE3D, mip_slice: 0u32, first_slice: 0u32, slice_count: 4u32 }), rx)?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "vol-alias-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // 1. Seed small (red), alias-grow to large (green), snapshot large.
+        rt.clear_render_target_view(dev, cmd, rs, [1.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.Aliasing { before: .Some(small), after: .Some(large) }])?
+        rt.clear_render_target_view(dev, cmd, rl, [0.0f32, 1.0f32, 0.0f32, 1.0f32], [])?
+        rt.transition_all_to(mut dev, cmd, large, d3d12_resources.STATE_COPY_SOURCE)?
+        let (rbl, pl, nl) = g1_stage_sub_readback(mut rt, mut dev, cmd, large, large_desc, 0u32)?
+
+        // 2. Return to the previously used smaller volume (blue) and grant the suffix (yellow).
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.Aliasing { before: .Some(large), after: .Some(small) }])?
+        rt.transition_all_to(mut dev, cmd, small, d3d12_resources.STATE_RENDER_TARGET)?
+        rt.clear_render_target_view(dev, cmd, rs, [0.0f32, 0.0f32, 1.0f32, 1.0f32], [])?
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.Aliasing { before: .Some(large), after: .Some(suffix) }])?
+        rt.clear_render_target_view(dev, cmd, rx, [1.0f32, 1.0f32, 0.0f32, 1.0f32], [])?
+        rt.transition_all_to(mut dev, cmd, small, d3d12_resources.STATE_COPY_SOURCE)?
+        rt.transition_all_to(mut dev, cmd, suffix, d3d12_resources.STATE_COPY_SOURCE)?
+        let (rbs, ps, ns) = g1_stage_sub_readback(mut rt, mut dev, cmd, small, small_desc, 0u32)?
+        let (rbx, px, nx) = g1_stage_sub_readback(mut rt, mut dev, cmd, suffix, small_desc, 0u32)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let rawl = g1_read_bytes(dev, rbl, nl)?
+        assert g1_rgba_near(rawl.view_of(), pl, 31u32, 15u32 * 32u32 + 31u32, (0u8, 255u8, 0u8, 255u8), 0u32)
+        let raws = g1_read_bytes(dev, rbs, ns)?
+        assert g1_rgba_near(raws.view_of(), ps, 3u32, 3u32 * 4u32 + 3u32, (0u8, 0u8, 255u8, 255u8), 0u32)
+        let rawx = g1_read_bytes(dev, rbx, nx)?
+        assert g1_rgba_near(rawx.view_of(), px, 2u32, 2u32 * 4u32 + 2u32, (255u8, 255u8, 0u8, 255u8), 0u32)
+    }
+}
