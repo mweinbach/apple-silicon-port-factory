@@ -76,6 +76,7 @@ priv fn runner_prewarm_opts(
         .None => x86_aot_cache.DEFAULT_MAX_BLOCKS
     }
     opts.max_blocks = cap_blocks
+    opts.exception_entries = cap_blocks == AOT_UNBOUNDED_MAX_BLOCKS
     opts.max_host_code_bytes = std.num.min(AOT_DEFAULT_MAX_HOST_BYTES, aot_format.MAX_CODE)
     opts.threads = x86_aot_cache.clamp_prewarm_threads(threads)
     opts.skip_hook_vas = move skip_hook_vas
@@ -134,8 +135,16 @@ priv fn find_pe_rdata_ro_range(pe: pe_image.Pe, image_len: u64) -> (u64, u64) {
     let best_lo: u64 = 0u64
     let best_hi: u64 = 0u64
     let best_is_rdata = false
-    let iat = pe.headers.dir(12u64)
-    let imp = pe.headers.dir(1u64)
+    let iat = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_IAT)
+    let imp = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_IMPORT)
+    // A PE can declare imports without publishing an IAT directory. After
+    // binding, FirstThunk slots in a read-only section can contain host VAs.
+    // Do not bake those process-specific bytes into a key or a folded load.
+    if imp.rva != 0u32 && (iat.rva == 0u32 || iat.size < 8u32
+        || (iat.rva.to_u64() + iat.size.to_u64()) > image_len)
+    {
+        return (0u64, 0u64)
+    }
     let iat_lo = iat.rva.to_u64()
     let iat_hi = iat_lo + iat.size.to_u64()
     let imp_lo = imp.rva.to_u64()
@@ -604,6 +613,7 @@ priv struct AotRuntime {
     total_interp_fast_steps: u64
     total_interp_fallback_insns: u64
     total_aot_traps: u64
+    resumed_aot_traps: u64 = 0u64
     ext_stub_bank_base: u64
 }
 
@@ -1802,6 +1812,8 @@ priv fn record_runner_jit_telemetry(
     let jc = obs.cache_stats()
     let fast_steps = obs.interp_fast_steps()
     let traps = obs.aot_traps()
+    let resumed = obs.recovered_aot_traps()
+    let unresolved = std.u64.saturating_sub(traps, resumed)
     let sites = obs.drain_strict_sites()
     with_aot_rt(h) { mut rt =>
         rt.strict.aot_insns = std.u64.saturating_add(rt.strict.aot_insns, jt.aot_insns)
@@ -1812,6 +1824,7 @@ priv fn record_runner_jit_telemetry(
         rt.total_interp_fast_steps = std.u64.saturating_add(rt.total_interp_fast_steps, fast_steps)
         rt.total_interp_fallback_insns = std.u64.saturating_add(rt.total_interp_fallback_insns, jt.interp_fallback_insns())
         rt.total_aot_traps = std.u64.saturating_add(rt.total_aot_traps, traps)
+        rt.resumed_aot_traps = std.u64.saturating_add(rt.resumed_aot_traps, resumed)
         if aot_enabled && (rt.disk_mods + rt.static_mods) > 0u64 {
             let site_misses: u64 = 0u64
             let site_bails: u64 = 0u64
@@ -1831,8 +1844,8 @@ priv fn record_runner_jit_telemetry(
             if jt.bailouts > site_bails {
                 rt.strict.record_fallback_n(.Bailout, 0u64, jt.bailouts - site_bails)
             }
-            if traps > site_traps {
-                rt.strict.record_fallback_n(.Trap, 0u64, traps - site_traps)
+            if unresolved > site_traps {
+                rt.strict.record_fallback_n(.Trap, 0u64, unresolved - site_traps)
             }
         }
     }
@@ -1854,6 +1867,7 @@ priv struct AotReportSnapshot {
     interp_fast_steps: u64 = 0u64
     interp_fallback_insns: u64 = 0u64
     aot_traps: u64 = 0u64
+    resumed_aot_traps: u64 = 0u64
     top_sites: Vec<x86_aot_cache.FallbackSiteCount> = []
 }
 
@@ -1880,6 +1894,7 @@ priv fn snapshot_aot_rt_locked(rt: AotRuntime) -> AotReportSnapshot {
         interp_fast_steps: rt.total_interp_fast_steps
         interp_fallback_insns: rt.total_interp_fallback_insns
         aot_traps: rt.total_aot_traps
+        resumed_aot_traps: rt.resumed_aot_traps
         top_sites: rt.strict.top_sites(16u64)
     }
 }

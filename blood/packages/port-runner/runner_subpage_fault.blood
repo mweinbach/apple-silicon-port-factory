@@ -168,6 +168,15 @@ priv layer RunnerSubpageCodeFetch(
 ): x86_jit_exec.SubpageCodeFetch needs { port_guest_mem.GuestMemSys } {
     defer close_runner_handle(move h)
 
+    fn image_code_twin(pc: u64) -> Option<(u64, u64)> {
+        let .Some(nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+            return .None
+        }
+        let candidate = nt.vm.image_code_twin(pc)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        candidate
+    }
+
     fn fetch_exec_bytes(addr: u64, mut dst: [u8]) -> Option<u64> {
         if addr == 0u64 || dst.is_empty() {
             return .None

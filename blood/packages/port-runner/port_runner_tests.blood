@@ -1204,6 +1204,33 @@ test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and -
     }
 }
 
+test "a PE with imports but no IAT directory excludes rebinding from the AOT key" {
+    let syms: Vec<str> = ["ExitProcess"]
+    let (img, _) = build_synthetic_pe([0xC3u8], [("kernel32.dll", move syms)], [])
+    // Model two independent runs with the same executable bytes and a
+    // different process-local import. The cache key includes folded RO bytes.
+    wr64(mut img, TEST_IAT_RVA.to_u64(), 0x1000_1234u64)
+    let first = {
+        let pe = pe_image.Pe.parse_mapped(img.view_of())?
+        extract_pe_rdata_ro(pe, img.view_of())
+    }
+    wr64(mut img, TEST_IAT_RVA.to_u64(), 0x2000_5678u64)
+    let again = {
+        let pe = pe_image.Pe.parse_mapped(img.view_of())?
+        extract_pe_rdata_ro(pe, img.view_of())
+    }
+    assert first.0 == again.0 && first.1 == again.1 && again.2.is_empty()
+    assert first.2.is_empty()
+
+    // An IAT span supplied by the linker still permits safe folding.
+    wr32(mut img, 0x98u64 + 112u64 + 12u64 * 8u64, TEST_IAT_RVA)
+    wr32(mut img, 0x98u64 + 116u64 + 12u64 * 8u64, 16u32)
+    let pe = pe_image.Pe.parse_mapped(img.view_of())?
+    let (lo, hi) = find_pe_rdata_ro_range(pe, img.len())
+    assert hi > lo
+    assert lo >= TEST_IAT_RVA.to_u64() + 16u64 || hi <= TEST_IAT_RVA.to_u64()
+}
+
 test "prewarm-aot and aot-only round-trip on synthetic PE" {
     provide {
         std.sys.SystemFs,
@@ -3153,6 +3180,7 @@ priv layer TestJitObsRecorder(move log: std.sync.Shared<std.sync.Mutex<TestJitOb
     defer release_test_jit_obs_log(move log)
 
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
+    fn finish_aot_fault(_fault: x86_jit_exec.JitHwFault, _resumed: bool) {}
 
     fn set_fast_thunk_pid(pid: u32) {
         std.sync.Shared.with_mutex(log) { mut l =>

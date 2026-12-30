@@ -11,14 +11,6 @@ Keep open work and exit criteria here. When closing an item, record the test, re
 
 ## CPU & Runtime (`blood/packages/x86-*`, `port-runner`)
 
-- [ ] Make the OS guest suite pass in `aot-strict` mode. The same eight of 50 cases
-      exit 87 on the pre-cleanup runner and the split runner. Recheck from the root
-      with `python3 -B tools/blood_guest_corpus.py --runner out/port-runner --suite os --mode aot-strict`.
-      Keep the existing passing cases green and inspect each failure before changing defaults.
-- [ ] Check the intermittent `prewarm-aot and aot-only round-trip` test in
-      `port-runner`. One full run missed the expected disk-load diagnostic.
-      Require the cache-load, exit-code and hit-count assertions to hold across repeated runs.
-
 - [ ] Measure the optional paths on representative frame captures and a physical iOS device
       before considering changes to their defaults. *(At `8bffc67af`, `libport_ios_host_ios.a`
       [`142,290,904` B / `135.70 MiB`, `29` `T _port_ios_*`, `2` `T _port_static_aot_*`],

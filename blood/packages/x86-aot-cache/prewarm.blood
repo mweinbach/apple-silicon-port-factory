@@ -141,6 +141,10 @@ pub struct PrewarmOptions {
     /// instruction that `x86_jit` bailed out on (e.g. `cpuid`), while still recording
     /// the bailed instruction as skipped. Never guesses past decode failures.
     pub continue_after_bailout: bool
+    /// Add independent guest entry points for PE memory operations and the instruction
+    /// after a fault. Opt in for complete offline coverage. Ordinary budgeted builds
+    /// retain the smaller primary CFG and normal root priorities.
+    pub exception_entries: bool = false
     /// When `true`, apply `aot_format.layout` chunk scheduling to improve adjacency.
     pub schedule_layout: bool
     /// Requested worker thread count (clamped to `1..=64`; default `1`). Used by
@@ -615,6 +619,7 @@ priv struct CompileConfig {
     img_size: u64
     allow_cross_pdata_liveness: bool = false
     is_pe: bool = false
+    exception_entries: bool = false
 }
 
 @derive(Copy)
@@ -707,6 +712,38 @@ priv fn is_cross_pdata_interior(
     }
 }
 
+/// VEH can return into a leaf *after* a faulting encoding. Keep the
+/// alignment/marker check on the beginning of the leaf. Only accept a
+/// materialized target after a complete trap or an architectural #UD, never
+/// after an arbitrary undecodable byte in the middle of a code span.
+priv fn is_fault_continuation(data: [u8], spans: [CodeSpan], base_va: u64, rva: u64) -> bool {
+    let .Some(si) = find_span_idx(spans, rva) else { return false }
+    let sp = spans[si]
+    let dist = rva - sp.rva_start
+    let end = sp.data_off + dist
+    if end > data.len() || dist == 0u64 || !is_plausible_code_entry(data, spans, base_va, rva) {
+        return false
+    }
+    for n in 1u64..(std.num.min(dist, 15u64) + 1u64) {
+        let off = dist - n
+        if (off & 15u64) != 0u64 && data[end - n - 1u64] != 0xCCu8 { continue }
+        let .Ok(pc) = try port_bytes.checked_add_u64(base_va, rva - n) else { continue }
+        let raw = data[end - n..end]
+        match move x86_decode_ext.decode_ir(raw, pc) {
+            .Ok(ins) => if ins.flow == .Exception && ins.len.to_u64() == n { return true }
+            .Err(err) => {
+                if !map_ext_err_to_mini(err).raises_ud() { continue }
+                // UnsupportedOpcode can also be returned with extra trailing
+                // bytes. Consume only the shortest prefix that proves #UD.
+                if n == 1u64 || x86_decode_ext.decode_ir(raw[0u64..n - 1u64], pc) is .Err(.Truncated { .. }) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Emit edges for `lea reg, [rip + disp32]` instructions targeting:
 /// 1. Clean `.pdata`-less executable leaf entries (function-pointer callbacks, including
 ///    inside freestanding PE32+ images with no `.pdata` directory).
@@ -758,7 +795,9 @@ priv fn push_lea_leaf_edges(
                 }
                 continue
             }
-            if !is_clean_code_entry(data, spans, base_va, ea_rva) {
+            if !is_clean_code_entry(data, spans, base_va, ea_rva)
+                && !is_fault_continuation(data, spans, base_va, ea_rva)
+            {
                 continue
             }
             let edge_depth: u32 = if cur_pr.is_some() {
@@ -777,6 +816,38 @@ priv fn push_lea_leaf_edges(
             && (ea - base_va) <= std.u32.MAX.to_u64()
         {
             push_throw_info_edges(data, spans, ro_spans, data_spans, base_va, ea - base_va, mut edges)
+        }
+    }
+}
+
+/// A hardware fault reconstructs the faulting IP, even in a merged region.
+/// A retry can use the same instruction or a context supplied by SEH/VEH.
+/// Give both boundaries independent entries with no inherited branch facts.
+/// Stack and RIP-relative operands are included because they can fault too.
+priv fn push_exception_edges(
+    insns: [x86_ir.DecodedInsn],
+    count: u64,
+    span_end: u64,
+    depth: u32,
+    mut edges: Vec<EdgeSpec>,
+) {
+    for i in 0u64..std.num.min(count, insns.len()) {
+        let ins = insns[i]
+        let fault = ins.flow == .Exception
+        if !fault {
+            if ins.mnemonic == .Lea || ins.flow != .Next { continue }
+            let mem = false
+            for oi in 0u8..ins.op_count {
+                if ins.op(oi).kind == .Mem { mem = true }
+            }
+            if !mem { continue }
+            if i != 0u64 {
+                edges.push(EdgeSpec { target: ins.ip, depth, is_jt: false, same_pdata_root: true, hint: .None })
+            }
+        }
+        let next = ins.next_ip()
+        if next > ins.ip && next < span_end {
+            edges.push(EdgeSpec { target: next, depth, is_jt: false, same_pdata_root: true, hint: .None })
         }
     }
 }
@@ -2861,7 +2932,7 @@ priv fn compile_one_item(
                     fall_hint = move analysis.fall_regs
                 }
                 if cfg.continue_after_bailout {
-                    if (first_flow == .Next || first_flow == .Call) && first_next > first_ip {
+                    if (first_flow == .Next || first_flow == .Call || (cfg.is_pe && first_flow == .Exception)) && first_next > first_ip {
                         push_intra_edge(data, spans, pdata, base_va, cur_root, first_next, nd, move fall_hint, mut edges)
                     }
                     if first_call_target != 0u64 {
@@ -2941,6 +3012,9 @@ priv fn compile_one_item(
                                 push_intra_edge(data, spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
                             }
                         }
+                    }
+                    if cfg.is_pe && cfg.exception_entries {
+                        push_exception_edges(insns.view_of(), entry_compiled_n.to_u64(), std.u64.saturating_add(base_va, span_rva_end), nd, mut edges)
                     }
                     push_lea_leaf_edges(
                         insns.view_of(),
@@ -3391,6 +3465,7 @@ priv fn recompile_block_for_verify(
         img_size: cfg.img_size
         allow_cross_pdata_liveness: cfg.allow_cross_pdata_liveness
         is_pe: cfg.is_pe
+        exception_entries: cfg.exception_entries
     }
     let is_pe_verify = !spans.is_empty()
         && spans[0u64].rva_start > 0u64
@@ -3518,6 +3593,7 @@ priv fn make_compile_config_with_jit(
         leaf_limit: opts.max_closure_depth
         intra_limit: std.num.max(opts.max_closure_depth, opts.max_intra_pdata_depth)
         continue_after_bailout: opts.continue_after_bailout
+        exception_entries: opts.exception_entries
         use_direct_stubs: eff_jit.use_stubs
         guard_indirect_calls: opts.guard_indirect_calls
         flags_dead_at_call: opts.effective_flags_dead_at_call()

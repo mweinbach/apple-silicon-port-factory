@@ -306,3 +306,32 @@ test "VmTable subpage safe read write terminated scan PAGE_GUARD write_watch and
         }
     }
 }
+
+test "SEC_IMAGE code twins stop at the nearer RX boundary and reject mixed protections" {
+    provide { port_guest_mem.GuestMemSys } {
+        let vm = VmTable.new()
+        defer vm.destroy()
+        let file = "\\Device\\Volume1\\module.dll"
+        let src = 0x140000000u64
+        let dst = 0x180000000u64
+        assert vm.register_mapped_image(src, 0x4000u64, file)
+        assert vm.register_image_section(src + 0x1000u64, 0x1000u64, PAGE_EXECUTE_READ)
+        assert vm.register_mapped_image(dst, 0x4000u64, file)
+        // Only a view owned by the VM can borrow from a loader image. Create
+        // metadata only here. Do not unmap either synthetic address on teardown.
+        let .Some(i) = find_alloc_index_containing(vm, dst) else { assert false; return }
+        vm.allocs[i].owns_mapping = true
+        defer { vm.allocs[i].owns_mapping = false }
+        let at = dst + 0x1ff0u64
+        assert vm.image_code_twin(at).is_none()
+        assert vm.register_image_section(dst + 0x1000u64, 0x2000u64, PAGE_EXECUTE_READ)
+        assert vm.image_code_twin(at) == .Some((src + 0x1ff0u64, 16u64))
+        assert vm.image_code_twin(src + 0x1ff0u64).is_none()
+        assert vm.image_code_twin(dst + 0x2000u64).is_none()
+        vm.allocs[i].nt_path = "different.dll"
+        assert vm.image_code_twin(at).is_none()
+        vm.allocs[i].nt_path = file.clone()
+        assert vm.register_image_section(dst + 0x1000u64, 0x2000u64, PAGE_EXECUTE_READWRITE)
+        assert vm.image_code_twin(at).is_none()
+    }
+}

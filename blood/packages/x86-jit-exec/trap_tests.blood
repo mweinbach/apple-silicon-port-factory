@@ -1303,6 +1303,7 @@ priv fn tt_check_aot_ro_fold_pc_recovery(
 
     let entries: Vec<(u64, AotBlockEntry)> = []
     let fault_rips: Vec<u64> = []
+    let captured: Vec<JitHwFault> = []
     let entry_rips: Vec<u64> = []
     for is_opt in [false, true] {
         let p_blk = mod_pg + if is_opt { 0x200u64 } else { 0x100u64 }
@@ -1410,8 +1411,14 @@ priv fn tt_check_aot_ro_fold_pc_recovery(
             return
         }
         assert tt_is_mem_sig(hw.sig)
+        assert hw.from_aot
+        captured.push(hw)
+        assert hw.aot_fault_id == idx + 1u64
         assert st.aot_traps() == idx + 1u64
     }
+    // Delivery by itself does not resolve a fault. Before the runner accepts
+    // either fault, each one must count against the strict budget.
+    assert st.recovered_aot_traps() == 0u64
     let sites = st.drain_strict_sites()
     let matched_traps: u64 = 0u64
     for s in sites {
@@ -1420,6 +1427,17 @@ priv fn tt_check_aot_ro_fold_pc_recovery(
         }
     }
     assert matched_traps == 2u64
+    // Simulate a nested native exception that resumes before the first
+    // handler returns. An old or mismatched ticket cannot clear any site.
+    let forged = captured[1]
+    forged.guest_rip = captured[0].guest_rip
+    st.finish_aot_fault(forged, true)
+    assert st.recovered_aot_traps() == 0u64
+    st.finish_aot_fault(captured[1], true)
+    st.finish_aot_fault(captured[1], true)
+    assert st.recovered_aot_traps() == 1u64
+    st.finish_aot_fault(captured[0], true)
+    assert st.recovered_aot_traps() == 2u64 && st.aot_traps() == 2u64
     assert dummy_arena.capacity_bytes() == 0u64
 }
 

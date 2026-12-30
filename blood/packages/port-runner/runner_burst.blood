@@ -166,6 +166,7 @@ pub bundle RunnerHostServices = {
 /// touching `h.meta` or `h.jit_engines` or using global state.
 priv service RunnerJitObs default RunnerJitObsNone {
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault>
+    fn finish_aot_fault(fault: x86_jit_exec.JitHwFault, resumed: bool)
     fn set_fast_thunk_pid(pid: u32)
     fn set_fast_thunk_pointer_cookie(cookie: u64)
     fn set_fast_thunk_qpc_freq(freq: u64)
@@ -176,6 +177,7 @@ priv service RunnerJitObs default RunnerJitObsNone {
 
 priv layer RunnerJitObsNone: RunnerJitObs {
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
+    fn finish_aot_fault(_fault: x86_jit_exec.JitHwFault, _resumed: bool) {}
     fn set_fast_thunk_pid(_pid: u32) {}
     fn set_fast_thunk_pointer_cookie(_cookie: u64) {}
     fn set_fast_thunk_qpc_freq(_freq: u64) {}
@@ -193,6 +195,10 @@ priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState, aot_only: bool):
 
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> {
         x86_jit_exec.take_last_hw_fault(st)
+    }
+
+    fn finish_aot_fault(fault: x86_jit_exec.JitHwFault, resumed: bool) {
+        st.finish_aot_fault(fault, resumed)
     }
 
     fn set_fast_thunk_pid(pid: u32) {

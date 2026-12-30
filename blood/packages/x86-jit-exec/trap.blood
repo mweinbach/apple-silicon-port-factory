@@ -44,6 +44,11 @@ pub struct JitHwFault {
     /// `true` iff the fault trapped inside JIT/AOT machine code; `false` when it
     /// occurred during a trapped interpreter step, instruction fetch, or stack pop.
     pub from_jit: bool
+    /// A fault in native AOT code remains a strict trap until the guest VM
+    /// or an exception handler actually resolves it.
+    pub from_aot: bool = false
+    /// Per-observer sequence. Zero for fetches, runtime JIT and interpreter faults.
+    pub aot_fault_id: u64 = 0u64
 }
 
 /// Convert `f` into a `port_signals.FaultInfo` suitable for `port-signals`
@@ -224,6 +229,10 @@ priv const GUEST_SUBPAGE_MASK: u64 = 0xFFFu64
 /// `JitExecState.run_burst_trapped` keep `SubpageCodeFetch.None` for backward
 /// compatibility with existing callers.
 pub service SubpageCodeFetch default SubpageCodeFetch.None {
+    /// Resolve the equivalent address and maximum RX byte span in the loader
+    /// copy of a secondary executable image view. This is a hint, never an entry.
+    fn image_code_twin(pc: u64) -> Option<(u64, u64)>
+
     /// Attempt a pure read-only fetch of up to `dst.len()` executable guest code
     /// bytes starting at `addr`, strictly within the single 4 KiB guest subpage
     /// `addr & ~0xFFF`. Callers clamp `dst.len()` to
@@ -244,6 +253,8 @@ pub service SubpageCodeFetch default SubpageCodeFetch.None {
 
 /// Default fail-closed `SubpageCodeFetch` layer returning `.None`.
 pub layer SubpageCodeFetch.None: SubpageCodeFetch {
+    fn image_code_twin(_pc: u64) -> Option<(u64, u64)> { .None }
+
     fn fetch_exec_bytes(_addr: u64, mut _dst: [u8]) -> Option<u64> {
         .None
     }
@@ -1470,6 +1481,91 @@ priv fn finish_step_stop(
                 .Some(.Stopped { stop, call_rip: crip, stats })
             }
         }
+    }
+}
+
+/// Only straight-line, position-independent leaf blocks can be reused for
+/// a second SEC_IMAGE view. A bare near return must end the entire block.
+/// Exclude relative addressing, materialized addresses, control transfers,
+/// host targets and instructions with an implicit IP or saved context.
+priv fn portable_leaf(data: [u8], rip: u64, count: u32) -> bool {
+    let off = 0u64
+    if count == 0u32 || count.to_u64() > data.len() || data.len() > std.u64.MAX - rip { return false }
+    for i in 0u32..count {
+        if off >= data.len() { return false }
+        let .Ok(ins) = move x86_decode_ext.decode_ir(data[off..data.len()], rip + off) else { return false }
+        if ins.len == 0u8 || ins.len.to_u64() > data.len() - off { return false }
+        off += ins.len.to_u64()
+        if ins.flow == .Return {
+            return ins.mnemonic == .Ret && off == data.len() && i + 1u32 == count
+        }
+        if ins.flow != .Next { return false }
+        match ins.mnemonic {
+            .Mov | .Movzx | .Movsx | .Movsxd | .Push | .Pop | .Add | .Sub | .Inc | .Dec
+            | .Cmp | .Test | .Lea | .Xor | .Or | .And | .Nop => {}
+            _ => return false
+        }
+        for j in 0u8..ins.op_count {
+            let op = ins.op(j)
+            if op.kind == .Mem && (op.mem.is_ip_rel() || op.mem.base.is_none()) { return false }
+        }
+    }
+    false
+}
+
+/// Reuse existing RX code, with the view's actual guest registers and stack.
+/// Never publish it into the fast map or a chain. Revalidate identity, access,
+/// coverage and bytes on every entry. Invalidation still gates the source.
+priv fn lookup_image_leaf(
+    aot: AotCodeTable,
+    rip: u64,
+) -> Option<(u64, AotBlockEntry)> needs { port_guest_mem.GuestMemSys, SubpageCodeFetch } {
+    let .Some((src, limit)) = SubpageCodeFetch.image_code_twin(rip) else { return .None }
+    if src == rip || src == 0u64 || limit > std.u64.MAX - src || limit > std.u64.MAX - rip { return .None }
+    let .Some(ent) = aot_table_lookup(aot, src) else { return .None }
+    let n = ent.guest_bytes.to_u64()
+    if n == 0u64 || n > limit || n > 256u64 || ent.static_host_call || ent.unguarded_ind_call {
+        return .None
+    }
+    let buf = Vec.zeroed_u8(n)
+    for i in 0u64..n {
+        let .Ok(b) = try port_guest_mem.probe_ld8(rip + i) else { return .None }
+        let .Ok(orig) = try port_guest_mem.probe_ld8(src + i) else { return .None }
+        if b != orig { return .None }
+        buf[i] = b
+    }
+    if !portable_leaf(buf.view_of(), rip, ent.insn_count) { return .None }
+    .Some((src, ent))
+}
+
+/// A cache lookup that stops at an architectural exception executes no
+/// guest instruction through a fallback tier. Mirror the trapped fetch and
+/// the unconditional fault stops here, before entering the miss cache. The
+/// runner still checks execute permission and dispatches the precise exception.
+/// Never turn an unsupported encoding or a valid, uncovered op into a stop.
+priv fn aot_fetch_stop(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    rip: u64,
+    page_sz: u64,
+    stats: x86_exec.JitBurstStats,
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
+    if rip == 0u64 || trap_buf == 0u64 || !ExecTrap.is_trapped() { return .None }
+    match move decode_one_trapped(trap_buf, rip, page_sz) {
+        .Fault(info) => {
+            slot.last_hw_fault = .Some(hw_fault_from_info(info, rip, true, false))
+            .Some(.MemFault { rip, err: .Fault, stats })
+        }
+        .Decode(err) => if err.raises_ud() {
+            .Some(.DecodeErr { rip, err, stats })
+        } else {
+            .None
+        }
+        .Ok(ins) => match ins.mnemonic {
+            .Ud0 | .Ud1 | .Ud2 | .Into => .Some(.Stopped { stop: .Ud2 { rip }, call_rip: 0u64, stats })
+            _ => .None
+        }
+        _ => .None
     }
 }
 
@@ -3295,6 +3391,18 @@ priv fn recover_jit_hw_fault_ex(
                 matched_insn_count = bic
             }
         }
+        // The reverse PC index belongs to the loader image. Rebase the
+        // reconstructed instruction only when the submitting block was its twin.
+        if slot.active_twin_src != 0u64 && slot.active_twin_src == arip {
+            guest_rip = entry_rip
+            if trace_opt is .Some(tr) {
+                if tr.guest_rip >= arip && tr.guest_rip - arip < aent.guest_bytes.to_u64() {
+                    let view_tr = tr
+                    view_tr.guest_rip = entry_rip + (tr.guest_rip - arip)
+                    trace_opt = .Some(view_tr)
+                }
+            }
+        }
     }
 
     if trace_opt is .Some(tr) {
@@ -3363,6 +3471,8 @@ priv fn recover_jit_hw_fault_ex(
         is_write
         is_lse2_align
         from_jit: true
+        from_aot: fault_is_aot && slot.has_aot
+        aot_fault_id: if fault_is_aot && slot.has_aot { slot.aot_traps } else { 0u64 }
     })
     .MemFault { rip: guest_rip, err: .Fault, stats }
 }

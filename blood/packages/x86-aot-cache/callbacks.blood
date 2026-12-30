@@ -468,6 +468,69 @@ priv fn collect_crt_init_roots(
     }
 }
 
+/// Read one bounded 32-bit ULEB from a language-specific call-site table.
+/// Reject overflowing fifth bytes and truncated values before advancing the caller.
+priv fn read_lsda_uleb(bytes: [u8], mut pos: u64) -> Option<u32> {
+    let value = 0u32
+    for j in 0u32..5u32 {
+        let i = pos + j.to_u64()
+        if i >= bytes.len() { return .None }
+        let b = bytes[i]
+        if j == 4u32 && b > 15u8 { return .None }
+        value |= (b & 0x7fu8).to_u32() << (j * 7u32)
+        if b < 0x80u8 {
+            pos = i + 1u64
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// MinGW x64 places an Itanium LSDA inline after the PE language-handler RVA.
+/// With omitted LPStart, landing pads are relative to this RUNTIME_FUNCTION.
+/// Accept only a complete ULEB call-site table. No type/action pointer is followed.
+priv fn lsda_landing_pads(raw: [u8], begin: u32, end: u32) -> Vec<u32> {
+    if begin >= end || raw.len() < 4u64 || raw[0] != 0xffu8 { return [] }
+    // Omitted or pointer-sized (absolute/indirect), u32 and signed u32
+    // type encodings only. Never reinterpret arbitrary scope metadata.
+    match raw[1] {
+        0xffu8 | 0u8 | 3u8 | 0x9bu8 => {}
+        _ => return []
+    }
+    let pos = 2u64
+    let type_end = raw.len()
+    if raw[1] != 0xffu8 {
+        let .Some(off) = read_lsda_uleb(raw, mut pos) else { return [] }
+        if off.to_u64() > raw.len() - pos { return [] }
+        type_end = pos + off.to_u64()
+    }
+    if pos >= raw.len() || type_end > raw.len() || raw[pos] != 1u8 { return [] }
+    pos += 1u64
+    let .Some(size) = read_lsda_uleb(raw, mut pos) else { return [] }
+    let stop = pos + size.to_u64()
+    if stop > raw.len() || stop > type_end || size.to_u64() > 20u64 * MAX_CALLBACK_SCOPE_ENTRIES { return [] }
+    let bytes = raw[0u64..stop]
+    let out: Vec<u32> = []
+    let prev: u32 = 0u32
+    let count = 0u64
+    while pos < stop {
+        if count >= MAX_CALLBACK_SCOPE_ENTRIES { return [] }
+        let .Some(start) = read_lsda_uleb(bytes, mut pos) else { return [] }
+        let .Some(len) = read_lsda_uleb(bytes, mut pos) else { return [] }
+        let .Some(pad) = read_lsda_uleb(bytes, mut pos) else { return [] }
+        let .Some(action) = read_lsda_uleb(bytes, mut pos) else { return [] }
+        if start < prev || start >= end - begin || len > end - begin - start
+            || pad >= end - begin || (action != 0u32 && pad == 0u32)
+        {
+            return []
+        }
+        if pad != 0u32 { out.push(begin + pad) }
+        prev = start + len
+        count += 1u64
+    }
+    out
+}
+
 /// Collect SEH (`UNW_FLAG_EHANDLER`/`UNW_FLAG_UHANDLER`, `C_SCOPE_TABLE`), MSVC FH3, and
 /// MSVC FH4 handler and continuation RVAs from `.pdata` `RUNTIME_FUNCTION` entries.
 priv fn collect_unwind_handler_roots(
@@ -553,6 +616,20 @@ priv fn collect_unwind_handler_roots(
         let scope_off = handler_off + 4u64
         let .Some(scope_word) = pe_read_u32(pe, scope_off) else { continue }
         let scope_count = scope_word.to_u64()
+        if (scope_word & 255u32) == 255u32 {
+            let cap = std.num.min(20u64 * MAX_CALLBACK_SCOPE_ENTRIES + 16u64, img_limit - scope_off)
+            // Language data can be at the end of a short file-layout section.
+            if pe_avail_at_rva(pe, scope_off.to_u32()) is .Some((off, avail)) {
+                let lsda = data[off..off + std.num.min(cap, avail)]
+                for pad in lsda_landing_pads(lsda, rf_begin, rf_end) {
+                    if is_plausible_code_entry(data, spans, base_va, pad.to_u64()) {
+                        push_rva_seed(mut seeds, base_va, pad, .UnwindHandler)
+                        added += 1u64
+                        if added >= MAX_EXTRA_ROOTS { return }
+                    }
+                }
+            }
+        }
         let matched_c_scope = false
         if scope_count > 0u64 && scope_count <= MAX_CALLBACK_SCOPE_ENTRIES
             && pe_fits_rva(pe, scope_off + 4u64, scope_count * 16u64)

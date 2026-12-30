@@ -699,6 +699,35 @@ pub fn VmTable.image_base_at(t: VmTable, pc: u64) -> Option<u64> {
     .Some(a.base)
 }
 
+/// Return a loader image at the same RVA as an executable SEC_IMAGE view
+/// and the common read-only code extent. The caller must compare the actual
+/// bytes and prove that the translated block is position independent. An
+/// allocation path or the preferred base in an untrusted PE is insufficient.
+pub fn VmTable.image_code_twin(t: VmTable, pc: u64) -> Option<(u64, u64)> {
+    let .Some(idx) = find_alloc_index_containing(t, pc) else { return .None }
+    let dst = t.allocs[idx]
+    if dst.mem_type != MEM_IMAGE || !dst.owns_mapping || dst.nt_path.is_empty() { return .None }
+    let off = pc - dst.base
+    let .Some(dst_end) = immutable_text_end(dst, off) else { return .None }
+    for i in 0u64..t.allocs.len() {
+        let src = t.allocs[i]
+        if src.owns_mapping || src.mem_type != MEM_IMAGE || off >= src.size || src.nt_path.is_empty()
+            || !std.text.eq_ignore_ascii_case(src.nt_path, dst.nt_path)
+        {
+            continue
+        }
+        let .Some(src_end) = immutable_text_end(src, off) else { continue }
+        return .Some((src.base + off, std.num.min(src_end, dst_end) - off))
+    }
+    .None
+}
+
+priv fn immutable_text_end(a: VmAllocation, off: u64) -> Option<u64> {
+    let .Some(ext) = find_extent_at(a.extents, off) else { return .None }
+    if ext.state != MEM_COMMIT || ext.protect != PAGE_EXECUTE_READ { return .None }
+    .Some(std.num.min(a.size, ext.offset + ext.len))
+}
+
 /// RtlPcToFileHeader operates on the guest VM map. A section view does not
 /// acquire a loader entry, a reference count or a DLL attach notification.
 pub fn rtl_pc_to_file_header(

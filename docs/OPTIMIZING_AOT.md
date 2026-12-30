@@ -73,6 +73,48 @@ entire interval below 1.00. A separate check with longer timings on short
 cases gave 100/100. Across the original design, 91/100 met the 5% warm JIT
 limit. These results cover the timed loops on this Mac.
 
+## Strict AOT and Windows exceptions
+
+Test a fresh prewarm with `python3 -B tools/blood_guest_corpus.py --runner
+out/port-runner --suite os --mode aot-strict`. The harness uses `--aot-only`,
+disables the runtime JIT and sets `PORT_AOT_STRICT=fail`. Exit 87 means a
+recorded fallback. The application can print its PASS marker before the
+coverage check fails. Keep the exit status and boot report with the marker.
+
+Complete offline PE prewarm (`--aot-max-blocks 0`) adds native restart entries
+at memory instructions and their successors. This costs more disk space and
+prewarm time. A bounded block budget retains the original discovery order.
+Handler roots include validated MinGW landing pads and explicit continuations
+after illegal instructions. Rewarm old images after changing the compiler digest.
+
+Read the `aot_fallbacks` object in the JSON report alongside the process status.
+
+- `aot_traps` counts native hardware faults. `resumed_aot_traps` counts the
+  subset resolved by the guest VM or a guest handler. The exception dispatcher
+  and 4 KiB protection service can still do work on a 16 KiB host.
+  Unresolved AOT traps and a missing block at a retry RIP still fail strict mode.
+- A fetch violation or architectural illegal instruction stops before a guest
+  instruction can be interpreted. Valid uncovered guest code still incurs a
+  miss. A lazy host-export lookup must still resolve through the owning provider.
+- A second `SEC_IMAGE` mapping can enter an existing compiled return block
+  only if both executable ranges are read-only, the image identity and bytes match,
+  and every instruction is position independent. The runner checks each entry.
+  Absolute code, RIP-relative loads and unsupported blocks use ordinary lookup.
+- `interp_fallback_insns`, guest service steps, runtime compilation, misses,
+  bailouts and site counts remain separately inspectable. An exit code alone
+  cannot establish an absence of all interpreter or VM work.
+
+For a negative control, use a fresh cache directory and a program with at least
+two basic blocks. Prewarm with `--aot-max-blocks 1`, then run the same image
+with `--aot-only` and `PORT_AOT_STRICT=fail`. An uncovered executable target
+should give exit 87 and an `aot_miss` in the report. A missing cache should
+still report `module_missed`.
+
+The offline cache excludes read-only folding for images with a nonempty import
+directory and no usable IAT directory. Resolved thunk addresses in otherwise
+read-only sections can vary between processes. The code and key always use
+the same candidate policy for prewarm and load.
+
 ## Try it
 
 For standalone JIT and disk AOT, the experimental settings below default to zero.

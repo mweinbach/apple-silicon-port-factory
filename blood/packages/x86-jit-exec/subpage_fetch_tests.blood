@@ -90,6 +90,8 @@ priv fn sf_mock_call_count(m: SfMock) -> u64 {
 priv layer SfMockFetch(move mock: SfMock): SubpageCodeFetch needs { port_guest_mem.GuestMemSys } {
     defer sf_mock_release(move mock)
 
+    fn image_code_twin(_pc: u64) -> Option<(u64, u64)> { .None }
+
     fn fetch_exec_bytes(addr: u64, mut dst: [u8]) -> Option<u64> {
         let req_len = dst.len()
         std.sync.Shared.with_mutex(mock.inner) { mut st =>
@@ -688,4 +690,19 @@ test "subpage code fetch fallback, 4 KiB clamping, cross-page, and 4 KiB invalid
         sf_check_cross_host_page_and_block_cache(base, mirror, ps, trap_buf, rsp_top)?
         sf_check_4k_invalidation_and_aot_only(base, mirror, ps, rsp_top)?
     }
+}
+
+test "SEC_IMAGE sharing rejects position-dependent, truncated and branching code" {
+    let pc = 0x1400_0100u64
+    // mov eax,[rcx]; add eax,1; ret
+    let leaf: [u8; 6] = [0x8Bu8, 1u8, 0x83u8, 0xc0u8, 1u8, 0xc3u8]
+    assert portable_leaf(leaf, pc, 3u32)
+    assert !portable_leaf(leaf, pc, 2u32)
+    assert !portable_leaf(leaf, pc, 4u32)
+    assert !portable_leaf(leaf[0u64..5u64], pc, 2u32)
+    let rip_rel: [u8; 7] = [0x8bu8, 5u8, 0u8, 0u8, 0u8, 0u8, 0xc3u8]
+    assert !portable_leaf(rip_rel, pc, 2u32)
+    assert !portable_leaf([0xebu8, 0u8, 0xc3u8], pc, 2u32)
+    assert !portable_leaf([0xc3u8, 0x90u8], pc, 1u32)
+    assert !portable_leaf([0x8bu8], pc, 1u32)
 }

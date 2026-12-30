@@ -130,6 +130,15 @@ for reference:
 
 ## 3. Baseline Test Health
 
+**Strict AOT on macOS ARM64**. The OS guest suite now passes all 50 cases
+with 0 runtime JIT blocks and 0 strict fallbacks. The earlier release passed
+42 of 50. The same eight cases cover unwind and exception continuations, VM
+faults, invalid instructions, lazy host exports and secondary image views.
+[Strict AOT checks and diagnostics](OPTIMIZING_AOT.md#strict-aot-and-windows-exceptions)
+describe what counts as a fallback and how to test the failure path.
+This result applies to the OS fixtures. It makes no additional claim about
+commercial executables or the complete Wine corpus.
+
 `RDTSC` and `RDTSCP` expose a shared 1 GHz guest clock on Apple Silicon. Translated blocks
 read 1 GHz counters directly and convert 24 MHz counters without division. JIT, cached and
 static AOT, and generated Rust use the self-synchronizing counter for ordered reads on

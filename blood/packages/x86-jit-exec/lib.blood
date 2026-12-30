@@ -222,6 +222,12 @@ priv struct JitExecInner {
     aot_only: bool
     aot_hits: u64
     aot_traps: u64
+    active_twin_src: u64 = 0u64
+    recovered_aot_traps: u64 = 0u64
+    // A guest handler may itself trip a second fault on this same engine.
+    // Pair callbacks by their issued ticket, not by the number of most recent
+    // traps. Never assume the handler was non-reentrant.
+    pending_aot_faults: Map<u64, u64>
     record_strict_sites: bool
     strict_sites: Map<StrictSiteKey, u64>
     strict_site_keys: Vec<StrictSiteKey>
@@ -367,6 +373,7 @@ priv fn state_with_ic_capacity(
             aot_only: false
             aot_hits: 0u64
             aot_traps: 0u64
+            pending_aot_faults: Map.new()
             record_strict_sites: false
             strict_sites: Map.new()
             strict_site_keys: []
@@ -891,6 +898,31 @@ pub fn JitExecState.drain_strict_sites(state: JitExecState) -> Vec<StrictSiteSam
     }
 }
 
+/// Settle a pending trap after delivering it to the VM or guest. The
+/// handler can run nested guest code on this thread, so accept the exact
+/// ticket even when it is no longer the newest one. Each ticket can be used
+/// once. A subsequent block miss, bailout or unhandled trap remains strict.
+pub fn JitExecState.finish_aot_fault(state: JitExecState, fault: JitHwFault, resumed: bool) {
+    if !fault.from_jit || !fault.from_aot || fault.aot_fault_id == 0u64 { return }
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.pending_aot_faults.lookup(fault.aot_fault_id) != .Some(fault.guest_rip) { return }
+        let _ = slot.pending_aot_faults.remove(fault.aot_fault_id)
+        if !resumed { return }
+        let k = StrictSiteKey { kind: STRICT_EVT_TRAP, rip: fault.guest_rip }
+        if slot.strict_sites.lookup(k) is .Some(n) {
+            if n > 0u64 { slot.strict_sites.insert(k, n - 1u64) }
+        }
+        slot.recovered_aot_traps += 1u64
+    }
+}
+
+/// Number of native memory faults for which execution resumed in the guest.
+pub fn JitExecState.recovered_aot_traps(state: JitExecState) -> u64 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.recovered_aot_traps
+    }
+}
+
 /// Return the cumulative count of synchronous hardware faults caught inside AOT blocks.
 pub fn JitExecState.aot_traps(state: JitExecState) -> u64 {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
@@ -941,7 +973,13 @@ pub fn JitExecState.clear(state: JitExecState) {
 /// trapped burst on `state` (`JitRunnerLiveTrapped` / `run_burst_trapped`).
 pub fn JitExecState.take_last_hw_fault(state: JitExecState) -> Option<JitHwFault> {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
-        std.mem.replace(mut slot.last_hw_fault, .None)
+        let fault = std.mem.replace(mut slot.last_hw_fault, .None)
+        if fault is .Some(hw) && hw.from_aot && hw.aot_fault_id > 0u64
+            && slot.pending_aot_faults.len() < MAX_STRICT_SITES
+        {
+            slot.pending_aot_faults.insert(hw.aot_fault_id, hw.guest_rip)
+        }
+        fault
     }
 }
 
@@ -2735,6 +2773,7 @@ priv fn run_burst_locked(
         let blk_unguarded_ind_call = false
         let blk_is_pinned = false
         let blk_is_aot = false
+        slot.active_twin_src = 0u64
         let found = false
         if slot.fast_map.len() == FAST_MAP_SLOTS {
             let fe = slot.fast_map[fast_map_idx(rip)]
@@ -2782,7 +2821,16 @@ priv fn run_burst_locked(
             }
         }
         if !found && aot_active {
-            if aot_table_lookup(aot, rip) is .Some(aent) {
+            let entry = aot_table_lookup(aot, rip)
+            let twin_rip = 0u64
+            if entry.is_none() && slot.aot_only && trap_buf != 0u64
+                && lookup_image_leaf(aot, rip) is .Some((src, ent))
+            {
+                twin_rip = src
+                slot.active_twin_src = src
+                entry = .Some(ent)
+            }
+            if entry is .Some(aent) {
                 host_addr = aent.host_addr
                 chain_addr = aent.chain_addr
                 blk_insns = aent.insn_count
@@ -2797,12 +2845,25 @@ priv fn run_burst_locked(
                     | (if blk_static_host_call { FAST_FLAG_STATIC_HOST } else { 0u8 })
                     | (if blk_unguarded_ind_call { FAST_FLAG_UNGUARDED_IC } else { 0u8 })
                     | (if blk_is_pinned { FAST_FLAG_PINNED } else { 0u8 })
-                fast_map_store(mut slot, rip, host_addr, chain_addr, blk_insns, aflags)
+                if twin_rip == 0u64 {
+                    fast_map_store(mut slot, rip, host_addr, chain_addr, blk_insns, aflags)
+                }
                 if !blk_static_host_call && !blk_unguarded_ind_call {
                     slot.aot_hits += 1u64
                 }
                 found = true
             } else {
+                // Service fetch exceptions (including a first host-thunk probe)
+                // and architectural #UD before installing a negative cache entry.
+                if slot.aot_only && aot_fetch_stop(mut slot, trap_buf, rip, page_sz, stats) is .Some(stop) {
+                    if cpu_in_buf {
+                        if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
+                            return .Error { err: e, stats }
+                        }
+                    }
+                    cpu.rip = rip
+                    return stop
+                }
                 stats.aot_misses += 1u64
                 record_strict_site_locked(mut slot, STRICT_EVT_AOT_MISS, rip)
             }
