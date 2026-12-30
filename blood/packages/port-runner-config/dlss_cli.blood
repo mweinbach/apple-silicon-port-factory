@@ -1,0 +1,857 @@
+/// Wave G3 extra CLI flags, `GameManifest` extra-field wiring, `--knobs`,
+/// `--list-exports`, `--call-export`, `--prewarm-shaders`, `HeapValidate`
+/// `CrtAllocator` fallback, throwing `operator new` `crt_new_step` loop, and
+/// `GetComputerNameW` manifest override for `port-runner`.
+namespace port_runner_config
+
+pub const UPSCALER_MODE_OFF: u8 = 0u8
+pub const UPSCALER_MODE_SPATIAL: u8 = 1u8
+pub const UPSCALER_MODE_TEMPORAL: u8 = 2u8
+
+pub struct ManifestExtras {
+    pub app_name: str
+    pub log_name: Option<str>
+    pub log_dir: Option<str>
+    pub computer_name: Option<str>
+    pub aot_dylibs: Vec<str>
+    pub bundled_plugins: Vec<str>
+    pub plugin_dirs: Vec<str>
+    pub upscaler_mode: u8
+    pub nvapi_enabled: bool
+}
+
+pub fn default_manifest_extras() -> ManifestExtras {
+    ManifestExtras {
+        app_name: ""
+        log_name: .None
+        log_dir: .None
+        computer_name: .None
+        aot_dylibs: []
+        bundled_plugins: []
+        plugin_dirs: []
+        upscaler_mode: UPSCALER_MODE_TEMPORAL
+        nvapi_enabled: false
+    }
+}
+
+pub fn parse_upscaler_u8(raw: str) -> Option<u8> {
+    match port_manifest.manifest.UpscalerMode.parse(raw) {
+        .Some(.Off) => .Some(UPSCALER_MODE_OFF)
+        .Some(.Spatial) => .Some(UPSCALER_MODE_SPATIAL)
+        .Some(.Temporal) => .Some(UPSCALER_MODE_TEMPORAL)
+        .None => .None
+    }
+}
+
+pub fn parse_extra_cli_flag(
+    tok: str,
+    args: [str],
+    i: u64,
+    mut cfg: RunnerConfig,
+) -> u64 fails { CliError } {
+    match tok {
+        "--call-export" => {
+            cfg.call_export = .Some(next_arg(args, i, "--call-export")?)
+            2u64
+        }
+        "--list-exports" => {
+            cfg.list_exports = true
+            1u64
+        }
+        "--max-frames" => {
+            let raw = next_arg(args, i, "--max-frames")?
+            cfg.max_frames = .Some(parse_positive_u64(raw, "--max-frames")?)
+            2u64
+        }
+        "--frame-breakdown" => {
+            cfg.frame_breakdown = .Some(next_arg(args, i, "--frame-breakdown")?)
+            2u64
+        }
+        "--frame-breakdown-range" => {
+            cfg.frame_breakdown_range = .Some(next_arg(args, i, "--frame-breakdown-range")?)
+            2u64
+        }
+        "--frame-breakdown-pc-hz" => {
+            let raw = next_arg(args, i, "--frame-breakdown-pc-hz")?
+            cfg.frame_breakdown_pc_hz = .Some(parse_positive_u64(raw, "--frame-breakdown-pc-hz")?)
+            2u64
+        }
+        "--prewarm-shaders" => {
+            cfg.prewarm_shaders = true
+            1u64
+        }
+        "--prewarm-jobs" | "--jobs" => {
+            let raw = next_arg(args, i, tok)?
+            cfg.prewarm_jobs = .Some(parse_positive_u64(raw, tok)?)
+            2u64
+        }
+        "--verify-pso-cache" => {
+            cfg.verify_pso_cache = true
+            1u64
+        }
+        "--pso-manifest" => {
+            cfg.pso_manifest = .Some(next_arg(args, i, "--pso-manifest")?)
+            2u64
+        }
+        "--knobs" => {
+            cfg.knobs = true
+            1u64
+        }
+        "--upscaler" => {
+            let raw = next_arg(args, i, "--upscaler")?
+            if parse_upscaler_u8(raw).is_none() {
+                fail CliError { message: "invalid --upscaler value '$raw' (expected temporal|spatial|off)" }
+            }
+            cfg.upscaler = .Some(move raw)
+            2u64
+        }
+        "--json" => {
+            cfg.json_out = true
+            1u64
+        }
+        "--trace" => {
+            cfg.trace = true
+            1u64
+        }
+        "--trace-exceptions" => {
+            cfg.trace_exceptions = true
+            1u64
+        }
+        "--stub-report" => {
+            cfg.stub_report = true
+            1u64
+        }
+        "--no-builtin-overrides" => {
+            cfg.no_builtin_overrides = true
+            1u64
+        }
+        "--no-game-hooks" | "--no-aw2-hooks" => {
+            cfg.no_game_hooks = true
+            1u64
+        }
+        "--aot-max-funcs" => {
+            let raw = next_arg(args, i, "--aot-max-funcs")?
+            cfg.aot_max_blocks = .Some(parse_nonneg_u64(raw, "--aot-max-funcs")?)
+            2u64
+        }
+        "-NSDocumentRevisionsDebugMode" => {
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                2u64
+            } else {
+                1u64
+            }
+        }
+        _ => {
+            if parse_dlss_cli_flag(tok, args, i, mut cfg)? is .Some(step) {
+                step
+            } else {
+                fail CliError { message: "unknown argument: $tok" }
+            }
+        }
+    }
+}
+
+/// Effective tri-state selection for a DLSS backend or `PORT_CUBIN_NAX`.
+@derive(Copy, Eq, Show)
+pub enum DlssBackendMode {
+    Auto
+    On
+    Off
+}
+
+/// Resolved DLSS and cubin backend configuration projected from all 16
+/// `PORT_DLSS*` / `PORT_CUBIN_*` environment variables (including the 4
+/// `*_PATH` aliases) and `--dlss*` CLI flags (CLI overrides env).
+///
+/// Intentionally omits `@derive(Copy)` because it owns `Option<str>` values.
+@derive(Eq, Show)
+pub struct DlssEnvConfig {
+    pub dlss: Option<str> = .None
+    pub dlss_dll: Option<str> = .None
+    pub dlss45: Option<bool> = .None
+    pub dlss45_dll: Option<str> = .None
+    pub dlss45_preset: Option<str> = .None
+    pub dlss45_precision: Option<str> = .None
+    pub dlss45_exposure: Option<str> = .None
+    pub dlss45_reactive: Option<bool> = .None
+    pub dlssd: Option<str> = .None
+    pub dlssd_dll: Option<str> = .None
+    pub dlssg: Option<str> = .None
+    pub dlssg_dll: Option<str> = .None
+    pub dlssg_multiplier: Option<u32> = .None
+    pub dlssg_pacing: Option<bool> = .None
+    pub cubin_dump_dir: Option<str> = .None
+    pub cubin_nax: Option<str> = .None
+}
+
+priv fn quote_cli_value(raw: str) -> str {
+    let out: str = ""
+    push_json_escaped(mut out, raw)
+    out
+}
+
+priv fn parse_u32_trimmed(raw: str) -> Option<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let digits: view str = if trimmed.byte(0u64) == '+' {
+        trimmed[1u64..trimmed.len()]
+    } else {
+        trimmed[0u64..trimmed.len()]
+    }
+    if digits.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let max_u32 = std.u32.MAX.to_u64()
+    for j in 0u64..digits.len() {
+        let b = digits.byte(j)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > max_u32 {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_cli_dlss_backend(raw: str, flag: str) -> str fails { CliError } {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => "auto"
+        "1" | "on" | "true" => "1"
+        "0" | "off" | "false" => "0"
+        _ => fail CliError {
+            message: "invalid $flag value ${quote_cli_value(raw)} (expected auto, 1, or 0)"
+        }
+    }
+}
+
+priv fn parse_cli_dlss45_preset(raw: str) -> str fails { CliError } {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => "auto"
+        "m" | "13" => "M"
+        "l" | "12" => "L"
+        _ => fail CliError {
+            message: "invalid --dlss45-preset value ${quote_cli_value(raw)} (expected auto, M, or L)"
+        }
+    }
+}
+
+priv fn parse_cli_dlss45_precision(raw: str) -> str fails { CliError } {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => "auto"
+        "fast" | "fp8" => "fast"
+        "half" | "fp16" => "half"
+        "exact" | "ref" => "exact"
+        _ => fail CliError {
+            message: "invalid --dlss45-precision value ${quote_cli_value(raw)} (expected auto, fast, half, or exact)"
+        }
+    }
+}
+
+priv fn parse_cli_dlssg_multiplier(raw: str) -> u32 fails { CliError } {
+    let .Some(mult) = parse_u32_trimmed(raw) else {
+        fail CliError {
+            message: "invalid --dlssg-multiplier value ${quote_cli_value(raw)} (expected 2, 3, or 4)"
+        }
+    }
+    if mult != 2u32 && mult != 3u32 && mult != 4u32 {
+        fail CliError {
+            message: "invalid --dlssg-multiplier value $mult (expected 2, 3, or 4)"
+        }
+    }
+    mult
+}
+
+priv fn take_inline_or_next_arg(
+    flag: str,
+    move inline: Option<str>,
+    args: [str],
+    i: u64,
+) -> (str, u64) fails { CliError } {
+    match move inline {
+        .Some(v) => (move v, 1u64)
+        .None => (next_arg(args, i, flag)?, 2u64)
+    }
+}
+
+priv fn parse_dlss_cli_flag(
+    tok: str,
+    args: [str],
+    i: u64,
+    mut cfg: RunnerConfig,
+) -> Option<u64> fails { CliError } {
+    if !tok.starts_with("--dlss") {
+        return .None
+    }
+    let eq = std.text.find_byte_in(tok, 0u64, tok.len(), '=')
+    let (flag, inline): (view str, Option<str>) = if eq < tok.len() {
+        (tok[0u64..eq], .Some(tok[(eq + 1u64)..tok.len()].clone()))
+    } else {
+        (tok[0u64..tok.len()], .None)
+    }
+    match flag {
+        "--dlss" => {
+            let (raw, step) = take_inline_or_next_arg("--dlss", move inline, args, i)?
+            cfg.dlss = .Some(parse_cli_dlss_backend(raw, "--dlss")?)
+            .Some(step)
+        }
+        "--dlss-dll" => {
+            let (raw, step) = take_inline_or_next_arg("--dlss-dll", move inline, args, i)?
+            cfg.dlss = .Some("1")
+            cfg.dlss_dll = .Some(move raw)
+            .Some(step)
+        }
+        "--dlssd" => {
+            let (raw, step) = take_inline_or_next_arg("--dlssd", move inline, args, i)?
+            cfg.dlssd = .Some(parse_cli_dlss_backend(raw, "--dlssd")?)
+            .Some(step)
+        }
+        "--dlssd-dll" => {
+            let (raw, step) = take_inline_or_next_arg("--dlssd-dll", move inline, args, i)?
+            cfg.dlssd = .Some("1")
+            cfg.dlssd_dll = .Some(move raw)
+            .Some(step)
+        }
+        "--dlss45" => {
+            if inline is .Some(_) {
+                fail CliError { message: "--dlss45 does not take a value" }
+            }
+            cfg.dlss45 = true
+            .Some(1u64)
+        }
+        "--dlss45-dll" => {
+            let (raw, step) = take_inline_or_next_arg("--dlss45-dll", move inline, args, i)?
+            cfg.dlss45 = true
+            cfg.dlss45_dll = .Some(move raw)
+            .Some(step)
+        }
+        "--dlss45-preset" => {
+            let (raw, step) = take_inline_or_next_arg("--dlss45-preset", move inline, args, i)?
+            cfg.dlss45_preset = .Some(parse_cli_dlss45_preset(raw)?)
+            .Some(step)
+        }
+        "--dlss45-precision" => {
+            let (raw, step) = take_inline_or_next_arg("--dlss45-precision", move inline, args, i)?
+            cfg.dlss45_precision = .Some(parse_cli_dlss45_precision(raw)?)
+            .Some(step)
+        }
+        "--dlssg" => {
+            if inline is .Some(_) {
+                fail CliError { message: "--dlssg does not take a value" }
+            }
+            cfg.dlssg = true
+            .Some(1u64)
+        }
+        "--dlssg-dll" => {
+            let (raw, step) = take_inline_or_next_arg("--dlssg-dll", move inline, args, i)?
+            cfg.dlssg = true
+            cfg.dlssg_dll = .Some(move raw)
+            .Some(step)
+        }
+        "--dlssg-multiplier" => {
+            let (raw, step) = take_inline_or_next_arg("--dlssg-multiplier", move inline, args, i)?
+            let mult = parse_cli_dlssg_multiplier(raw)?
+            cfg.dlssg = true
+            cfg.dlssg_multiplier = .Some(mult)
+            .Some(step)
+        }
+        _ => .None
+    }
+}
+
+priv fn non_empty_trimmed(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+pub fn read_opt_env_with_alias(primary: str, alias: str) -> Option<str> needs { std.sys.Env } {
+    match read_opt_env(primary) {
+        .Some(v) => .Some(move v)
+        .None => read_opt_env(alias)
+    }
+}
+
+priv fn parse_env_tri_mode(raw: str) -> Option<str> {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => .Some("auto")
+        "1" | "true" | "yes" | "on" => .Some("1")
+        "0" | "false" | "no" | "off" => .Some("0")
+        _ => .None
+    }
+}
+
+priv fn parse_env_dlss45_preset(raw: str) -> Option<str> {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => .Some("auto")
+        "m" | "preset_m" | "rrlite" | "13" => .Some("M")
+        "l" | "preset_l" | "unfolded" | "12" => .Some("L")
+        _ => .None
+    }
+}
+
+priv fn parse_env_dlss45_precision(raw: str) -> Option<str> {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => .Some("auto")
+        "fast" | "fp8" | "e4m3" => .Some("fast")
+        "half" | "fp16" | "f16" => .Some("half")
+        "exact" | "ref" | "scalar" => .Some("exact")
+        _ => .None
+    }
+}
+
+priv fn parse_env_dlss45_exposure(raw: str) -> Option<str> {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "auto" => .Some("auto")
+        "internal" | "nvidia" | "rrlite" => .Some("internal")
+        "game" | "external" => .Some("game")
+        _ => .None
+    }
+}
+
+priv fn parse_env_dlssg_multiplier(raw: str) -> Option<u32> {
+    if parse_u32_trimmed(raw) is .Some(m) {
+        if m == 0u32 || m == 2u32 || m == 3u32 || m == 4u32 {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+priv fn is_dlss_path_alias(k: str) -> bool {
+    k == "PORT_DLSS_PATH"
+        || k == "PORT_DLSS45_PATH"
+        || k == "PORT_DLSSD_PATH"
+        || k == "PORT_DLSSG_PATH"
+}
+
+priv fn resolve_tri_mode(raw: Option<str>, has_explicit_dll: bool) -> DlssBackendMode {
+    match raw {
+        .Some("1") => .On
+        .Some("0") => .Off
+        _ => if has_explicit_dll { .On } else { .Auto }
+    }
+}
+
+/// Return a default empty `DlssEnvConfig` with every knob unset.
+pub fn DlssEnvConfig.empty() -> DlssEnvConfig {
+    DlssEnvConfig {}
+}
+
+/// Read all 16 `PORT_DLSS*` / `PORT_CUBIN_*` environment variables (with the 4
+/// canonical `PORT_DLSS*_DLL` names taking precedence over `PORT_DLSS*_PATH`).
+/// Package-private (`namespace port_runner`) until `28C-1` wires it into `RunnerEnv.from_host`.
+pub fn dlss_env_from_host() -> DlssEnvConfig needs { std.sys.Env } {
+    DlssEnvConfig {
+        dlss: match read_opt_env("PORT_DLSS") {
+            .Some(v) => parse_env_tri_mode(v)
+            .None => .None
+        }
+        dlss_dll: read_opt_env_with_alias("PORT_DLSS_DLL", "PORT_DLSS_PATH")
+        dlss45: match read_opt_env("PORT_DLSS45") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        dlss45_dll: read_opt_env_with_alias("PORT_DLSS45_DLL", "PORT_DLSS45_PATH")
+        dlss45_preset: match read_opt_env("PORT_DLSS45_PRESET") {
+            .Some(v) => parse_env_dlss45_preset(v)
+            .None => .None
+        }
+        dlss45_precision: match read_opt_env("PORT_DLSS45_PRECISION") {
+            .Some(v) => parse_env_dlss45_precision(v)
+            .None => .None
+        }
+        dlss45_exposure: match read_opt_env("PORT_DLSS45_EXPOSURE") {
+            .Some(v) => parse_env_dlss45_exposure(v)
+            .None => .None
+        }
+        dlss45_reactive: match read_opt_env("PORT_DLSS45_REACTIVE") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        dlssd: match read_opt_env("PORT_DLSSD") {
+            .Some(v) => parse_env_tri_mode(v)
+            .None => .None
+        }
+        dlssd_dll: read_opt_env_with_alias("PORT_DLSSD_DLL", "PORT_DLSSD_PATH")
+        dlssg: match read_opt_env("PORT_DLSSG") {
+            .Some(v) => parse_env_tri_mode(v)
+            .None => .None
+        }
+        dlssg_dll: read_opt_env_with_alias("PORT_DLSSG_DLL", "PORT_DLSSG_PATH")
+        dlssg_multiplier: match read_opt_env("PORT_DLSSG_MULTIPLIER") {
+            .Some(v) => parse_env_dlssg_multiplier(v)
+            .None => .None
+        }
+        dlssg_pacing: match read_opt_env("PORT_DLSSG_PACING") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        cubin_dump_dir: read_opt_env("PORT_CUBIN_DUMP_DIR")
+        cubin_nax: match read_opt_env("PORT_CUBIN_NAX") {
+            .Some(v) => parse_env_tri_mode(v)
+            .None => .None
+        }
+    }
+}
+
+/// Overlay parsed `--dlss*` CLI flags onto `dlss` so CLI takes precedence over
+/// environment and manifest values (mirroring `apply_cli_nr_env`).
+pub fn DlssEnvConfig.apply_cli(mut dlss: DlssEnvConfig, cli: RunnerConfig) {
+    if cli.dlss is .Some(m) {
+        dlss.dlss = .Some(m.clone())
+    }
+    if cli.dlss_dll is .Some(p) {
+        dlss.dlss_dll = if p.trim().is_empty() { .None } else { .Some(p.clone()) }
+        if cli.dlss.is_none() {
+            dlss.dlss = .Some("1")
+        }
+    }
+    if cli.dlssd is .Some(m) {
+        dlss.dlssd = .Some(m.clone())
+    }
+    if cli.dlssd_dll is .Some(p) {
+        dlss.dlssd_dll = if p.trim().is_empty() { .None } else { .Some(p.clone()) }
+        if cli.dlssd.is_none() {
+            dlss.dlssd = .Some("1")
+        }
+    }
+    if cli.dlss45 {
+        dlss.dlss45 = .Some(true)
+    }
+    if cli.dlss45_dll is .Some(p) {
+        dlss.dlss45_dll = if p.trim().is_empty() { .None } else { .Some(p.clone()) }
+        dlss.dlss45 = .Some(true)
+    }
+    if cli.dlss45_preset is .Some(p) {
+        dlss.dlss45_preset = .Some(p.clone())
+    }
+    if cli.dlss45_precision is .Some(p) {
+        dlss.dlss45_precision = .Some(p.clone())
+    }
+    if cli.dlssg {
+        dlss.dlssg = .Some("1")
+    }
+    if cli.dlssg_dll is .Some(p) {
+        dlss.dlssg_dll = if p.trim().is_empty() { .None } else { .Some(p.clone()) }
+        dlss.dlssg = .Some("1")
+    }
+    if cli.dlssg_multiplier is .Some(mult) {
+        dlss.dlssg = .Some("1")
+        dlss.dlssg_multiplier = .Some(mult)
+    }
+}
+
+/// Return a copy of `dlss` with `cli`'s `--dlss*` flags overlaid.
+pub fn dlss_env_with_cli(dlss: DlssEnvConfig, cli: RunnerConfig) -> DlssEnvConfig {
+    let out = dlss.clone()
+    out.apply_cli(cli)
+    out
+}
+
+/// Read `DlssEnvConfig` from `std.sys.Env` and overlay `cli`'s `--dlss*` flags.
+pub fn dlss_env_resolve_from_host(cli: RunnerConfig) -> DlssEnvConfig needs { std.sys.Env } {
+    let out = dlss_env_from_host()
+    out.apply_cli(cli)
+    out
+}
+
+/// Append canonical `PORT_DLSS*` / `PORT_CUBIN_*` `(key, value)` pairs for
+/// every populated field in `dlss`.
+pub fn DlssEnvConfig.push_env_pairs(dlss: DlssEnvConfig, mut vars: Vec<(str, str)>) {
+    if dlss.dlss is .Some(v) { vars.push(("PORT_DLSS", v.clone())) }
+    if dlss.dlss_dll is .Some(v) { vars.push(("PORT_DLSS_DLL", v.clone())) }
+    if dlss.dlssd is .Some(v) { vars.push(("PORT_DLSSD", v.clone())) }
+    if dlss.dlssd_dll is .Some(v) { vars.push(("PORT_DLSSD_DLL", v.clone())) }
+    if dlss.dlss45 is .Some(b) { vars.push(("PORT_DLSS45", if b { "1" } else { "0" })) }
+    if dlss.dlss45_dll is .Some(v) { vars.push(("PORT_DLSS45_DLL", v.clone())) }
+    if dlss.dlss45_preset is .Some(v) { vars.push(("PORT_DLSS45_PRESET", v.clone())) }
+    if dlss.dlss45_precision is .Some(v) { vars.push(("PORT_DLSS45_PRECISION", v.clone())) }
+    if dlss.dlss45_exposure is .Some(v) { vars.push(("PORT_DLSS45_EXPOSURE", v.clone())) }
+    if dlss.dlss45_reactive is .Some(b) { vars.push(("PORT_DLSS45_REACTIVE", if b { "1" } else { "0" })) }
+    if dlss.dlssg is .Some(v) { vars.push(("PORT_DLSSG", v.clone())) }
+    if dlss.dlssg_dll is .Some(v) { vars.push(("PORT_DLSSG_DLL", v.clone())) }
+    if dlss.dlssg_multiplier is .Some(m) { vars.push(("PORT_DLSSG_MULTIPLIER", "$m")) }
+    if dlss.dlssg_pacing is .Some(b) { vars.push(("PORT_DLSSG_PACING", if b { "1" } else { "0" })) }
+    if dlss.cubin_dump_dir is .Some(v) { vars.push(("PORT_CUBIN_DUMP_DIR", v.clone())) }
+    if dlss.cubin_nax is .Some(v) { vars.push(("PORT_CUBIN_NAX", v.clone())) }
+}
+
+/// Project every populated field in `dlss` to canonical `(key, value)` env pairs.
+pub fn DlssEnvConfig.to_env_pairs(dlss: DlssEnvConfig) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = []
+    dlss.push_env_pairs(mut vars)
+    vars
+}
+
+/// Return the explicit `nvngx_dlss.dll` override for SR hosting
+/// (`PORT_DLSS_DLL` / `PORT_DLSS_PATH`, falling back to `PORT_DLSS45_DLL` / `PORT_DLSS45_PATH`).
+pub fn dlss_env_effective_dlss_dll(dlss: DlssEnvConfig) -> Option<str> {
+    match dlss.dlss_dll {
+        .Some(p) => .Some(p.clone())
+        .None => dlss.dlss45_dll.clone()
+    }
+}
+
+/// Return the explicit `nvngx_dlss.dll` override for native DLSS 4.5
+/// (`PORT_DLSS45_DLL` / `PORT_DLSS45_PATH`, falling back to `PORT_DLSS_DLL` / `PORT_DLSS_PATH`).
+pub fn dlss_env_effective_dlss45_dll(dlss: DlssEnvConfig) -> Option<str> {
+    match dlss.dlss45_dll {
+        .Some(p) => .Some(p.clone())
+        .None => dlss.dlss_dll.clone()
+    }
+}
+
+/// Effective DLSS Super Resolution mode (explicit `PORT_DLSS` wins; otherwise an
+/// explicit SR/4.5 DLL implies `.On`, else `.Auto`).
+pub fn dlss_env_effective_dlss_mode(dlss: DlssEnvConfig) -> DlssBackendMode {
+    resolve_tri_mode(dlss.dlss, dlss_env_effective_dlss_dll(dlss).is_some())
+}
+
+/// Effective DLSS Ray Reconstruction mode (explicit `PORT_DLSSD` wins; otherwise
+/// an explicit `PORT_DLSSD_DLL` implies `.On`, else `.Auto`).
+pub fn dlss_env_effective_dlssd_mode(dlss: DlssEnvConfig) -> DlssBackendMode {
+    resolve_tri_mode(dlss.dlssd, dlss.dlssd_dll.is_some())
+}
+
+/// Effective DLSS Frame Generation mode (explicit `PORT_DLSSG` wins; otherwise
+/// an explicit `PORT_DLSSG_DLL` implies `.On`, else `.Auto`).
+pub fn dlss_env_effective_dlssg_mode(dlss: DlssEnvConfig) -> DlssBackendMode {
+    resolve_tri_mode(dlss.dlssg, dlss.dlssg_dll.is_some())
+}
+
+/// Effective DLSS 4.5 preset string (`"auto"`, `"M"`, or `"L"`).
+pub fn dlss_env_effective_dlss45_preset(dlss: DlssEnvConfig) -> str {
+    dlss.dlss45_preset.clone() ?? "auto"
+}
+
+/// Effective DLSS 4.5 precision string (`"auto"`, `"fast"`, `"half"`, or `"exact"`).
+pub fn dlss_env_effective_dlss45_precision(dlss: DlssEnvConfig) -> str {
+    dlss.dlss45_precision.clone() ?? "auto"
+}
+
+/// Effective DLSS 4.5 exposure mode string (`"auto"`, `"internal"`, or `"game"`).
+pub fn dlss_env_effective_dlss45_exposure(dlss: DlssEnvConfig) -> str {
+    dlss.dlss45_exposure.clone() ?? "auto"
+}
+
+/// Whether DLSS 4.5 applies the game's reactive mask (default `true`).
+pub fn dlss_env_effective_dlss45_reactive(dlss: DlssEnvConfig) -> bool {
+    dlss.dlss45_reactive ?? true
+}
+
+/// Effective DLSS-G multiplier override (`0` = follow game, `2`, `3`, or `4`).
+pub fn dlss_env_effective_dlssg_multiplier(dlss: DlssEnvConfig) -> u32 {
+    if dlss.dlssg_multiplier is .Some(m) {
+        if m == 2u32 || m == 3u32 || m == 4u32 {
+            return m
+        }
+    }
+    0u32
+}
+
+/// Whether DLSS-G paces frames via `presentAfterMinimumDuration` (default `true`).
+pub fn dlss_env_effective_dlssg_pacing(dlss: DlssEnvConfig) -> bool {
+    dlss.dlssg_pacing ?? true
+}
+
+/// Effective `PORT_CUBIN_NAX` lowering policy (`.Auto`, `.On`, or `.Off`).
+pub fn dlss_env_effective_cubin_nax(dlss: DlssEnvConfig) -> DlssBackendMode {
+    resolve_tri_mode(dlss.cubin_nax, false)
+}
+
+/// Project only the `--dlss*` CLI flags present on `cli` into canonical
+/// `PORT_DLSS*` `(key, value)` environment pairs.
+pub fn project_dlss_cli_env(cli: RunnerConfig) -> Vec<(str, str)> {
+    dlss_env_with_cli(DlssEnvConfig.empty(), cli).to_env_pairs()
+}
+
+/// Apply one `PORT_DLSS*` / `PORT_CUBIN_*` manifest knob (or `*_PATH` alias)
+/// onto `dlss` only when the target field is unset. Returns `true` if `k` is a
+/// recognized DLSS/cubin knob or alias.
+pub fn apply_single_dlss_knob(k: str, v: str, mut dlss: DlssEnvConfig) -> bool {
+    match k {
+        "PORT_DLSS" => {
+            if dlss.dlss.is_none() { dlss.dlss = parse_env_tri_mode(v) }
+            true
+        }
+        "PORT_DLSS_DLL" | "PORT_DLSS_PATH" => {
+            if dlss.dlss_dll.is_none() { dlss.dlss_dll = non_empty_trimmed(v) }
+            true
+        }
+        "PORT_DLSS45" => {
+            if dlss.dlss45.is_none() { dlss.dlss45 = parse_env_bool(v) }
+            true
+        }
+        "PORT_DLSS45_DLL" | "PORT_DLSS45_PATH" => {
+            if dlss.dlss45_dll.is_none() { dlss.dlss45_dll = non_empty_trimmed(v) }
+            true
+        }
+        "PORT_DLSS45_PRESET" => {
+            if dlss.dlss45_preset.is_none() { dlss.dlss45_preset = parse_env_dlss45_preset(v) }
+            true
+        }
+        "PORT_DLSS45_PRECISION" => {
+            if dlss.dlss45_precision.is_none() { dlss.dlss45_precision = parse_env_dlss45_precision(v) }
+            true
+        }
+        "PORT_DLSS45_EXPOSURE" => {
+            if dlss.dlss45_exposure.is_none() { dlss.dlss45_exposure = parse_env_dlss45_exposure(v) }
+            true
+        }
+        "PORT_DLSS45_REACTIVE" => {
+            if dlss.dlss45_reactive.is_none() { dlss.dlss45_reactive = parse_env_bool(v) }
+            true
+        }
+        "PORT_DLSSD" => {
+            if dlss.dlssd.is_none() { dlss.dlssd = parse_env_tri_mode(v) }
+            true
+        }
+        "PORT_DLSSD_DLL" | "PORT_DLSSD_PATH" => {
+            if dlss.dlssd_dll.is_none() { dlss.dlssd_dll = non_empty_trimmed(v) }
+            true
+        }
+        "PORT_DLSSG" => {
+            if dlss.dlssg.is_none() { dlss.dlssg = parse_env_tri_mode(v) }
+            true
+        }
+        "PORT_DLSSG_DLL" | "PORT_DLSSG_PATH" => {
+            if dlss.dlssg_dll.is_none() { dlss.dlssg_dll = non_empty_trimmed(v) }
+            true
+        }
+        "PORT_DLSSG_MULTIPLIER" => {
+            if dlss.dlssg_multiplier.is_none() { dlss.dlssg_multiplier = parse_env_dlssg_multiplier(v) }
+            true
+        }
+        "PORT_DLSSG_PACING" => {
+            if dlss.dlssg_pacing.is_none() { dlss.dlssg_pacing = parse_env_bool(v) }
+            true
+        }
+        "PORT_CUBIN_DUMP_DIR" => {
+            if dlss.cubin_dump_dir.is_none() { dlss.cubin_dump_dir = non_empty_trimmed(v) }
+            true
+        }
+        "PORT_CUBIN_NAX" => {
+            if dlss.cubin_nax.is_none() { dlss.cubin_nax = parse_env_tri_mode(v) }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Apply manifest `[knobs]` defaults for `PORT_DLSS*` / `PORT_CUBIN_*` onto
+/// `dlss` without overwriting already-populated fields (canonical names win
+/// over `*_PATH` aliases).
+pub fn apply_manifest_dlss_knobs(
+    man_opt: Option<port_manifest.manifest.GameManifest>,
+    mut dlss: DlssEnvConfig,
+) {
+    let .Some(man) = man_opt else { return }
+    let eff_knobs = port_manifest.knobs.effective_manifest_knobs(man)
+    for k in eff_knobs.keys_view() {
+        if !is_dlss_path_alias(k) {
+            if (try eff_knobs.get(k)) is .Ok(v) {
+                let _ = apply_single_dlss_knob(k, v, mut dlss)
+            }
+        }
+    }
+    for k in eff_knobs.keys_view() {
+        if is_dlss_path_alias(k) {
+            if (try eff_knobs.get(k)) is .Ok(v) {
+                let _ = apply_single_dlss_knob(k, v, mut dlss)
+            }
+        }
+    }
+}
+
+pub fn build_knobs_env_snapshot(env: RunnerEnv) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = []
+    if env.translator_home is .Some(v) { vars.push(("TRANSLATOR_HOME", v.clone())) }
+    if env.legacy_drive_c is .Some(v) { vars.push(("AW2_DRIVE_C", v.clone())) }
+    if env.headless is .Some(b) { vars.push(("PORT_HEADLESS", if b { "1" } else { "0" })) }
+    if env.audio is .Some(b) { vars.push(("PORT_AUDIO", if b { "1" } else { "0" })) }
+    if env.trace_gpu is .Some(b) { vars.push(("PORT_TRACE_GPU", if b { "1" } else { "0" })) }
+    if env.trace_exceptions is .Some(b) { vars.push(("PORT_TRACE_EXCEPTIONS", if b { "1" } else { "0" })) }
+    if env.v8_jitless is .Some(b) { vars.push(("PORT_V8_JITLESS", if b { "1" } else { "0" })) }
+    if env.jit is .Some(b) { vars.push(("PORT_JIT", if b { "1" } else { "0" })) }
+    if env.aot is .Some(b) { vars.push(("PORT_AOT", if b { "1" } else { "0" })) }
+    if env.aot_only is .Some(b) { vars.push(("PORT_AOT_ONLY", if b { "1" } else { "0" })) }
+    if env.aot_dir is .Some(v) { vars.push(("PORT_AOT_DIR", v.clone())) }
+    if env.upscaler is .Some(v) { vars.push(("PORT_UPSCALER", v.clone())) }
+    if env.metalfx is .Some(b) { vars.push(("PORT_METALFX", if b { "1" } else { "0" })) }
+    if env.metalfx_temporal is .Some(b) { vars.push(("PORT_METALFX_TEMPORAL", if b { "1" } else { "0" })) }
+    if env.nvapi is .Some(b) { vars.push(("PORT_NVAPI", if b { "1" } else { "0" })) }
+    if env.d3d12_trace is .Some(v) { vars.push(("PORT_D3D12_TRACE", v.clone())) }
+    if env.d3d11_disabled { vars.push(("PORT_D3D11", "0")) }
+    if env.cs_implicit_uav_barrier is .Some(b) { vars.push(("PORT_CS_IMPLICIT_UAV_BARRIER", if b { "1" } else { "0" })) }
+    if env.vsync is .Some(b) { vars.push(("PORT_VSYNC", if b { "1" } else { "0" })) }
+    if env.shader_pso_opt_v2 is .Some(b) { vars.push(("PORT_SHADER_PSO_OPT_V2", if b { "1" } else { "0" })) }
+    if env.control_dir is .Some(v) { vars.push(("PORT_CONTROL_DIR", v.clone())) }
+    if env.log_dir is .Some(v) { vars.push(("PORT_LOG_DIR", v.clone())) }
+    env.dlss.push_env_pairs(mut vars)
+    vars
+}
+
+pub fn apply_single_knob_to_env(k: str, v: str, mut env: RunnerEnv) {
+    if k == "PORT_HEADLESS" && env.headless.is_none() { env.headless = parse_env_bool(v) }
+    else if k == "PORT_AUDIO" && env.audio.is_none() { env.audio = parse_env_bool(v) }
+    else if k == "PORT_TRACE_GPU" && env.trace_gpu.is_none() { env.trace_gpu = parse_env_bool(v) }
+    else if k == "PORT_TRACE_EXCEPTIONS" && env.trace_exceptions.is_none() { env.trace_exceptions = parse_env_bool(v) }
+    else if k == "PORT_V8_JITLESS" && env.v8_jitless.is_none() { env.v8_jitless = parse_env_bool(v) }
+    else if k == "PORT_JIT" && env.jit.is_none() { env.jit = parse_env_bool(v) }
+    else if k == "PORT_JIT_LSE2" && env.jit_lse2.is_none() { env.jit_lse2 = parse_env_bool(v) }
+    else if k == "PORT_FAST_THUNKS" && env.fast_thunks.is_none() { env.fast_thunks = parse_env_bool(v) }
+    else if k == "PORT_AOT" && env.aot_mode.is_none() {
+        env.aot_mode = parse_env_aot_mode(v)
+        if env.aot_mode is .Some(m) { env.aot = .Some(m != 0u8) }
+    }
+    else if k == "PORT_AOT_ONLY" && env.aot_only.is_none() { env.aot_only = parse_env_bool(v) }
+    else if k == "PORT_AOT_DIR" && env.aot_dir.is_none() { env.aot_dir = .Some(v.clone()) }
+    else if k == "PORT_AOT_OPT" && env.aot_opt.is_none() { env.aot_opt = parse_env_bool(v) }
+    else if k == "PORT_AOT_LSE2" && env.aot_lse2.is_none() { env.aot_lse2 = parse_env_bool(v) }
+    else if k == "PORT_PIN_YMM_HI" && !env.pin_ymm_hi { env.pin_ymm_hi = parse_env_bool(v) ?? false }
+    else if k == "PORT_UPSCALER" && env.upscaler.is_none() { env.upscaler = .Some(v.clone()) }
+    else if k == "PORT_METALFX" && env.metalfx.is_none() { env.metalfx = parse_env_bool(v) }
+    else if k == "PORT_METALFX_TEMPORAL" && env.metalfx_temporal.is_none() { env.metalfx_temporal = parse_env_bool(v) }
+    else if k == "PORT_NVAPI" && env.nvapi.is_none() { env.nvapi = parse_env_bool(v) }
+    else if k == "PORT_D3D11" && !env.d3d11_disabled { env.d3d11_disabled = !(parse_env_bool(v) ?? true) }
+    else if k == "PORT_D3D12_TRACE" && env.d3d12_trace.is_none() { env.d3d12_trace = .Some(v.clone()) }
+    else if k == "PORT_CS_IMPLICIT_UAV_BARRIER" && env.cs_implicit_uav_barrier.is_none() { env.cs_implicit_uav_barrier = parse_env_bool(v) }
+    else if (k == "PORT_VSYNC" || k == "AW2_VSYNC") && env.vsync.is_none() { env.vsync = parse_env_bool(v) }
+    else if (k == "PORT_SHADER_PSO_OPT_V2" || k == "AW2_SHADER_PSO_OPT_V2") && env.shader_pso_opt_v2.is_none() { env.shader_pso_opt_v2 = parse_env_bool(v) }
+    else if k == "PORT_MAX_PSO_COMPILES" && env.pso_max_compiles.is_none() { env.pso_max_compiles = .Some(v.clone()) }
+    else if k == "PORT_IOS_PSO_RESET_BATCH" && env.pso_reset_batch.is_none() { env.pso_reset_batch = .Some(v.clone()) }
+    else if k == "PORT_METAL_PIPELINE_EXPORT" && env.metal_pipeline_export.is_none() { env.metal_pipeline_export = .Some(v.clone()) }
+    else if k == "PORT_CONTROL_DIR" && env.control_dir.is_none() { env.control_dir = .Some(v.clone()) }
+    else if k == "PORT_LOG_DIR" && env.log_dir.is_none() { env.log_dir = .Some(v.clone()) }
+    else { let _ = apply_single_dlss_knob(k, v, mut env.dlss) }
+}
+
+pub fn split_csv_trimmed(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+pub fn resolve_upscaler_policy(cfg_up: Option<str>, env: RunnerEnv, man_up: Option<port_manifest.manifest.UpscalerMode>) -> u8 {
+    if cfg_up is .Some(s) {
+        if parse_upscaler_u8(s) is .Some(u) { return u }
+    }
+    if env.upscaler is .Some(s) {
+        if parse_upscaler_u8(s) is .Some(u) { return u }
+    }
+    if env.metalfx == .Some(false) { return UPSCALER_MODE_OFF }
+    if env.metalfx_temporal == .Some(false) { return UPSCALER_MODE_SPATIAL }
+    match man_up {
+        .Some(.Off) => UPSCALER_MODE_OFF
+        .Some(.Spatial) => UPSCALER_MODE_SPATIAL
+        .Some(.Temporal) | .None => UPSCALER_MODE_TEMPORAL
+    }
+}
+

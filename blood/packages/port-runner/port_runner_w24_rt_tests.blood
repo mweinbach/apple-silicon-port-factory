@@ -30,26 +30,26 @@ test "w24_rt_pure_env_oom_and_va_constants" {
     assert resolve_dispatch_va(W45_NT_CONTINUE_EX_VA) == .Some(.WShard(WSHARD_NTDLL, 0xFFFF_4000_1C00_02D0u64))
 
     // 2. RunnerEnv.from_host reads and trims PORT_GPU_VENDOR.
-    let env_set = provide { SteamSnapshotEnv([("PORT_GPU_VENDOR", "  nvidia  ")]) } {
-        RunnerEnv.from_host()
+    let env_set = provide { port_runner_config.SnapshotEnv([("PORT_GPU_VENDOR", "  nvidia  ")]) } {
+        runner_env_from_host()
     }
     assert env_set.gpu_vendor == .Some("nvidia")
-    let env_blank = provide { SteamSnapshotEnv([("PORT_GPU_VENDOR", "   ")]) } {
-        RunnerEnv.from_host()
+    let env_blank = provide { port_runner_config.SnapshotEnv([("PORT_GPU_VENDOR", "   ")]) } {
+        runner_env_from_host()
     }
     assert env_blank.gpu_vendor.is_none()
-    let env_empty = provide { SteamSnapshotEnv([]) } {
-        RunnerEnv.from_host()
+    let env_empty = provide { port_runner_config.SnapshotEnv([]) } {
+        runner_env_from_host()
     }
     assert env_empty.gpu_vendor.is_none()
 
     // 3. Manifest [knobs] PORT_GPU_VENDOR applies only when host env is unset.
     let man = port_manifest.manifest.GameManifest.parse("[knobs]\nPORT_GPU_VENDOR = \"nvidia\"\n")
-    let env_from_man = RunnerEnv {}
+    let env_from_man = port_runner_config.RunnerEnv {}
     apply_manifest_gpu_vendor_knob(.Some(man.clone()), mut env_from_man)
     assert env_from_man.gpu_vendor == .Some("nvidia")
 
-    let env_override = RunnerEnv { gpu_vendor: .Some("apple") }
+    let env_override = port_runner_config.RunnerEnv { gpu_vendor: .Some("apple") }
     apply_manifest_gpu_vendor_knob(.Some(move man), mut env_override)
     assert env_override.gpu_vendor == .Some("apple")
 
@@ -108,7 +108,7 @@ test "w24_rt_cv_fault_and_nt_continue" {
 
         let tmp = std.r#test.TempDir.with_prefix("pr-w24-rt-")?
         defer { let _ = (try tmp.close()).is_ok() }
-        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let lim = port_runner_config.RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
         let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
         defer {
             close_and_drop_spawn_ch(move spawn_ch)
@@ -203,17 +203,17 @@ test "w24_rt_cv_fault_and_nt_continue" {
         }
 
         // 2. apply_runner_meta_extras wires PORT_GPU_VENDOR + auto-enables nvapi unless overridden.
-        let cfg = RunnerConfig {}
+        let cfg = port_runner_config.RunnerConfig {}
         let extras = default_manifest_extras()
         let empty_args: [str; 0] = []
-        let env_nv = RunnerEnv { gpu_vendor: .Some("nvidia") }
+        let env_nv = port_runner_config.RunnerEnv { gpu_vendor: .Some("nvidia") }
         with_meta(h) { mut m => apply_runner_meta_extras(mut m, cfg, env_nv, extras, 0u64, empty_args) }
         assert (with_meta(h) { mut m => m.gpu_vendor }) == .Some(win32_dxgi.GpuVendorOverride {
             vendor_id: win32_dxgi.VENDOR_NVIDIA
             driver_version: win32_dxgi.NVIDIA_UMD_DRIVER_VERSION
         })
         assert (with_meta(h) { mut m => m.nvapi_enabled })
-        let env_nv_off = RunnerEnv { gpu_vendor: .Some("nvidia"), nvapi: .Some(false) }
+        let env_nv_off = port_runner_config.RunnerEnv { gpu_vendor: .Some("nvidia"), nvapi: .Some(false) }
         with_meta(h) { mut m => apply_runner_meta_extras(mut m, cfg, env_nv_off, extras, 0u64, empty_args) }
         assert !(with_meta(h) { mut m => m.nvapi_enabled })
 

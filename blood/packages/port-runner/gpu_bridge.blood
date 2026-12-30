@@ -4,9 +4,6 @@
 /// `metal_core.pipeline` PSO cache env/background-flush/compaction helpers.
 namespace port_runner
 
-priv const UPSCALER_MODE_OFF: u8 = 0u8
-priv const UPSCALER_MODE_SPATIAL: u8 = 1u8
-priv const UPSCALER_MODE_TEMPORAL: u8 = 2u8
 priv const DLSS45_MAX_DLL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 
 @derive(Copy, Eq)
@@ -464,13 +461,13 @@ priv fn resolve_td_gbuf_mtl_format(
     if mtl == 0u32 { default_mtl } else { mtl }
 }
 
-priv fn dlss45_is_requested(cfg: DlssEnvConfig, auto_dlss45: bool) -> bool {
+priv fn dlss45_is_requested(cfg: port_runner_config.DlssEnvConfig, auto_dlss45: bool) -> bool {
     if cfg.dlss45 == .Some(false) { return false }
     if cfg.dlss45 == .Some(true) { return true }
     auto_dlss45 && cfg.dlss != .Some("0")
 }
 
-priv fn dlss45_build_config(cfg: DlssEnvConfig) -> dlss45_metal.Dlss45Config {
+priv fn dlss45_build_config(cfg: port_runner_config.DlssEnvConfig) -> dlss45_metal.Dlss45Config {
     dlss45_metal.Dlss45Config {
         preset_mode: dlss45_metal.PresetMode.parse(dlss_env_effective_dlss45_preset(cfg))
         precision: dlss45_metal.Precision.parse(dlss_env_effective_dlss45_precision(cfg)) ?? .Auto
@@ -493,7 +490,7 @@ priv fn dlss45_sha256_hex(bytes: [u8]) -> str needs { win32_bcrypt.BcryptAppleFf
 
 priv fn resolve_dlss45_dll_candidate(
     h: RunnerHandle,
-    cfg: DlssEnvConfig,
+    cfg: port_runner_config.DlssEnvConfig,
     discovered: Option<str>,
 ) -> Option<str> {
     if dlss_env_effective_dlss45_dll(cfg) is .Some(p) {
@@ -529,13 +526,6 @@ priv fn record_dlss45_load_failure(ext: ExtHandle, msg: str) needs { OutputSink 
     }
 }
 
-priv fn format_dlss45_summary_line(evals: u64, attempted: bool) -> Option<str> {
-    if evals > 0u64 || attempted {
-        .Some("[dlss45] summary evals=$evals")
-    } else {
-        .None
-    }
-}
 
 priv fn emit_dlss45_summary(ext: ExtHandle, nonblocking: bool) needs { OutputSink } {
     let (evals, attempted) = std.sync.Shared.with(ext.inner) { ex =>
@@ -563,7 +553,7 @@ priv fn plan_dlss45_load(
 ) -> Dlss45LoadPlan needs { OutputSink } {
     let (want, ready, attempted, cfg_snap, disc_snap) = with_dlss_cubin_ext(ext) { mut dc =>
         if dc.destroyed {
-            (false, false, true, DlssEnvConfig.empty(), Option<str>.None)
+            (false, false, true, port_runner_config.DlssEnvConfig.empty(), Option<str>.None)
         } else {
             (
                 dlss45_is_requested(dc.dlss_cfg, auto_dlss45),
@@ -1836,7 +1826,7 @@ priv fn apply_pso_cache_env_opts(
     for p in penv {
         vars.push((p.0.clone(), p.1.clone()))
     }
-    provide { SteamSnapshotEnv(move vars) } {
+    provide { port_runner_config.SnapshotEnv(move vars) } {
         let batch = metal_core.pipeline.pso_reset_batch_from_env(false)
         if batch > 0u64 {
             cache.set_pso_reset_batch(batch)

@@ -6,7 +6,7 @@ namespace port_runner
 priv fn dcb_make_runner_and_ext(
     root: str,
 ) -> (RunnerHandle, std.sync.Channel<SpawnMsg>, ExtHandle) needs { port_guest_mem.GuestMemSys, std.sys.Clock } fails { win32_ntdll.NtdllError, win32_crt.CrtError, win32_com_shell.ComShellError, port_mapper.MapperError } {
-    let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+    let lim = port_runner_config.RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
     let nt_state = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig {
         vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
         processor_count: 2u32
@@ -146,13 +146,13 @@ test "dlss_cubin_bridge_env_ngx_flag_and_dump_safety" {
         // 1. RunnerEnv.from_host populates `dlss`, apply_manifest_extra_fields
         // enforces CLI > env > manifest (and canonical > *_PATH), and knobs snapshot emits pairs.
         let env = provide {
-            SteamSnapshotEnv([
+            port_runner_config.SnapshotEnv([
                 ("PORT_DLSS45", "1"),
                 ("PORT_DLSS45_PRESET", "L"),
                 ("PORT_CUBIN_NAX", "off"),
             ])
         } {
-            RunnerEnv.from_host()
+            runner_env_from_host()
         }
         assert env.dlss.dlss45 == .Some(true)
         assert env.dlss.dlss45_preset == .Some("L")
@@ -188,7 +188,7 @@ test "dlss_cubin_bridge_env_ngx_flag_and_dump_safety" {
             close_ext_handle(move ext)
             close_runner_handle(move h)
         }
-        assert get_ext_dlss_cfg(ext) == DlssEnvConfig.empty()
+        assert get_ext_dlss_cfg(ext) == port_runner_config.DlssEnvConfig.empty()
         set_ext_dlss_cfg(ext, env.dlss)
         assert get_ext_dlss_cfg(ext) == env.dlss
         let ext_init = new_ext_handle_with_dlss(env.dlss)
@@ -313,7 +313,7 @@ test "dlss_cubin_bridge_cubin_hook_live_dispatch_and_uav" {
             close_ext_handle(move ext)
             close_runner_handle(move h)
         }
-        set_ext_dlss_cfg(ext, DlssEnvConfig { cubin_dump_dir: .Some(dump_dir.clone()), cubin_nax: .Some("auto") })
+        set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { cubin_dump_dir: .Some(dump_dir.clone()), cubin_nax: .Some("auto") })
 
         let ps = host_page_bytes()
         let scratch = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
@@ -751,7 +751,7 @@ test "dlss_cubin_bridge_upscaler_dlss45_fallback_and_real_dll" {
 
             // (b) Enabled with missing DLL: records failure once (no per-frame disk spam), falls back to MetalFX.
             let missing_dll = std.path.join(root, "does_not_exist_nvngx_dlss.dll")
-            set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(missing_dll) })
+            set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(missing_dll) })
             let eval_f2 = win32_gpu_vendor.UpscalerEvalDesc { reset: false, ..eval_base }
             assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
             assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
@@ -763,7 +763,7 @@ test "dlss_cubin_bridge_upscaler_dlss45_fallback_and_real_dll" {
             // (c) Enabled with non-PE bogus file: fails once and falls back cleanly.
             let bogus_dll = std.path.join(root, "bogus.dll")
             std.sys.write_text(bogus_dll, "not a pe image at all")?
-            set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(bogus_dll.clone()) })
+            set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(bogus_dll.clone()) })
             assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
             assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
             let (att2, ev2, has_err2) = with_dlss_cubin_ext(ext) { mut dc =>
@@ -774,7 +774,7 @@ test "dlss_cubin_bridge_upscaler_dlss45_fallback_and_real_dll" {
             // (d) Enabled with symlink DLL: rejected by `read_regular_bounded_nofollow`, falls back cleanly.
             let sym_dll = std.path.join(root, "sym_nvngx_dlss.dll")
             std.sys.Fs.symlink(bogus_dll, sym_dll)?
-            set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(sym_dll) })
+            set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(sym_dll) })
             assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
             let (att3, ev3) = with_dlss_cubin_ext(ext) { mut dc => (dc.dlss45_load_attempts, dc.dlss45_eval_count) }
             assert att3 == 3u64 && ev3 == 0u64
@@ -813,7 +813,7 @@ test "dlss_cubin_bridge_upscaler_dlss45_fallback_and_real_dll" {
 
             // (f) Gated real-DLL DLSS 4.5 eval when `PORT_DLSS45_DLL` is set.
             if read_opt_env("PORT_DLSS45_DLL") is .Some(real_dll) {
-                set_ext_dlss_cfg(ext, DlssEnvConfig {
+                set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig {
                     dlss45: .Some(true)
                     dlss45_dll: .Some(real_dll)
                     dlss45_preset: .Some("M")
@@ -839,7 +839,7 @@ test "dlss_cubin_bridge_upscaler_dlss45_fallback_and_real_dll" {
                 }
                 assert loaded && att_r == 4u64 && ev_r == 2u64 && !has_err_r && sha_len == 64u64
                 // Also verify explicit `PORT_DLSS45=0` disables DLSS 4.5 even when engine is already loaded.
-                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(false) })
+                set_ext_dlss_cfg(ext, port_runner_config.DlssEnvConfig { dlss45: .Some(false) })
                 assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_r2) == win32_abi_core.S_OK
                 assert (with_dlss_cubin_ext(ext) { mut dc => dc.dlss45_eval_count }) == 2u64
             }

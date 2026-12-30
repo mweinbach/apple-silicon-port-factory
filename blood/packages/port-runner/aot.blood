@@ -58,63 +58,6 @@ priv fn parse_aot_strict_mode(raw: Option<str>) -> u8 {
     }
 }
 
-priv fn parse_aot_skip_stems(raw: Option<str>) -> Set<str> {
-    let out: Set<str> = Set.new()
-    let .Some(s) = raw else { return out }
-    let parts = s.split(",")
-    for p in parts {
-        let norm = x86_aot_cache.normalize_module_name(p.trim())
-        if !norm.is_empty() {
-            let _ = out.insert(norm)
-        }
-    }
-    out
-}
-
-priv fn module_stem_lower(mod_name_norm: str) -> str {
-    let n = mod_name_norm.len()
-    let i = n
-    while i > 0u64 {
-        let b = mod_name_norm.byte(i - 1u64)
-        if b == '.' {
-            return mod_name_norm[0u64..i - 1u64].clone()
-        }
-        if b == '/' || b == '\\' {
-            break
-        }
-        i -= 1u64
-    }
-    mod_name_norm.clone()
-}
-
-priv fn should_skip_aot_module(skip_stems: Set<str>, mod_name_norm: str) -> bool {
-    if skip_stems.is_empty() {
-        return false
-    }
-    skip_stems.contains(mod_name_norm) || skip_stems.contains(module_stem_lower(mod_name_norm))
-}
-
-/// Return `true` iff offline AOT prewarm / `.aot.o` emission should skip a module.
-///
-/// Only skips a module as builtin when `is_builtin == true` (i.e. `ImageMapper`
-/// actually satisfied it with a synthetic builtin PE), matching runtime
-/// `load_aot_for_runner_modules`. Real shipped guest DLLs mapped from disk
-/// (`is_builtin == false`) are prewarmed even if listed in default middleware
-/// routing overrides.
-priv fn should_skip_aot_prewarm_module(
-    skip_stems: Set<str>,
-    is_builtin: bool,
-    force_empty: bool,
-    has_exec: bool,
-    mod_name_raw: str,
-) -> bool {
-    if is_builtin || force_empty || !has_exec {
-        return true
-    }
-    let mod_name = x86_aot_cache.normalize_module_name(mod_name_raw)
-    should_skip_aot_module(skip_stems, mod_name)
-}
-
 /// Build `x86_aot_cache.PrewarmOptions` tuned for `port-runner`.
 /// `max_blocks == 0` selects `AOT_UNBOUNDED_MAX_BLOCKS` (`16_000_000`).
 /// Leaves `ro_base`/`ro_end` at `(0, 0)` so keys stay 100% compatible with
@@ -311,43 +254,6 @@ priv fn build_aot_candidate_keys_ro(
     out
 }
 
-/// Sanitize a module basename into a safe `.aot.o` stem matching
-/// `factory_bundle.emitted_static_aot_objects`.
-priv fn sanitize_static_aot_stem(module_name: str) -> str {
-    let base = path_basename(module_name)
-    let b = std.text.Builder.with_capacity(base.len())
-    for cp in base.chars() {
-        if cp < 128u32 {
-            let ch = cp.to_u8()
-            if std.text.is_ascii_alnum(ch) || ch == '.' || ch == '-' {
-                b.push_byte(ch)
-            } else {
-                b.push_byte('_')
-            }
-        } else {
-            b.push_byte('_')
-        }
-    }
-    let out = b.finish()
-    if out.is_empty() { "module" } else { out }
-}
-
-/// Disambiguate colliding sanitized `.aot.o` stems by appending `_<idx>`.
-priv fn unique_static_aot_stem(module_name: str, idx: u64, mut used: Set<str>) -> str {
-    let base = sanitize_static_aot_stem(module_name)
-    if used.insert(base.clone()) {
-        return base
-    }
-    let suffix = idx
-    loop {
-        let cand = "${base}_$suffix"
-        if used.insert(cand.clone()) {
-            return cand
-        }
-        suffix += 1u64
-    }
-}
-
 priv fn collect_mapper_hook_vas(mapper: port_mapper.ImageMapper) -> Vec<u64> {
     let out = all_dispatch_vas()
     let tt = mapper.thunk_table()
@@ -371,7 +277,7 @@ priv fn parse_static_platform(raw: Option<str>) -> Result<factory_bundle.Platfor
     }
 }
 
-priv fn resolve_effective_aot_dir(explicit: Option<str>, env: RunnerEnv) -> Option<str> {
+priv fn resolve_effective_aot_dir(explicit: Option<str>, env: port_runner_config.RunnerEnv) -> Option<str> {
     if explicit is .Some(d) && !d.trim().is_empty() {
         return .Some(d.trim())
     }
@@ -384,40 +290,6 @@ priv fn resolve_effective_aot_dir(explicit: Option<str>, env: RunnerEnv) -> Opti
     .None
 }
 
-priv fn normalize_for_containment(p: str) -> str {
-    let norm = std.path.normalize(p)
-    trim_trailing_posix_slashes(norm)
-}
-
-/// Return `true` iff `candidate` equals `root` or lies strictly beneath `root`
-/// (resolving symlinks when `candidate` or its nearest existing parent resolves).
-pub fn is_path_same_or_inside(root: str, candidate: str) -> bool needs { std.sys.Fs } {
-    let root_norm = normalize_for_containment(root)
-    let cand_norm = normalize_for_containment(candidate)
-    if cand_norm == root_norm || cand_norm.starts_with("$root_norm/") {
-        return true
-    }
-    let root_canon = match (try std.sys.Fs.resolve(root)) {
-        .Ok(r) => trim_trailing_posix_slashes(r)
-        .Err(_) => root_norm.clone()
-    }
-    let probe = cand_norm.clone()
-    loop {
-        if (try std.sys.Fs.resolve(probe)) is .Ok(r) {
-            let rc = trim_trailing_posix_slashes(r)
-            if rc == root_canon || rc.starts_with("$root_canon/") {
-                return true
-            }
-            return false
-        }
-        let .Ok(parent) = try std.path.parent(probe) else { return false }
-        let pnorm = trim_trailing_posix_slashes(parent)
-        if pnorm.is_empty() || pnorm == probe {
-            return false
-        }
-        probe = pnorm
-    }
-}
 
 /// Offline-prewarm every non-builtin mapped module in `mapper` (using live
 /// mapped, relocated PE bytes) into `aot_dir` (`<name>-<id>.aot` v9 files via
@@ -2465,7 +2337,7 @@ pub fn prepare_cli_aot_base(
     {
         return clone_str_vec(args)
     }
-    let env = RunnerEnv.from_host()
+    let env = runner_env_from_host()
     apply_host_bundle_defaults(mut env)
     let in_bundle = env.bundle_contents.is_some()
     let manifest_path: Option<str> = match cfg.manifest_path {

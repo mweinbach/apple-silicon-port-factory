@@ -38,7 +38,7 @@ priv struct LazyInner<T> {
 /// zero 50 us polling).
 priv struct LazyCell<T> {
     mu: std.sync.Shared<std.sync.Mutex<LazyInner<T>>>
-    wake: WakeBucket
+    wake: port_runner_config.WakeBucket
 }
 
 priv fn new_lazy_cell<T: std.Portable + std.Storable>(move init: LazySlot<T>) -> LazyCell<T> {
@@ -648,7 +648,7 @@ priv fn ensure_runner_pso_cache(
         return .None
     }
     let penv_copy = penv.clone()
-    let res = provide { SteamSnapshotEnv(move penv) } {
+    let res = provide { port_runner_config.SnapshotEnv(move penv) } {
         try d3d12_pipeline.ensure_pso_disk_cache(dev, eff_root, fb_opt)
     }
     match res {
@@ -2381,30 +2381,6 @@ priv layer RunnerShellHostHook(
     }
 }
 
-priv layer SteamSnapshotEnv(move vars: Vec<(str, str)>): std.sys.Env {
-    fn var(name: str) -> Option<str> {
-        for pair in vars {
-            if pair.0 == name {
-                return .Some(pair.1.clone())
-            }
-        }
-        .None
-    }
-    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
-        for pair in vars {
-            if pair.0 == name {
-                let b = std.bytes.Bytes.new()
-                b.push_str(pair.1)
-                return .Some(move b)
-            }
-        }
-        .None
-    }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
-    fn arg(_i: u64) -> Option<str> { .None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { "" }
-}
 
 priv fn dispatch_ext_target(
     h: RunnerHandle,
@@ -3707,7 +3683,7 @@ priv fn dispatch_ext_core_sys(
             let cb_q = std.sync.Shared.new_mutex(Vec<PendingSteamCb>.new())
             defer std.sync.Shared.release_mutex(move cb_q)
             let res = provide {
-                SteamSnapshotEnv(move senv),
+                port_runner_config.SnapshotEnv(move senv),
                 RunnerSteamContextInitHook(std.sync.Shared.share(cb_q)),
                 RunnerSteamCallbackHook(std.sync.Shared.share(cb_q)),
             } {
@@ -4847,7 +4823,7 @@ priv fn dispatch_ext_vulkan(
         .Ready(s) => move s
         .Init => {
             let vk_env = with_meta(h) { mut m => m.vulkan_env.clone() }
-            match (provide { SteamSnapshotEnv(move vk_env) } { (try win32_vulkan.VulkanBridgeState.from_env()) }) {
+            match (provide { port_runner_config.SnapshotEnv(move vk_env) } { (try win32_vulkan.VulkanBridgeState.from_env()) }) {
                 .Ok(s) => {
                     if verify_active_vulkan_backend_pinned(s) is .Err(reason) {
                         s.destroy_with_mvk()
@@ -5016,7 +4992,7 @@ priv fn dispatch_ext_d3d9(
     let ctx_hook_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
     let args = win32_d3d9.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
     let res = provide {
-        SteamSnapshotEnv(move penv),
+        port_runner_config.SnapshotEnv(move penv),
         sm13_metal.Sm13ArtifactStore.Unavailable,
         RunnerD3d9PresentHook(share_runner_handle(h)),
         RunnerD3d9ContextHook(move ctx_hook_st),

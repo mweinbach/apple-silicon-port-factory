@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /// Focused unit tests for Wave 28B-4 `--dlss*` CLI flags and `PORT_DLSS*` /
 /// `PORT_CUBIN_*` environment projection in `port-runner`.
-namespace port_runner
+namespace port_runner_config
 
 priv fn assert_cli_err(args: [str], expected: str) {
     match (try parse_args(args)) {
@@ -142,7 +142,7 @@ test "dlss_cli_validation_errors_match_rust" {
 }
 
 test "dlss_cli_env_all_16_knobs_and_path_aliases" {
-    let empty = provide { SteamSnapshotEnv([]) } { dlss_env_from_host() }
+    let empty = provide { SnapshotEnv([]) } { dlss_env_from_host() }
     assert empty == DlssEnvConfig.empty()
     assert empty.to_env_pairs().is_empty()
     assert dlss_env_effective_dlss_mode(empty) == .Auto
@@ -157,7 +157,7 @@ test "dlss_cli_env_all_16_knobs_and_path_aliases" {
     assert dlss_env_effective_cubin_nax(empty) == .Auto
 
     let full = provide {
-        SteamSnapshotEnv([
+        SnapshotEnv([
             ("PORT_DLSS", "on"),
             ("PORT_DLSS_DLL", "/can/dlss.dll"),
             ("PORT_DLSS_PATH", "/alias/dlss.dll"),
@@ -226,14 +226,14 @@ test "dlss_cli_env_all_16_knobs_and_path_aliases" {
     assert find_env_pair(pv, "PORT_CUBIN_NAX") == .Some("1")
 
     // Verify all 16 canonical env pairs validate cleanly in port-manifest knobs.
-    let resolved = provide { SteamSnapshotEnv(move pairs) } {
+    let resolved = provide { SnapshotEnv(move pairs) } {
         port_manifest.knobs.resolve_all_for_manifest(.None)?
     }
     assert !resolved.is_empty()
 
     // Verify *_PATH aliases are read when canonical vars are unset or blank.
     let aliases = provide {
-        SteamSnapshotEnv([
+        SnapshotEnv([
             ("PORT_DLSS_DLL", "   "),
             ("PORT_DLSS_PATH", "/alias/sr.dll"),
             ("PORT_DLSS45_PATH", "/alias/sr45.dll"),
@@ -266,7 +266,7 @@ test "dlss_cli_precedence_and_manifest_and_help" {
         "[knobs]\nPORT_DLSS = \"0\"\nPORT_DLSS_DLL = \"/man/sr.dll\"\nPORT_DLSS45 = \"0\"\nPORT_DLSS45_PRESET = \"L\"\nPORT_DLSSG_MULTIPLIER = \"2\"\nPORT_CUBIN_NAX = \"0\"\n",
     )
     let dlss = provide {
-        SteamSnapshotEnv([
+        SnapshotEnv([
             ("PORT_DLSS", "auto"),
             ("PORT_DLSS45_PRESET", "M"),
             ("PORT_DLSS45", "0"),
@@ -317,7 +317,7 @@ test "dlss_cli_precedence_and_manifest_and_help" {
     // dlss_env_resolve_from_host keeps explicit PORT_DLSS45=0 when --dlss45 is absent.
     let .Run(cli_none) = parse_args([])? else { assert false; return }
     let kept_off = provide {
-        SteamSnapshotEnv([("PORT_DLSS45", "0"), ("PORT_DLSS45_DLL", "/env/45.dll")])
+        SnapshotEnv([("PORT_DLSS45", "0"), ("PORT_DLSS45_DLL", "/env/45.dll")])
     } {
         dlss_env_resolve_from_host(cli_none)
     }

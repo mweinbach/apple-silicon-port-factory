@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Pure path containment, AOT stem/filter, FILETIME, and summary formatting
+/// helpers extracted from `port-runner`.
+namespace port_runner_config
+
+pub fn trim_trailing_posix_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    p[0u64..end].clone()
+}
+
+pub fn parse_aot_skip_stems(raw: Option<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let .Some(s) = raw else { return out }
+    let parts = s.split(",")
+    for p in parts {
+        let norm = std.text.ascii_lower_str(p.trim())
+        if !norm.is_empty() {
+            let _ = out.insert(norm)
+        }
+    }
+    out
+}
+
+pub fn module_stem_lower(mod_name_norm: str) -> str {
+    let n = mod_name_norm.len()
+    let i = n
+    while i > 0u64 {
+        let b = mod_name_norm.byte(i - 1u64)
+        if b == '.' {
+            return mod_name_norm[0u64..i - 1u64].clone()
+        }
+        if b == '/' || b == '\\' {
+            break
+        }
+        i -= 1u64
+    }
+    mod_name_norm.clone()
+}
+
+pub fn should_skip_aot_module(skip_stems: Set<str>, mod_name_norm: str) -> bool {
+    if skip_stems.is_empty() {
+        return false
+    }
+    skip_stems.contains(mod_name_norm) || skip_stems.contains(module_stem_lower(mod_name_norm))
+}
+
+/// Return `true` iff offline AOT prewarm / `.aot.o` emission should skip a module.
+///
+/// Only skips a module as builtin when `is_builtin == true` (i.e. `ImageMapper`
+/// actually satisfied it with a synthetic builtin PE), matching runtime
+/// `load_aot_for_runner_modules`. Real shipped guest DLLs mapped from disk
+/// (`is_builtin == false`) are prewarmed even if listed in default middleware
+/// routing overrides.
+pub fn should_skip_aot_prewarm_module(
+    skip_stems: Set<str>,
+    is_builtin: bool,
+    force_empty: bool,
+    has_exec: bool,
+    mod_name_raw: str,
+) -> bool {
+    if is_builtin || force_empty || !has_exec {
+        return true
+    }
+    let mod_name = std.text.ascii_lower_str(mod_name_raw)
+    should_skip_aot_module(skip_stems, mod_name)
+}
+
+
+/// Sanitize a module basename into a safe `.aot.o` stem matching
+/// `factory_bundle.emitted_static_aot_objects`.
+pub fn sanitize_static_aot_stem(module_name: str) -> str {
+    let base = path_basename(module_name)
+    let b = std.text.Builder.with_capacity(base.len())
+    for cp in base.chars() {
+        if cp < 128u32 {
+            let ch = cp.to_u8()
+            if std.text.is_ascii_alnum(ch) || ch == '.' || ch == '-' {
+                b.push_byte(ch)
+            } else {
+                b.push_byte('_')
+            }
+        } else {
+            b.push_byte('_')
+        }
+    }
+    let out = b.finish()
+    if out.is_empty() { "module" } else { out }
+}
+
+/// Disambiguate colliding sanitized `.aot.o` stems by appending `_<idx>`.
+pub fn unique_static_aot_stem(module_name: str, idx: u64, mut used: Set<str>) -> str {
+    let base = sanitize_static_aot_stem(module_name)
+    if used.insert(base.clone()) {
+        return base
+    }
+    let suffix = idx
+    loop {
+        let cand = "${base}_$suffix"
+        if used.insert(cand.clone()) {
+            return cand
+        }
+        suffix += 1u64
+    }
+}
+
+
+priv fn normalize_for_containment(p: str) -> str {
+    let norm = std.path.normalize(p)
+    trim_trailing_posix_slashes(norm)
+}
+
+/// Return `true` iff `candidate` equals `root` or lies strictly beneath `root`
+/// (resolving symlinks when `candidate` or its nearest existing parent resolves).
+pub fn is_path_same_or_inside(root: str, candidate: str) -> bool needs { std.sys.Fs } {
+    let root_norm = normalize_for_containment(root)
+    let cand_norm = normalize_for_containment(candidate)
+    if cand_norm == root_norm || cand_norm.starts_with("$root_norm/") {
+        return true
+    }
+    let root_canon = match (try std.sys.Fs.resolve(root)) {
+        .Ok(r) => trim_trailing_posix_slashes(r)
+        .Err(_) => root_norm.clone()
+    }
+    let probe = cand_norm.clone()
+    loop {
+        if (try std.sys.Fs.resolve(probe)) is .Ok(r) {
+            let rc = trim_trailing_posix_slashes(r)
+            if rc == root_canon || rc.starts_with("$root_canon/") {
+                return true
+            }
+            return false
+        }
+        let .Ok(parent) = try std.path.parent(probe) else { return false }
+        let pnorm = trim_trailing_posix_slashes(parent)
+        if pnorm.is_empty() || pnorm == probe {
+            return false
+        }
+        probe = pnorm
+    }
+}
+
+pub const W1_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000u64
+pub const W1_FILETIME_MAX_DELTA_100NS: u64 = 92_233_720_368_547_758u64
+
+pub fn w1_filetime_to_unix_ns(filetime: u64) -> Option<i64> {
+    if filetime >= W1_EPOCH_DIFF_100NS {
+        let delta = filetime - W1_EPOCH_DIFF_100NS
+        if delta > W1_FILETIME_MAX_DELTA_100NS { return .None }
+        .Some(delta.cast_signed() * 100i64)
+    } else {
+        let neg = W1_EPOCH_DIFF_100NS - filetime
+        if neg > W1_FILETIME_MAX_DELTA_100NS { return .None }
+        .Some(-(neg.cast_signed() * 100i64))
+    }
+}
+
+pub fn format_dlss45_summary_line(evals: u64, attempted: bool) -> Option<str> {
+    if evals > 0u64 || attempted {
+        .Some("[dlss45] summary evals=$evals")
+    } else {
+        .None
+    }
+}
+
+pub fn push_json_escaped(mut out: str, s: str) {
+    out.push("\"")
+    let n = s.len()
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > run_start {
+                let chunk: view str = s[run_start..i]
+                out.push(chunk)
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                std.text.push_hex_u64(mut out, b.to_u64(), 2u64)
+            }
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n {
+        let tail: view str = s[run_start..n]
+        out.push(tail)
+    }
+    out.push("\"")
+}

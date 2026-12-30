@@ -1188,7 +1188,7 @@ priv struct SharedMeta {
     wow64_prepare_slot: Option<u64>
     tsv_builtin_dlls: Set<str>
     jit_synced_hooks: Map<u64, u64>
-    limits: RunLimits
+    limits: port_runner_config.RunLimits
     host_calls: u64
     callback_depth: u64
     active_rsp: u64
@@ -1463,12 +1463,12 @@ priv struct RunnerInner {
     call_counts: std.sync.Shared<CallCountShards64>
     next_call_shard: std.sync.Atomic<u64>
     atomics: RunnerAtomics
-    cv_wakes: std.sync.Shared<WakeBucket256>
-    sync_wakes: std.sync.Shared<WakeBucket256>
-    sync_global_wake: WakeBucket
-    exit_wake: WakeBucket
-    uga_msg_wake: WakeBucket
-    slot_wakes: WakeBucket9
+    cv_wakes: std.sync.Shared<port_runner_config.WakeBucket256>
+    sync_wakes: std.sync.Shared<port_runner_config.WakeBucket256>
+    sync_global_wake: port_runner_config.WakeBucket
+    exit_wake: port_runner_config.WakeBucket
+    uga_msg_wake: port_runner_config.WakeBucket
+    slot_wakes: port_runner_config.WakeBucket9
     last_code_gen: std.sync.Atomic<u64>
     code_inv: std.sync.Mutex<CodeInvRing>
     code_inv_seq: std.sync.Atomic<u64>
@@ -1498,7 +1498,7 @@ priv fn new_runner_handle(
     move meta: SharedMeta,
     cpu_count: u32,
     interp_loops: bool,
-    limits: RunLimits,
+    limits: port_runner_config.RunLimits,
     move spawn_tx: std.sync.Sink<SpawnMsg>,
 ) -> RunnerHandle needs { port_guest_mem.GuestMemSys } {
     let atomics = new_runner_atomics(cpu_count, interp_loops, limits, meta)
@@ -1993,7 +1993,7 @@ priv fn opt_str_nonempty(opt: Option<str>) -> bool {
 /// so `win32_registry` can refuse symlinked prefix roots.
 priv fn resolve_user_reg_path(
     cfg_drive_c: Option<str>,
-    env: RunnerEnv,
+    env: port_runner_config.RunnerEnv,
     drive_c: str,
     offline_aot_mode: bool,
     no_run: bool,
@@ -3602,7 +3602,7 @@ priv fn should_log_k32_oom(id: u32, rcx: u64, trace_gpu: bool, verbose: bool) ->
 
 priv fn apply_manifest_gpu_vendor_knob(
     man_opt: Option<port_manifest.manifest.GameManifest>,
-    mut env: RunnerEnv,
+    mut env: port_runner_config.RunnerEnv,
 ) {
     if env.gpu_vendor.is_some() {
         return
@@ -5896,13 +5896,6 @@ priv fn has_path_sep_or_colon(p: str) -> bool {
     false
 }
 
-priv fn trim_trailing_posix_slashes(p: str) -> str {
-    let end = p.len()
-    while end > 1u64 && p.byte(end - 1u64) == '/' {
-        end -= 1u64
-    }
-    p[0u64..end].clone()
-}
 
 priv fn is_strictly_within_dir(canon_dir: str, canon_path: str) -> bool {
     if canon_dir == "/" {
@@ -12510,8 +12503,8 @@ priv fn host_has_lse2_tso() -> bool needs { port_guest_mem.GuestMemSys } {
 /// `PORT_AOT_OPT` / `PORT_AOT_LSE2`, falling back to `default_lse2` for
 /// `lse2_tso` and `false` for `opt_region`.
 priv fn resolve_aot_flags_with_defaults(
-    cfg: RunnerConfig,
-    env: RunnerEnv,
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
     default_lse2: bool,
     default_opt: bool,
 ) -> x86_aot_cache.RunnerAotFlags {
@@ -12522,8 +12515,8 @@ priv fn resolve_aot_flags_with_defaults(
 }
 
 priv fn resolve_aot_flags_with_default(
-    cfg: RunnerConfig,
-    env: RunnerEnv,
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
     default_lse2: bool,
 ) -> x86_aot_cache.RunnerAotFlags {
     resolve_aot_flags_with_defaults(cfg, env, default_lse2, false)
@@ -12551,8 +12544,8 @@ priv fn resolve_aot_cpu_feats(raw: Option<str>, host_feats: u32) -> u32 {
 }
 
 priv fn resolve_aot_flags(
-    cfg: RunnerConfig,
-    env: RunnerEnv,
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
 ) -> x86_aot_cache.RunnerAotFlags needs { port_guest_mem.GuestMemSys } {
     let default_lse2 = cfg.emit_static_o.is_none() && host_has_lse2_tso()
     let default_opt = cfg.emit_static_o.is_some()
@@ -12990,7 +12983,7 @@ priv fn make_runner_jit_engine(
     } else {
         []
     }
-    let _ = provide { SteamSnapshotEnv(move ia_vars) } {
+    let _ = provide { port_runner_config.SnapshotEnv(move ia_vars) } {
         eng.configure_interp_arm64_from_env()
     }
     eng.enable_interp_hw_tso(runner_interp_hw_tso(h))
@@ -14253,7 +14246,7 @@ priv fn run_guest_call_jit(
         if kuser_va != 0u64 {
             maybe_refresh_kuser_at(h, now_ns)
         }
-        let tripped: LimitTripped = if max_steps != UNLIMITED_MAX_STEPS && steps_now >= max_steps {
+        let tripped: port_runner_config.LimitTripped = if max_steps != UNLIMITED_MAX_STEPS && steps_now >= max_steps {
             .StepLimit
         } else if has_dl && now_ns >= dl_ns {
             .Timeout
@@ -15359,7 +15352,7 @@ priv fn run_guest_call_ext_inner(
         }
         set_thread_active_rsp(h, cur_rsp)
         let steps_now = load_steps_used(h)
-        let lim_snap = RunLimits {
+        let lim_snap = port_runner_config.RunLimits {
             max_steps
             steps_used: steps_now
             start_ns: 0u64
@@ -15579,7 +15572,7 @@ priv fn make_empty_meta(
     fail_on_unimpl_op: bool,
     jit_enabled: bool,
     windowed: bool,
-    limits: RunLimits,
+    limits: port_runner_config.RunLimits,
 ) -> SharedMeta {
     SharedMeta {
         teb_va
@@ -15941,7 +15934,7 @@ priv fn maybe_reexec_preferred_base(
     pe_bytes: [u8],
     want_retry: bool,
     static_exe_base: Option<u64>,
-    env: RunnerEnv,
+    env: port_runner_config.RunnerEnv,
     verbose: bool,
 ) -> Option<RunOutput> needs { port_guest_mem.GuestMemSys, OutputSink } {
     if !want_retry || !env.allow_base_reexec || env.no_base_retry {
@@ -15985,7 +15978,7 @@ priv fn maybe_reexec_preferred_base(
 priv fn resolve_effective_cpu_count(
     host_logical: u32,
     host_pcores: u32,
-    env: RunnerEnv,
+    env: port_runner_config.RunnerEnv,
     cpu_cfg: Option<port_manifest.manifest.CpuManifestConfig>,
 ) -> u32 {
     let base = std.num.clamp(host_logical, 1u32, 64u32)
@@ -16023,7 +16016,7 @@ priv fn resolve_effective_cpu_count(
 priv fn maybe_log_bundled_plugins(
     game_dir: str,
     exe_name: str,
-    extras: ManifestExtras,
+    extras: port_runner_config.ManifestExtras,
     verbose: bool,
 ) needs { std.sys.Fs, OutputSink } {
     if extras.bundled_plugins.is_empty() && extras.plugin_dirs.is_empty() {
@@ -16042,9 +16035,9 @@ priv fn maybe_log_bundled_plugins(
 
 priv fn apply_runner_meta_extras(
     mut meta: SharedMeta,
-    cfg: RunnerConfig,
-    env: RunnerEnv,
-    extras: ManifestExtras,
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
+    extras: port_runner_config.ManifestExtras,
     exe_base: u64,
     all_guest_args: [str],
 ) {
@@ -16400,8 +16393,8 @@ priv fn add_translator_profile_mounts(
 /// Execute a parsed `RunnerConfig` against an explicit `RunnerEnv`.
 /// Streams stdout/stderr through `OutputSink` and returns `RunOutput` metadata.
 pub fn run_config(
-    cfg: RunnerConfig,
-    env_in: RunnerEnv,
+    cfg: port_runner_config.RunnerConfig,
+    env_in: port_runner_config.RunnerEnv,
 ) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks } {
     provide { RunnerFastExitNone } {
         run_config_inner(cfg, env_in)
@@ -16409,8 +16402,8 @@ pub fn run_config(
 }
 
 priv fn run_config_inner(
-    cfg: RunnerConfig,
-    env_in: RunnerEnv,
+    cfg: port_runner_config.RunnerConfig,
+    env_in: port_runner_config.RunnerEnv,
 ) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks, RunnerFastExit } {
     let env = env_in.clone()
     let verbose = cfg.verbose
@@ -17309,7 +17302,7 @@ priv fn run_config_inner(
         manifest_path.is_some(),
         windowed,
     )
-    let limits = RunLimits.new(.Some(eff_max_steps), cfg.timeout_secs, boot_ns)
+    let limits = port_runner_config.RunLimits.new(.Some(eff_max_steps), cfg.timeout_secs, boot_ns)
     let meta = make_empty_meta(
         teb_va,
         stack_limit,
@@ -17386,7 +17379,10 @@ priv fn run_config_inner(
             .None => .None
         }
     }
-    meta.dxc_config = env.dxc_config.clone()
+    let dxc_env_probe = env.dxc_env.clone()
+    meta.dxc_config = provide { port_runner_config.SnapshotEnv(move dxc_env_probe) } {
+        shader_tools.resolve_dxc_config_env()
+    }
     meta.vulkan_env = env.vulkan_env.clone()
     if env.pso_max_compiles is .Some(v) { meta.pso_env.push(("PORT_MAX_PSO_COMPILES", v.clone())) }
     if env.mtl_shader_validation is .Some(v) { meta.pso_env.push(("MTL_SHADER_VALIDATION", v.clone())) }
@@ -17397,7 +17393,7 @@ priv fn run_config_inner(
     if env.shader_backend is .Some(v) { meta.pso_env.push(("PORT_SHADER_BACKEND", v.clone())) }
     if env.shader_backend_legacy is .Some(v) { meta.pso_env.push(("AW2_SHADER_BACKEND", v.clone())) }
     let pso_env_probe = meta.pso_env.clone()
-    let shader_cache_only = provide { SteamSnapshotEnv(move pso_env_probe) } {
+    let shader_cache_only = provide { port_runner_config.SnapshotEnv(move pso_env_probe) } {
         d3d12_pipeline.is_cache_only_from_env()
     }
     d3d12_pipeline.set_cache_only(shader_cache_only)
@@ -17897,10 +17893,10 @@ priv fn run_config_inner(
 /// Parse and execute `args` with an explicit `RunnerEnv`, streaming through `OutputSink`.
 pub fn run_args_streaming(
     args: [str],
-    env: RunnerEnv,
+    env: port_runner_config.RunnerEnv,
 ) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks, RunnerFastExit } {
     match (try parse_args(args)) {
-        .Err(CliError { message }) => {
+        .Err(port_runner_config.CliError { message }) => {
             emit_stderr_line("error: $message")
             emit_stderr_line("try 'port-runner --help' for usage")
             RunOutput.with_code(EXIT_USAGE, "usage error")

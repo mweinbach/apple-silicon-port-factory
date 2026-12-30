@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Thin forwarding wrappers preserving `port_runner.*` function/constant names
+/// after extracting pure config, CLI, limits, env, and `WakeBucket` helpers to
+/// `port_runner_config`.
+namespace port_runner
+
+// CLI & version constants / functions
+pub const RUNNER_NAME: str = port_runner_config.RUNNER_NAME
+pub const RUNNER_VERSION: str = port_runner_config.RUNNER_VERSION
+pub fn format_version() -> str { port_runner_config.format_version() }
+pub fn format_help() -> str { port_runner_config.format_help() }
+pub fn parse_args(args: [str]) -> port_runner_config.CliAction fails { port_runner_config.CliError } {
+    port_runner_config.parse_args(args)?
+}
+pub fn path_basename(p: str) -> str { port_runner_config.path_basename(p) }
+pub fn path_dirname(p: str) -> str { port_runner_config.path_dirname(p) }
+pub fn push_quoted_win_arg(mut out: str, arg: str) { port_runner_config.push_quoted_win_arg(mut out, arg) }
+pub fn format_win_cmdline(exe_win: str, guest_args: [str]) -> str { port_runner_config.format_win_cmdline(exe_win, guest_args) }
+pub fn parse_win32_cmdline_runner(cmdline: str) -> Vec<str> { port_runner_config.parse_win32_cmdline_runner(cmdline) }
+pub fn join_win_dir_file(dir: str, name: str) -> str { port_runner_config.join_win_dir_file(dir, name) }
+pub fn parse_mount_spec(raw: str) -> Option<port_runner_config.MountSpec> { port_runner_config.parse_mount_spec(raw) }
+pub fn split_mounts_env(raw: str) -> Vec<str> { port_runner_config.split_mounts_env(raw) }
+pub fn parse_env_bool(raw: str) -> Option<bool> { port_runner_config.parse_env_bool(raw) }
+pub fn parse_env_aot_mode(raw: str) -> Option<u8> { port_runner_config.parse_env_aot_mode(raw) }
+priv fn parse_hex_u64(raw: str, flag: str) -> u64 fails { port_runner_config.CliError } { port_runner_config.parse_hex_u64(raw, flag)? }
+priv fn next_arg(args: [str], i: u64, flag: str) -> str fails { port_runner_config.CliError } { port_runner_config.next_arg(args, i, flag)? }
+priv fn parse_positive_u64(raw: str, flag: str) -> u64 fails { port_runner_config.CliError } { port_runner_config.parse_positive_u64(raw, flag)? }
+priv fn parse_nonneg_u64(raw: str, flag: str) -> u64 fails { port_runner_config.CliError } { port_runner_config.parse_nonneg_u64(raw, flag)? }
+
+// Run limits
+pub const EXIT_OK: u8 = port_runner_config.EXIT_OK
+pub const EXIT_ERROR: u8 = port_runner_config.EXIT_ERROR
+pub const EXIT_USAGE: u8 = port_runner_config.EXIT_USAGE
+pub const EXIT_AOT_STRICT: u8 = port_runner_config.EXIT_AOT_STRICT
+pub const EXIT_TIMEOUT: u8 = port_runner_config.EXIT_TIMEOUT
+pub const EXIT_FAULT: u8 = port_runner_config.EXIT_FAULT
+pub const EXIT_UNIMPL: u8 = port_runner_config.EXIT_UNIMPL
+pub const DEFAULT_MAX_STEPS: u64 = port_runner_config.DEFAULT_MAX_STEPS
+pub const UNLIMITED_MAX_STEPS: u64 = port_runner_config.UNLIMITED_MAX_STEPS
+pub const DEFAULT_BURST_STEPS: u64 = port_runner_config.DEFAULT_BURST_STEPS
+pub const DEFAULT_JIT_BURST_STEPS: u64 = port_runner_config.DEFAULT_JIT_BURST_STEPS
+pub const MAX_CALLBACK_DEPTH: u64 = port_runner_config.MAX_CALLBACK_DEPTH
+pub const DEFAULT_STACK_BYTES: u64 = port_runner_config.DEFAULT_STACK_BYTES
+pub const STACK_GUARD_BYTES: u64 = port_runner_config.STACK_GUARD_BYTES
+priv fn resolve_effective_max_steps(
+    cli_max: Option<u64>,
+    timeout_secs: Option<u64>,
+    windowed: bool,
+    jit_enabled: bool,
+    aot_only: bool,
+) -> u64 {
+    port_runner_config.resolve_effective_max_steps(cli_max, timeout_secs, windowed, jit_enabled, aot_only)
+}
+pub fn win32_exit_to_u8(code: u32) -> u8 { port_runner_config.win32_exit_to_u8(code) }
+
+// Upscaler & DLSS & knobs
+priv const UPSCALER_MODE_OFF: u8 = port_runner_config.UPSCALER_MODE_OFF
+priv const UPSCALER_MODE_SPATIAL: u8 = port_runner_config.UPSCALER_MODE_SPATIAL
+priv const UPSCALER_MODE_TEMPORAL: u8 = port_runner_config.UPSCALER_MODE_TEMPORAL
+priv fn default_manifest_extras() -> port_runner_config.ManifestExtras { port_runner_config.default_manifest_extras() }
+priv fn parse_upscaler_u8(raw: str) -> Option<u8> { port_runner_config.parse_upscaler_u8(raw) }
+priv fn parse_extra_cli_flag(
+    flag: str,
+    args: [str],
+    i: u64,
+    mut cfg: port_runner_config.RunnerConfig,
+) -> u64 fails { port_runner_config.CliError } {
+    port_runner_config.parse_extra_cli_flag(flag, args, i, mut cfg)?
+}
+pub fn apply_single_dlss_knob(key: str, val: str, mut dlss: port_runner_config.DlssEnvConfig) -> bool {
+    port_runner_config.apply_single_dlss_knob(key, val, mut dlss)
+}
+pub fn apply_manifest_dlss_knobs(
+    manifest_opt: Option<port_manifest.manifest.GameManifest>,
+    mut dlss: port_runner_config.DlssEnvConfig,
+) {
+    port_runner_config.apply_manifest_dlss_knobs(manifest_opt, mut dlss)
+}
+priv fn dlss_env_from_host() -> port_runner_config.DlssEnvConfig needs { std.sys.Env } { port_runner_config.dlss_env_from_host() }
+priv fn dlss_env_with_cli(env_cfg: port_runner_config.DlssEnvConfig, cfg: port_runner_config.RunnerConfig) -> port_runner_config.DlssEnvConfig {
+    port_runner_config.dlss_env_with_cli(env_cfg, cfg)
+}
+priv fn dlss_env_resolve_from_host(cfg: port_runner_config.RunnerConfig) -> port_runner_config.DlssEnvConfig needs { std.sys.Env } {
+    port_runner_config.dlss_env_resolve_from_host(cfg)
+}
+priv fn dlss_env_effective_dlss_dll(e: port_runner_config.DlssEnvConfig) -> Option<str> { port_runner_config.dlss_env_effective_dlss_dll(e) }
+priv fn dlss_env_effective_dlss45_dll(e: port_runner_config.DlssEnvConfig) -> Option<str> { port_runner_config.dlss_env_effective_dlss45_dll(e) }
+priv fn dlss_env_effective_dlss_mode(e: port_runner_config.DlssEnvConfig) -> port_runner_config.DlssBackendMode { port_runner_config.dlss_env_effective_dlss_mode(e) }
+priv fn dlss_env_effective_dlssd_mode(e: port_runner_config.DlssEnvConfig) -> port_runner_config.DlssBackendMode { port_runner_config.dlss_env_effective_dlssd_mode(e) }
+priv fn dlss_env_effective_dlssg_mode(e: port_runner_config.DlssEnvConfig) -> port_runner_config.DlssBackendMode { port_runner_config.dlss_env_effective_dlssg_mode(e) }
+priv fn dlss_env_effective_dlss45_preset(e: port_runner_config.DlssEnvConfig) -> str { port_runner_config.dlss_env_effective_dlss45_preset(e) }
+priv fn dlss_env_effective_dlss45_precision(e: port_runner_config.DlssEnvConfig) -> str { port_runner_config.dlss_env_effective_dlss45_precision(e) }
+priv fn dlss_env_effective_dlss45_exposure(e: port_runner_config.DlssEnvConfig) -> str { port_runner_config.dlss_env_effective_dlss45_exposure(e) }
+priv fn dlss_env_effective_dlss45_reactive(e: port_runner_config.DlssEnvConfig) -> bool { port_runner_config.dlss_env_effective_dlss45_reactive(e) }
+priv fn dlss_env_effective_dlssg_multiplier(e: port_runner_config.DlssEnvConfig) -> u32 { port_runner_config.dlss_env_effective_dlssg_multiplier(e) }
+priv fn dlss_env_effective_dlssg_pacing(e: port_runner_config.DlssEnvConfig) -> bool { port_runner_config.dlss_env_effective_dlssg_pacing(e) }
+priv fn dlss_env_effective_cubin_nax(e: port_runner_config.DlssEnvConfig) -> port_runner_config.DlssBackendMode { port_runner_config.dlss_env_effective_cubin_nax(e) }
+priv fn project_dlss_cli_env(cfg: port_runner_config.RunnerConfig) -> Vec<(str, str)> { port_runner_config.project_dlss_cli_env(cfg) }
+priv fn build_knobs_env_snapshot(env: port_runner_config.RunnerEnv) -> Vec<(str, str)> { port_runner_config.build_knobs_env_snapshot(env) }
+priv fn apply_single_knob_to_env(k: str, v: str, mut env: port_runner_config.RunnerEnv) { port_runner_config.apply_single_knob_to_env(k, v, mut env) }
+priv fn split_csv_trimmed(raw: str) -> Vec<str> { port_runner_config.split_csv_trimmed(raw) }
+priv fn resolve_upscaler_policy(cli_raw: Option<str>, env: port_runner_config.RunnerEnv, man_raw: Option<port_manifest.manifest.UpscalerMode>) -> u8 {
+    port_runner_config.resolve_upscaler_policy(cli_raw, env, man_raw)
+}
+
+// Env, bundle, plist, and pure helpers
+priv fn read_opt_env(name: str) -> Option<str> needs { std.sys.Env } { port_runner_config.read_opt_env(name) }
+priv fn read_opt_env_u32(name: str) -> Option<u32> needs { std.sys.Env } { port_runner_config.read_opt_env_u32(name) }
+priv fn read_opt_env_with_alias(primary: str, alias: str) -> Option<str> needs { std.sys.Env } { port_runner_config.read_opt_env_with_alias(primary, alias) }
+pub fn decode_child_env_hex(encoded: str) -> Option<Vec<(str, str)>> { port_runner_config.decode_child_env_hex(encoded) }
+pub fn bundle_resources_dir(bundle_contents: str) -> str { port_runner_config.bundle_resources_dir(bundle_contents) }
+pub fn detect_bundle_contents_for_exe_path(exe_raw: str) -> Option<str> needs { std.sys.Fs } { port_runner_config.detect_bundle_contents_for_exe_path(exe_raw) }
+priv const STATIC_EXE_BASE_PLIST_KEY: str = port_runner_config.STATIC_EXE_BASE_PLIST_KEY
+priv fn parse_plist_static_exe_base(raw: str) -> Option<u64> { port_runner_config.parse_plist_static_exe_base(raw) }
+pub fn resolve_drive_c(explicit: Option<str>, env: port_runner_config.RunnerEnv, fallback: str) -> str {
+    port_runner_config.resolve_drive_c(explicit, env, fallback)
+}
+priv fn trim_trailing_posix_slashes(p: str) -> str { port_runner_config.trim_trailing_posix_slashes(p) }
+pub fn is_path_same_or_inside(root: str, candidate: str) -> bool needs { std.sys.Fs } { port_runner_config.is_path_same_or_inside(root, candidate) }
+priv fn sanitize_static_aot_stem(module_name: str) -> str { port_runner_config.sanitize_static_aot_stem(module_name) }
+priv fn unique_static_aot_stem(module_name: str, idx: u64, mut used: Set<str>) -> str { port_runner_config.unique_static_aot_stem(module_name, idx, mut used) }
+priv fn parse_aot_skip_stems(raw: Option<str>) -> Set<str> { port_runner_config.parse_aot_skip_stems(raw) }
+priv fn should_skip_aot_module(skip_stems: Set<str>, mod_name_norm: str) -> bool { port_runner_config.should_skip_aot_module(skip_stems, mod_name_norm) }
+priv fn should_skip_aot_prewarm_module(
+    skip_stems: Set<str>,
+    is_builtin: bool,
+    force_empty: bool,
+    has_exec: bool,
+    mod_name_raw: str,
+) -> bool {
+    port_runner_config.should_skip_aot_prewarm_module(skip_stems, is_builtin, force_empty, has_exec, mod_name_raw)
+}
+priv const W1_EPOCH_DIFF_100NS: u64 = port_runner_config.W1_EPOCH_DIFF_100NS
+priv fn w1_filetime_to_unix_ns(filetime: u64) -> Option<i64> { port_runner_config.w1_filetime_to_unix_ns(filetime) }
+priv fn format_dlss45_summary_line(evals: u64, attempted: bool) -> Option<str> { port_runner_config.format_dlss45_summary_line(evals, attempted) }
+priv fn sleep_brief_ns(ns: u64) { port_runner_config.sleep_brief_ns(ns) }
+
+// WakeBucket
+priv const WAKE_BUCKET_COUNT: u64 = port_runner_config.WAKE_BUCKET_COUNT
+priv const WAKE_BUCKET_MASK: u64 = port_runner_config.WAKE_BUCKET_MASK
+priv const WAKE_FREE_CAP: u64 = port_runner_config.WAKE_FREE_CAP
+priv fn new_wake_bucket() -> port_runner_config.WakeBucket { port_runner_config.new_wake_bucket() }
+priv fn close_wake_bucket(move b: port_runner_config.WakeBucket) { port_runner_config.close_wake_bucket(move b) }
+priv fn new_wake_bucket_9() -> port_runner_config.WakeBucket9 { port_runner_config.new_wake_bucket_9() }
+priv fn close_wake_bucket_9(move v: port_runner_config.WakeBucket9) { port_runner_config.close_wake_bucket_9(move v) }
+priv fn wake_bucket_9_get(v: view port_runner_config.WakeBucket9, idx: u64) -> view port_runner_config.WakeBucket { port_runner_config.wake_bucket_9_get(v, idx) }
+priv fn new_wake_table_256() -> std.sync.Shared<port_runner_config.WakeBucket256> { port_runner_config.new_wake_table_256() }
+priv fn close_wake_table_256(move t: std.sync.Shared<port_runner_config.WakeBucket256>) { port_runner_config.close_wake_table_256(move t) }
+priv fn wake_table_load_epoch(t: std.sync.Shared<port_runner_config.WakeBucket256>, idx: u64) -> u64 { port_runner_config.wake_table_load_epoch(t, idx) }
+priv fn wake_table_wait_key(t: std.sync.Shared<port_runner_config.WakeBucket256>, idx: u64, key: u64, seen_epoch: u64, timeout_ns: u64) { port_runner_config.wake_table_wait_key(t, idx, key, seen_epoch, timeout_ns) }
+priv fn wake_table_notify_one_key(t: std.sync.Shared<port_runner_config.WakeBucket256>, idx: u64, key: u64) { port_runner_config.wake_table_notify_one_key(t, idx, key) }
+priv fn wake_table_notify_count_key(t: std.sync.Shared<port_runner_config.WakeBucket256>, idx: u64, key: u64, count: u32) { port_runner_config.wake_table_notify_count_key(t, idx, key, count) }
+priv fn wake_table_notify_all_key(t: std.sync.Shared<port_runner_config.WakeBucket256>, idx: u64, key: u64) { port_runner_config.wake_table_notify_all_key(t, idx, key) }
+priv fn wake_table_broadcast_all(t: std.sync.Shared<port_runner_config.WakeBucket256>) { port_runner_config.wake_table_broadcast_all(t) }
+priv fn wake_bucket_load_epoch(b: port_runner_config.WakeBucket) -> u64 { port_runner_config.wake_bucket_load_epoch(b) }
+priv fn wake_bucket_wait_key(b: port_runner_config.WakeBucket, key: u64, seen_epoch: u64, timeout_ns: u64) { port_runner_config.wake_bucket_wait_key(b, key, seen_epoch, timeout_ns) }
+priv fn wake_bucket_notify_one_key(b: port_runner_config.WakeBucket, key: u64) -> bool { port_runner_config.wake_bucket_notify_one_key(b, key) }
+priv fn wake_bucket_notify_count_key(b: port_runner_config.WakeBucket, key: u64, count: u32) -> u32 { port_runner_config.wake_bucket_notify_count_key(b, key, count) }
+priv fn wake_bucket_notify_all_key(b: port_runner_config.WakeBucket, key: u64) { port_runner_config.wake_bucket_notify_all_key(b, key) }
+priv fn wake_bucket_notify_all(b: port_runner_config.WakeBucket) { port_runner_config.wake_bucket_notify_all(b) }
+priv fn push_json_escaped(mut out: str, s: str) { port_runner_config.push_json_escaped(mut out, s) }
+priv fn wake_bucket_256_get(v: view port_runner_config.WakeBucket256, idx: u64) -> view port_runner_config.WakeBucket { port_runner_config.wake_bucket_256_get(v, idx) }
