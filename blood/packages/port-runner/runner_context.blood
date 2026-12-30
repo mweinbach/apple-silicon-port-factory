@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Guest CPU conversion to and from Windows thread contexts.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// `x86_cpu.Cpu` <-> `win32_abi_core.Context` conversion
+// ---------------------------------------------------------------------------
+
+priv fn cpu_to_context(cpu: x86_cpu.Cpu) -> win32_abi_core.Context {
+    let ctx = win32_abi_core.Context.zeroed()
+    ctx.context_flags = win32_abi_core.CONTEXT_FULL
+    ctx.mx_csr = cpu.mxcsr()
+    std.bytes.store_u32_le_slice(mut ctx.flt_save, x86_eh.FLT_MXCSR, ctx.mx_csr)
+    ctx.eflags = cpu.rflags()
+    ctx.seg_cs = win32_abi_core.DEFAULT_USER_CS
+    ctx.seg_ss = win32_abi_core.DEFAULT_USER_SS
+    ctx.rip = cpu.rip
+    for i in 0u64..16u64 {
+        ctx.gpr[i] = cpu.gpr[i]
+    }
+    for i in 0u8..16u8 {
+        let (lo, hi) = cpu.xmm_get(i)
+        let off = win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET + i.to_u64() * 16u64
+        std.bytes.store_u64_le_slice(mut ctx.flt_save, off, lo)
+        std.bytes.store_u64_le_slice(mut ctx.flt_save, off + 8u64, hi)
+    }
+    ctx
+}
+
+priv fn apply_context_to_cpu(mut cpu: x86_cpu.Cpu, ctx: win32_abi_core.Context) {
+    for i in 0u64..16u64 {
+        cpu.gpr[i] = ctx.gpr[i]
+    }
+    cpu.rip = ctx.rip
+    if ctx.mx_csr != 0u32 {
+        cpu.set_mxcsr(ctx.mx_csr)
+    }
+    if ctx.eflags != 0u32 {
+        cpu.set_rflags(ctx.eflags)
+    }
+    for i in 0u8..16u8 {
+        let off = win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET + i.to_u64() * 16u64
+        let lo = std.bytes.load_u64_le(ctx.flt_save, off)
+        let hi = std.bytes.load_u64_le(ctx.flt_save, off + 8u64)
+        cpu.xmm_set(i, lo, hi)
+    }
+}
+
+priv fn apply_suspended_context_bytes_to_cpu(mut cpu: x86_cpu.Cpu, buf: [u8]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        cpu.gpr[i] = std.bytes.load_u64_le(buf, win32_abi_core.CTX_OFF_GPR + i * 8u64)
+        i += 1u64
+    }
+    cpu.rip = std.bytes.load_u64_le(buf, win32_abi_core.CTX_OFF_RIP)
+    cpu.set_mxcsr(std.bytes.load_u32_le(buf, win32_abi_core.CTX_OFF_MX_CSR))
+    cpu.set_rflags(std.bytes.load_u32_le(buf, win32_abi_core.CTX_OFF_EFLAGS) | 0x2u32)
+    let x: u8 = 0u8
+    while x < 16u8 {
+        let off = win32_abi_core.CTX_OFF_XMM0 + x.to_u64() * 16u64
+        let lo = std.bytes.load_u64_le(buf, off)
+        let hi = std.bytes.load_u64_le(buf, off + 8u64)
+        cpu.xmm_set(x, lo, hi)
+        x += 1u8
+    }
+}

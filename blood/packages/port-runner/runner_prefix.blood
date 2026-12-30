@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Translator directory layout and profile mounts.
+namespace port_runner
+
+/// Canonical subdirectories created under the active `drive_c` / `TRANSLATOR_HOME`
+/// root on runner startup (matching
+/// `factory-doctor/vfs.blood`, plus `"users"` so the unmounted intermediate
+/// parent `C:\users` of `TRANSLATOR_PROFILE_MOUNTS` resolves as a real
+/// directory for prefix-walking checks such as `GetFileAttributesW("C:\\users")`).
+priv const STANDARD_TRANSLATOR_DIRS: [str; 38] = [
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Saved Games",
+    "ShaderCache",
+    "Pictures/Screenshots",
+    "Music",
+    "Videos/Captures",
+    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+    "AppData/Roaming/Microsoft/Windows/Recent",
+    "AppData/Roaming/Microsoft/Windows/Templates",
+    "AppData/Local/Temp",
+    "AppData/Local/Microsoft/Windows/INetCache",
+    "AppData/Local/Microsoft/Windows/INetCookies",
+    "AppData/LocalLow",
+    "Temp",
+    "ProgramData",
+    "Program Files/Common Files",
+    "Program Files/dotnet/host/fxr/8.0.0",
+    "Program Files/dotnet/shared/Microsoft.NETCore.App/8.0.0",
+    "Program Files/dotnet/shared/Microsoft.WindowsDesktop.App/8.0.0",
+    "Program Files (x86)/Common Files",
+    "Public/Documents",
+    "Public/Desktop",
+    "Public/Downloads",
+    "Public/Pictures",
+    "Public/Music",
+    "Public/Videos",
+    "Windows/System32",
+    // Standard Windows catalog directory; contents come only from installed OS/software.
+    "Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}",
+    "Windows/SysWOW64",
+    "Windows/Fonts",
+    "Windows/Temp",
+    "Windows/Microsoft.NET/Framework64/v4.0.30319",
+    "Windows/Microsoft.NET/Framework/v4.0.30319",
+    "Profile/Favorites",
+    "users",
+    "drive_c",
+]
+
+/// Default Windows prefix mounts aligning `win32-com-shell` (`C:\users\user\*`
+/// and `C:\users\Public`) and `C:\ProgramData\ShaderCache` with
+/// the prefix layout while leaving `C:\` -> `drive_c`, `C:\Temp`,
+/// `C:\Windows\Temp`, and `C:\users\user\AppData\Local\Temp` unaliased.
+priv const TRANSLATOR_PROFILE_MOUNTS: [(str, str); 14] = [
+    ("C:\\ProgramData\\ShaderCache", "ShaderCache"),
+    ("C:\\users\\Public", "Public"),
+    ("C:\\users\\user", "Profile"),
+    ("C:\\users\\user\\Documents", "Documents"),
+    ("C:\\users\\user\\Desktop", "Desktop"),
+    ("C:\\users\\user\\Downloads", "Downloads"),
+    ("C:\\users\\user\\Saved Games", "Saved Games"),
+    ("C:\\users\\user\\Pictures", "Pictures"),
+    ("C:\\users\\user\\Music", "Music"),
+    ("C:\\users\\user\\Videos", "Videos"),
+    ("C:\\users\\user\\AppData", "AppData"),
+    ("C:\\users\\user\\AppData\\Roaming", "AppData/Roaming"),
+    ("C:\\users\\user\\AppData\\Local", "AppData/Local"),
+    ("C:\\users\\user\\AppData\\LocalLow", "AppData/LocalLow"),
+]
+
+priv fn translator_rel_is_safe(rel: str) -> bool {
+    if rel.is_empty() || str_contains_nul(rel) || rel.starts_with("/") {
+        return false
+    }
+    let n = rel.len()
+    if std.text.find_byte_in(rel, 0u64, n, '\\') < n {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let sep = std.text.find_byte_in(rel, pos, n, '/')
+        let seg: view str = rel[pos..sep]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        pos = if sep < n { sep + 1u64 } else { n }
+    }
+    true
+}
+
+priv fn ensure_translator_rel_dir(root: str, rel: str) needs { std.sys.Fs } {
+    if !translator_rel_is_safe(rel) {
+        return
+    }
+    let cur = root.clone()
+    let n = rel.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let sep = std.text.find_byte_in(rel, pos, n, '/')
+        let seg: view str = rel[pos..sep]
+        pos = if sep < n { sep + 1u64 } else { n }
+        cur = std.path.join(cur, seg.to_owned())
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if st.kind != .Dir {
+                    return
+                }
+            }
+            .Err(_) => {
+                if (try std.sys.Fs.make_dir_all(cur)) is .Err(_) {
+                    match (try std.sys.Fs.lstat(cur)) {
+                        .Ok(st2) => if st2.kind != .Dir { return }
+                        .Err(_) => return
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort creation of the standard Translator directory tree under `root`
+/// (the active `drive_c` / `TRANSLATOR_HOME`). Ignores already-exists races and
+/// read-only roots, and refuses symlinks, non-directory entries, `"/"`, and
+/// traversal segments.
+priv fn ensure_translator_dirs(root: str) needs { std.sys.Fs } {
+    if root.is_empty() || str_contains_nul(root) {
+        return
+    }
+    let norm = trim_trailing_posix_slashes(root)
+    if norm.is_empty() || norm == "/" {
+        return
+    }
+    match (try std.sys.Fs.lstat(norm)) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return
+            }
+        }
+        .Err(_) => {
+            if (try std.sys.Fs.make_dir_all(norm)) is .Err(_) {
+                match (try std.sys.Fs.lstat(norm)) {
+                    .Ok(st2) => if st2.kind != .Dir { return }
+                    .Err(_) => return
+                }
+            } else {
+                match (try std.sys.Fs.lstat(norm)) {
+                    .Ok(st2) => if st2.kind != .Dir { return }
+                    .Err(_) => return
+                }
+            }
+        }
+    }
+    for rel in STANDARD_TRANSLATOR_DIRS {
+        ensure_translator_rel_dir(norm, rel)
+    }
+}
+
+priv fn translator_rel_has_symlink(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    if !translator_rel_is_safe(rel) {
+        return true
+    }
+    let cur = root.clone()
+    let n = rel.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let sep = std.text.find_byte_in(rel, pos, n, '/')
+        let seg: view str = rel[pos..sep]
+        pos = if sep < n { sep + 1u64 } else { n }
+        cur = std.path.join(cur, seg.to_owned())
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => if st.kind == .Symlink { return true }
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+priv fn add_translator_profile_mounts(
+    mut vfs: win32_rt_base.Vfs,
+    drive_c: str,
+) needs { std.sys.Fs } {
+    if drive_c.is_empty() || str_contains_nul(drive_c) {
+        return
+    }
+    let norm = trim_trailing_posix_slashes(drive_c)
+    if norm.is_empty() || norm == "/" {
+        return
+    }
+    if (try std.sys.Fs.lstat(norm)) is .Ok(rst) && rst.kind == .Symlink {
+        return
+    }
+    for pair in TRANSLATOR_PROFILE_MOUNTS {
+        if !translator_rel_has_symlink(norm, pair.1) {
+            let _ = (try vfs.add_mount(pair.0, std.path.join(norm, pair.1))).is_ok()
+        }
+    }
+}

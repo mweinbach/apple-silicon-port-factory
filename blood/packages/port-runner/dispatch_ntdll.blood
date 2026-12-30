@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// NTDLL host calls.
+namespace port_runner
+
+priv fn dispatch_ntdll_call(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_ntdll.LoaderHooks,
+    x86_eh.GuestDispatch,
+} {
+    // Handle `Ldr*` exports without locking `NtdllState` so `DllMain` and
+    // `LdrRegisterDllNotification` callbacks can freely invoke `ntdll`.
+    if id == win32_ntdll.EXP_LDR_LOAD_DLL {
+        let st = win32_ntdll.ldr_load_dll(args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
+    if id == win32_ntdll.EXP_LDR_UNLOAD_DLL {
+        let st = win32_ntdll.ldr_unload_dll(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
+    if id == win32_ntdll.EXP_LDR_GET_DLL_HANDLE {
+        let st = win32_ntdll.ldr_get_dll_handle(args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
+    if id == win32_ntdll.EXP_LDR_GET_PROC_ADDR {
+        let st = win32_ntdll.ldr_get_procedure_address(args.arg(0u64), args.arg(1u64), args.u32(2u64), args.arg(3u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
+    if id == win32_ntdll.EXP_LDR_GET_PROC_ADDR_EX {
+        let st = win32_ntdll.ldr_get_procedure_address_ex(args.arg(0u64), args.arg(1u64), args.u32(2u64), args.arg(3u64), args.u32(4u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
+    if id == win32_ntdll.EXP_RTL_UNWIND_EX {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), args.arg(4u64), args.arg(5u64),
+        )
+    }
+    if id == win32_ntdll.EXP_RTL_UNWIND {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), 0u64, 0u64,
+        )
+    }
+    if id == win32_ntdll.EXP_C_SPECIFIC_HANDLER {
+        return runner_c_specific_handler(h, cpu, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64))
+    }
+    if id == win32_ntdll.EXP_RTL_RESTORE_CONTEXT {
+        return runner_rtl_restore_context(h, mut cpu, args.arg(0u64), args.arg(1u64))
+    }
+    if id == win32_ntdll.EXP_RTL_QUERY_WNF_STATE_DATA {
+        let st = w25_rtl_query_wnf_state_data(h, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.arg(4u64))
+        return .Continue { rax: st.to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_PULSE_EVENT && t4_ke_is_live(args.arg(0u64)) {
+        return .Continue { rax: 0xC000_0024u64 }
+    }
+    if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT && is_k32_child_tag(args.arg(0u64)) {
+        if is_completion_port(h, args.arg(0u64)) || !(probe_child_wait_no_poll(h, args.arg(0u64)) is .NotChild) {
+            let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
+                .Ok(v) => v
+                .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+            }
+            return match wait_single_unlocked(h, args.arg(0u64), ms, args.u32(1u64) & 1u32) {
+                .Done(rc) => {
+                    if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                        let _ = deliver_pending_apcs(h)
+                    }
+                    .Continue { rax: win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64() }
+                }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForSingleObject" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_WAIT_FOR_MULTIPLE_OBJECTS {
+        let cnt = args.u32(0u64)
+        let h_va = args.arg(1u64)
+        let wtype = args.u32(2u64)
+        if cnt >= 1u32 && cnt <= 64u32 && h_va != 0u64 && (wtype == win32_ntdll.WAIT_ALL || wtype == win32_ntdll.WAIT_ANY) {
+            let has_tag = false
+            let has_spec = false
+            let hbuf: [u8; 8] = [0u8; 8]
+            for i in 0u64..cnt.to_u64() {
+                if runner_subpage_read(h, h_va + i * 8u64, mut hbuf) {
+                    let hv = std.bytes.load_u64_le(hbuf, 0u64)
+                    if is_k32_child_tag(hv) { has_tag = true }
+                    if t4_ke_is_live(hv) || t4_ktm_is_live(hv) { has_spec = true }
+                }
+            }
+            if has_spec {
+                let ms = match parse_nt_timeout_ms_for_child(h, args.arg(4u64)) {
+                    .Ok(v) => v
+                    .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+                }
+                let wait_all = if wtype == win32_ntdll.WAIT_ALL { 1u32 } else { 0u32 }
+                let saved_le = win32_rt_base.tls_get_last_error()
+                if t4_wait_special_multiple(h, cnt, h_va, wait_all, ms, args.u32(3u64) & 1u32) is .Some(wr) {
+                    return match wr {
+                        .Done(rc) => {
+                            let werr = if rc == WAIT_FAILED_U32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+                            if rc == WAIT_FAILED_U32 { win32_rt_base.tls_set_last_error(saved_le) }
+                            if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+                            let st_u: u64 = if rc == WAIT_FAILED_U32 && werr != 0u32 {
+                                w25_win32_err_to_nt(werr).to_u64()
+                            } else {
+                                win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64()
+                            }
+                            .Continue { rax: st_u }
+                        }
+                        .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForMultipleObjects" })
+                        .Exiting => .Stop(.ThreadExit { code: 0u32 })
+                    }
+                }
+            }
+            if has_tag || port_guest_mem.has_subpage_flag() {
+                let ms = match parse_nt_timeout_ms_for_child(h, args.arg(4u64)) {
+                    .Ok(v) => v
+                    .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+                }
+                let wait_all = if wtype == win32_ntdll.WAIT_ALL { 1u32 } else { 0u32 }
+                let saved_le = win32_rt_base.tls_get_last_error()
+                return match wait_multiple_unlocked(h, cnt, h_va, wait_all, ms, args.u32(3u64) & 1u32) {
+                    .Done(rc) => {
+                        let werr = if rc == WAIT_FAILED_U32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+                        if rc == WAIT_FAILED_U32 { win32_rt_base.tls_set_last_error(saved_le) }
+                        if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                            let _ = deliver_pending_apcs(h)
+                        }
+                        let st_u: u64 = if rc == WAIT_FAILED_U32 && werr != 0u32 {
+                            w25_win32_err_to_nt(werr).to_u64()
+                        } else {
+                            win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64()
+                        }
+                        .Continue { rax: st_u }
+                    }
+                    .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForMultipleObjects" })
+                    .Exiting => .Stop(.ThreadExit { code: 0u32 })
+                }
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_RTL_CAPTURE_STACK_BACK_TRACE {
+        return .Continue { rax: w1_capture_stack_back_trace(h, args.u32(0u64), args.u32(1u64), args.r8, args.r9).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT && (t4_ke_is_live(args.arg(0u64)) || t4_ktm_is_live(args.arg(0u64))) {
+        let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
+            .Ok(v) => v
+            .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+        let saved_le = win32_rt_base.tls_get_last_error()
+        if t4_wait_special_single(h, args.arg(0u64), ms, args.u32(1u64) & 1u32) is .Some(wr) {
+            return match wr {
+                .Done(rc) => {
+                    let werr = if rc == WAIT_FAILED_U32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+                    if rc == WAIT_FAILED_U32 { win32_rt_base.tls_set_last_error(saved_le) }
+                    if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+                    let st_u: u64 = if rc == WAIT_FAILED_U32 && werr != 0u32 {
+                        w25_win32_err_to_nt(werr).to_u64()
+                    } else {
+                        win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64()
+                    }
+                    .Continue { rax: st_u }
+                }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForSingleObject" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT
+        && (w25_is_lpc_port_handle(args.arg(0u64)) || w25_is_passive_handle(args.arg(0u64)))
+    {
+        let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
+            .Ok(v) => v
+            .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+        return match w25_wait_lpc_port_unlocked(h, args.arg(0u64), ms, args.u32(1u64) & 1u32) {
+            .Done(rc) => {
+                if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+                let rax_v = if rc == WAIT_FAILED_U32
+                    && win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_ACCESS_DENIED
+                {
+                    0xC000_0022u64
+                } else {
+                    win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64()
+                }
+                .Continue { rax: rax_v }
+            }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForSingleObject" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
+        }
+    }
+    if id == win32_ntdll.EXP_NT_DELAY_EXECUTION {
+        let ms = match parse_nt_timeout_ms_for_child(h, args.arg(1u64)) {
+            .Ok(v) => v
+            .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+        return match sleep_unlocked(h, ms, args.u32(0u64) & 1u32) {
+            .Done(rc) => {
+                if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                    let _ = deliver_pending_apcs(h)
+                    return .Continue { rax: 0xC0u64 }
+                }
+                .Continue { rax: 0u64 }
+            }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtDelayExecution" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
+        }
+    }
+    if id == win32_ntdll.EXP_NT_CREATE_SECTION && (args.u32(5u64) & 0x0100_0000u32) != 0u32 {
+        let st = w25_nt_create_passive_image_section(
+            h, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.arg(3u64),
+            args.u32(4u64), args.u32(5u64), args.arg(6u64),
+        )
+        return .Continue { rax: st.to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && win32_kernel32.is_file_mapping_handle(args.arg(1u64)) {
+        let orig_dst_va = args.arg(3u64)
+        let sp_bounce = port_guest_mem.has_subpage_flag() && orig_dst_va != 0u64
+        if sp_bounce && !runner_subpage_probe(h, orig_dst_va, 8u64, true) {
+            return .Continue { rax: 0xC000_0005u64 }
+        }
+        let bpage: Option<(u64, u64)> = if sp_bounce { acquire_burst_page(h) } else { .None }
+        defer { if bpage is .Some(bp) { release_burst_page(h, bp) } }
+        let dst_va = if bpage is .Some(bp) { bp.0 } else { orig_dst_va }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return reentrant_busy_action(h, "kernel32 NtDuplicateObject")
+        }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return reentrant_busy_action(h, "ntdll NtDuplicateObject")
+        }
+        let same_proc = win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
+            && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        if !same_proc {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .Continue { rax: 0xC000_0008u64 }
+        }
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let src_h = args.arg(1u64)
+        let inh = if (args.u32(5u64) & 2u32) != 0u32 { 1u32 } else { 0u32 }
+        let opts = args.u32(6u64)
+        let ok = win32_kernel32.duplicate_file_mapping_handle(mut k32, src_h, args.arg(2u64), dst_va, args.u32(4u64), inh, opts)
+        let err = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+        win32_rt_base.tls_set_last_error(saved_le)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok != 0u32 {
+            let close_src = (opts & 1u32) != 0u32
+            let dst_h = if dst_va != 0u64 { (try port_guest_mem.rd_u64(dst_va)).ok() ?? 0u64 } else { 0u64 }
+            if sp_bounce && !runner_subpage_write(h, orig_dst_va, w25_u64_le(dst_h)) {
+                return .Continue { rax: 0xC000_0005u64 }
+            }
+            with_meta(h) { mut m =>
+                let sz_opt = m.file_map_sizes.lookup(src_h)
+                if close_src { let _ = m.file_map_sizes.remove(src_h) }
+                if dst_h != 0u64 && sz_opt is .Some(sz) { m.file_map_sizes.insert(dst_h, sz) }
+            }
+            if close_src { com_shared_remove(W25_SHK_SEC_ACCESS_RT, src_h) }
+            w26_token_sec_on_dup(src_h, dst_h, close_src)
+            return .Continue { rax: 0u64 }
+        }
+        return .Continue { rax: w25_win32_err_to_nt(err).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && t4_ke_is_live(args.arg(1u64)) {
+        let inh = (args.u32(5u64) & 2u32) != 0u32
+        let st = t4_ke_duplicate(h, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.u32(4u64), inh, args.u32(6u64))
+        return .Continue { rax: st.to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && t4_ke_is_live(args.arg(0u64)) {
+        let closed = t4_ke_close(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && t4_ktm_is_live(args.arg(0u64)) {
+        let closed = t4_ktm_close_dispatch(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE {
+        if w25_try_close_power_handle(args.arg(0u64)) is .Some(closed) {
+            return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+        }
+    }
+    if id == win32_ntdll.EXP_RTL_ENTER_CRITSEC {
+        return acquire_guest_lock_unlocked(h, 0u8, args.arg(0u64), "RtlEnterCriticalSection")
+    }
+    if id == win32_ntdll.EXP_NT_CREATE_FILE || id == win32_ntdll.EXP_NT_OPEN_FILE {
+        let share = if id == win32_ntdll.EXP_NT_CREATE_FILE { args.u32(6u64) } else { args.u32(4u64) }
+        w26_break_oplocks_for_nt_oa(h, args.arg(2u64), args.u32(1u64), share)
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && w26_is_mountmgr_handle(args.arg(0u64)) {
+        let closed = w26_mm_close(h, args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && w29_usb_is_handle(args.arg(0u64)) {
+        let closed = w29_usb_rt_close(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && w26_is_mountmgr_handle(args.arg(1u64)) {
+        let same_proc = with_nt_slot_mt(h) { nt =>
+            win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
+                && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
+        } ?? false
+        if !same_proc { return .Continue { rax: 0xC000_0008u64 } }
+        let err = w26_mm_duplicate(h, args.arg(1u64), args.u32(4u64), args.u32(6u64), args.arg(3u64))
+        return .Continue { rax: if err == 0u32 { 0u64 } else { w25_win32_err_to_nt(err).to_u64() } }
+    }
+    if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && (w25_is_passive_handle(args.arg(1u64)) || w25_is_lpc_port_handle(args.arg(1u64))) {
+        let inh = (args.u32(5u64) & 2u32) != 0u32
+        let st = w25_passive_duplicate(h, args.arg(1u64), args.u32(4u64), inh, args.u32(6u64), args.arg(3u64))
+        return .Continue { rax: st.to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && w25_is_debug_obj_handle(args.arg(0u64)) {
+        let closed = w25_ntdll_core_close_debug(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && w25_is_ntdll_c_handle(args.arg(0u64)) {
+        let closed = (w25_ntdll_c_internal(0u64, args.arg(0u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && win32_kernel32.is_file_mapping_handle(args.arg(0u64)) {
+        let hobj = args.arg(0u64)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return reentrant_busy_action(h, "kernel32 NtClose")
+        }
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let ok = win32_kernel32.close_file_mapping(mut k32, hobj) != 0u32
+        win32_rt_base.tls_set_last_error(saved_le)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok {
+            with_meta(h) { mut m => let _ = m.file_map_sizes.remove(hobj) }
+            com_shared_remove(W25_SHK_SEC_ACCESS_RT, hobj)
+            w26_token_sec_on_close(hobj)
+        }
+        return .Continue { rax: win32_ntdll.status_to_u32(if ok { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && win32_kernel32.is_k32_ext_handle(args.arg(0u64)) {
+        let hobj = args.arg(0u64)
+        if close_child_handle_runner(h, hobj) is .Some(ok) {
+            let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+            return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return reentrant_busy_action(h, "kernel32 NtClose(ext)")
+        }
+        let was_job = win32_kernel32.is_job_handle(k32, hobj)
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let ok = win32_kernel32.close_k32_handle(mut k32, hobj) != 0u32
+        win32_rt_base.tls_set_last_error(saved_le)
+        let job_rest = if was_job && ok { win32_kernel32.has_current_process_ui_limit_handles(k32) } else { false }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok { let _ = w2d_shared_take(W25_SHK_IOCP_BIND_RT, hobj) }
+        if was_job && ok { w25_sync_desktop_job_restriction(job_rest) }
+        return .Continue { rax: win32_ntdll.status_to_u32(if ok { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && is_thread_handle(args.arg(0u64)) {
+        let ok = close_thread_handle(h, args.arg(0u64))
+        let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_TERMINATE_THREAD && is_thread_handle(args.arg(0u64)) {
+        let th = args.arg(0u64)
+        let code = args.u32(1u64)
+        if is_current_guest_thread_handle(h, th) {
+            return .Stop(.ThreadExit { code })
+        }
+        let ok = terminate_guest_thread(h, th, code)
+        let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && is_token_handle(args.arg(0u64)) {
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+            return reentrant_busy_action(h, "ntdll!NtClose")
+        }
+        let ok = !uga.is_empty() && route_external_close(mut uga[0u64], args.arg(0u64))
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        return .Continue { rax: win32_ntdll.status_to_u32(if ok { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && (args.arg(0u64) & 0xFF00_0000_0000_0000u64) == 0x5200_0000_0000_0000u64 {
+        let .Some(reg) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_REG, ri_h.reg_state) } else {
+            return reentrant_busy_action(h, "ntdll!NtClose")
+        }
+        let ok = win32_registry.reg_close_key(mut reg, args.arg(0u64)) == 0u32
+        put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+        if ok {
+            wave_signal_reg_watch_close(h, args.arg(0u64))
+            com_shared_remove(W25_SHK_REG_HFLAGS, args.arg(0u64))
+        }
+        return .Continue { rax: win32_ntdll.status_to_u32(if ok { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_TERMINATE_PROCESS && (args.arg(0u64) & W25_PFX_MASK) == W25_PFX_PASSIVE_PROC {
+        if w25_ntdll_c_internal(5u64, args.arg(0u64), args.u32(1u64).to_u64(), 0u64, 0u64, 0u64) is .Some(r) && (r >> 32u32) != 0u64 {
+            let st_u = r & 0xFFFF_FFFFu64
+            if st_u == 0u64 { notify_sync_change(h) }
+            return .Continue { rax: st_u }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_QUERY_INFO_PROCESS && (args.arg(0u64) & W25_PFX_MASK) == W25_PFX_PASSIVE_PROC {
+        if w25_passive_query_proc(h, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.u32(3u64).to_u64(), args.arg(4u64)) is .Some(st) {
+            return .Continue { rax: st.to_u64() }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_TERMINATE_PROCESS && is_k32_child_tag(args.arg(0u64)) {
+        if terminate_child_process_runner(h, args.arg(0u64), args.u32(1u64)) is .Some(ok) {
+            let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+            return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_QUERY_INFO_PROCESS && is_k32_child_tag(args.arg(0u64)) && args.u32(1u64) == 0u32 {
+        if query_child_basic_info_nt(h, args.arg(0u64), args.arg(2u64), args.u32(3u64), args.arg(4u64)) is .Some(st) {
+            return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        let name = win32_ntdll.export_name_by_id(id) ?? "#$id"
+        return reentrant_busy_action(h, "ntdll!$name")
+    }
+    let nt_sync_meta: (bool, bool, bool) = if id == win32_ntdll.EXP_NT_SET_EVENT || id == win32_ntdll.EXP_NT_PULSE_EVENT {
+        let manual = match nt.handles.get(args.arg(0u64)) {
+            .Some(.Event(ev)) => ev.is_manual_reset()
+            _ => true
+        }
+        (manual, false, false)
+    } else if id == win32_ntdll.EXP_NT_RELEASE_MUTANT {
+        let last_rec = match nt.handles.get(args.arg(0u64)) {
+            .Some(.Mutant(mtx)) => match (try mtx.recursion_count()) {
+                .Ok(rec) => rec <= 1u32
+                .Err(_) => true
+            }
+            _ => false
+        }
+        (false, last_rec, false)
+    } else if id == win32_ntdll.EXP_NT_CLOSE {
+        (false, false, is_sync_wait_obj(nt, args.arg(0u64)))
+    } else if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && (args.u32(6u64) & 1u32) != 0u32 {
+        (false, false, is_sync_wait_obj(nt, args.arg(1u64)))
+    } else {
+        (false, false, false)
+    }
+    let dup_orig_dst = if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && port_guest_mem.has_subpage_flag() { args.arg(3u64) } else { 0u64 }
+    let dup_bpage: Option<(u64, u64)> = if dup_orig_dst != 0u64 {
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        if !runner_subpage_probe(h, dup_orig_dst, 8u64, true) {
+            return .Continue { rax: 0xC000_0005u64 }
+        }
+        let bp_opt = acquire_burst_page(h)
+        let .Some(nt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            if bp_opt is .Some(bp) { release_burst_page(h, bp) }
+            return reentrant_busy_action(h, "ntdll NtDuplicateObject(subpage)")
+        }
+        nt = move nt2
+        if bp_opt is .Some(bp) { port_guest_mem.GuestMemSys.wr_u64(bp.0, 0u64) }
+        bp_opt
+    } else {
+        .None
+    }
+    defer { if dup_bpage is .Some(bp) { release_burst_page(h, bp) } }
+    let eff_args = if dup_bpage is .Some(bp) {
+        win32_ntdll.Win64Args { rcx: args.rcx, rdx: args.rdx, r8: args.r8, r9: bp.0, stack_args_va: args.stack_args_va }
+    } else {
+        args
+    }
+    let nt_is_priv_heap = args.rcx != 0u64 && args.rcx != nt.process_heap_handle()
+    let nt_tag_old_sz: u64 = if nt_is_priv_heap && id == win32_ntdll.EXP_RTL_REALLOCATE_HEAP {
+        let s = win32_ntdll.rtl_size_heap(nt, args.rcx, 0u32, args.r8)
+        if s == win32_ntdll.RTL_SIZE_HEAP_FAILED { 0u64 } else { s }
+    } else { 0u64 }
+    let close_ev_oid: u64 = if id == win32_ntdll.EXP_NT_CLOSE && nt.handles.refcount(args.arg(0u64)) == 1u64 {
+        if nt.handles.get(args.arg(0u64)) is .Some(.Event(ev)) { ev.addr } else { 0u64 }
+    } else if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && (args.u32(6u64) & 1u32) != 0u32 && args.arg(3u64) == 0u64
+        && nt.handles.refcount(args.arg(1u64)) == 1u64
+    {
+        if nt.handles.get(args.arg(1u64)) is .Some(.Event(ev)) { ev.addr } else { 0u64 }
+    } else {
+        0u64
+    }
+    let dup_src_ev_oid: u64 = if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT
+        && win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
+        && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
+    {
+        if nt.handles.get(args.arg(1u64)) is .Some(.Event(ev)) { ev.addr } else { 0u64 }
+    } else {
+        0u64
+    }
+    let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, eff_args)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if nt_is_priv_heap {
+        if id == win32_ntdll.EXP_RTL_ALLOCATE_HEAP && outcome is .Return64(p) && p != 0u64 {
+            w25_notify_tagged_heap(h, 0u64, args.rcx, p, args.r8, args.u32(1u64).to_u64(), 0u64, 0u64)
+        } else if id == win32_ntdll.EXP_RTL_REALLOCATE_HEAP && outcome is .Return64(np) && np != 0u64 {
+            w25_notify_tagged_heap(h, 1u64, args.rcx, args.r8, np, nt_tag_old_sz, args.r9, args.u32(1u64).to_u64())
+        } else if id == win32_ntdll.EXP_RTL_FREE_HEAP && outcome is .Return(ok) && ok != 0u32 {
+            w25_notify_tagged_heap(h, 2u64, args.rcx, args.r8, 0u64, 0u64, 0u64, 0u64)
+        } else if id == win32_ntdll.EXP_RTL_DESTROY_HEAP && outcome is .Return64(0u64) {
+            w25_notify_tagged_heap(h, 3u64, args.rcx, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    if id == win32_ntdll.EXP_NT_QUERY_INFORMATION_FILE {
+        let qcls = args.u32(4u64)
+        let qok = match outcome {
+            .Return(0u32) | .Return(0x8000_0005u32) => true
+            _ => false
+        }
+        if qok && (qcls == 7u32 || qcls == 18u32) && args.arg(2u64) != 0u64 {
+            let ea_sz = (w25_ntdll_c_internal(10u64, args.arg(0u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64).to_u32()
+            if ea_sz != 0u32 {
+                let dst = if qcls == 7u32 { args.arg(2u64) } else { args.arg(2u64) + 72u64 }
+                let _ = runner_subpage_write(h, dst, w25_u32_le(ea_sz))
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_QUERY_INFO_PROCESS && args.u32(1u64) == 45u32 && outcome is .Return(0u32) && args.arg(2u64) != 0u64 {
+        if acquire_burst_page(h) is .Some(bp) {
+            defer release_burst_page(h, bp)
+            port_guest_mem.GuestMemSys.wr_u32(bp.0, 0u32)
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let qa: [u64; 2] = [win32_ntdll.CURRENT_PROCESS_HANDLE, bp.0]
+            let rc = wave_call_export(h, "kernelbase.dll", "QueryProcessAffinityUpdateMode", qa, mut rep)
+            win32_rt_base.tls_set_last_error(saved_le)
+            if rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFFF_FFFFu64) != 0u64 {
+                let _ = runner_subpage_write(h, args.arg(2u64), w25_u32_le(port_guest_mem.GuestMemSys.rd_u32(bp.0)))
+            }
+        }
+    }
+    if dup_bpage is .Some(bp) && dup_orig_dst != 0u64 {
+        let should_copy = match outcome {
+            .Return(0u32) | .Return(0xC000_0022u32) => true
+            _ => false
+        }
+        if should_copy {
+            let val = port_guest_mem.GuestMemSys.rd_u64(bp.0)
+            let _ = runner_subpage_write(h, dup_orig_dst, w25_u64_le(val))
+        }
+    }
+    if id == win32_ntdll.EXP_NT_OPEN_PROCESS && outcome is .Return(st_u) && st_u == 0xC000_000Bu32 {
+        let cid_va = args.arg(3u64)
+        let out_va = args.arg(0u64)
+        if cid_va != 0u64 && out_va != 0u64 {
+            let up = (try port_guest_mem.rd_u64(cid_va)).ok() ?? 0u64
+            let ut = (try port_guest_mem.rd_u64(cid_va + 8u64)).ok() ?? 1u64
+            if ut == 0u64 && up != 0u64 && up <= 0xFFFF_FFFFu64 {
+                let oa_va = args.arg(2u64)
+                let inh = oa_va != 0u64 && (((try port_guest_mem.rd_u32(oa_va + 24u64)).ok() ?? 0u32) & 2u32) != 0u32
+                if w26_open_passive_process(h, up, args.u32(1u64), inh) is .Some((pst, ph)) {
+                    if pst == 0u32 {
+                        if !runner_subpage_write(h, out_va, w25_u64_le(ph)) {
+                            let _ = w25_ntdll_c_internal(0u64, ph, 0u64, 0u64, 0u64, 0u64)
+                            outcome = .Return(0xC000_0005u32)
+                        } else {
+                            outcome = .Return(0u32)
+                        }
+                    } else {
+                        outcome = .Return(pst)
+                    }
+                }
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && outcome is .Return(0u32) {
+        let dst_h_d: u64 = if dup_bpage is .Some(bp) {
+            port_guest_mem.GuestMemSys.rd_u64(bp.0)
+        } else if args.arg(3u64) != 0u64 {
+            (try port_guest_mem.rd_u64(args.arg(3u64))).ok() ?? 0u64
+        } else {
+            0u64
+        }
+        w26_token_sec_on_dup(args.arg(1u64), dst_h_d, (args.u32(6u64) & 1u32) != 0u32)
+        if close_ev_oid != 0u64 { w26_flip_on_event_destroyed(close_ev_oid) }
+    }
+    if id == win32_ntdll.EXP_NT_MAP_VIEW_OF_SECTION && outcome is .Return(0u32) && args.arg(2u64) != 0u64 {
+        let mb = (try port_guest_mem.rd_u64(args.arg(2u64))).ok() ?? 0u64
+        w26_token_sec_on_map(h, args.arg(0u64), mb)
+    } else if id == win32_ntdll.EXP_NT_UNMAP_VIEW_OF_SECTION && outcome is .Return(0u32) {
+        w26_token_sec_on_unmap(h, args.arg(1u64))
+    }
+    if id == win32_ntdll.EXP_RTL_INIT_CRITSEC || id == win32_ntdll.EXP_RTL_INIT_CRITSEC_SPIN {
+        if outcome is .Return(0u32) { w26_cs_register(h, args.arg(0u64), 0u32) }
+    } else if id == win32_ntdll.EXP_RTL_INIT_CRITSEC_EX {
+        if outcome is .Return(0u32) { w26_cs_register(h, args.arg(0u64), args.u32(2u64)) }
+    } else if id == win32_ntdll.EXP_RTL_DELETE_CRITSEC {
+        if outcome is .Return(0u32) { w26_cs_unregister(h, args.arg(0u64)) }
+    }
+    if dup_src_ev_oid != 0u64 && outcome is .Return(0u32) {
+        let dst_h: u64 = if dup_bpage is .Some(bp) {
+            port_guest_mem.GuestMemSys.rd_u64(bp.0)
+        } else if args.arg(3u64) != 0u64 {
+            (try port_guest_mem.rd_u64(args.arg(3u64))).ok() ?? 0u64
+        } else {
+            0u64
+        }
+        t4_track_dup_win32u_nt_obj(dst_h, dup_src_ev_oid)
+    }
+    if nt_sync_meta.2 {
+        invalidate_sync_cache(h)
+    }
+    if id == win32_ntdll.EXP_NT_PROTECT_VIRTUAL_MEMORY {
+        if outcome is .Return(0u32) {
+            let raw_prot = args.u32(3u64)
+            let p_base = args.arg(1u64)
+            let p_size = args.arg(2u64)
+            if p_base != 0u64 && p_size != 0u64 {
+                let ps = host_page_bytes()
+                let b = (try port_guest_mem.probe_ld64(p_base)).ok() ?? (subpage_read_u64_le(h, p_base, ps) ?? 0u64)
+                let sz = (try port_guest_mem.probe_ld64(p_size)).ok() ?? (subpage_read_u64_le(h, p_size, ps) ?? 0u64)
+                note_virtual_protect_code_change(h, b, sz, raw_prot)
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_RTL_LEAVE_CRITSEC {
+        notify_lock_one(h, args.arg(0u64))
+    } else if id == win32_ntdll.EXP_RTL_RELEASE_SRW_EXCL
+        || id == win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED
+    {
+        notify_lock_all(h, args.arg(0u64))
+    }
+    let nt_ok = match outcome {
+        .Return(v) => v.cast_signed() >= 0i32
+        .Return64(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed() >= 0i32
+        _ => false
+    }
+    if id == win32_ntdll.EXP_NT_SET_EVENT || id == win32_ntdll.EXP_NT_PULSE_EVENT {
+        if nt_ok {
+            dispatch_sync_wake(h, args.arg(0u64), if nt_sync_meta.0 { SYNC_WAKE_ALL } else { 1u32 })
+        }
+    } else if id == win32_ntdll.EXP_NT_RELEASE_MUTANT {
+        if nt_ok && nt_sync_meta.1 {
+            notify_sync_handle_one(h, args.arg(0u64))
+        }
+    } else if id == win32_ntdll.EXP_NT_RELEASE_SEMAPHORE {
+        let rel = args.i32(1u64)
+        if nt_ok && rel > 0i32 {
+            dispatch_sync_wake(h, args.arg(0u64), rel.cast_unsigned())
+        }
+    } else if id == win32_ntdll.EXP_NT_SET_TIMER
+        || id == win32_ntdll.EXP_NT_CANCEL_TIMER
+        || id == win32_ntdll.EXP_NT_CLOSE
+    {
+        if id == win32_ntdll.EXP_NT_CLOSE && nt_ok {
+            if close_ev_oid != 0u64 { w26_flip_on_event_destroyed(close_ev_oid) }
+            w26_token_sec_on_close(args.arg(0u64))
+            w26_dir_watch_on_close(h, args.arg(0u64))
+        }
+        notify_sync_handle(h, args.arg(0u64))
+    }
+    match outcome {
+        .Return(v) => .Continue { rax: v.to_u64() }
+        .Return64(v) => .Continue { rax: v }
+        .TerminateProcess(code) => {
+            record_child_exit_code_u32(h, code)
+            mark_process_exiting(h)
+            .Stop(.Exit { code, reason: "NtTerminateProcess($code)" })
+        }
+        .TerminateThread(code) => .Stop(.ThreadExit { code })
+        .Unwind(target) => {
+            apply_unwind_target(mut cpu, target)
+            .ContinueCpu
+        }
+        .Unimplemented => {
+            let name = win32_ntdll.export_name_by_id(id) ?? "#$id"
+            log_unimpl_once(h, "ntdll.dll!$name", "")
+            .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented ntdll.dll!$name" })
+        }
+    }
+}

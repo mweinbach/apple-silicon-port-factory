@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace port_runner
+
+test "runner context roundtrip preserves high registers, control and XMM lanes" {
+    let cpu = x86_cpu.Cpu.new()
+    cpu.rip = 0x1_2345_6789u64
+    cpu.set_mxcsr(0x3f80u32)
+    cpu.set_rflags(0x247u32)
+    for i in 0u8..16u8 {
+        cpu.gpr[i.to_u64()] = 0xffff_ffff_1234_0000u64 + i.to_u64()
+        cpu.xmm_set(i, i.to_u64() + 31u64, 0xffff_ffff_0000_0000u64 + i.to_u64())
+    }
+    let ctx = cpu_to_context(cpu)
+    assert ctx.context_flags == win32_abi_core.CONTEXT_FULL
+    let copy = x86_cpu.Cpu.new()
+    apply_context_to_cpu(mut copy, ctx)
+    assert copy.rip == cpu.rip && copy.mxcsr() == cpu.mxcsr()
+    assert copy.rflags() == cpu.rflags()
+    for i in 0u8..16u8 {
+        assert copy.gpr[i.to_u64()] == cpu.gpr[i.to_u64()]
+        assert copy.xmm_get(i) == cpu.xmm_get(i)
+    }
+}

@@ -1,0 +1,1130 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Callback services on reentrant host calls.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Recursive callback service layers (provided inside `dispatch_host_call`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerGuestDispatch(
+    h: RunnerHandle,
+): x86_eh.GuestDispatch needs { RunnerHostServices, RunnerBaseLayers } {
+
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { x86_eh.EhError } {
+        if target_va == 0u64 {
+            fail .NullAddress
+        }
+        // Pass a zero 5th stack slot so 5-arg callbacks (e.g. UCRT invalid-parameter
+        // handlers invoked from `_invalid_parameter_noinfo`) see `reserved == 0`.
+        let a: [u64; 5] = [rcx, rdx, r8, r9, 0u64]
+        match invoke_guest_callback_args(h, target_va, a) {
+            .Ok(v) => v
+            .Err(code) => fail .GuestDispatchFailed { code }
+        }
+    }
+
+    fn is_executable_guest(addr: u64) -> bool {
+        with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                return m.is_guest_pe_code(addr)
+            }
+            false
+        }
+    }
+}
+
+priv layer RunnerGuestWndProc(
+    h: RunnerHandle,
+): win32_user_gdi_advapi.GuestWndProc needs { RunnerHostServices, RunnerBaseLayers } {
+
+    fn call(wndproc_va: u64, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        if wndproc_va == 0u64 {
+            return 0u64
+        }
+        invoke_guest_callback(h, wndproc_va, hwnd, msg.to_u64(), wparam, lparam).ok() ?? 0u64
+    }
+}
+
+priv layer RunnerGuestCallbackRunner(
+    h: RunnerHandle,
+): win32_kernel32.GuestCallbackRunner needs { RunnerHostServices, RunnerBaseLayers } {
+
+    fn run_callback(fn_va: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+        if fn_va == 0u64 {
+            return 0u64
+        }
+        if arg0 == 0u64 && (arg2 & win32_kernel32.TP_HANDLE_TAG_MASK) == win32_kernel32.TP_HANDLE_TAG {
+            let (pool, finalizer) = com_shared_lookup(W25_SHK_TP_WORK_ENV, arg2) ?? (0u64, 0u64)
+            let flags = (com_shared_lookup(W25_SHK_TP_WORK_FLAGS, arg2) ?? (0u64, 0u64)).0
+            let inst = w25_k32e_internal(0u64, pool, 2u64, arg2, flags & 1u64) ?? 0u64
+            let rv = invoke_guest_callback(h, fn_va, inst, arg1, arg2, 0u64).ok() ?? 0u64
+            if finalizer != 0u64 && !is_process_exiting(h) {
+                let _ = invoke_guest_callback(h, finalizer, inst, arg1, 0u64, 0u64)
+            }
+            if inst != 0u64 {
+                let _ = w25_k32e_internal(1u64, inst, 0u64, 0u64, 0u64)
+            }
+            return rv
+        }
+        invoke_guest_callback(h, fn_va, arg0, arg1, arg2, 0u64).ok() ?? 0u64
+    }
+}
+
+/// Emit DLL load/unload notifications without holding the `NtdllState` lock
+/// while invoking guest callback code.
+priv fn fire_dll_notifications(
+    h: RunnerHandle,
+    reason: u32,
+    full_name: str,
+    base_name: str,
+    dll_base: u64,
+    size_of_image: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let subs: Vec<(u64, u64, u64)> = with_nt_slot_mt(h) { nt =>
+        let snap = nt.dll_notifications.snapshot()
+        let out: Vec<(u64, u64, u64)> = Vec.with_capacity(snap.len())
+        for e in snap {
+            out.push((e.cookie, e.callback, e.context))
+        }
+        out
+    } ?? []
+    if subs.is_empty() {
+        return
+    }
+    let full_utf16 = win32_rt_base.utf8_to_utf16le_z(full_name)
+    let base_utf16 = win32_rt_base.utf8_to_utf16le_z(base_name)
+    let full_max = std.num.min(full_utf16.len(), 0xFFFEu64)
+    let base_max = std.num.min(base_utf16.len(), 0xFFFEu64)
+    let full_len = if full_max >= 2u64 { full_max - 2u64 } else { 0u64 }
+    let base_len = if base_max >= 2u64 { base_max - 2u64 } else { 0u64 }
+    let off_full_us: u64 = 0x28u64
+    let off_base_us: u64 = 0x38u64
+    let off_full_buf: u64 = 0x48u64
+    let off_base_buf: u64 = off_full_buf + full_max
+    let ps = host_page_bytes()
+    let map_len = port_bytes.align_up_u64(off_base_buf + base_max, ps) ?? ps
+    let .Ok(buf_va) = try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false) else {
+        return
+    }
+    defer { let _ = (try port_guest_mem.vm_free(buf_va, map_len)).is_ok() }
+
+    let hdr: [u8; 40] = [0u8; 40]
+    std.bytes.store_u64_le_slice(mut hdr, 8u64, buf_va + off_full_us)
+    std.bytes.store_u64_le_slice(mut hdr, 16u64, buf_va + off_base_us)
+    std.bytes.store_u64_le_slice(mut hdr, 24u64, dll_base)
+    std.bytes.store_u32_le_slice(mut hdr, 32u64, size_of_image)
+    port_guest_mem.GuestMemSys.write_from(buf_va, hdr, 40u64)
+
+    let us_full: [u8; 16] = [0u8; 16]
+    std.bytes.store_u16_le_slice(mut us_full, 0u64, full_len.to_u16())
+    std.bytes.store_u16_le_slice(mut us_full, 2u64, full_max.to_u16())
+    std.bytes.store_u64_le_slice(mut us_full, 8u64, buf_va + off_full_buf)
+    port_guest_mem.GuestMemSys.write_from(buf_va + off_full_us, us_full, 16u64)
+
+    let us_base: [u8; 16] = [0u8; 16]
+    std.bytes.store_u16_le_slice(mut us_base, 0u64, base_len.to_u16())
+    std.bytes.store_u16_le_slice(mut us_base, 2u64, base_max.to_u16())
+    std.bytes.store_u64_le_slice(mut us_base, 8u64, buf_va + off_base_buf)
+    port_guest_mem.GuestMemSys.write_from(buf_va + off_base_us, us_base, 16u64)
+
+    if full_max > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(buf_va + off_full_buf, full_utf16.view_of(), full_max)
+    }
+    if base_max > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(buf_va + off_base_buf, base_utf16.view_of(), base_max)
+    }
+
+    let act_cookie: u64 = 0u64
+    let did_act = false
+    if reason == win32_ntdll.LDR_DLL_NOTIFICATION_REASON_LOADED && dll_base != 0u64 {
+        if acquire_burst_page(h) is .Some(bp) {
+            port_guest_mem.GuestMemSys.wr_u64(bp.0, 0u64)
+            if (w25_ntdll_c_internal(14u64, dll_base, bp.0, 0u64, 0u64, 0u64) ?? 0u64) != 0u64 {
+                act_cookie = port_guest_mem.GuestMemSys.rd_u64(bp.0)
+                did_act = true
+            }
+            release_burst_page(h, bp)
+        }
+    }
+    defer {
+        if did_act {
+            let _ = w25_ntdll_c_internal(15u64, act_cookie, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+
+    for sub in subs {
+        if sub.1 != 0u64 {
+            let live = with_nt_slot_mt(h) { nt =>
+                nt.dll_notifications.contains_cookie(sub.0)
+            } ?? false
+            if live {
+                let _ = invoke_guest_callback(h, sub.1, reason.to_u64(), buf_va, sub.2, 0u64).is_ok()
+            }
+        }
+    }
+}
+
+/// Run any newly appended `ImageMapper.init_plan()` entries (TLS callbacks + `DllMain`).
+priv fn attach_tls_to_all_live_threads(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    // Hold `h.mapper` while snapshotting live TEBs so an exiting worker's
+    // `defer` barrier (`with_mutex(h.mapper)`) cannot `vm_free` its TEB while
+    // `attach_thread_tls` is populating newly loaded static TLS slots.
+    with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return }
+        if !m.state.tls_modules.is_empty() {
+            let tebs: Vec<u64> = with_meta(h) { mut meta =>
+                let out: Vec<u64> = []
+                if meta.teb_va != 0u64 {
+                    out.push(meta.teb_va)
+                }
+                for k in meta.thread_frames.keys_view() {
+                    if meta.thread_frames.get_cloned(k) is .Some(tf) {
+                        if tf.teb_va != 0u64 {
+                            out.push(tf.teb_va)
+                        }
+                    }
+                }
+                out
+            }
+            for teb in tebs {
+                let _ = (try m.attach_thread_tls(teb)).is_ok()
+            }
+        }
+        slot = .Some(move m)
+    }
+}
+
+priv fn maybe_apply_v8_jitless(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    module_index: u64,
+    base: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let (enabled, verbose, trace_gpu) = with_meta(h) { mut m =>
+        (m.v8_jitless, m.verbose, m.trace_gpu)
+    }
+    if !enabled || base == 0u64 {
+        return
+    }
+    let resolved: Option<(u64, u64)> = with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return .None }
+        let out: Option<(u64, u64)> = if module_index < m.modules().len()
+            && !m.modules()[module_index].is_builtin
+            && m.modules()[module_index].name == "v8.dll"
+        {
+            let sf = (try m.resolve_export(base, .Name("?SetFlagsFromString@V8@v8@@SAXPEBD_K@Z"))).ok() ?? .None
+            let fl = (try m.resolve_export(base, .Name("?FLAG_jitless@internal@v8@@3_NA"))).ok() ?? .None
+            match (sf, fl) {
+                (.Some(a), .Some(b)) => if a != 0u64 && b != 0u64 { .Some((a, b)) } else { .None }
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        slot = .Some(move m)
+        out
+    }
+    let .Some((set_flags_va, flag_va)) = resolved else { return }
+    let ps = host_page_bytes()
+    let .Ok(arg_va) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else { return }
+    defer { let _ = (try port_guest_mem.vm_free(arg_va, ps)).is_ok() }
+    let flag_bytes: [u8; 10] = ['-', '-', 'j', 'i', 't', 'l', 'e', 's', 's', 0u8]
+    if (try port_guest_mem.write_from(arg_va, flag_bytes)).is_err() {
+        return
+    }
+    let args = x86_exec.GuestArgs.regs(arg_va, 9u64, 0u64, 0u64)
+    let _ = run_guest_call(h, mut cpu, set_flags_va, move args)
+    let v = (try port_guest_mem.rd_u8(flag_va)).ok() ?? 0u8
+    log_verbose(verbose || trace_gpu, "v8.dll: --jitless applied via SetFlagsFromString (FLAG_jitless=$v)")
+}
+
+priv fn run_pending_init_entries(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+) -> Option<PendingStop> needs { RunnerHostServices, RunnerBaseLayers } {
+    let empty_ext: Vec<ExtHandle> = Vec.new_linear()
+    defer close_ext_handle_vec(move empty_ext)
+    run_pending_init_entries_ext(h, empty_ext, mut cpu)
+}
+
+priv fn run_pending_init_entries_ext(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+) -> Option<PendingStop> needs { RunnerHostServices, RunnerBaseLayers } {
+    let entries: Vec<port_mapper.InitEntry> = []
+    with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            let plan = m.init_plan()
+            let total = plan.len()
+            let cursor = with_meta(h) { mut meta =>
+                let c = meta.init_cursor
+                if total > c {
+                    meta.init_cursor = total
+                }
+                c
+            }
+            let i = cursor
+            while i < total {
+                entries.push(plan[i])
+                i += 1u64
+            }
+        }
+    }
+    let saw_dll_main = false
+    for ent in entries {
+        if ent.entry_va == 0u64 {
+            continue
+        }
+        if saw_dll_main && !(ent.kind is .DllMain) {
+            saw_dll_main = false
+            let _ = deliver_pending_apcs(h)
+            let ps_apc = meta_get_pending(h)
+            if !(ps_apc is .None) {
+                return .Some(ps_apc)
+            }
+        }
+        if meta_is_verbose(h) {
+            emit_stderr_line("init_entry: ${symbolize_addr(h, ent.entry_va)} base=${win32_abi_core.format_hex_u64(ent.base)}")
+        }
+        let args = x86_exec.GuestArgs.regs(ent.base, ent.reason.to_u64(), 0u64, 0u64)
+        let stop = run_guest_call_ext(h, ext_v, mut cpu, ent.entry_va, move args)
+        match stop {
+            .Returned { rax } => {
+                if ent.kind is .DllMain && ent.reason == x86_exec.DLL_PROCESS_ATTACH && rax == 0u64 {
+                    return .Some(.Fault {
+                        exit_code: EXIT_ERROR
+                        reason: "DllMain returned FALSE at ${win32_abi_core.format_hex_u64(ent.entry_va)}"
+                    })
+                }
+                if ent.kind is .DllMain {
+                    saw_dll_main = true
+                    if ent.reason == x86_exec.DLL_PROCESS_ATTACH {
+                        maybe_apply_v8_jitless(h, mut cpu, ent.module_index, ent.base)
+                    }
+                    with_mapper(h) { mut slot =>
+                        if std.mem.take(mut slot) is .Some(m) {
+                            let _ = (try m.mark_module_initialized(ent.module_index)).is_ok()
+                            slot = .Some(move m)
+                        }
+                    }
+                }
+            }
+            .Stopped(ps) => return .Some(ps)
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+priv enum LoadDllPlan {
+    Disabled
+    BuiltinFirst { target: str, fallback_disk: bool }
+    DiskOnly { disk_name: str }
+    DiskFirst { disk_name: str, builtin_fallback: Option<str> }
+}
+
+priv fn is_api_set_dll(norm: str) -> bool {
+    norm.starts_with("api-ms-win-") || norm.starts_with("ext-ms-win-")
+}
+
+priv fn is_known_builtin_dll(
+    name: str,
+    tsv_builtins: Set<str>,
+) -> bool {
+    let norm = port_manifest.normalize_dll_name(name)
+    if is_api_set_dll(norm) {
+        return true
+    }
+    let canon = port_manifest.dll_map.canonical_dll(norm)
+    is_wired_builtin_dll(norm)
+        || is_wired_builtin_dll(canon)
+        || tsv_builtins.contains(norm)
+        || tsv_builtins.contains(canon)
+}
+
+/// Resolve dynamic `load_dll` routing precedence before touching disk:
+/// explicit `m.routing` overrides (`Disabled`, `GuestOnly`, `Guest`, `Builtin`, `Alias`)
+/// take priority; otherwise any wired builtin, API-set, or TSV-backed builtin
+/// (`versioned_forwards.tsv` / `db/wine12_exports.tsv`) resolves as `BuiltinFirst`
+/// unless `disable_all_builtin_overrides()` is active. Returns `.None` on alias cycle.
+priv fn resolve_load_dll_plan(
+    routing: port_manifest.dll_map.DllRoutingTable,
+    base_name: str,
+    tsv_builtins: Set<str>,
+    is_native_auth: bool,
+) -> Option<(str, LoadDllPlan)> {
+    let start_norm = port_manifest.normalize_dll_name(base_name)
+    let cur = start_norm.clone()
+    let seen: Vec<str> = []
+    let explicit: Option<port_manifest.dll_map.DllRoute> = .None
+    let routes = routing.routes()
+    for _ in 0u64..port_mapper.MAX_ALIAS_DEPTH {
+        match routes.get_view(cur) {
+            .Some(.Alias(next)) => {
+                if next == cur || seen.contains(next) {
+                    return .None
+                }
+                seen.push(move cur)
+                cur = next.clone()
+            }
+            .Some(r) => {
+                explicit = .Some(r.to_owned())
+                break
+            }
+            .None => break
+        }
+    }
+    if explicit.is_none() {
+        if routes.get_view(cur) is .Some(.Alias(_)) {
+            return .None
+        }
+    }
+    let known = is_known_builtin_dll(cur, tsv_builtins)
+    let plan: LoadDllPlan = match move explicit {
+        .Some(.Disabled) => .Disabled
+        .Some(.GuestOnly) => .DiskOnly { disk_name: cur.clone() }
+        .Some(.Guest) => .DiskFirst {
+            disk_name: cur.clone()
+            builtin_fallback: if known { .Some(cur.clone()) } else { .None }
+        }
+        .Some(.Builtin { provider }) => {
+            let target = match move provider {
+                .Some(p) => p
+                .None => cur.clone()
+            }
+            let target_known = is_known_builtin_dll(target, tsv_builtins)
+            if target_known || is_native_auth {
+                .BuiltinFirst { target, fallback_disk: false }
+            } else {
+                // No standalone builtin provider is registered (e.g. an in-place
+                // overlay-hooked middleware DLL). Load the guest PE from disk
+                // instead of synthesizing an empty 0-export builtin image,
+                // matching `crates/port-loader` and static `port-mapper`.
+                .DiskOnly { disk_name: cur.clone() }
+            }
+        }
+        .Some(.Alias(_)) => return .None
+        .None => {
+            if is_api_set_dll(cur) {
+                .BuiltinFirst { target: cur.clone(), fallback_disk: false }
+            } else if routing.disable_all_builtin_overrides() {
+                .DiskFirst {
+                    disk_name: cur.clone()
+                    builtin_fallback: if known { .Some(cur.clone()) } else { .None }
+                }
+            } else if known {
+                .BuiltinFirst { target: cur.clone(), fallback_disk: false }
+            } else {
+                .DiskOnly { disk_name: cur.clone() }
+            }
+        }
+    }
+    .Some((move cur, move plan))
+}
+
+priv fn bump_module_ref_count(mut lm: port_mapper.LoadedModule) {
+    if !lm.pinned && lm.ref_count != port_mapper.PINNED_REF_COUNT {
+        lm.ref_count = std.num.min(lm.ref_count + 1u32, port_mapper.PINNED_REF_COUNT - 1u32)
+    }
+}
+
+priv fn map_guest_dll_with_static_hint(
+    h: RunnerHandle,
+    base_name: str,
+    win_dir: str,
+    data: [u8],
+    dirs: [str],
+) -> Result<(u64, u32, str, str, bool), str> needs { RunnerHostServices, std.sys.Fs } {
+    let (aot_on, aot_pol) = with_aot_rt(h) { mut rt => (rt.enabled, rt.load_policy) }
+    let hint_base: Option<u64> = if aot_on { find_static_aot_forced_base(base_name, data, aot_pol) } else { .None }
+    let norm_key = pe_image.normalize_dll_name(base_name)
+    with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+        let win_full = join_win_dir_file(win_dir, base_name)
+        let prev_sm = m.config.strict_missing_modules
+        let seeded_hint = false
+        if hint_base is .Some(hb) && m.config.forced_bases.get_cloned_str(norm_key).is_none() {
+            m.config.forced_bases.insert(norm_key.clone(), hb)
+            seeded_hint = true
+        }
+        m.config.strict_missing_modules = true
+        let out = try {
+            let idx = m.load_dll(base_name, win_full, data) { dep =>
+                if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs, dep) }
+            }?
+            let lm = m.modules()[idx]
+            .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
+        } catch {
+            e => .Err(e.to_string())
+        }
+        if seeded_hint {
+            let _ = m.config.forced_bases.remove(norm_key)
+        }
+        m.config.strict_missing_modules = prev_sm
+        slot = .Some(move m)
+        out
+    }
+}
+
+priv fn map_host_dll_bypass_builtin_inner(
+    h: RunnerHandle,
+    internal_name: str,
+    win_full: str,
+    data: [u8],
+    dirs: [str],
+) -> Result<(u64, u32), str> needs { RunnerHostServices, std.sys.Fs } {
+    with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+        let prev_sm = m.config.strict_missing_modules
+        m.config.strict_missing_modules = true
+        let out = try {
+            let idx = m.load_dll(internal_name, win_full, data) { dep =>
+                if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs, dep) }
+            }?
+            let lm = m.modules()[idx]
+            .Ok((lm.base, lm.size_of_image))
+        } catch {
+            e => .Err(e.to_string())
+        }
+        m.config.strict_missing_modules = prev_sm
+        slot = .Some(move m)
+        out
+    }
+}
+
+/// Host-initiated PE32+ DLL loader bypassing `dll_map` builtin redirection
+/// strictly for this load (matching Rust `LoaderOps::load_host_library`).
+/// Refuses symlinks and non-regular files, deduplicates by canonical path,
+/// uses an internal mapper key so the builtin entry stays intact, hides the
+/// module from `RunnerModuleInfoHooks` outside `runner_in_ngx_host_call(h)`,
+/// and runs `DllMain(DLL_PROCESS_ATTACH)` via `run_pending_init_entries_ext`
+/// inside `with_ngx_host_call`.
+priv fn load_host_library_bypass_builtin(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    host_path: str,
+) -> Result<u64, str> needs { RunnerHostServices, RunnerBaseLayers } {
+    if host_path.is_empty() || str_contains_nul(host_path) {
+        return .Err("invalid host DLL path")
+    }
+    let .Ok(lst) = (try std.sys.Fs.lstat(host_path)) else {
+        return .Err("host DLL not found")
+    }
+    if lst.kind != .File {
+        return .Err("host DLL is not a regular file")
+    }
+    let .Some(data) = read_regular_dll_bounded(host_path) else {
+        return .Err("failed to read regular host DLL")
+    }
+    let canon = (try std.sys.Fs.resolve(host_path)).ok() ?? host_path.clone()
+    let existing_opt: Option<u64> = with_meta(h) { mut m => m.ngx_host_module_paths.lookup(canon) }
+    if existing_opt is .Some(base) && base != 0u64 {
+        let still_live = with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return false }
+            let ok = for i in 0u64..m.state.modules.len() {
+                if m.state.modules[i].base == base {
+                    bump_module_ref_count(mut m.state.modules[i])
+                    break true
+                }
+            } else {
+                false
+            }
+            slot = .Some(move m)
+            ok
+        }
+        if still_live {
+            return .Ok(base)
+        }
+    }
+    let leaf = path_basename(host_path)
+    if !is_safe_dll_basename(leaf) {
+        return .Err("unsafe host DLL basename")
+    }
+    let norm = pe_image.normalize_dll_name(leaf)
+    let (win_dir, search_dirs, verbose, trace_gpu, seq) = with_meta(h) { mut m =>
+        let s = m.next_ngx_host_mod_seq
+        m.next_ngx_host_mod_seq += 1u64
+        (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu, s)
+    }
+    let win_full_opt: Option<str> = with_nt_slot_mt(h) { nt =>
+        nt.vfs.host_to_win(canon)
+    } ?? .None
+    let win_full = win_full_opt ?? join_win_dir_file(win_dir, leaf)
+    let dirs: Vec<str> = []
+    let parent_dir = path_dirname(canon)
+    if !parent_dir.is_empty() && !str_contains_nul(parent_dir) {
+        dirs.push(move parent_dir)
+    }
+    for i in 0u64..search_dirs.len() {
+        let d = search_dirs[i]
+        if !dirs.contains(d) { dirs.push(d.clone()) }
+    }
+    let prev_mod_count: u64 = with_mapper(h) { mut slot =>
+        if slot is .Some(m) { m.modules().len() } else { 0u64 }
+    }
+    let internal_name = "__ngx_host__${seq}_${norm}"
+    let (base, _sz) = map_host_dll_bypass_builtin_inner(h, internal_name, win_full, data.view_of(), dirs.view_of())?
+    with_meta(h) { mut m =>
+        let _ = m.ngx_host_modules.insert(base)
+        m.ngx_host_module_paths.insert(canon.clone(), base)
+        m.loaded_dll_host_paths.insert(base, canon.clone())
+    }
+    sync_mapper_artifacts(h)
+    load_aot_for_runner_modules(h, prev_mod_count, verbose || trace_gpu, false)
+    attach_tls_to_all_live_threads(h)
+
+    // Run `DllMain(DLL_PROCESS_ATTACH)` inside `with_ngx_host_call` using `ext_v`.
+    let tf = get_thread_frame(h)
+    let depth = with_meta(h) { mut m => m.callback_depth }
+    if depth >= MAX_CALLBACK_DEPTH {
+        return .Err("DllMain callback depth exceeded")
+    }
+    let base_rsp = if tf.active_rsp != 0u64 { tf.active_rsp } else { tf.stack_base }
+    let .Some(cb_rsp) = callback_entry_rsp(base_rsp, tf.stack_limit, tf.stack_base) else {
+        return .Err("DllMain RSP outside guest stack bounds")
+    }
+    with_meta(h) { mut m => m.callback_depth += 1u64 }
+    defer {
+        with_meta(h) { mut m =>
+            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+        }
+    }
+    let prev_active = tf.active_rsp
+    set_thread_active_rsp(h, cb_rsp)
+    defer set_thread_active_rsp(h, prev_active)
+
+    let k = runner_ngx_host_call_enter(h)
+    ngx_sync_uav_track(h, ext)
+    defer {
+        runner_ngx_host_call_leave(h, k)
+        ngx_sync_uav_track(h, ext)
+    }
+    let cb_cpu = x86_cpu.Cpu.new()
+    cb_cpu.write_gpr(.RSP, cb_rsp)
+    cb_cpu.jx.teb = tf.teb_va
+    let ext_v = single_ext_handle_vec(ext)
+    defer close_ext_handle_vec(move ext_v)
+    if run_pending_init_entries_ext(h, ext_v, mut cb_cpu) is .Some(ps) {
+        return .Err("DllMain failed: ${std.text.show(ps)}")
+    }
+    log_verbose(verbose || trace_gpu, "load_host_library_bypass_builtin($leaf) -> ${win32_abi_core.format_hex_u64(base)}")
+    .Ok(base)
+}
+
+priv fn ngx_resolve_host_export(
+    h: RunnerHandle,
+    hmod: u64,
+    name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hmod == 0u64 || name.is_empty() { return 0u64 }
+    let (found, changed): (u64, bool) = with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return (0u64, false) }
+        let before_t = m.thunk_table().len()
+        let before_m = m.modules().len()
+        let before_u = m.unresolved_imports().len()
+        let r = (try m.resolve_export(hmod, .Name(name.clone()))).ok() ?? .None
+        let ch = m.thunk_table().len() != before_t
+            || m.modules().len() != before_m
+            || m.unresolved_imports().len() != before_u
+        slot = .Some(move m)
+        (r ?? 0u64, ch)
+    }
+    if changed {
+        sync_mapper_artifacts(h)
+    }
+    found
+}
+
+priv fn ngx_register_info_callback_hook(h: RunnerHandle) {
+    let (hooks_len, k32_len, crt_len, d12_len, fast_len) = with_meta(h) { mut m =>
+        if !m.hook_vas.contains(NGX_INFO_CALLBACK_VA) {
+            m.hook_vas.push(NGX_INFO_CALLBACK_VA)
+            m.hook_dirty = true
+        }
+        (m.hook_vas.len(), m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), m.fast_thunk_entries.len())
+    }
+    publish_synced_thunk_atomics(h, hooks_len, k32_len, crt_len, d12_len, fast_len, true, true)
+}
+
+priv layer RunnerLoaderHooks(
+    h: RunnerHandle,
+): win32_ntdll.LoaderHooks needs { RunnerHostServices, RunnerBaseLayers, std.sys.Fs } {
+
+    fn load_dll(search_path: Option<str>, flags: u32, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+        if str_contains_nul(module_name) {
+            fail .InvalidParameter
+        }
+        let base_name = path_basename(module_name)
+        if !is_safe_dll_basename(base_name) {
+            fail .InvalidParameter
+        }
+        let (win_dir, dirs, verbose, trace_gpu, tsv_builtins) = with_meta(h) { mut m =>
+            (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu, m.tsv_builtin_dlls.clone())
+        }
+        // Check routing, wired builtins, and the full TSV-backed builtin DLL set BEFORE
+        // reading any guest DLL bytes from disk (honoring explicit `m.routing` overrides).
+        let plan_opt: Option<(str, LoadDllPlan)> = with_mapper(h) { mut slot =>
+            let .Some(m) = slot else { return .None }
+            let canon = m.registry.canonical_dll(base_name)
+            let is_na = m.registry.is_native_authoritative(canon)
+            resolve_load_dll_plan(m.routing, base_name, tsv_builtins, is_na)
+        }
+        let .Some((eff_norm, plan)) = move plan_opt else {
+            log_verbose(verbose || trace_gpu, "load_dll($base_name) failed: routing alias cycle or mapper unavailable")
+            fail .DllNotFound
+        }
+        // Resolve explicit guest paths and guest `search_path` entries strictly through
+        // `Vfs` — never pass raw guest strings directly to host `std.sys.Fs`.
+        let explicit_path = has_path_sep_or_colon(module_name)
+        let explicit_host: Option<str> = if explicit_path {
+            match resolve_vfs_guest_path(h, module_name) {
+                .Ok(hp) => .Some(hp.clone())
+                .Err(.EmptyPath) | .Err(.InvalidPath) => fail .InvalidParameter
+                .Err(e) => {
+                    log_verbose(verbose, "load_dll($module_name) rejected by VFS: $e")
+                    fail .DllNotFound
+                }
+            }
+        } else {
+            .None
+        }
+        if plan is .Disabled {
+            log_verbose(verbose || trace_gpu, "load_dll($base_name) disabled by routing")
+            fail .DllNotFound
+        }
+        let sp_dirs: Vec<str> = []
+        if search_path is .Some(sp) {
+            let parts = sp.split(";")
+            for raw_part in parts {
+                let trimmed = raw_part.trim()
+                if trimmed.is_empty() || str_contains_nul(trimmed) {
+                    continue
+                }
+                if resolve_vfs_guest_path(h, trimmed) is .Ok(host_dir) {
+                    if !sp_dirs.contains(host_dir) { sp_dirs.push(host_dir.clone()) }
+                    if !dirs.contains(host_dir) {
+                        dirs.push(host_dir.clone())
+                    }
+                }
+            }
+        }
+        let is_datafile = (flags & (
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+        )) != 0u32
+        let datafile_disk: Option<(Vec<u8>, bool)> = if is_datafile {
+            let df_dirs: Vec<str> = []
+            for d in sp_dirs { df_dirs.push(d.clone()) }
+            for d in dirs { if !df_dirs.contains(d) { df_dirs.push(d.clone()) } }
+            match read_and_verify_guest_dll(h, df_dirs.view_of(), base_name, explicit_host, base_name) {
+                .Ok(.Some(pair)) => .Some(move pair)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let prefer_df_disk = datafile_disk.is_some()
+        // Check if already loaded (incrementing ref_count for non-pinned modules).
+        let lookup_name = match plan {
+            .BuiltinFirst { target, .. } => target.clone()
+            _ => eff_norm.clone()
+        }
+        let existing: Option<(u64, bool, bool, u32, str, str)> = with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return .None }
+            let idx_opt: Option<u64> = match m.find_module_index(lookup_name) {
+                .Some(i) => .Some(i)
+                .None => m.find_module_index(base_name)
+            }
+            let out: Option<(u64, bool, bool, u32, str, str)> = if idx_opt is .Some(idx) {
+                if prefer_df_disk && m.state.modules[idx].is_builtin {
+                    .None
+                } else {
+                    let was_unloaded = !m.state.modules[idx].pinned
+                        && m.state.modules[idx].ref_count == 0u32
+                    bump_module_ref_count(mut m.state.modules[idx])
+                    .Some((
+                        m.state.modules[idx].base,
+                        m.state.modules[idx].is_builtin,
+                        was_unloaded,
+                        m.state.modules[idx].size_of_image,
+                        m.state.modules[idx].full_path.clone(),
+                        m.state.modules[idx].name.clone(),
+                    ))
+                }
+            } else {
+                .None
+            }
+            slot = .Some(move m)
+            out
+        }
+        if existing is .Some((b, is_bi, was_unloaded, sz_img, full_p, mod_n)) {
+            if was_unloaded && !is_bi && datafile_disk is .Some((df_data, _)) {
+                w26_refresh_unloaded_datafile(b, sz_img.to_u64(), df_data.view_of())
+            }
+            if !is_bi {
+                if explicit_host is .Some(hp) {
+                    with_meta(h) { mut m => m.loaded_dll_host_paths.insert(b, hp.clone()) }
+                }
+            }
+            if was_unloaded {
+                let is_df = (flags & (
+                    LOAD_LIBRARY_AS_DATAFILE
+                        | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+                        | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+                )) != 0u32
+                if !is_df {
+                    w25_run_manifest_probe(h, b, full_p)
+                }
+                fire_dll_notifications(
+                    h,
+                    win32_ntdll.LDR_DLL_NOTIFICATION_REASON_LOADED,
+                    full_p,
+                    mod_n,
+                    b,
+                    sz_img,
+                )
+            }
+            return b
+        }
+
+        // Read guest DLL bytes with bounded `O_NOFOLLOW` I/O only when the plan selects
+        // disk first (or as an explicit fallback when builtin loading is unavailable).
+        let pspc_verified = false
+        let prev_mod_count: u64 = with_mapper(h) { mut slot =>
+            if slot is .Some(m) { m.modules().len() } else { 0u64 }
+        }
+        let load_res: Result<(u64, u32, str, str, bool), str> = if datafile_disk is .Some((df_data, df_pspc)) {
+            let has_builtin: bool = with_mapper(h) { mut slot =>
+                let .Some(m) = slot else { return false }
+                let idx_opt: Option<u64> = match m.find_module_index(lookup_name) {
+                    .Some(i) => .Some(i)
+                    .None => m.find_module_index(base_name)
+                }
+                if idx_opt is .Some(idx) { m.state.modules[idx].is_builtin } else { false }
+            }
+            if has_builtin {
+                if w25_map_pe_datafile(df_data.view_of()) is .Some(df_base) {
+                    return df_base
+                }
+            }
+            let mapped = map_guest_dll_with_static_hint(h, base_name, win_dir.clone(), df_data.view_of(), dirs.view_of())
+            if mapped.is_ok() && df_pspc { pspc_verified = true }
+            mapped
+        } else { match move plan {
+            .BuiltinFirst { target, fallback_disk } => {
+                let b_res: Result<(u64, u32, str, str, bool), str> = with_mapper(h) { mut slot =>
+                    let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+                    let out = try {
+                        let idx = m.load_builtin(target)?
+                        let lm = m.modules()[idx]
+                        .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
+                    } catch {
+                        e => .Err(e.to_string())
+                    }
+                    slot = .Some(move m)
+                    out
+                }
+                match move b_res {
+                    .Ok(v) => .Ok(v)
+                    .Err(berr) => {
+                        if !fallback_disk {
+                            .Err(berr)
+                        } else {
+                            match read_and_verify_guest_dll(h, dirs.view_of(), eff_norm, explicit_host, base_name) {
+                                .Err(perr) => .Err(perr)
+                                .Ok(.None) => .Err(berr)
+                                .Ok(.Some((data, is_pspc))) => {
+                                    let load_dir: str = if explicit_path {
+                                        let sep = 0u64
+                                        for i in 0u64..module_name.len() {
+                                            if module_name.byte(i) == 92u8 || module_name.byte(i) == 47u8 { sep = i }
+                                        }
+                                        if sep >= 2u64 && module_name.byte(1u64) == 58u8 { module_name[0u64..sep].clone() } else { win_dir.clone() }
+                                    } else { win_dir.clone() }
+                                    let mapped = map_guest_dll_with_static_hint(h, base_name, load_dir, data.view_of(), dirs.view_of())
+                                    if mapped.is_ok() && is_pspc { pspc_verified = true }
+                                    mapped
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .DiskOnly { disk_name } => {
+                match read_and_verify_guest_dll(h, dirs.view_of(), disk_name, explicit_host, base_name) {
+                    .Err(perr) => .Err(perr)
+                    .Ok(.None) => .Err("not found")
+                    .Ok(.Some((data, is_pspc))) => {
+                        let load_dir: str = if explicit_path {
+                            let sep = 0u64
+                            for i in 0u64..module_name.len() {
+                                if module_name.byte(i) == 92u8 || module_name.byte(i) == 47u8 { sep = i }
+                            }
+                            if sep >= 2u64 && module_name.byte(1u64) == 58u8 { module_name[0u64..sep].clone() } else { win_dir.clone() }
+                        } else { win_dir.clone() }
+                        let mapped = map_guest_dll_with_static_hint(h, base_name, load_dir, data.view_of(), dirs.view_of())
+                        if mapped.is_ok() && is_pspc { pspc_verified = true }
+                        mapped
+                    }
+                }
+            }
+            .DiskFirst { disk_name, builtin_fallback } => {
+                let bytes_res = read_and_verify_guest_dll(h, dirs.view_of(), disk_name, explicit_host, base_name)
+                let (bytes_opt, is_pspc): (Option<Vec<u8>>, bool) = match move bytes_res {
+                    .Err(perr) => {
+                        log_verbose(verbose || trace_gpu, "load_dll($base_name) failed: $perr")
+                        fail .DllNotFound
+                    }
+                    .Ok(.Some((d, flag))) => (.Some(move d), flag)
+                    .Ok(.None) => (.None, false)
+                }
+                let had_disk_bytes = bytes_opt.is_some()
+                let mapped: Result<(u64, u32, str, str, bool), str> = match move bytes_opt {
+                    .Some(data) => {
+                        let load_dir: str = if explicit_path {
+                            let sep = 0u64
+                            for i in 0u64..module_name.len() {
+                                if module_name.byte(i) == 92u8 || module_name.byte(i) == 47u8 { sep = i }
+                            }
+                            if sep >= 2u64 && module_name.byte(1u64) == 58u8 { module_name[0u64..sep].clone() } else { win_dir.clone() }
+                        } else { win_dir.clone() }
+                        map_guest_dll_with_static_hint(h, base_name, load_dir, data.view_of(), dirs.view_of())
+                    }
+                    .None => with_mapper(h) { mut slot =>
+                        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+                        let res: Result<(u64, u32, str, str, bool), str> = match builtin_fallback {
+                            .Some(target) => try {
+                                let idx = m.load_builtin(target)?
+                                let lm = m.modules()[idx]
+                                .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
+                            } catch {
+                                e => .Err(e.to_string())
+                            }
+                            .None => .Err("not found")
+                        }
+                        slot = .Some(move m)
+                        res
+                    }
+                }
+                if had_disk_bytes && mapped.is_ok() && is_pspc { pspc_verified = true }
+                mapped
+            }
+            .Disabled => .Err("disabled")
+        } }
+        let info = match move load_res {
+            .Ok(v) => v
+            .Err(msg) => {
+                log_verbose(verbose || trace_gpu, "load_dll($base_name) failed: $msg")
+                fail .DllNotFound
+            }
+        }
+        log_verbose(verbose || trace_gpu, "load_dll($base_name) -> ${win32_abi_core.format_hex_u64(info.0)} (builtin=${info.4})")
+        // Syncs thunks, `.pdata`, and `nt_state.vm.register_mapped_image` + `register_image_section`.
+        sync_mapper_artifacts(h)
+        if info.4 && wave_ascii_lower_str(base_name) == "gdi32.dll" {
+            w25b_init_gdi32_palette_exports(h, info.0)
+        }
+        if pspc_verified && !info.4 {
+            install_pspc_hooks_for_module(h, info.0, verbose || trace_gpu)
+        }
+        if !info.4 {
+            if explicit_host is .Some(hp) {
+                with_meta(h) { mut m => m.loaded_dll_host_paths.insert(info.0, hp.clone()) }
+            }
+            load_aot_for_runner_modules(h, prev_mod_count, verbose || trace_gpu, false)
+            attach_tls_to_all_live_threads(h)
+            let skip_dll_main = (flags & (
+                DONT_RESOLVE_DLL_REFERENCES
+                    | LOAD_LIBRARY_AS_DATAFILE
+                    | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+                    | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+            )) != 0u32
+            if skip_dll_main {
+                let plan_len = with_mapper(h) { mut slot =>
+                    if slot is .Some(m) { m.init_plan().len() } else { 0u64 }
+                }
+                with_meta(h) { mut m =>
+                    if plan_len > m.init_cursor {
+                        m.init_cursor = plan_len
+                    }
+                }
+            } else {
+                // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL after
+                // verifying recursion depth and live `active_rsp` against stack bounds.
+                let tf = get_thread_frame(h)
+                let depth = with_meta(h) { mut m => m.callback_depth }
+                let active_rsp = tf.active_rsp
+                let teb = tf.teb_va
+                let stack_limit = tf.stack_limit
+                let stack_base = tf.stack_base
+                if depth >= MAX_CALLBACK_DEPTH {
+                    meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain callback depth exceeded" })
+                    fail .DllInitFailed
+                }
+                let .Some(cb_rsp) = callback_entry_rsp(active_rsp, stack_limit, stack_base) else {
+                    meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain RSP outside guest stack bounds" })
+                    fail .DllInitFailed
+                }
+                with_meta(h) { mut m => m.callback_depth += 1u64 }
+                defer {
+                    with_meta(h) { mut m =>
+                        if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+                    }
+                }
+                let cb_cpu = x86_cpu.Cpu.new()
+                cb_cpu.write_gpr(.RSP, cb_rsp)
+                cb_cpu.jx.teb = teb
+                if run_pending_init_entries(h, mut cb_cpu) is .Some(ps) {
+                    meta_set_pending_if_none(h, ps)
+                    fail .DllInitFailed
+                }
+            }
+        }
+        let is_df_fresh = (flags & (
+            LOAD_LIBRARY_AS_DATAFILE
+                | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+                | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+        )) != 0u32
+        if !is_df_fresh {
+            w25_run_manifest_probe(h, info.0, info.2)
+        }
+        fire_dll_notifications(
+            h,
+            win32_ntdll.LDR_DLL_NOTIFICATION_REASON_LOADED,
+            info.2,
+            info.3,
+            info.0,
+            info.1,
+        )
+        info.0
+    }
+
+    fn unload_dll(module_handle: u64) fails { win32_ntdll.LoaderError } {
+        let base_h = module_handle & 0xFFFF_FFFF_FFFF_FFFCu64
+        if base_h == 0u64 { fail .DllNotFound }
+        if w25_unmap_pe_datafile(base_h) { return }
+        let info_opt: Option<(u64, u32, str, str, bool, u64, bool)> = with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return .None }
+            let out: Option<(u64, u32, str, str, bool, u64, bool)> = .None
+            for i in 0u64..m.state.modules.len() {
+                if m.state.modules[i].base == base_h {
+                    let base_va = m.state.modules[i].base
+                    let sz_img = m.state.modules[i].size_of_image
+                    let full_p = m.state.modules[i].full_path.clone()
+                    let mod_n = m.state.modules[i].name.clone()
+                    let cur_rc = m.state.modules[i].ref_count
+                    let is_bi = m.state.modules[i].is_builtin
+                    let is_fixed = m.state.modules[i].pinned || cur_rc == port_mapper.PINNED_REF_COUNT
+                    if !is_fixed && cur_rc == 0u32 {
+                        break
+                    }
+                    let entry = if !is_bi && m.state.modules[i].initialized && m.state.modules[i].entry_rva != 0u32 {
+                        base_va + m.state.modules[i].entry_rva.to_u64()
+                    } else {
+                        0u64
+                    }
+                    let should_detach = false
+                    let did_unload = false
+                    if !is_fixed {
+                        if cur_rc > 1u32 {
+                            m.state.modules[i].ref_count = cur_rc - 1u32
+                        } else if cur_rc == 1u32 {
+                            m.state.modules[i].ref_count = 0u32
+                            should_detach = !is_bi
+                            did_unload = true
+                        }
+                    }
+                    out = .Some((base_va, sz_img, full_p, mod_n, should_detach, entry, did_unload))
+                    break
+                }
+            }
+            slot = .Some(move m)
+            out
+        }
+        let .Some(info) = move info_opt else {
+            fail .DllNotFound
+        }
+        // Note: `port_mapper.ImageMapper` exposes only `unload_all` (no single-module
+        // `unload_module`), so we run `DLL_PROCESS_DETACH` and unload notifications once
+        // when `ref_count` transitions `1 -> 0` while keeping the mapping alive in
+        // `ImageMapper` and `nt_state.vm` (never double-freeing or dangling `by_name`).
+        if info.4 {
+            with_meta(h) { mut m => let _ = m.loaded_dll_host_paths.remove(info.0) }
+            if info.5 != 0u64 {
+                let _ = invoke_guest_callback(h, info.5, info.0, x86_exec.DLL_PROCESS_DETACH.to_u64(), 0u64, 0u64).is_ok()
+            }
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+                win32_crt.crt_unregister_module_range(mut crt, info.0)
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            }
+            invalidate_aot_range(h, info.0, info.1.to_u64(), true)
+            push_code_invalidation_range(h, info.0, info.1.to_u64())
+        }
+        if info.6 {
+            w25_run_manifest_release(h, info.0)
+            w25_record_unload_event(h, info.0, info.1, info.2)
+            fire_dll_notifications(
+                h,
+                win32_ntdll.LDR_DLL_NOTIFICATION_REASON_UNLOADED,
+                info.2,
+                info.3,
+                info.0,
+                info.1,
+            )
+        }
+    }
+
+    fn get_dll_handle(_search_path: Option<str>, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+        let base_name = path_basename(module_name)
+        if base_name.is_empty() {
+            fail .InvalidParameter
+        }
+        let found: Option<u64> = with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                if m.find_module(base_name) is .Some(lm) && lm.ref_count > 0u32 {
+                    return .Some(lm.base)
+                }
+            }
+            .None
+        }
+        let .Some(va) = found else {
+            fail .DllNotFound
+        }
+        va
+    }
+
+    fn get_procedure_address(
+        module_handle: u64,
+        key: win32_abi_core.ExportKey,
+        _flags: u32,
+    ) -> u64 fails { win32_ntdll.LoaderError } {
+        if module_handle == 0u64 {
+            fail .InvalidHandle
+        }
+        let (found, mapper_changed): (Option<u64>, bool) = with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return (.None, false) }
+            let before_t = m.thunk_table().len()
+            let before_m = m.modules().len()
+            let before_u = m.unresolved_imports().len()
+            let r = (try m.resolve_export(module_handle, key.clone())).ok() ?? .None
+            let changed = m.thunk_table().len() != before_t
+                || m.modules().len() != before_m
+                || m.unresolved_imports().len() != before_u
+            slot = .Some(move m)
+            (r, changed)
+        }
+        if mapper_changed {
+            sync_mapper_artifacts(h)
+        }
+        if key == .Name("pfnSelectPalette") || key == .Name("pfnRealizePalette") {
+            w25b_init_gdi32_palette_exports(h, module_handle)
+        }
+        if found is .Some(va) && va != 0u64 {
+            return va
+        }
+        match key {
+            .Name(_) => fail .ProcedureNotFound
+            .Ordinal(_) => fail .OrdinalNotFound
+        }
+    }
+}

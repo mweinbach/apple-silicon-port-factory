@@ -1,0 +1,1397 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// JIT and interpreter guest execution loops.
+namespace port_runner
+
+priv fn run_guest_call_jit(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    move args: x86_exec.GuestArgs,
+    orig_rsp: u64,
+    sentinel: u64,
+    teb: u64,
+    ctx_addr: u64,
+    cpu_addr: u64,
+    x87_addr: u64,
+    entered_init: bool,
+) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved_tls = x86_exec.SavedTls.capture()
+    let init_tf = get_thread_frame(h)
+    let prev_rsp = init_tf.active_rsp
+    let is_worker = init_tf.is_worker
+    let init_max_steps = std.sync.Shared.with(h.inner) { ri => ri.atomics.max_steps }
+    let call_ctx = x86_exec.CallCtx.new(teb, sentinel, init_max_steps, entry_rip)
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
+    defer {
+        saved_tls.restore()
+        set_thread_active_rsp(h, prev_rsp)
+    }
+
+    let entered = entered_init
+    let init_args_opt: Option<x86_exec.GuestArgs> = .Some(move args)
+    let avx_addr = x87_addr + (BP_OFF_AVX512 - BP_OFF_X87)
+    let subpage_tmp = x87_addr + (BP_OFF_SUBPAGE_TMP - BP_OFF_X87)
+    let ps = host_page_bytes()
+    let verbose_mode = meta_is_verbose(h)
+    let call_shard = RunnerThreadLocal.call_shard()
+    let pending_steps: u64 = 0u64
+    let pending_calls: u64 = 0u64
+    let last_fault_rip: u64 = 0u64
+    let consec_faults: u32 = 0u32
+    let held_slot: Vec<RunnerJitSlot> = []
+    defer {
+        if pending_steps > 0u64 { record_runner_steps(h, pending_steps) }
+        if pending_calls > 0u64 { add_host_calls_shard(h, call_shard, pending_calls) }
+        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+    }
+
+    loop {
+        if is_worker {
+            if is_process_exiting(h) {
+                return .Stopped(.ThreadExit { code: 0u32 })
+            }
+            if check_thread_terminate(h) is .Some(tc) {
+                return .Stopped(.ThreadExit { code: tc })
+            }
+        }
+        if entered && cpu.rip == sentinel {
+            cpu.write_gpr(.RSP, orig_rsp)
+            return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
+        }
+        let (has_dl, dl_ns, max_steps, kuser_va) = std.sync.Shared.with(h.inner) { ri =>
+            (ri.atomics.has_deadline, ri.atomics.deadline_ns, ri.atomics.max_steps, ri.atomics.kuser_va)
+        }
+        let now_ns = if has_dl || kuser_va != 0u64 { std.sys.Clock.now() } else { 0u64 }
+        set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+        let (steps_now, hooks_total, k32_total, crt_total, d3d_total, ft_total, active_sft_base) = std.sync.Shared.with(h.inner) { ri =>
+            let sft_base = if ri.atomics.fast_thunks_enabled.load(.Acquire) != 0u32 {
+                ri.atomics.static_fast_thunk_code_base.load(.Acquire)
+            } else {
+                0u64
+            }
+            (
+                ri.atomics.steps_used.load(.Acquire),
+                ri.atomics.hooks_len.load(.Acquire),
+                ri.atomics.leaf_k32_len.load(.Acquire),
+                ri.atomics.leaf_crt_len.load(.Acquire),
+                ri.atomics.d3d12_thunks_len.load(.Acquire),
+                ri.atomics.fast_thunk_entries_len.load(.Acquire),
+                sft_base,
+            )
+        }
+        if kuser_va != 0u64 {
+            maybe_refresh_kuser_at(h, now_ns)
+        }
+        let tripped: port_runner_config.LimitTripped = if max_steps != UNLIMITED_MAX_STEPS && steps_now >= max_steps {
+            .StepLimit
+        } else if has_dl && now_ns >= dl_ns {
+            .Timeout
+        } else {
+            .None
+        }
+        let burst_cap: u64 = if !(tripped is .None) {
+            0u64
+        } else {
+            let rem_steps = max_steps - steps_now
+            if rem_steps < DEFAULT_JIT_BURST_STEPS { rem_steps } else { DEFAULT_JIT_BURST_STEPS }
+        }
+        if burst_cap == 0u64 {
+            let rip_sym = symbolize_addr(h, if entered { cpu.rip } else { entry_rip })
+            match tripped {
+                .Timeout => {
+                    emit_stderr_line("TIMEOUT exceeded at $rip_sym")
+                    return .Stopped(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout at $rip_sym" })
+                }
+                _ => {
+                    emit_stderr_line("STEP_LIMIT reached at $rip_sym")
+                    return .Stopped(.Fault { exit_code: EXIT_TIMEOUT, reason: "step limit at $rip_sym" })
+                }
+            }
+        }
+
+        if held_slot.is_empty() {
+            held_slot = take_jit_engine(h)
+            if held_slot.is_empty() {
+                emit_stderr_line("error: JIT ExecEngine unavailable")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit engine unavailable" })
+            }
+        }
+        if hooks_total > held_slot[0].hooks_synced {
+            let start_h = held_slot[0].hooks_synced
+            let hook_delta: Vec<u64> = with_meta(h) { mut m =>
+                    let total = m.hook_vas.len()
+                    if start_h >= total {
+                        return []
+                    }
+                    let out: Vec<u64> = Vec.with_capacity(total - start_h)
+                    let i = start_h
+                    while i < total {
+                        out.push(m.hook_vas[i])
+                        i += 1u64
+                    }
+                    out
+                }
+            for va in hook_delta {
+                if !held_slot[0].eng.hooks.is_host_target(va) {
+                    let _ = (try held_slot[0].eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+                }
+                held_slot[0].hooks_synced += 1u64
+            }
+        }
+        let tls_reg_now = RunnerThreadLocal.get_teb_tls_registered()
+        if tls_reg_now != 0u64 && held_slot[0].teb_tls_registered != tls_reg_now {
+            held_slot[0].teb_tls_registered = tls_reg_now
+        }
+        let cur_cgen = win32_ntdll.code_gen()
+        let cur_iseq = load_code_inv_seq(h)
+        if held_slot[0].last_decode_code_gen != cur_cgen || held_slot[0].seen_inv_seq != cur_iseq {
+            sync_thread_code_invalidations(h, mut held_slot[0])
+        }
+        if !verbose_mode
+            && (held_slot[0].leaf_synced < k32_total
+                || held_slot[0].leaf_crt_synced < crt_total
+                || held_slot[0].d3d12_synced < d3d_total)
+        {
+            let (need_leaf, need_crt, need_d3d) = (held_slot[0].leaf_synced, held_slot[0].leaf_crt_synced, held_slot[0].d3d12_synced)
+            let (leaf_delta, crt_delta, d3d_delta) = with_meta(h) { mut m =>
+                let ld: Vec<(u64, u32)> = if need_leaf < m.leaf_k32_thunks.len() {
+                    let out: Vec<(u64, u32)> = Vec.with_capacity(m.leaf_k32_thunks.len() - need_leaf)
+                    let i = need_leaf
+                    while i < m.leaf_k32_thunks.len() {
+                        out.push(m.leaf_k32_thunks[i])
+                        i += 1u64
+                    }
+                    out
+                } else { [] }
+                let cd: Vec<(u64, u32)> = if need_crt < m.leaf_crt_thunks.len() {
+                    let out: Vec<(u64, u32)> = Vec.with_capacity(m.leaf_crt_thunks.len() - need_crt)
+                    let i = need_crt
+                    while i < m.leaf_crt_thunks.len() {
+                        out.push(m.leaf_crt_thunks[i])
+                        i += 1u64
+                    }
+                    out
+                } else { [] }
+                let dd: Vec<u64> = if need_d3d < m.d3d12_thunks.len() {
+                    let out: Vec<u64> = Vec.with_capacity(m.d3d12_thunks.len() - need_d3d)
+                    let i = need_d3d
+                    while i < m.d3d12_thunks.len() {
+                        out.push(m.d3d12_thunks[i])
+                        i += 1u64
+                    }
+                    out
+                } else { [] }
+                (ld, cd, dd)
+            }
+            for pair in leaf_delta {
+                held_slot[0].leaf_k32.insert(pair.0, pair.1)
+                held_slot[0].leaf_synced += 1u64
+            }
+            for pair in crt_delta {
+                held_slot[0].leaf_crt.insert(pair.0, pair.1)
+                held_slot[0].leaf_crt_synced += 1u64
+            }
+            for va in d3d_delta {
+                let _ = held_slot[0].d3d12_thunks.insert(va)
+                held_slot[0].d3d12_synced += 1u64
+            }
+        }
+        sync_runner_jit_fast_thunks_for_burst(h, mut held_slot[0], teb, ft_total, active_sft_base)
+
+        if !entered {
+            if try_lazy_install_wshard_hook(h, mut held_slot, mut cpu, x87_addr, avx_addr, entry_rip) {
+                continue
+            }
+            if held_slot.is_empty() {
+                held_slot = take_jit_engine(h)
+                if held_slot.is_empty() {
+                    emit_stderr_line("error: JIT ExecEngine unavailable")
+                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit engine unavailable" })
+                }
+            }
+            entered = true
+            let ga = std.mem.take(mut init_args_opt) ?? x86_exec.GuestArgs.empty()
+            let hc_opt: Option<x86_exec.HostCall> = .None
+            let exec_res = try held_slot[0].eng.call_guest_jit(mut cpu, entry_rip, ga, burst_cap) { call, mut _c =>
+                hc_opt = .Some(call)
+                .Exit { code: JIT_HOST_CALL_STOP_CODE }
+            }
+
+            match exec_res {
+                .Err(e) => {
+                    let msg = e.to_string()
+                    emit_stderr_line("error: JIT execution failed: $msg")
+                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit error: $msg" })
+                }
+                .Ok(.Returned { rax, steps, .. }) => {
+                    record_runner_steps(h, steps)
+                    return .Returned { rax }
+                }
+                .Ok(.StepLimit { steps, .. }) => {
+                    record_runner_steps(h, steps)
+                    if steps > 0u64 { consec_faults = 0u32 }
+                    continue
+                }
+                .Ok(.Exited { code, steps }) => {
+                    record_runner_steps(h, steps)
+                    if steps > 0u64 { consec_faults = 0u32 }
+                    if code == JIT_HOST_CALL_STOP_CODE && hc_opt is .Some(hc) {
+                        if !held_slot.is_empty() {
+                            put_jit_slot(h, std.mem.replace(mut held_slot, []))
+                        }
+                        if handle_host_call_result(h, ext_v, hc.target_va, hc.return_rip, hc.call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
+                            return done
+                        }
+                        continue
+                    }
+                    return .Stopped(.Exit { code, reason: "jit_exit($code)" })
+                }
+                .Ok(.Unimplemented { rip, mnemonic, steps }) => {
+                    record_runner_steps(h, steps)
+                    if is_fastfail_at_rip(rip, mnemonic) {
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ff_args: [u64; 15] = [0u64; 15]
+                        ff_args[0] = cpu.gpr[x86_cpu.GPR_RCX]
+                        let ff_code = win32_abi_core.STATUS_STACK_BUFFER_OVERRUN.cast_unsigned()
+                        match try_dispatch_runtime_exception(h, mut cpu, ff_code, win32_abi_core.EXCEPTION_NONCONTINUABLE, 1u32, ff_args, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT STATUS_STACK_BUFFER_OVERRUN rip=$sym code=${ff_args[0]}")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "STATUS_STACK_BUFFER_OVERRUN at $sym" })
+                            }
+                        }
+                    }
+                    if handle_unimpl_op_stop(h, rip, mnemonic.to_name(), mut cpu) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                .Ok(.DecodeError { rip, err, steps }) => {
+                    record_runner_steps(h, steps)
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    if handle_instruction_fault(h, mut cpu, rip, .Some(err), subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                .Ok(.Syscall { num, rip, next_rip, steps }) => {
+                    record_runner_steps(h, steps)
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    handle_syscall_stop(h, num, rip, next_rip, mut cpu)
+                    continue
+                }
+                .Ok(.Breakpoint { rip, steps }) => {
+                    record_runner_steps(h, steps)
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    let ea: [u64; 15] = [0u64; 15]
+                    match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_BREAKPOINT, 0u32, 1u32, ea, orig_rsp, sentinel, false) {
+                        .Resumed => continue
+                        .Done(r) => return r
+                        .Unhandled => {}
+                    }
+                    let sym = symbolize_addr(h, rip)
+                    emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
+                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
+                }
+                .Ok(.Ud2 { rip, steps }) => {
+                    record_runner_steps(h, steps)
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    if handle_instruction_fault(h, mut cpu, rip, .None, subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                .Ok(.Fault { status, addr, rip, steps }) => {
+                    record_runner_steps(h, steps)
+                    let hw_opt = RunnerJitObs.take_hw_fault()
+                    let fetch_cand: Option<u64> = match hw_opt {
+                        .Some(hw) => if !hw.is_write && hw.fault_addr == hw.guest_rip {
+                            .Some(hw.guest_rip)
+                        } else {
+                            .None
+                        }
+                        .None => if status == port_signals.EXCEPTION_ACCESS_VIOLATION
+                            && (addr == rip || addr == 0u64)
+                            && rip != 0u64
+                        {
+                            .Some(rip)
+                        } else {
+                            .None
+                        }
+                    }
+                    if fetch_cand is .Some(cand)
+                        && try_lazy_install_wshard_hook(h, mut held_slot, mut cpu, x87_addr, avx_addr, cand)
+                    {
+                        cpu.rip = cand
+                        continue
+                    }
+                    if hw_opt is .Some(hw) {
+                        cpu.rip = hw.guest_rip
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let extra_steps: u64 = 0u64
+                        let out_opt = handle_guest_hw_fault(
+                            h, mut cpu, hw.to_fault_info(), hw.is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, runner_cpu_count(h), steps, mut last_fault_rip, mut consec_faults, mut extra_steps,
+                        )
+                        if extra_steps > 0u64 {
+                            record_runner_steps(h, extra_steps)
+                        }
+                        if out_opt is .Some(done) {
+                            return done
+                        }
+                        continue
+                    }
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    let ea: [u64; 15] = [0u64; 15]
+                    let nargs: u32 = if status == port_signals.EXCEPTION_ACCESS_VIOLATION {
+                        ea[0] = if rip == 0u64 && addr == 0u64 { 8u64 } else { 0u64 }
+                        ea[1] = addr
+                        2u32
+                    } else {
+                        0u32
+                    }
+                    match try_dispatch_runtime_exception(h, mut cpu, status, 0u32, nargs, ea, orig_rsp, sentinel, false) {
+                        .Resumed => continue
+                        .Done(r) => return r
+                        .Unhandled => {}
+                    }
+                    let sym = symbolize_addr(h, rip)
+                    let st_hex = win32_abi_core.format_hex_u64(status.to_u64())
+                    let addr_hex = win32_abi_core.format_hex_u64(addr)
+                    emit_stderr_line("FAULT $st_hex addr=$addr_hex rip=$sym")
+                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $st_hex at $sym" })
+                }
+                .Ok(.Unwound { code, steps }) => {
+                    record_runner_steps(h, steps)
+                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "unwound($code)" })
+                }
+            }
+        }
+
+        let jit_cpu_count = runner_cpu_count(h)
+        let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
+        ictx.tso = true
+        ictx.features = runner_cpuid_features()
+        ictx.topo = x86_cpu.CpuTopology.with_cores(jit_cpu_count)
+        if cpu.jx.x87_state == 0u64 {
+            let x87_copy = held_slot[0].eng.x87_state()
+            if (try x86_interp.write_x87_raw(x87_addr, x87_copy)).is_ok() {
+                cpu.jx.x87_state = x87_addr
+            }
+        }
+        if cpu.jx.avx512_state == 0u64 {
+            let avx_copy = held_slot[0].eng.avx512_state()
+            if (try x86_avx512.write_avx512_raw(avx_addr, avx_copy)).is_ok() {
+                cpu.jx.avx512_state = avx_addr
+            }
+        }
+        let burst = x86_exec.JitRunner.run_burst(
+            mut cpu,
+            ictx,
+            burst_cap,
+            cpu_addr,
+            mut held_slot[0].eng.cache,
+            mut held_slot[0].eng.jit,
+            held_slot[0].eng.hooks,
+        )
+        // Fast-path uncontended, lock-free kernel32 leaf calls (both direct band
+        // VAs and mapped IAT thunk VAs) without leaving the burst or touching
+        // `h.meta` / `h.jit_engines` / `x87` / `avx512`.
+        if !verbose_mode {
+            let rem = burst_cap
+            let d3d_trace_on = meta_trace_gpu(h)
+            let d3d_fence_get = win32_d3d12_com.com_slot_va(.Fence, 8u64)
+            let d3d_fence_ev = win32_d3d12_com.com_slot_va(.Fence, 9u64)
+            let d3d_fence_sig = win32_d3d12_com.com_slot_va(.Fence, 10u64)
+            let d3d_pso_gfx = win32_d3d12_com.com_slot_va(.Device, 10u64)
+            let d3d_pso_cs = win32_d3d12_com.com_slot_va(.Device, 11u64)
+            let d3d_pso_stm = win32_d3d12_com.com_slot_va(.Device, 47u64)
+            let d3d_lay_lo = win32_d3d12_com.DISPATCH_BASE + 8u64 * win32_d3d12_com.DISPATCH_STRIDE
+            let d3d_lay_hi = win32_d3d12_com.DISPATCH_BASE + 10u64 * win32_d3d12_com.DISPATCH_STRIDE
+            loop {
+                match burst {
+                    .Stopped { stop: .HostCall { target_va, return_rip }, stats, .. } => {
+                        // Hot D3D12 COM calls (direct band VAs) before `leaf_k32`/`leaf_crt` probes.
+                        let d3d_handled = if !ext_v.is_empty()
+                            && !d3d_trace_on
+                            && win32_d3d12_com.is_d3d12_va(target_va)
+                            && target_va != d3d_fence_get
+                            && target_va != d3d_fence_ev
+                            && target_va != d3d_pso_gfx
+                            && target_va != d3d_pso_cs
+                            && target_va != d3d_pso_stm
+                            && (target_va < d3d_lay_lo || target_va > d3d_lay_hi)
+                        {
+                            let d3d_args = win32_d3d12_com.Win64Args.from_host_call_xmm(
+                                cpu.gpr[x86_cpu.GPR_RCX],
+                                cpu.gpr[x86_cpu.GPR_RDX],
+                                cpu.gpr[x86_cpu.GPR_R8],
+                                cpu.gpr[x86_cpu.GPR_R9],
+                                cpu.gpr[x86_cpu.GPR_RSP],
+                                low_u32_bits(cpu.xmm_get(0u8).0),
+                                low_u32_bits(cpu.xmm_get(1u8).0),
+                                low_u32_bits(cpu.xmm_get(2u8).0),
+                                low_u32_bits(cpu.xmm_get(3u8).0),
+                            )
+                            match dispatch_d3d12_va_inplace(h, ext_v[0], target_va, d3d_args, false) {
+                                .Some((.Some(rv), _, has_icb)) => {
+                                    if has_icb {
+                                        note_d3d12_icb_call(
+                                            h,
+                                            ext_v[0],
+                                            target_va,
+                                            d3d_args.rcx,
+                                            d3d_args.rdx,
+                                            d3d_args.r8,
+                                            .Some(rv),
+                                        )
+                                    }
+                                    if target_va == d3d_fence_sig {
+                                        wake_fence_watcher(h)
+                                    }
+                                    cpu.write_gpr(.RAX, rv)
+                                    true
+                                }
+                                _ => false
+                            }
+                        } else {
+                            false
+                        }
+                        let handled = if d3d_handled {
+                            true
+                        } else {
+                            let kid_opt: Option<u32> = match held_slot[0].leaf_k32.lookup(target_va) {
+                                .Some(k) => .Some(k)
+                                .None => if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+                                    let k32 = kid.to_u32()
+                                    if is_fast_leaf_k32_id(k32) { .Some(k32) } else { .None }
+                                } else { .None }
+                            }
+                            if kid_opt is .Some(kid32) {
+                                let is_tls = kid32 == win32_kernel32.EXP_TLS_GET_VALUE || kid32 == win32_kernel32.EXP_TLS_SET_VALUE
+                                let tls_mask = if is_tls {
+                                    std.sync.Shared.with(h.inner) { ri => ri.tls_alloc_mask_lo.load(.Acquire) }
+                                } else {
+                                    0u64
+                                }
+                                if try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX], cpu.gpr[x86_cpu.GPR_RDX], tls_mask, held_slot[0].teb_tls_registered == teb) is .Some(rax) {
+                                    if kid32 == win32_kernel32.EXP_LEAVE_CRITSEC {
+                                        notify_lock_one(h, cpu.gpr[x86_cpu.GPR_RCX])
+                                    } else if kid32 == win32_kernel32.EXP_RELEASE_SRW_EXCL || kid32 == win32_kernel32.EXP_RELEASE_SRW_SHARED {
+                                        notify_lock_all(h, cpu.gpr[x86_cpu.GPR_RCX])
+                                    }
+                                    cpu.write_gpr(.RAX, rax)
+                                    record_fast_leaf_k32_shard(h, call_shard, kid32)
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                let cid_opt: Option<u32> = match held_slot[0].leaf_crt.lookup(target_va) {
+                                    .Some(c) => .Some(c)
+                                    .None => if band_slot(target_va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+                                        let c32 = cid.to_u32()
+                                        if is_fast_leaf_crt_id(c32) { .Some(c32) } else { .None }
+                                    } else { .None }
+                                }
+                                if cid_opt is .Some(cid32) {
+                                    if try_fast_leaf_crt(cid32, mut cpu) {
+                                        record_fast_leaf_crt_shard(h, call_shard, cid32)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                        if handled {
+                            pending_steps += stats.steps
+                            pending_calls += 1u64
+                            cpu.rip = return_rip
+                            if return_rip == sentinel {
+                                let ret_rax = cpu.gpr[x86_cpu.GPR_RAX]
+                                cpu.write_gpr(.RSP, orig_rsp)
+                                return .Returned { rax: ret_rax }
+                            }
+                            if pending_calls >= 4096u64 || stats.steps >= rem {
+                                record_runner_steps(h, pending_steps)
+                                add_host_calls_shard(h, call_shard, pending_calls)
+                                pending_steps = 0u64
+                                pending_calls = 0u64
+                                burst = .Stopped { stop: .StepLimit, call_rip: 0u64, stats: x86_exec.JitBurstStats.zero() }
+                                break
+                            }
+                            rem -= stats.steps
+                            burst = x86_exec.JitRunner.run_burst(
+                                mut cpu,
+                                ictx,
+                                rem,
+                                cpu_addr,
+                                mut held_slot[0].eng.cache,
+                                mut held_slot[0].eng.jit,
+                                held_slot[0].eng.hooks,
+                            )
+                            continue
+                        }
+                        break
+                    }
+                    _ => break
+                }
+            }
+            if pending_steps > 0u64 || pending_calls > 0u64 {
+                if pending_steps > 0u64 { consec_faults = 0u32 }
+                if pending_steps > 0u64 { record_runner_steps(h, pending_steps) }
+                if pending_calls > 0u64 { add_host_calls_shard(h, call_shard, pending_calls) }
+                pending_steps = 0u64
+                pending_calls = 0u64
+            }
+        }
+
+        match burst {
+            .NullRip { stats } => {
+                record_runner_steps(h, stats.steps)
+                release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                let ea: [u64; 15] = [0u64; 15]
+                ea[0] = 8u64 // EXCEPTION_EXECUTE_FAULT
+                match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+                    .Resumed => continue
+                    .Done(r) => return r
+                    .Unhandled => {}
+                }
+                emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION addr=0x0 rip=0x0")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at 0x0" })
+            }
+            .DecodeErr { rip, err, stats } => {
+                record_runner_steps(h, stats.steps)
+                release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                if handle_instruction_fault(h, mut cpu, rip, .Some(err), subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                    return done
+                }
+                continue
+            }
+            .MemFault { rip, err, stats } => {
+                record_runner_steps(h, stats.steps)
+                let hw_opt = RunnerJitObs.take_hw_fault()
+                let fetch_cand: Option<u64> = match hw_opt {
+                    .Some(hw) => if !hw.is_write && hw.fault_addr == hw.guest_rip {
+                        .Some(hw.guest_rip)
+                    } else {
+                        .None
+                    }
+                    .None => .Some(rip)
+                }
+                if fetch_cand is .Some(cand)
+                    && try_lazy_install_wshard_hook(h, mut held_slot, mut cpu, x87_addr, avx_addr, cand)
+                {
+                    cpu.rip = cand
+                    continue
+                }
+                if hw_opt is .Some(hw) {
+                    cpu.rip = hw.guest_rip
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    let extra_steps: u64 = 0u64
+                    let out_opt = handle_guest_hw_fault(
+                        h, mut cpu, hw.to_fault_info(), hw.is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, jit_cpu_count, stats.steps, mut last_fault_rip, mut consec_faults, mut extra_steps,
+                    )
+                    if extra_steps > 0u64 {
+                        record_runner_steps(h, extra_steps)
+                    }
+                    if out_opt is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                let sym = symbolize_addr(h, rip)
+                let rax_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RAX])
+                let rcx_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RCX])
+                let rdx_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RDX])
+                let rsp_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RSP])
+                emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION rip=$sym err=$err rax=$rax_h rcx=$rcx_h rdx=$rdx_h rsp=$rsp_h")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
+            }
+            .Error { err, stats } => {
+                record_runner_steps(h, stats.steps)
+                let msg = err.to_string()
+                emit_stderr_line("error: JIT burst failed: $msg")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit error: $msg" })
+            }
+            .Stopped { stop, call_rip, stats } => {
+                record_runner_steps(h, stats.steps)
+                if stats.steps > 0u64 { consec_faults = 0u32 }
+                match stop {
+                    .Step | .StepLimit => continue
+                    .Returned => {
+                        cpu.write_gpr(.RSP, orig_rsp)
+                        return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
+                    }
+                    .HostCall { target_va, return_rip } => {
+                        // `win32-d3d12-com` never invokes nested guest callbacks, so keep
+                        // `held_slot` and `x87`/`avx512` attached across D3D12 COM calls.
+                        let is_d3d = win32_d3d12_com.is_d3d12_va(target_va)
+                            || (!held_slot.is_empty() && held_slot[0].d3d12_thunks.contains(target_va))
+                        if !is_d3d {
+                            release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        }
+                        if handle_host_call_result(h, ext_v, target_va, return_rip, call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
+                            return done
+                        }
+                        continue
+                    }
+                    .Unimplemented { rip, mnemonic } => {
+                        if is_fastfail_at_rip(rip, mnemonic) {
+                            release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                            let ff_args: [u64; 15] = [0u64; 15]
+                            ff_args[0] = cpu.gpr[x86_cpu.GPR_RCX]
+                            let ff_code = win32_abi_core.STATUS_STACK_BUFFER_OVERRUN.cast_unsigned()
+                            match try_dispatch_runtime_exception(h, mut cpu, ff_code, win32_abi_core.EXCEPTION_NONCONTINUABLE, 1u32, ff_args, orig_rsp, sentinel, false) {
+                                .Resumed => continue
+                                .Done(r) => return r
+                                .Unhandled => {
+                                    let sym = symbolize_addr(h, rip)
+                                    emit_stderr_line("FAULT STATUS_STACK_BUFFER_OVERRUN rip=$sym code=${ff_args[0]}")
+                                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "STATUS_STACK_BUFFER_OVERRUN at $sym" })
+                                }
+                            }
+                        }
+                        if handle_unimpl_op_stop(h, rip, mnemonic.to_name(), mut cpu) is .Some(done) {
+                            return done
+                        }
+                        continue
+                    }
+                    .Syscall { next_rip } => {
+                        let num = cpu.gpr[x86_cpu.GPR_RAX]
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        handle_syscall_stop(h, num, call_rip, next_rip, mut cpu)
+                        continue
+                    }
+                    .Breakpoint { rip } => {
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_BREAKPOINT, 0u32, 1u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
+                            }
+                        }
+                    }
+                    .Ud2 { rip } => {
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        if handle_instruction_fault(h, mut cpu, rip, .None, subpage_tmp, orig_rsp, sentinel) is .Some(done) {
+                            return done
+                        }
+                        continue
+                    }
+                    .DivideByZero { rip } => {
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_DIVIDE_BY_ZERO, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_INT_DIVIDE_BY_ZERO rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_DIVIDE_BY_ZERO at $sym" })
+                            }
+                        }
+                    }
+                    .DivideOverflow { rip } => {
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_OVERFLOW, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_INT_OVERFLOW rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_OVERFLOW at $sym" })
+                            }
+                        }
+                    }
+                    .GeneralProtection { rip } => {
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION (GP) rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `insn_writes_mem_operand`, `fetch_insn_bytes_subpage`, and `try_emulate_subpage_fault`
+// moved to `runner_subpage_fault.blood`.
+
+priv fn fetch_insn_bytes_probed(
+    h: RunnerHandle,
+    rip: u64,
+    mut buf: [u8; 15],
+    ps: u64,
+    fault_addr: u64,
+) -> u64 needs { RunnerHostServices } {
+    if rip <= 0xFFFFu64 || rip >= 0xFFFF_0000_0000_0000u64 {
+        return 0u64
+    }
+    fetch_insn_bytes_subpage(h, rip, mut buf, ps, fault_addr, false)
+}
+
+/// Emulate a single read-only guest instruction targeting the architectural
+/// `KUSER_SHARED_DATA` page (`0x7FFE_0000..0x7FFE_1000`) against the runner's
+/// shadow page (`ri.atomics.kuser_va`) when Apple Silicon `__PAGEZERO` prevents
+/// mapping `0x7FFE_0000` directly. Writes, `LOCK`/RMW atomics, executes, and
+/// reads straddling outside `[0x7FFE_0000, 0x7FFE_1000)` return `false` so the
+/// caller reports `EXCEPTION_ACCESS_VIOLATION` (`0xC0000005`).
+priv fn try_emulate_kuser_read(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    teb: u64,
+    sentinel: u64,
+    ps: u64,
+    cpu_count: u32,
+) -> bool needs { RunnerHostServices } {
+    let kbase = win32_abi_core.KUSER_SHARED_DATA_VA
+    let kend = kbase + win32_abi_core.KUSER_SHARED_DATA_SIZE
+    if fault.fault_addr < kbase || fault.fault_addr >= kend {
+        return false
+    }
+    if is_write || fault.access_kind != .Read {
+        return false
+    }
+    let (kuser_va, kuser_is_direct) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.kuser_va, ri.atomics.kuser_is_direct)
+    }
+    if kuser_va == 0u64 || kuser_is_direct {
+        return false
+    }
+    let buf: [u8; 15] = [0u8; 15]
+    let have = fetch_insn_bytes_probed(h, cpu.rip, mut buf, ps, fault.fault_addr)
+    if have == 0u64 {
+        return false
+    }
+    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0..have], cpu.rip) else {
+        return false
+    }
+    if (insn.flags & (x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE | x86_ir.InsnFlags.LOCK)) != 0u32 {
+        return false
+    }
+    match insn.mnemonic {
+        .Lea | .Push | .Pop | .Call | .Ret | .Retf | .Enter | .Leave
+        | .Pushf | .Pushfd | .Pushfq | .Popf | .Popfd | .Popfq => return false
+        _ => {}
+    }
+    let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
+    ictx.features = runner_cpuid_features()
+    ictx.topo = x86_cpu.CpuTopology.with_cores(cpu_count)
+    ictx.tso = true
+    let next_ip = cpu.rip + insn.len.to_u64()
+    let n_ops = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+    let mem_count: u64 = 0u64
+    let mem_idx: u64 = 0u64
+    let mem_ea: u64 = 0u64
+    let mem_sz: u64 = 0u64
+    let found = false
+    for i in 0u64..n_ops {
+        if insn.ops[i].kind == .Mem {
+            mem_count += 1u64
+            let op = insn.ops[i]
+            let sz: u64 = if op.mem.size_bytes > 0u8 {
+                op.mem.size_bytes.to_u64()
+            } else if op.width_bits > 0u16 {
+                (op.width_bits.to_u64() + 7u64) / 8u64
+            } else {
+                8u64
+            }
+            let ea = x86_interp.eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ictx)
+            if ea <= fault.fault_addr && fault.fault_addr - ea < sz {
+                mem_idx = i
+                mem_ea = ea
+                mem_sz = sz
+                found = true
+            }
+        }
+    }
+    if !found || mem_count != 1u64 || mem_sz == 0u64 || mem_sz > 64u64 {
+        return false
+    }
+    if mem_ea < kbase || mem_sz > kend - mem_ea {
+        return false
+    }
+    if insn_writes_mem_operand(insn, mem_idx) {
+        return false
+    }
+    maybe_refresh_kuser_throttled(h)
+    let alias_ea = kuser_va + (mem_ea - kbase)
+    let alias_insn = insn
+    alias_insn.addr_size_bits = 64u8
+    alias_insn.ops[mem_idx].mem.base = .None
+    alias_insn.ops[mem_idx].mem.index = .None
+    alias_insn.ops[mem_idx].mem.scale = 0u8
+    alias_insn.ops[mem_idx].mem.seg = .None
+    alias_insn.ops[mem_idx].mem.disp = alias_ea.cast_signed()
+    let step_res = try x86_interp.step_detail_with(mut cpu, alias_insn, ictx) { _ => false }
+    step_res is .Ok(.Step)
+}
+
+/// Route a caught synchronous hardware fault through `win32_ntdll.handle_access_fault`
+/// (`MEM_WRITE_WATCH` resume, `PAGE_GUARD`, subpage alias emulation) and Win64
+/// SEH/VEH dispatch. Returns `.None` when execution should resume at `cpu.rip`,
+/// or `.Some(res)` when the guest call terminates.
+priv fn handle_guest_hw_fault(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    teb: u64,
+    sentinel: u64,
+    orig_rsp: u64,
+    ps: u64,
+    subpage_tmp: u64,
+    burst_cpu_count: u32,
+    ran_steps: u64,
+    mut last_fault_rip: u64,
+    mut consec_faults: u32,
+    mut extra_steps: u64,
+) -> Option<GuestCallResult> needs { RunnerHostServices, RunnerBaseLayers } {
+    if ran_steps > 0u64 || cpu.rip != last_fault_rip {
+        last_fault_rip = cpu.rip
+        consec_faults = 0u32
+    } else {
+        consec_faults += 1u32
+    }
+    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+    if (fault.sig == port_signals.SIGSEGV || fault.sig == port_signals.SIGBUS) && fault.fault_addr != 0u64 {
+        if try_emulate_kuser_read(h, mut cpu, fault, is_write, teb, sentinel, ps, burst_cpu_count) {
+            extra_steps += 1u64
+            consec_faults = 0u32
+            return .None
+        }
+        let vm_res: win32_ntdll.FaultResolution = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+            let r = win32_ntdll.handle_access_fault(mut nt.vm, fault.fault_addr, is_write)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            r
+        } else {
+            .AccessViolation
+        }
+        match vm_res {
+            .Resume => {
+                if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
+                    return .None
+                }
+            }
+            .GuardPage => {
+                let gp_info: [u64; 15] = [0u64; 15]
+                gp_info[0] = fault.access_kind.to_raw()
+                gp_info[1] = fault.fault_addr
+                let gp_code = win32_abi_core.STATUS_GUARD_PAGE_VIOLATION.cast_unsigned()
+                if meta_trace_exceptions(h) {
+                    eh_trace_emit(h, "hw_guard", gp_code, cpu.rip, fault.fault_addr, fault.esr, 0u64, "dispatch")
+                }
+                match try_dispatch_runtime_exception_esr(h, mut cpu, gp_code, 0u32, 2u32, gp_info, orig_rsp, sentinel, false, fault.esr) {
+                    .Resumed => {
+                        consec_faults = 0u32
+                        return .None
+                    }
+                    .Done(r) => return .Some(r)
+                    .Unhandled => {
+                        let sym = symbolize_addr(h, cpu.rip)
+                        let code_hex = win32_abi_core.format_hex_u64(gp_code.to_u64())
+                        emit_stderr_line("FAULT $code_hex guest_rip=$sym (PAGE_GUARD)")
+                        return .Some(.Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" }))
+                    }
+                }
+            }
+            .SubpageEmulate { .. } => {
+                let burst_ran: u64 = 0u64
+                match try_emulate_subpage_fault_burst(
+                    h, mut cpu, fault, is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, burst_cpu_count, mut burst_ran,
+                ) {
+                    .Resumed => {
+                        extra_steps += if burst_ran > 0u64 { burst_ran } else { 1u64 }
+                        consec_faults = 0u32
+                        return .None
+                    }
+                    .Done(r) => {
+                        extra_steps += burst_ran
+                        return .Some(r)
+                    }
+                    .Unhandled => {}
+                }
+            }
+            .AccessViolation => {
+                if should_retry_subpage_prot_race(cpu.rip, fault.fault_addr, ps, consec_faults) {
+                    return .None
+                }
+            }
+        }
+    }
+    let rec = eh_fault_record_from_signal(fault, cpu.rip)
+    if meta_trace_exceptions(h) {
+        eh_trace_emit(h, "hw", rec.code, cpu.rip, fault.fault_addr, fault.esr, 0u64, if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS { "dispatch" } else { "consec_limit" })
+    }
+    if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
+        match try_dispatch_runtime_exception_esr(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp, sentinel, false, fault.esr) {
+            .Resumed => return .None
+            .Done(r) => return .Some(r)
+            .Unhandled => {}
+        }
+    }
+    let desc = port_signals.format_fault(fault)
+    let sym = symbolize_addr(h, cpu.rip)
+    let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
+    emit_stderr_line("FAULT $code_hex guest_rip=$sym host=[$desc]")
+    .Some(.Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" }))
+}
+
+priv fn run_guest_call(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    move args: x86_exec.GuestArgs,
+) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
+    let empty_ext: Vec<ExtHandle> = Vec.new_linear()
+    defer close_ext_handle_vec(move empty_ext)
+    run_guest_call_ext(h, empty_ext, mut cpu, entry_rip, move args)
+}
+
+priv fn run_guest_call_ext(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    move args: x86_exec.GuestArgs,
+) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
+    run_guest_call_ext_inner(h, ext_v, mut cpu, entry_rip, move args, false, 0u64)
+}
+
+priv fn run_guest_resumed_ext(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+    restore_rsp: u64,
+) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
+    let entry_rip = cpu.rip
+    run_guest_call_ext_inner(h, ext_v, mut cpu, entry_rip, x86_exec.GuestArgs.empty(), true, restore_rsp)
+}
+
+priv fn run_guest_call_ext_inner(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    move args: x86_exec.GuestArgs,
+    preserve_cpu: bool,
+    restore_rsp: u64,
+) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
+    let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
+    if entry_rip == 0u64 {
+        emit_stderr_line("error: failed to build Win64 frame: null entry")
+        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "failed to build Win64 frame: null entry" })
+    }
+    let n_stack = args.stack_args.len()
+    let tf = get_thread_frame(h)
+    let stack_limit = tf.stack_limit
+    let stack_base = tf.stack_base
+    if !preserve_cpu && validate_win64_frame_bounds(cpu.gpr[x86_cpu.GPR_RSP], n_stack, stack_limit, stack_base).is_none() {
+        let rsp_hex = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RSP])
+        let msg = "failed to build Win64 frame: RSP $rsp_hex outside guest stack bounds"
+        emit_stderr_line("error: $msg")
+        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: msg })
+    }
+    let .Some(page) = acquire_burst_page(h) else {
+        emit_stderr_line("error: failed to allocate fault-trap burst page")
+        return .Stopped(.Fault { exit_code: EXIT_ERROR, reason: "out of memory" })
+    }
+    defer release_burst_page(h, page)
+
+    let trap_addr = page.0 + BP_OFF_TRAP
+    let ctx_addr = page.0 + BP_OFF_CALL_CTX
+    let cpu_addr = page.0 + BP_OFF_CPU
+    let pkt_addr = page.0 + BP_OFF_PKT
+    let args_addr = page.0 + BP_OFF_STACK_ARGS
+    let x87_addr = page.0 + BP_OFF_X87
+    let jit_enabled = std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.jit_enabled.load(.Acquire) != 0u32 || ri.atomics.aot_only.load(.Acquire) != 0u32
+    }
+
+    let orig_rsp = restore_rsp
+    if !preserve_cpu {
+        // Execute Win64 call-frame writes inside `with_fault_trap` so a `PROT_NONE`
+        // or unmapped page at `RSP` (even inside `[stack_limit, stack_base]`) cannot
+        // cause an untrapped host fault.
+        let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_SETUP_FRAME)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_ENTRY, entry_rip)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_SENTINEL, sentinel)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RCX, args.rcx)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RDX, args.rdx)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R8, args.r8)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R9, args.r9)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_NSTACK, n_stack)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_XMM_MASK, args.xmm_mask.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        for i in 0u64..4u64 {
+            let base = pkt_addr + PKT_SETUP_XMM + i * 16u64
+            port_guest_mem.GuestMemSys.wr_u64(base, args.xmm[i].lo)
+            port_guest_mem.GuestMemSys.wr_u64(base + 8u64, args.xmm[i].hi)
+        }
+        for i in 0u64..n_stack {
+            port_guest_mem.GuestMemSys.wr_u64(args_addr + i * 8u64, args.stack_args[i])
+        }
+        match (try port_signals.with_fault_trap(
+            trap_addr,
+            port_signals.SIG_MASK_ALL,
+            RunnerSyms.burst(),
+            pkt_addr,
+        )) {
+            .Err(sig_err) => {
+                emit_stderr_line("error: fault trap failed during frame setup: $sig_err")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
+            }
+            .Ok(.Faulted(fault)) => {
+                let rec = eh_fault_record_from_signal(fault, entry_rip)
+                let orig_rsp_fs = cpu.gpr[x86_cpu.GPR_RSP]
+                cpu.rip = entry_rip
+                if meta_trace_exceptions(h) {
+                    eh_trace_emit(h, "hw_frame_setup", rec.code, entry_rip, fault.fault_addr, fault.esr, 0u64, "dispatch")
+                }
+                match try_dispatch_runtime_exception_esr(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp_fs, sentinel, true, fault.esr) {
+                    .Done(r) => return r
+                    .Resumed | .Unhandled => {}
+                }
+                let desc = port_signals.format_fault(fault)
+                let sym = symbolize_addr(h, entry_rip)
+                let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
+                emit_stderr_line("FAULT $code_hex guest_rip=$sym (Win64 frame setup) host=[$desc]")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" })
+            }
+            .Ok(.Ok(_)) => {}
+        }
+        if port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_TAG) != SETUP_OK {
+            let msg = "failed to build Win64 frame"
+            emit_stderr_line("error: $msg")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: msg })
+        }
+        orig_rsp = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_A)
+    }
+    let teb = if cpu.jx.teb != 0u64 {
+        cpu.jx.teb
+    } else {
+        tf.teb_va
+    }
+    if jit_enabled && has_jit_engine(h) {
+        // The fault-trapped frame probe above verified the stack page is writable;
+        // `cpu` still holds pre-frame state for `ExecEngine.call_guest_jit`.
+        return run_guest_call_jit(
+            h,
+            ext_v,
+            mut cpu,
+            entry_rip,
+            move args,
+            orig_rsp,
+            sentinel,
+            teb,
+            ctx_addr,
+            cpu_addr,
+            x87_addr,
+            preserve_cpu,
+        )
+    }
+    if !preserve_cpu {
+        let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
+    }
+    // Attach the thread's persistent `X87State` & `Avx512State` page so x87/AVX-512
+    // architectural state persists across guest calls/callbacks and survives `siglongjmp`.
+    let coproc_va = if cpu.jx.x87_state == 0u64 || cpu.jx.avx512_state == 0u64 {
+        ensure_thread_coproc_page(h)
+    } else {
+        0u64
+    }
+    let coproc_x87 = coproc_va + COPROC_OFF_X87
+    let coproc_avx = coproc_va + COPROC_OFF_AVX512
+    let attached_x87 = cpu.jx.x87_state == 0u64 && coproc_va != 0u64
+    if attached_x87 {
+        cpu.jx.x87_state = coproc_x87
+    }
+    let attached_avx = cpu.jx.avx512_state == 0u64 && coproc_va != 0u64
+    if attached_avx {
+        cpu.jx.avx512_state = coproc_avx
+    }
+    let saved_tls = x86_exec.SavedTls.capture()
+    let prev_rsp = tf.active_rsp
+    let is_worker = tf.is_worker
+    let ps = host_page_bytes()
+    let init_max_steps = std.sync.Shared.with(h.inner) { ri => ri.atomics.max_steps }
+    let call_ctx = x86_exec.CallCtx.new(teb, sentinel, init_max_steps, entry_rip)
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
+    let pending_steps: u64 = 0u64
+    let (has_deadline, dl_ns, max_steps, interp_burst_steps, kuser_va) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.has_deadline, ri.atomics.deadline_ns, ri.atomics.max_steps, ri.atomics.burst_steps, ri.atomics.kuser_va)
+    }
+    let cached_now_ns = if has_deadline || kuser_va != 0u64 { std.sys.Clock.now() } else { 0u64 }
+    let burst_iter: u64 = 0u64
+    let last_fault_rip: u64 = 0u64
+    let consec_faults: u32 = 0u32
+    defer {
+        if pending_steps > 0u64 {
+            record_runner_steps(h, pending_steps)
+        }
+        if attached_x87 && cpu.jx.x87_state == coproc_x87 {
+            cpu.jx.x87_state = 0u64
+        }
+        if attached_avx && cpu.jx.avx512_state == coproc_avx {
+            cpu.jx.avx512_state = 0u64
+        }
+        saved_tls.restore()
+        set_thread_active_rsp(h, prev_rsp)
+    }
+
+    loop {
+        if cpu.rip == sentinel {
+            cpu.write_gpr(.RSP, orig_rsp)
+            return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
+        }
+        if burst_iter > 0u64 && (has_deadline || (burst_iter & 15u64) == 0u64) {
+            cached_now_ns = std.sys.Clock.now()
+        }
+        let now_ns = cached_now_ns
+        burst_iter += 1u64
+        let cur_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+        let flush_steps = pending_steps
+        pending_steps = 0u64
+        if flush_steps > 0u64 {
+            record_runner_steps(h, flush_steps)
+        }
+        if is_worker {
+            if is_process_exiting(h) {
+                return .Stopped(.ThreadExit { code: 0u32 })
+            }
+            if check_thread_terminate(h) is .Some(tc) {
+                return .Stopped(.ThreadExit { code: tc })
+            }
+        }
+        set_thread_active_rsp(h, cur_rsp)
+        let steps_now = load_steps_used(h)
+        let lim_snap = port_runner_config.RunLimits {
+            max_steps
+            steps_used: steps_now
+            start_ns: 0u64
+            deadline_ns: if has_deadline { .Some(dl_ns) } else { .None }
+            burst_steps: interp_burst_steps
+        }
+        let tripped = lim_snap.check(now_ns)
+        let burst_cap = lim_snap.next_burst(now_ns)
+        let (hook_ptr, hook_len): (u64, u64) = if burst_cap == 0u64 {
+            (0u64, 0u64)
+        } else {
+            let (dirty, cached_hp, cached_hl) = std.sync.Shared.with(h.inner) { ri =>
+                (ri.atomics.hook_dirty.load(.Acquire) != 0u32, ri.atomics.hook_buf_va.load(.Acquire), ri.atomics.hook_buf_len.load(.Acquire))
+            }
+            if !dirty {
+                (cached_hp, cached_hl)
+            } else {
+                with_meta(h) { mut m =>
+                    let pair = ensure_hook_buffer_meta(mut m, ps)
+                    publish_hook_buf_atomic(h, pair.0, pair.1)
+                    pair
+                }
+            }
+        }
+        if kuser_va != 0u64 {
+            maybe_refresh_kuser_at(h, now_ns)
+        }
+        if burst_cap == 0u64 {
+            let rip_sym = symbolize_addr(h, cpu.rip)
+            match tripped {
+                .Timeout => {
+                    emit_stderr_line("TIMEOUT exceeded at $rip_sym")
+                    return .Stopped(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout at $rip_sym" })
+                }
+                _ => {
+                    emit_stderr_line("STEP_LIMIT reached at $rip_sym")
+                    return .Stopped(.Fault { exit_code: EXIT_TIMEOUT, reason: "step limit at $rip_sym" })
+                }
+            }
+        }
+
+        let burst_cpu_count = runner_cpu_count(h)
+        let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_BURST)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_GS_BASE, teb)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SENTINEL, sentinel)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_STEP_LIMIT, burst_cap)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_TSO, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_HOOK_PTR, hook_ptr)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_HOOK_LEN, hook_len)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_CPU_COUNT, burst_cpu_count.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OUT_TAG, STOP_STEP_LIMIT)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OUT_STEPS, 0u64)
+
+        let guard = try port_signals.with_fault_trap(
+            trap_addr,
+            port_signals.SIG_MASK_ALL,
+            RunnerSyms.burst(),
+            pkt_addr,
+        )
+        match guard {
+            .Err(sig_err) => {
+                emit_stderr_line("error: fault trap failed: $sig_err")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
+            }
+            .Ok(.Faulted(fault)) => {
+                let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
+                let ran_steps = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS)
+                pending_steps += ran_steps
+                if handle_guest_hw_fault(
+                    h, mut cpu, fault, fault.access_kind == .Write, teb, sentinel, orig_rsp, ps, page.0 + BP_OFF_SUBPAGE_TMP, burst_cpu_count, ran_steps, mut last_fault_rip, mut consec_faults, mut pending_steps,
+                ) is .Some(done) {
+                    return done
+                }
+                continue
+            }
+            .Ok(.Ok(_)) => {}
+        }
+
+        let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
+        let tag = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_TAG)
+        let ran_steps = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS)
+        let out_a = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_A)
+        let out_b = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_B)
+        let out_c = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_C)
+        let out_d = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_D)
+        pending_steps += ran_steps
+        if ran_steps > 0u64 {
+            consec_faults = 0u32
+        }
+
+        if tag == STOP_STEP_LIMIT {
+            continue
+        }
+        if tag == STOP_RETURNED {
+            cpu.write_gpr(.RSP, orig_rsp)
+            return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
+        }
+        if tag == STOP_HOST_CALL {
+            let target_va = out_a
+            let return_rip = out_b
+            let call_rip = out_c
+            if handle_host_call_result(h, ext_v, target_va, return_rip, call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
+                return done
+            }
+            continue
+        }
+        if tag == STOP_UNIMPL_INSN {
+            let ff_code = win32_abi_core.STATUS_STACK_BUFFER_OVERRUN.cast_unsigned()
+            if out_c == ff_code.to_u64() {
+                let ff_args: [u64; 15] = [0u64; 15]
+                ff_args[0] = cpu.gpr[x86_cpu.GPR_RCX]
+                match try_dispatch_runtime_exception(h, mut cpu, ff_code, win32_abi_core.EXCEPTION_NONCONTINUABLE, 1u32, ff_args, orig_rsp, sentinel, false) {
+                    .Resumed => continue
+                    .Done(r) => return r
+                    .Unhandled => {
+                        let sym = symbolize_addr(h, out_a)
+                        emit_stderr_line("FAULT STATUS_STACK_BUFFER_OVERRUN rip=$sym code=${ff_args[0]}")
+                        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "STATUS_STACK_BUFFER_OVERRUN at $sym" })
+                    }
+                }
+            }
+            let mn_name = match x86_ir.Mnemonic.from_u16((out_b & 0xFFFFu64).to_u16()) {
+                .Some(mn) => mn.to_name()
+                .None => "#$out_b"
+            }
+            if handle_unimpl_op_stop(h, out_a, mn_name, mut cpu) is .Some(done) {
+                return done
+            }
+            continue
+        }
+        if tag == STOP_UD2 || tag == STOP_DECODE_ERR {
+            let decode_err: Option<x86_decode_mini.DecodeError> = if tag == STOP_UD2 {
+                .None
+            } else {
+                .Some(burst_decode_error(out_a, out_b, out_d))
+            }
+            if handle_instruction_fault(h, mut cpu, out_a, decode_err, page.0 + BP_OFF_SUBPAGE_TMP, orig_rsp, sentinel) is .Some(done) {
+                return done
+            }
+            continue
+        }
+        if tag == STOP_SYSCALL {
+            let num = cpu.gpr[x86_cpu.GPR_RAX]
+            handle_syscall_stop(h, num, out_a, out_b, mut cpu)
+            continue
+        }
+        if tag == STOP_BREAKPOINT {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_BREAKPOINT, 0u32, 1u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
+            let sym = symbolize_addr(h, out_a)
+            emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
+        }
+        if tag == STOP_DIVIDE_ERROR {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_DIVIDE_BY_ZERO, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
+            let sym = symbolize_addr(h, out_a)
+            emit_stderr_line("FAULT EXCEPTION_INT_DIVIDE_BY_ZERO rip=$sym")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_DIVIDE_BY_ZERO at $sym" })
+        }
+        if tag == STOP_DIVIDE_OVERFLOW {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_OVERFLOW, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
+            let sym = symbolize_addr(h, out_a)
+            emit_stderr_line("FAULT EXCEPTION_INT_OVERFLOW rip=$sym")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_OVERFLOW at $sym" })
+        }
+        if tag == STOP_GP {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
+            let sym = symbolize_addr(h, out_a)
+            emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION (GP) rip=$sym")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
+        }
+        let ea: [u64; 15] = [0u64; 15]
+        ea[1] = out_a
+        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+            .Resumed => continue
+            .Done(r) => return r
+            .Unhandled => {}
+        }
+        let sym = symbolize_addr(h, out_c)
+        let addr_hex = win32_abi_core.format_hex_u64(out_a)
+        emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION addr=$addr_hex rip=$sym")
+        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION addr=$addr_hex at $sym" })
+    }
+}

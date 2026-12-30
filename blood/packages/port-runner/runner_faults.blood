@@ -1,0 +1,1776 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Fault-trapped call support, diagnostics and fault handling.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Fault-trapped guest call loop (`run_guest_call`)
+// ---------------------------------------------------------------------------
+
+/// Recover the same typed error used by the JIT from the interpreter stop
+/// packet. Keep the diagnostic and the exception decision common to both.
+priv fn burst_decode_error(rip: u64, tag: u64, detail: u64) -> x86_decode_mini.DecodeError {
+    match tag {
+        DEC_ERR_TRUNCATED => .Truncated {
+            rip, need: (detail & 0xFFu64).to_u8(), have: ((detail >> 8u64) & 0xFFu64).to_u8(),
+        }
+        DEC_ERR_TOO_LONG => .TooLong { rip }
+        DEC_ERR_UNSUPPORTED => .UnsupportedOpcode {
+            rip
+            prefix: (detail & 0xFFu64).to_u8()
+            opcode: ((detail >> 8u64) & 0xFFu64).to_u8()
+            opcode2: ((detail >> 16u64) & 0xFFu64).to_u8()
+            has_0f: (detail >> 24u64) != 0u64
+        }
+        DEC_ERR_INVALID_MODRM => .InvalidModRm { rip }
+        DEC_ERR_INVALID_LOCK => .InvalidLock { rip }
+        _ => .Empty
+    }
+}
+
+priv fn current_jit_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let t = port_guest_mem.thr_self_id()
+    if t == 0u64 { 1u64 } else { t }
+}
+
+priv fn has_jit_engine(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if RunnerThreadLocal.has_jit() is .Some(b) {
+        return b
+    }
+    let tid = current_jit_tid()
+    with_jit_engines(h) { mut tbl => tbl.contains(tid) }
+}
+
+priv fn take_jit_engine(h: RunnerHandle) -> Vec<RunnerJitSlot> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if RunnerThreadLocal.take_jit() is .Some(slot_vec) {
+        return move slot_vec
+    }
+    let tid = current_jit_tid()
+    with_jit_engines(h) { mut tbl => tbl.remove(tid) ?? [] }
+}
+
+priv fn put_jit_slot(h: RunnerHandle, move slot: Vec<RunnerJitSlot>) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if slot.is_empty() {
+        return
+    }
+    let rem = RunnerThreadLocal.put_jit(move slot)
+    if rem.is_empty() {
+        return
+    }
+    let tid = current_jit_tid()
+    with_jit_engines(h) { mut tbl =>
+        tbl.insert(tid, std.mem.replace(mut rem, []))
+    }
+}
+
+priv fn mark_teb_tls_registered(h: RunnerHandle, cur_teb: u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if RunnerThreadLocal.set_teb_tls_registered(cur_teb) {
+        return
+    }
+    let tid = current_jit_tid()
+    with_jit_engines(h) { mut tbl =>
+        if tbl.remove(tid) is .Some(s) {
+            if !s.is_empty() {
+                s[0].teb_tls_registered = cur_teb
+            }
+            tbl.insert(tid, move s)
+        }
+    }
+}
+
+priv fn put_jit_engine(
+    h: RunnerHandle,
+    move eng: x86_exec.ExecEngine,
+    move ft: RunnerFastThunkCfg,
+) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let tid = current_jit_tid()
+    let synced = with_meta(h) { mut m => m.jit_synced_hooks.lookup(tid) ?? 0u64 }
+    let (init_cgen, init_iseq) = load_code_inv_cursor(h)
+    let boxed: Vec<RunnerJitSlot> = Vec.with_capacity(1u64)
+    boxed.push(RunnerJitSlot {
+        eng: move eng
+        leaf_k32: Map.new()
+        leaf_crt: Map.new()
+        d3d12_thunks: Set.new()
+        hooks_synced: synced
+        leaf_synced: 0u64
+        leaf_crt_synced: 0u64
+        d3d12_synced: 0u64
+        last_decode_code_gen: init_cgen
+        seen_inv_seq: init_iseq
+        teb_tls_registered: 0u64
+        ft: move ft
+        fast_thunk_tls_mask_synced: 0u64
+    })
+    put_jit_slot(h, move boxed)
+}
+
+priv fn host_has_lse2_tso() -> bool needs { port_guest_mem.GuestMemSys } {
+    let feats = port_guest_mem.cpu_features()
+    (feats & port_guest_mem.CPU_FEAT_LSE2) != 0u32
+        && (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
+}
+
+/// Resolve `RunnerAotFlags` with explicit CLI precedence over
+/// `PORT_AOT_OPT` / `PORT_AOT_LSE2`, falling back to `default_lse2` for
+/// `lse2_tso` and `false` for `opt_region`.
+priv fn resolve_aot_flags_with_defaults(
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
+    default_lse2: bool,
+    default_opt: bool,
+) -> x86_aot_cache.RunnerAotFlags {
+    x86_aot_cache.RunnerAotFlags {
+        lse2_tso: cfg.aot_lse2 ?? (env.aot_lse2 ?? default_lse2)
+        opt_region: cfg.aot_opt ?? (env.aot_opt ?? default_opt)
+    }
+}
+
+priv fn resolve_aot_flags_with_default(
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
+    default_lse2: bool,
+) -> x86_aot_cache.RunnerAotFlags {
+    resolve_aot_flags_with_defaults(cfg, env, default_lse2, false)
+}
+
+/// Resolve `RunnerAotFlags` for the current host.
+///
+/// Defaults `lse2_tso = true` when the host advertises `FEAT_LSE2 + FEAT_LRCPC2`
+/// (matching Rust `port-runner`), except for `--emit-static-o` which defaults to
+/// `false` because hardened-runtime static signed `__TEXT` without `allow-jit`
+/// cannot patch `STATIC_AOT_MOD_HAS_LSE2_RELOCS` / repeat `SIGBUS` traps in place.
+/// Defaults `opt_region = true` for `--emit-static-o` (explicit `--no-aot-opt` or
+/// `PORT_AOT_OPT=0` still disables it).
+/// Resolve `PORT_AOT_CPU_FEATS=portable|host` into the ARM64 feature bitmask
+/// passed to `x86_aot_cache.RunnerAotFlags.cpu_feats`. Defaults to `0` (`portable`);
+/// `"host"` enables only the host-supported subset of Apple-Silicon baseline
+/// `CRC32|AES|PMULL|SHA1|SHA256`.
+priv fn resolve_aot_cpu_feats(raw: Option<str>, host_feats: u32) -> u32 {
+    let .Some(s) = raw else { return 0u32 }
+    if port_manifest.to_ascii_lower(s.trim()) == "host" {
+        host_feats & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS
+    } else {
+        0u32
+    }
+}
+
+priv fn resolve_aot_flags(
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
+) -> x86_aot_cache.RunnerAotFlags needs { port_guest_mem.GuestMemSys } {
+    let default_lse2 = cfg.emit_static_o.is_none() && host_has_lse2_tso()
+    let default_opt = cfg.emit_static_o.is_some()
+    let flags = resolve_aot_flags_with_defaults(cfg, env, default_lse2, default_opt)
+    flags.cpu_feats = resolve_aot_cpu_feats(env.aot_cpu_feats, port_guest_mem.cpu_features())
+    flags
+}
+
+/// Resolve whether runtime JIT enables `lse2_tso`. Defaults to `true` when the
+/// host supports `FEAT_LSE2 + FEAT_LRCPC2` and `port_signals` is installed;
+/// explicit `PORT_JIT_LSE2=0` disables it.
+priv fn resolve_runner_lse2(env_override: Option<bool>) -> bool needs { port_guest_mem.GuestMemSys } {
+    match env_override {
+        .Some(false) => false
+        .Some(true) | .None => host_has_lse2_tso() && port_signals.is_installed()
+    }
+}
+
+priv fn fast_thunk_kind_for_k32(id: u32) -> Option<x86_jit.FastThunkKind> {
+    match id {
+        win32_kernel32.EXP_GET_CURRENT_THREAD_ID => .Some(.GetCurrentThreadId)
+        win32_kernel32.EXP_GET_CURRENT_PROCESS_ID => .Some(.GetCurrentProcessId)
+        win32_kernel32.EXP_GET_LAST_ERROR => .Some(.GetLastError)
+        win32_kernel32.EXP_SET_LAST_ERROR => .Some(.SetLastError)
+        win32_kernel32.EXP_TLS_GET_VALUE => .Some(.TlsGetValue)
+        win32_kernel32.EXP_TLS_SET_VALUE => .Some(.TlsSetValue)
+        win32_kernel32.EXP_QUERY_PERF_COUNTER => .Some(.QueryPerformanceCounter)
+        win32_kernel32.EXP_QUERY_PERF_FREQUENCY => .Some(.QueryPerformanceFrequency)
+        win32_kernel32.EXP_GET_TICK_COUNT => .Some(.GetTickCount)
+        win32_kernel32.EXP_GET_TICK_COUNT64 => .Some(.GetTickCount64)
+        win32_kernel32.EXP_ENTER_CRITSEC => .Some(.EnterCriticalSection)
+        win32_kernel32.EXP_LEAVE_CRITSEC => .Some(.LeaveCriticalSection)
+        win32_kernel32.EXP_TRY_ENTER_CRITSEC => .Some(.TryEnterCriticalSection)
+        win32_kernel32.EXP_ACQUIRE_SRW_EXCL => .Some(.AcquireSRWLockExclusive)
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL => .Some(.TryAcquireSRWLockExclusive)
+        win32_kernel32.EXP_RELEASE_SRW_EXCL => .Some(.ReleaseSRWLockExclusive)
+        win32_kernel32.EXP_ACQUIRE_SRW_SHARED => .Some(.AcquireSRWLockShared)
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED => .Some(.TryAcquireSRWLockShared)
+        win32_kernel32.EXP_RELEASE_SRW_SHARED => .Some(.ReleaseSRWLockShared)
+        win32_kernel32.EXP_SWITCH_TO_THREAD => .Some(.SwitchToThread)
+        win32_kernel32.EXP_GET_CURRENT_PROCESS => .Some(.GetCurrentProcess)
+        win32_kernel32.EXP_GET_CURRENT_PROCESSOR_NUMBER => .Some(.GetCurrentProcessorNumber)
+        win32_kernel32.EXP_ENCODE_POINTER => .Some(.EncodePointer)
+        win32_kernel32.EXP_DECODE_POINTER => .Some(.DecodePointer)
+        _ => .None
+    }
+}
+
+/// Only map `ntdll` exports whose return-value ABI matches `x86_jit.FastThunkKind`
+/// exactly (`RtlEnterCriticalSection`, `RtlLeaveCriticalSection`, and
+/// `NtYieldExecution` return `NTSTATUS`, whereas the `void`/`BOOL` fast thunks
+/// leave `RAX` untouched or return `1`).
+priv fn fast_thunk_kind_for_ntdll(id: u32) -> Option<x86_jit.FastThunkKind> {
+    match id {
+        win32_ntdll.EXP_RTL_ENTER_CRITSEC => .Some(.RtlEnterCriticalSection)
+        win32_ntdll.EXP_RTL_LEAVE_CRITSEC => .Some(.RtlLeaveCriticalSection)
+        win32_ntdll.EXP_RTL_TRY_ENTER_CRITSEC => .Some(.TryEnterCriticalSection)
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_EXCL => .Some(.AcquireSRWLockExclusive)
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL => .Some(.TryAcquireSRWLockExclusive)
+        win32_ntdll.EXP_RTL_RELEASE_SRW_EXCL => .Some(.ReleaseSRWLockExclusive)
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_SHARED => .Some(.AcquireSRWLockShared)
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_SHARED => .Some(.TryAcquireSRWLockShared)
+        win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED => .Some(.ReleaseSRWLockShared)
+        win32_ntdll.EXP_NT_YIELD_EXECUTION => .Some(.NtYieldExecution)
+        win32_ntdll.EXP_NT_GET_CURRENT_PROCESSOR_NUMBER => .Some(.GetCurrentProcessorNumber)
+        _ => .None
+    }
+}
+
+priv fn fast_thunk_kind_for_crt(id: u32) -> Option<x86_jit.FastThunkKind> {
+    match id {
+        win32_crt.EXP_CEIL => .Some(.Ceil)
+        win32_crt.EXP_CEILF => .Some(.Ceilf)
+        win32_crt.EXP_ISNAN => .Some(.Isnan)
+        win32_crt.EXP_FLOORF => .Some(.Floorf)
+        win32_crt.EXP_FMAXF => .Some(.Fmaxf)
+        win32_crt.EXP_FMINF => .Some(.Fminf)
+        win32_crt.EXP_ROUNDF => .Some(.Roundf)
+        win32_crt.EXP_TOLOWER => .Some(.Tolower)
+        _ => .None
+    }
+}
+
+priv fn fast_thunk_kind_for_winmm(id: u32) -> Option<x86_jit.FastThunkKind> {
+    if id.to_u64() == win32_winmm.Export.TimeGetTime.index() {
+        .Some(.TimeGetTime)
+    } else {
+        .None
+    }
+}
+
+priv fn fast_thunk_kind_for_msvcp(id: u32) -> Option<x86_jit.FastThunkKind> {
+    match id {
+        win32_msvcp.EXP_THRD_ID => .Some(.ThrdId)
+        win32_msvcp.EXP_THRD_YIELD => .Some(.ThrdYield)
+        _ => .None
+    }
+}
+
+priv fn fast_thunk_kind_for_target(target_va: u64) -> Option<x86_jit.FastThunkKind> {
+    if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+        return fast_thunk_kind_for_k32(kid.to_u32())
+    }
+    if band_slot(target_va, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()) is .Some(nid) {
+        return fast_thunk_kind_for_ntdll(nid.to_u32())
+    }
+    if band_slot(target_va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+        return fast_thunk_kind_for_crt(cid.to_u32())
+    }
+    if band_slot(target_va, BAND_WINMM_BASE, win32_winmm.WINMM_EXPORT_COUNT) is .Some(wid) {
+        return fast_thunk_kind_for_winmm(wid.to_u32())
+    }
+    if win32_msvcp.export_id_from_token(target_va) is .Some(mid) {
+        return fast_thunk_kind_for_msvcp(mid)
+    }
+    .None
+}
+
+priv fn resolve_fast_thunks_enabled(env_override: Option<bool>, verbose: bool) -> bool {
+    match env_override {
+        .Some(b) => b
+        .None => !verbose
+    }
+}
+
+priv fn static_fast_thunk_addr_for(addrs: [u64], kind: x86_jit.FastThunkKind) -> u64 {
+    let idx = kind.to_index().to_u64()
+    if idx < addrs.len() { addrs[idx] } else { 0u64 }
+}
+
+priv fn resolve_static_fast_thunk_addrs(code_base: u64) -> (Vec<u64>, bool) needs { port_guest_mem.GuestMemSys } {
+    let count = x86_jit.FAST_THUNK_COUNT.to_u64()
+    let addrs: Vec<u64> = Vec.with_capacity(count)
+    let k: u64 = 0u64
+    while k < count {
+        addrs.push(0u64)
+        k += 1u64
+    }
+    if code_base == 0u64 {
+        return (move addrs, false)
+    }
+    let any = false
+    for i in 0u32..x86_jit.FAST_THUNK_COUNT {
+        let idx = i.to_u64()
+        if idx < addrs.len() {
+            if x86_jit.FastThunkKind.from_index(i) is .Some(kind) {
+                let host_addr = x86_jit.read_static_fast_thunk_addr(code_base, kind)
+                if host_addr != 0u64 {
+                    addrs[idx] = host_addr
+                    any = true
+                }
+            }
+        }
+    }
+    (move addrs, any)
+}
+
+priv fn register_one_runner_fast_thunk(
+    guest_va: u64,
+    kind: x86_jit.FastThunkKind,
+    aot_only: bool,
+    static_addrs: [u64],
+) -> bool needs { RunnerJitObs } {
+    if aot_only {
+        let host_addr = static_fast_thunk_addr_for(static_addrs, kind)
+        if host_addr != 0u64 {
+            RunnerJitObs.register_static_fast_thunk(guest_va, host_addr, kind)
+            return true
+        }
+        return false
+    }
+    RunnerJitObs.register_fast_thunk(guest_va, kind)
+    true
+}
+
+priv fn configure_runner_jit_obs_fast_thunks(
+    h: RunnerHandle,
+    aot_only: bool,
+) -> RunnerFastThunkCfg needs { port_guest_mem.GuestMemSys, RunnerJitObs } {
+    let (ft_enabled, aot_only_atom, static_ft_base, pid, pointer_cookie, ft_len) = std.sync.Shared.with(h.inner) { ri =>
+        (
+            ri.atomics.fast_thunks_enabled.load(.Acquire) != 0u32,
+            ri.atomics.aot_only.load(.Acquire) != 0u32,
+            ri.atomics.static_fast_thunk_code_base.load(.Acquire),
+            ri.atomics.guest_pid.load(.Acquire),
+            ri.atomics.pointer_cookie.load(.Acquire),
+            ri.atomics.fast_thunk_entries_len.load(.Acquire),
+        )
+    }
+    let is_aot_only = aot_only || aot_only_atom
+    if !ft_enabled || (is_aot_only && static_ft_base == 0u64) {
+        return RunnerFastThunkCfg { aot_only: is_aot_only }
+    }
+    let entries: Vec<(u64, x86_jit.FastThunkKind)> = if ft_len > 0u64 {
+        with_meta(h) { mut m => m.fast_thunk_entries.clone() }
+    } else {
+        Vec<(u64, x86_jit.FastThunkKind)>.new()
+    }
+    let static_addrs: Vec<u64> = []
+    let static_base: u64 = 0u64
+    if is_aot_only {
+        let (resolved, any) = resolve_static_fast_thunk_addrs(static_ft_base)
+        if !any {
+            return RunnerFastThunkCfg {
+                aot_only: true
+                static_base: static_ft_base
+            }
+        }
+        static_addrs = move resolved
+        static_base = static_ft_base
+    }
+    RunnerJitObs.set_fast_thunk_pid(pid)
+    RunnerJitObs.set_fast_thunk_pointer_cookie(pointer_cookie)
+    let raw_freq = port_guest_mem.cntfrq()
+    RunnerJitObs.set_fast_thunk_qpc_freq(if raw_freq == 0u64 { 1u64 } else { raw_freq })
+    // Keep TLS mask at 0 until the thread's TEB is registered with `win32_kernel32`
+    // (`teb_tls_registered == teb`) so `TlsFree`/`TlsAlloc` reuse clears its slots.
+    RunnerJitObs.set_fast_thunk_tls_mask(0u64)
+    let registered_count: u64 = 0u64
+    let k32_ids: [u32; 24] = [
+        win32_kernel32.EXP_GET_CURRENT_THREAD_ID,
+        win32_kernel32.EXP_GET_CURRENT_PROCESS_ID,
+        win32_kernel32.EXP_GET_LAST_ERROR,
+        win32_kernel32.EXP_SET_LAST_ERROR,
+        win32_kernel32.EXP_TLS_GET_VALUE,
+        win32_kernel32.EXP_TLS_SET_VALUE,
+        win32_kernel32.EXP_QUERY_PERF_COUNTER,
+        win32_kernel32.EXP_QUERY_PERF_FREQUENCY,
+        win32_kernel32.EXP_GET_TICK_COUNT,
+        win32_kernel32.EXP_GET_TICK_COUNT64,
+        win32_kernel32.EXP_ENTER_CRITSEC,
+        win32_kernel32.EXP_LEAVE_CRITSEC,
+        win32_kernel32.EXP_TRY_ENTER_CRITSEC,
+        win32_kernel32.EXP_ACQUIRE_SRW_EXCL,
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL,
+        win32_kernel32.EXP_RELEASE_SRW_EXCL,
+        win32_kernel32.EXP_ACQUIRE_SRW_SHARED,
+        win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED,
+        win32_kernel32.EXP_RELEASE_SRW_SHARED,
+        win32_kernel32.EXP_SWITCH_TO_THREAD,
+        win32_kernel32.EXP_GET_CURRENT_PROCESS,
+        win32_kernel32.EXP_GET_CURRENT_PROCESSOR_NUMBER,
+        win32_kernel32.EXP_ENCODE_POINTER,
+        win32_kernel32.EXP_DECODE_POINTER,
+    ]
+    for id in k32_ids {
+        if fast_thunk_kind_for_k32(id) is .Some(kind) {
+            if register_one_runner_fast_thunk(BAND_KERNEL32_BASE + id.to_u64() * BAND_STRIDE, kind, is_aot_only, static_addrs) {
+                registered_count += 1u64
+            }
+        }
+    }
+    let nt_ids: [u32; 11] = [
+        win32_ntdll.EXP_RTL_ENTER_CRITSEC,
+        win32_ntdll.EXP_RTL_LEAVE_CRITSEC,
+        win32_ntdll.EXP_RTL_TRY_ENTER_CRITSEC,
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_EXCL,
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL,
+        win32_ntdll.EXP_RTL_RELEASE_SRW_EXCL,
+        win32_ntdll.EXP_RTL_ACQUIRE_SRW_SHARED,
+        win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_SHARED,
+        win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED,
+        win32_ntdll.EXP_NT_YIELD_EXECUTION,
+        win32_ntdll.EXP_NT_GET_CURRENT_PROCESSOR_NUMBER,
+    ]
+    for id in nt_ids {
+        if fast_thunk_kind_for_ntdll(id) is .Some(kind) {
+            if register_one_runner_fast_thunk(BAND_NTDLL_BASE + id.to_u64() * BAND_STRIDE, kind, is_aot_only, static_addrs) {
+                registered_count += 1u64
+            }
+        }
+    }
+    let crt_ids: [u32; 8] = [
+        win32_crt.EXP_CEIL,
+        win32_crt.EXP_CEILF,
+        win32_crt.EXP_ISNAN,
+        win32_crt.EXP_FLOORF,
+        win32_crt.EXP_FMAXF,
+        win32_crt.EXP_FMINF,
+        win32_crt.EXP_ROUNDF,
+        win32_crt.EXP_TOLOWER,
+    ]
+    for id in crt_ids {
+        if fast_thunk_kind_for_crt(id) is .Some(kind) {
+            if register_one_runner_fast_thunk(BAND_CRT_BASE + id.to_u64() * BAND_STRIDE, kind, is_aot_only, static_addrs) {
+                registered_count += 1u64
+            }
+        }
+    }
+    if register_one_runner_fast_thunk(
+        BAND_WINMM_BASE + win32_winmm.Export.TimeGetTime.index() * BAND_STRIDE,
+        .TimeGetTime,
+        is_aot_only,
+        static_addrs,
+    ) {
+        registered_count += 1u64
+    }
+    if register_one_runner_fast_thunk(
+        win32_msvcp.export_token(win32_msvcp.EXP_THRD_ID),
+        .ThrdId,
+        is_aot_only,
+        static_addrs,
+    ) {
+        registered_count += 1u64
+    }
+    if register_one_runner_fast_thunk(
+        win32_msvcp.export_token(win32_msvcp.EXP_THRD_YIELD),
+        .ThrdYield,
+        is_aot_only,
+        static_addrs,
+    ) {
+        registered_count += 1u64
+    }
+    let n = entries.len()
+    for pair in entries {
+        if register_one_runner_fast_thunk(pair.0, pair.1, is_aot_only, static_addrs) {
+            registered_count += 1u64
+        }
+    }
+    RunnerFastThunkCfg {
+        enabled: true
+        synced: n
+        aot_only: is_aot_only
+        static_base
+        static_addrs: move static_addrs
+        registered_count
+    }
+}
+
+priv fn configure_runner_jit_fast_thunks(
+    h: RunnerHandle,
+    st: x86_jit_exec.JitExecState,
+    aot_only: bool,
+) -> RunnerFastThunkCfg needs { port_guest_mem.GuestMemSys } {
+    let is_aot_only = aot_only || std.sync.Shared.with(h.inner) { ri => ri.atomics.aot_only.load(.Acquire) != 0u32 }
+    provide { RunnerJitObsLive(st.share(), is_aot_only) } {
+        configure_runner_jit_obs_fast_thunks(h, is_aot_only)
+    }
+}
+
+priv fn sync_runner_jit_fast_thunks_for_burst(
+    h: RunnerHandle,
+    mut jslot: RunnerJitSlot,
+    teb: u64,
+    ft_total: u64,
+    active_sft_base: u64,
+) needs { port_guest_mem.GuestMemSys, RunnerJitObs } {
+    // Pick up a bank-0 static fast-thunk table captured by a late `LoadLibrary`
+    // (`load_aot_for_runner_modules`) after this thread created its `JitExecState`.
+    if jslot.ft.aot_only && jslot.ft.static_base == 0u64 && active_sft_base != 0u64 {
+        jslot.ft = configure_runner_jit_obs_fast_thunks(h, true)
+        jslot.fast_thunk_tls_mask_synced = 0u64
+    }
+    if !jslot.ft.enabled {
+        return
+    }
+    if jslot.ft.synced < ft_total {
+        let need_ft = jslot.ft.synced
+        let ft_delta: Vec<(u64, x86_jit.FastThunkKind)> = with_meta(h) { mut m =>
+            if need_ft >= m.fast_thunk_entries.len() {
+                return Vec<(u64, x86_jit.FastThunkKind)>.new()
+            }
+            let out: Vec<(u64, x86_jit.FastThunkKind)> = Vec.with_capacity(m.fast_thunk_entries.len() - need_ft)
+            let i = need_ft
+            while i < m.fast_thunk_entries.len() {
+                out.push(m.fast_thunk_entries[i])
+                i += 1u64
+            }
+            out
+        }
+        for pair in ft_delta {
+            let _ = register_one_runner_fast_thunk(pair.0, pair.1, jslot.ft.aot_only, jslot.ft.static_addrs)
+            jslot.ft.synced += 1u64
+        }
+    }
+    let want_tls_mask: u64 = if teb != 0u64 && jslot.teb_tls_registered == teb {
+        std.sync.Shared.with(h.inner) { ri => ri.tls_alloc_mask_lo.load(.Acquire) }
+    } else {
+        0u64
+    }
+    if want_tls_mask != jslot.fast_thunk_tls_mask_synced {
+        RunnerJitObs.set_fast_thunk_tls_mask(want_tls_mask)
+        jslot.fast_thunk_tls_mask_synced = want_tls_mask
+    }
+}
+
+priv fn attach_runner_jit_helpers(st: x86_jit_exec.JitExecState, pin_ymm_hi: bool) needs { RunnerSyms } {
+    st.set_sys_helpers(std.ffi.CFn.raw(RunnerSyms.sys_helper()))
+    if !pin_ymm_hi {
+        st.set_avx512_helper(std.ffi.CFn.raw(RunnerSyms.avx512_helper()))
+    }
+}
+
+priv fn make_runner_jit_state(
+    aot_only: bool,
+    ic_cap: u32,
+    use_lse2: bool,
+) -> x86_jit_exec.JitExecState needs { port_guest_mem.GuestMemSys } {
+    let feats = port_guest_mem.cpu_features()
+    let eff_lse2 = use_lse2
+        && (feats & port_guest_mem.CPU_FEAT_LSE2) != 0u32
+        && (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
+    let run_cfg = x86_jit.JitRunConfig.default()
+    run_cfg.opts = x86_aot_cache.runner_aot_jit_opts_with_lse2(eff_lse2)
+    run_cfg.opts.cpu_feats = feats
+    let has_afp = (feats & port_guest_mem.CPU_FEAT_AFP) != 0u32
+    let cfg = x86_jit_exec.JitExecConfig {
+        run: run_cfg
+        chaining: .Enabled
+        ext: .Enabled
+        ic_capacity: if aot_only { 0u32 } else { ic_cap }
+        hot_threshold: if aot_only { 0u32 } else { 2u32 }
+        has_afp
+    }
+    let st = x86_jit_exec.JitExecState.with_exec_config(cfg)
+    st.set_has_afp(has_afp)
+    st.set_cpu_feats(feats)
+    st.set_lse2_tso(eff_lse2)
+    st.set_pin_fpcr(true)
+    // Default `fast_thunk_tls_mask` in `x86-jit-exec` is `u64::MAX`; start at 0
+    // so unallocated or unregistered-TEB slots always bail to the host.
+    st.set_fast_thunk_tls_mask(0u64)
+    st
+}
+
+priv fn make_runner_jit_engine(
+    h: RunnerHandle,
+    teb_va: u64,
+    decode_cap: u64,
+) -> x86_exec.ExecEngine needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } fails { x86_exec.ExecError } {
+    let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+    eng.enable_fast_loops(runner_interp_loops(h))
+    let ia_vars: Vec<(str, str)> = if runner_interp_arm64(h) {
+        [("PORT_INTERP_ARM64", "1")]
+    } else {
+        []
+    }
+    let _ = provide { port_runner_config.SnapshotEnv(move ia_vars) } {
+        eng.configure_interp_arm64_from_env()
+    }
+    eng.enable_interp_hw_tso(runner_interp_hw_tso(h))
+    eng.cache = x86_exec.DecodeCache.with_capacity(decode_cap)
+    let cpu_count = runner_cpu_count(h)
+    let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
+    eng_ictx.tso = true
+    eng_ictx.features = runner_cpuid_features()
+    eng_ictx.topo = x86_cpu.CpuTopology.with_cores(cpu_count)
+    eng.set_interp_ctx(move eng_ictx)
+    for va in all_dispatch_vas() {
+        let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+    }
+    let cur_tid = current_jit_tid()
+    with_meta(h) { mut m => let _ = m.jit_synced_hooks.remove(cur_tid) }
+    sync_jit_hooks(h, mut eng)
+    eng
+}
+
+priv fn sync_jit_hooks(h: RunnerHandle, mut eng: x86_exec.ExecEngine) needs { port_guest_mem.GuestMemSys } {
+    let tid = current_jit_tid()
+    let pending: Vec<u64> = with_meta(h) { mut m =>
+        let start = m.jit_synced_hooks.lookup(tid) ?? 0u64
+        let total = m.hook_vas.len()
+        if start >= total {
+            return []
+        }
+        let out: Vec<u64> = Vec.with_capacity(total - start)
+        let i = start
+        while i < total {
+            out.push(m.hook_vas[i])
+            i += 1u64
+        }
+        m.jit_synced_hooks.insert(tid, total)
+        out
+    }
+    for va in pending {
+        if !eng.hooks.is_host_target(va) {
+            let _ = (try eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+        }
+    }
+}
+
+priv fn destroy_jit_engine(
+    h: RunnerHandle,
+) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner, RunnerThreadLocal } {
+    let tid = current_jit_tid()
+    with_meta(h) { mut m => let _ = m.jit_synced_hooks.remove(tid) }
+    let eng_vec = take_jit_engine(h)
+    if !eng_vec.is_empty() {
+        let _ = (try eng_vec[0].eng.destroy_jit()).is_ok()
+    }
+}
+
+priv fn format_decode_err_value(rip: u64, err: x86_decode_mini.DecodeError) -> str {
+    let hex = win32_abi_core.format_hex_u64(rip)
+    match err {
+        .Empty => "empty buffer at $hex"
+        .Truncated { need, have, .. } => "truncated opcode at $hex (need=$need, have=$have)"
+        .TooLong { .. } => "instruction too long at $hex"
+        .UnsupportedOpcode { prefix, opcode, opcode2, has_0f, .. } => {
+            let pfx_h = win32_abi_core.format_hex_u64(prefix.to_u64())
+            let op_h = win32_abi_core.format_hex_u64(opcode.to_u64())
+            let op2_h = win32_abi_core.format_hex_u64(opcode2.to_u64())
+            "unsupported opcode at $hex (prefix=$pfx_h, 0f=$has_0f, op=$op_h, op2=$op2_h)"
+        }
+        .InvalidModRm { .. } => "invalid ModRM at $hex"
+        .InvalidLock { .. } => "invalid LOCK prefix at $hex"
+    }
+}
+
+priv fn handle_host_call_result(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    target_va: u64,
+    return_rip: u64,
+    call_rip: u64,
+    cpu_addr: u64,
+    sentinel: u64,
+    orig_rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> Option<GuestCallResult> needs { RunnerHostServices, RunnerBaseLayers } {
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    match dispatch_host_call(h, ext_v, target_va, return_rip, call_rip, mut cpu) {
+        .Continue { rax } => {
+            cpu.write_gpr(.RAX, rax)
+            cpu.rip = return_rip
+            if return_rip == sentinel {
+                cpu.write_gpr(.RSP, orig_rsp)
+                return .Some(.Returned { rax })
+            }
+            .None
+        }
+        .ContinueCpu => {
+            if cpu.rip == sentinel {
+                cpu.write_gpr(.RSP, orig_rsp)
+                return .Some(.Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] })
+            }
+            .None
+        }
+        .Stop(ps) => {
+            match ps {
+                .Unwind { target } => {
+                    if target.target_frame == 0u64 || target.target_frame <= orig_rsp {
+                        apply_unwind_target(mut cpu, target)
+                        eh_free_temp_unwind_page(h)
+                        meta_clear_pending(h)
+                        return .None
+                    }
+                    .Some(.Stopped(.Unwind { target }))
+                }
+                other => .Some(.Stopped(other))
+            }
+        }
+    }
+}
+
+/// Execute `entry_rip` under `ExecEngine` in `ExecMode.JitWithFallback` using
+/// the scoped `x86_exec.JitRunner` (`x86_jit_exec.JitRunnerLiveTrapped`).
+///
+/// The initial entry runs via `ExecEngine.call_guest_jit` (after a fault-trapped
+/// `PROT_NONE` frame probe); subsequent bursts after a `HostCall` or `StepLimit`
+/// resume via `x86_exec.JitRunner.run_burst` so `h.jit_engines` is unlocked across
+/// nested guest callbacks without pushing duplicate Win64 call frames.
+/// Synchronous hardware faults inside JIT/AOT bursts or the trapped cold-path
+/// interpreter are caught by `JitRunnerLiveTrapped` (flushing pinned GPRs,
+/// `XMM0..15`, live `NZCV`, and exact `guest_rip`) and routed via
+/// `handle_guest_hw_fault` (matching the interpreter loop's `PAGE_GUARD`,
+/// `MEM_WRITE_WATCH`, subpage emulation, and SEH/VEH dispatch).
+/// Host CPUID feature bits honestly supported end-to-end by `x86-decode-ext`
+/// and `x86-avx` (`CRC32` -> SSE 4.2 leaf 1 ECX bit 20). `SHA1`/`SHA256` and
+/// 256-bit VEX `VAES`/`VPCLMULQDQ` remain unadvertised until implemented.
+priv fn runner_cpuid_features() -> x86_cpu.HostFeatures needs { port_guest_mem.GuestMemSys } {
+    let cf = port_guest_mem.cpu_features()
+    let bits: u8 = 0u8
+    if (cf & port_guest_mem.CPU_FEAT_AES) != 0u32 { bits |= x86_cpu.HostFeatures.AES }
+    if (cf & port_guest_mem.CPU_FEAT_PMULL) != 0u32 { bits |= x86_cpu.HostFeatures.PMULL }
+    if (cf & port_guest_mem.CPU_FEAT_SHA1) != 0u32 { bits |= x86_cpu.HostFeatures.SHA1 }
+    if (cf & port_guest_mem.CPU_FEAT_SHA256) != 0u32 { bits |= x86_cpu.HostFeatures.SHA256 }
+    if (cf & port_guest_mem.CPU_FEAT_CRC32) != 0u32 { bits |= x86_cpu.HostFeatures.CRC32 }
+    x86_cpu.HostFeatures.from_bits(bits)
+}
+
+/// Execute the hottest lock-free, callback-free `kernel32.dll` leaf exports
+/// directly inside `run_guest_call_jit` without dropping `ExecEngine`, copying
+/// `x87`/`avx512` state, calling `Clock.now()`, or taking `h.meta`. Returns
+/// `.None` for contended locks or any other export so the full path runs.
+priv fn try_fast_leaf_k32(
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    tls_mask_lo: u64,
+    teb_tls_registered: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id == win32_kernel32.EXP_TLS_GET_VALUE {
+        if rcx < 64u64 && (tls_mask_lo & (1u64 << rcx)) != 0u64 {
+            let teb_va = win32_rt_base.tls_get_teb()
+            if teb_va != 0u64 {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+                return .Some(port_guest_mem.GuestMemSys.rd_u64(teb_va + win32_abi_core.TEB_TLS_SLOTS + rcx * 8u64))
+            }
+        }
+        return .None
+    }
+    if id == win32_kernel32.EXP_TLS_SET_VALUE {
+        if teb_tls_registered && rcx < 64u64 && (tls_mask_lo & (1u64 << rcx)) != 0u64 {
+            let teb_va = win32_rt_base.tls_get_teb()
+            if teb_va != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_TLS_SLOTS + rcx * 8u64, rdx)
+                return .Some(1u64)
+            }
+        }
+        return .None
+    }
+    if id == win32_kernel32.EXP_GET_LAST_ERROR {
+        return .Some(win32_kernel32.get_last_error().to_u64())
+    }
+    if id == win32_kernel32.EXP_SET_LAST_ERROR {
+        win32_kernel32.set_last_error((rcx & 0xFFFF_FFFFu64).to_u32())
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_GET_CURRENT_PROCESS_ID {
+        let teb_va = win32_rt_base.tls_get_teb()
+        if teb_va != 0u64 {
+            let pid = port_guest_mem.GuestMemSys.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS) & 0xFFFF_FFFFu64
+            if pid != 0u64 {
+                return .Some(pid)
+            }
+        }
+        return .None
+    }
+    if id == win32_kernel32.EXP_RELEASE_SRW_EXCL {
+        win32_kernel32.release_srw_lock_exclusive(rcx)
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_EXCL {
+        return if win32_kernel32.try_acquire_srw_lock_exclusive(rcx) != 0u32 { .Some(0u64) } else { .None }
+    }
+    if id == win32_kernel32.EXP_QUERY_PERF_COUNTER {
+        return .Some(win32_kernel32.query_performance_counter(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_GET_CURRENT_THREAD_ID {
+        return .Some(win32_kernel32.get_current_thread_id().to_u64())
+    }
+    if id == win32_kernel32.EXP_LEAVE_CRITSEC {
+        win32_kernel32.leave_critical_section(rcx)
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_ENTER_CRITSEC {
+        return if win32_kernel32.try_enter_critical_section(rcx) != 0u32 { .Some(0u64) } else { .None }
+    }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL {
+        return .Some(win32_kernel32.try_acquire_srw_lock_exclusive(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_TRY_ENTER_CRITSEC {
+        return .Some(win32_kernel32.try_enter_critical_section(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_RELEASE_SRW_SHARED {
+        win32_kernel32.release_srw_lock_shared(rcx)
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_SHARED {
+        return if win32_kernel32.try_acquire_srw_lock_shared(rcx) != 0u32 { .Some(0u64) } else { .None }
+    }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED {
+        return .Some(win32_kernel32.try_acquire_srw_lock_shared(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_GET_TICK_COUNT {
+        return .Some(win32_kernel32.get_tick_count().to_u64())
+    }
+    if id == win32_kernel32.EXP_GET_TICK_COUNT64 {
+        return .Some(win32_kernel32.get_tick_count64())
+    }
+    if id == win32_kernel32.EXP_SWITCH_TO_THREAD {
+        return .Some(win32_kernel32.switch_to_thread().to_u64())
+    }
+    .None
+}
+
+priv fn fast_leaf_k32_index(id: u32) -> Option<u64> {
+    if id == win32_kernel32.EXP_TLS_GET_VALUE { return .Some(0u64) }
+    if id == win32_kernel32.EXP_TLS_SET_VALUE { return .Some(1u64) }
+    if id == win32_kernel32.EXP_GET_LAST_ERROR { return .Some(2u64) }
+    if id == win32_kernel32.EXP_SET_LAST_ERROR { return .Some(3u64) }
+    if id == win32_kernel32.EXP_GET_CURRENT_PROCESS_ID { return .Some(4u64) }
+    if id == win32_kernel32.EXP_RELEASE_SRW_EXCL { return .Some(5u64) }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_EXCL { return .Some(6u64) }
+    if id == win32_kernel32.EXP_QUERY_PERF_COUNTER { return .Some(7u64) }
+    if id == win32_kernel32.EXP_GET_CURRENT_THREAD_ID { return .Some(8u64) }
+    if id == win32_kernel32.EXP_LEAVE_CRITSEC { return .Some(9u64) }
+    if id == win32_kernel32.EXP_ENTER_CRITSEC { return .Some(10u64) }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL { return .Some(11u64) }
+    if id == win32_kernel32.EXP_TRY_ENTER_CRITSEC { return .Some(12u64) }
+    if id == win32_kernel32.EXP_RELEASE_SRW_SHARED { return .Some(13u64) }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_SHARED { return .Some(14u64) }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED { return .Some(15u64) }
+    if id == win32_kernel32.EXP_GET_TICK_COUNT { return .Some(16u64) }
+    if id == win32_kernel32.EXP_GET_TICK_COUNT64 { return .Some(17u64) }
+    if id == win32_kernel32.EXP_SWITCH_TO_THREAD { return .Some(18u64) }
+    .None
+}
+
+priv fn fast_leaf_k32_id(idx: u64) -> u32 {
+    match idx {
+        0u64 => win32_kernel32.EXP_TLS_GET_VALUE
+        1u64 => win32_kernel32.EXP_TLS_SET_VALUE
+        2u64 => win32_kernel32.EXP_GET_LAST_ERROR
+        3u64 => win32_kernel32.EXP_SET_LAST_ERROR
+        4u64 => win32_kernel32.EXP_GET_CURRENT_PROCESS_ID
+        5u64 => win32_kernel32.EXP_RELEASE_SRW_EXCL
+        6u64 => win32_kernel32.EXP_ACQUIRE_SRW_EXCL
+        7u64 => win32_kernel32.EXP_QUERY_PERF_COUNTER
+        8u64 => win32_kernel32.EXP_GET_CURRENT_THREAD_ID
+        9u64 => win32_kernel32.EXP_LEAVE_CRITSEC
+        10u64 => win32_kernel32.EXP_ENTER_CRITSEC
+        11u64 => win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL
+        12u64 => win32_kernel32.EXP_TRY_ENTER_CRITSEC
+        13u64 => win32_kernel32.EXP_RELEASE_SRW_SHARED
+        14u64 => win32_kernel32.EXP_ACQUIRE_SRW_SHARED
+        15u64 => win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED
+        16u64 => win32_kernel32.EXP_GET_TICK_COUNT
+        17u64 => win32_kernel32.EXP_GET_TICK_COUNT64
+        _ => win32_kernel32.EXP_SWITCH_TO_THREAD
+    }
+}
+
+priv fn fast_leaf_crt_index(id: u32) -> Option<u64> {
+    if id == win32_crt.EXP_STRNCPY_S { return .Some(0u64) }
+    if id == win32_crt.EXP_TOLOWER { return .Some(1u64) }
+    if id == win32_crt.EXP_TOUPPER { return .Some(2u64) }
+    if id == win32_crt.EXP_WCSCPY_S { return .Some(3u64) }
+    if id == win32_crt.EXP_WCSNCPY_S { return .Some(4u64) }
+    if id == win32_crt.EXP_STRCPY_S { return .Some(5u64) }
+    if id == win32_crt.EXP_CEIL { return .Some(6u64) }
+    if id == win32_crt.EXP_CEILF { return .Some(7u64) }
+    if id == win32_crt.EXP_FLOOR { return .Some(8u64) }
+    if id == win32_crt.EXP_FLOORF { return .Some(9u64) }
+    if id == win32_crt.EXP_FREE { return .Some(10u64) }
+    if id == win32_crt.EXP_OP_DELETE { return .Some(11u64) }
+    if id == win32_crt.EXP_OP_DELETE_SIZED { return .Some(12u64) }
+    if id == win32_crt.EXP_OP_DELETE_ARR { return .Some(13u64) }
+    if id == win32_crt.EXP_OP_DELETE_ARR_SIZED { return .Some(14u64) }
+    if id == win32_crt.EXP_MALLOC { return .Some(15u64) }
+    if id == win32_crt.EXP_OP_NEW { return .Some(16u64) }
+    if id == win32_crt.EXP_OP_NEW_ARR { return .Some(17u64) }
+    if id == win32_crt.EXP_CALLOC { return .Some(18u64) }
+    if id == win32_crt.EXP_REALLOC { return .Some(19u64) }
+    if id == win32_crt.EXP_STRCMP { return .Some(20u64) }
+    if id == win32_crt.EXP_STRNCMP { return .Some(21u64) }
+    if id == win32_crt.EXP_STRICMP { return .Some(22u64) }
+    if id == win32_crt.EXP_STRNICMP { return .Some(23u64) }
+    if id == win32_crt.EXP_STRNCPY { return .Some(24u64) }
+    if id == win32_crt.EXP_STRCPY { return .Some(25u64) }
+    if id == win32_crt.EXP_STRLEN { return .Some(26u64) }
+    if id == win32_crt.EXP_STRNLEN { return .Some(27u64) }
+    if id == win32_crt.EXP_STRCHR { return .Some(28u64) }
+    if id == win32_crt.EXP_STRRCHR { return .Some(29u64) }
+    if id == win32_crt.EXP_WCSLEN { return .Some(30u64) }
+    if id == win32_crt.EXP_WCSCMP { return .Some(31u64) }
+    if id == win32_crt.EXP_WCSCPY { return .Some(32u64) }
+    if id == win32_crt.EXP_WCSNCMP { return .Some(33u64) }
+    if id == win32_crt.EXP_WCSICMP { return .Some(34u64) }
+    if id == win32_crt.EXP_MEMCPY { return .Some(35u64) }
+    if id == win32_crt.EXP_MEMMOVE { return .Some(36u64) }
+    if id == win32_crt.EXP_MEMSET { return .Some(37u64) }
+    if id == win32_crt.EXP_MEMCMP { return .Some(38u64) }
+    if id == win32_crt.EXP_MEMCHR { return .Some(39u64) }
+    if id == win32_crt.EXP_ISNAN { return .Some(42u64) }
+    if id == win32_crt.EXP_FMAXF { return .Some(43u64) }
+    if id == win32_crt.EXP_FMAX { return .Some(44u64) }
+    if id == win32_crt.EXP_FMINF { return .Some(45u64) }
+    if id == win32_crt.EXP_FMIN { return .Some(46u64) }
+    if id == win32_crt.EXP_ROUNDF { return .Some(47u64) }
+    if id == win32_crt.EXP_ROUND { return .Some(48u64) }
+    if id == win32_crt.EXP_TRUNCF { return .Some(49u64) }
+    if id == win32_crt.EXP_TRUNC { return .Some(50u64) }
+    if id == win32_crt.EXP_FABSF { return .Some(51u64) }
+    if id == win32_crt.EXP_FABS { return .Some(52u64) }
+    if id == win32_crt.EXP_EXP2F { return .Some(53u64) }
+    if id == win32_crt.EXP_EXP2 { return .Some(54u64) }
+    if id == win32_crt.EXP_LOG2F { return .Some(55u64) }
+    if id == win32_crt.EXP_LOG2 { return .Some(56u64) }
+    if id == win32_crt.EXP_SINF { return .Some(57u64) }
+    if id == win32_crt.EXP_COSF { return .Some(58u64) }
+    if id == win32_crt.EXP_POWF { return .Some(59u64) }
+    if id == win32_crt.EXP_ATAN2F { return .Some(60u64) }
+    .None
+}
+
+priv fn fast_leaf_crt_id(idx: u64) -> u32 {
+    match idx {
+        0u64 => win32_crt.EXP_STRNCPY_S
+        1u64 => win32_crt.EXP_TOLOWER
+        2u64 => win32_crt.EXP_TOUPPER
+        3u64 => win32_crt.EXP_WCSCPY_S
+        4u64 => win32_crt.EXP_WCSNCPY_S
+        5u64 => win32_crt.EXP_STRCPY_S
+        6u64 => win32_crt.EXP_CEIL
+        7u64 => win32_crt.EXP_CEILF
+        8u64 => win32_crt.EXP_FLOOR
+        9u64 => win32_crt.EXP_FLOORF
+        10u64 => win32_crt.EXP_FREE
+        11u64 => win32_crt.EXP_OP_DELETE
+        12u64 => win32_crt.EXP_OP_DELETE_SIZED
+        13u64 => win32_crt.EXP_OP_DELETE_ARR
+        14u64 => win32_crt.EXP_OP_DELETE_ARR_SIZED
+        15u64 => win32_crt.EXP_MALLOC
+        16u64 => win32_crt.EXP_OP_NEW
+        17u64 => win32_crt.EXP_OP_NEW_ARR
+        18u64 => win32_crt.EXP_CALLOC
+        19u64 => win32_crt.EXP_REALLOC
+        20u64 => win32_crt.EXP_STRCMP
+        21u64 => win32_crt.EXP_STRNCMP
+        22u64 => win32_crt.EXP_STRICMP
+        23u64 => win32_crt.EXP_STRNICMP
+        24u64 => win32_crt.EXP_STRNCPY
+        25u64 => win32_crt.EXP_STRCPY
+        26u64 => win32_crt.EXP_STRLEN
+        27u64 => win32_crt.EXP_STRNLEN
+        28u64 => win32_crt.EXP_STRCHR
+        29u64 => win32_crt.EXP_STRRCHR
+        30u64 => win32_crt.EXP_WCSLEN
+        31u64 => win32_crt.EXP_WCSCMP
+        32u64 => win32_crt.EXP_WCSCPY
+        33u64 => win32_crt.EXP_WCSNCMP
+        34u64 => win32_crt.EXP_WCSICMP
+        35u64 => win32_crt.EXP_MEMCPY
+        36u64 => win32_crt.EXP_MEMMOVE
+        37u64 => win32_crt.EXP_MEMSET
+        38u64 => win32_crt.EXP_MEMCMP
+        39u64 => win32_crt.EXP_MEMCHR
+        42u64 => win32_crt.EXP_ISNAN
+        43u64 => win32_crt.EXP_FMAXF
+        44u64 => win32_crt.EXP_FMAX
+        45u64 => win32_crt.EXP_FMINF
+        46u64 => win32_crt.EXP_FMIN
+        47u64 => win32_crt.EXP_ROUNDF
+        48u64 => win32_crt.EXP_ROUND
+        49u64 => win32_crt.EXP_TRUNCF
+        50u64 => win32_crt.EXP_TRUNC
+        51u64 => win32_crt.EXP_FABSF
+        52u64 => win32_crt.EXP_FABS
+        53u64 => win32_crt.EXP_EXP2F
+        54u64 => win32_crt.EXP_EXP2
+        55u64 => win32_crt.EXP_LOG2F
+        56u64 => win32_crt.EXP_LOG2
+        57u64 => win32_crt.EXP_SINF
+        58u64 => win32_crt.EXP_COSF
+        59u64 => win32_crt.EXP_POWF
+        _ => win32_crt.EXP_ATAN2F
+    }
+}
+
+priv fn record_fast_leaf_k32(h: RunnerHandle, id: u32) {
+    record_fast_leaf_k32_shard(h, 0u64, id)
+}
+
+priv fn record_fast_leaf_k32_shard(h: RunnerHandle, shard: u64, id: u32) {
+    if fast_leaf_k32_index(id) is .Some(idx) {
+        let r = idx >> 3u32
+        let c = idx & 7u64
+        let s = shard & (CALL_COUNT_SHARDS - 1u64)
+        let sr = s >> 3u32
+        let sc = s & 7u64
+        std.sync.Shared.with(h.inner) { ri =>
+            let _ = ri.atomics.fast_shards[sr][sc].fast_k32[r][c].fetch_add(1u64, .Relaxed)
+        }
+    }
+}
+
+priv fn record_fast_leaf_crt(h: RunnerHandle, id: u32) {
+    record_fast_leaf_crt_shard(h, 0u64, id)
+}
+
+priv fn record_fast_leaf_crt_shard(h: RunnerHandle, shard: u64, id: u32) {
+    if fast_leaf_crt_index(id) is .Some(idx) {
+        let r = idx >> 3u32
+        let c = idx & 7u64
+        let s = shard & (CALL_COUNT_SHARDS - 1u64)
+        let sr = s >> 3u32
+        let sc = s & 7u64
+        std.sync.Shared.with(h.inner) { ri =>
+            let _ = ri.atomics.fast_shards[sr][sc].fast_crt[r][c].fetch_add(1u64, .Relaxed)
+        }
+    }
+}
+
+priv fn is_fast_leaf_k32_id(id: u32) -> bool {
+    fast_leaf_k32_index(id).is_some()
+}
+
+priv fn is_fast_leaf_crt_id(id: u32) -> bool {
+    fast_leaf_crt_index(id).is_some()
+}
+
+/// Execute the hottest lock-free, callback-free `ucrtbase`/`msvcrt` exports
+/// directly inside `run_guest_call_jit` without dropping `ExecEngine`, copying
+/// `x87`/`avx512`, or locking `h.meta` / `SLOT_CRT`. Returns `false` on any
+/// error path (OOM, `EINVAL`, `ERANGE`) so the full dispatcher sets `errno`.
+priv fn try_fast_leaf_crt(
+    id: u32,
+    mut cpu: x86_cpu.Cpu,
+) -> bool needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let rcx = cpu.gpr[x86_cpu.GPR_RCX]
+    let rdx = cpu.gpr[x86_cpu.GPR_RDX]
+    let r8 = cpu.gpr[x86_cpu.GPR_R8]
+    let r9 = cpu.gpr[x86_cpu.GPR_R9]
+    if id == win32_crt.EXP_STRNCPY_S {
+        if r9 == 0u64 && rcx == 0u64 && rdx == 0u64 {
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if rcx == 0u64 || rdx == 0u64 { return false }
+        if r9 == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u8(rcx, 0u8)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if r8 == 0u64 { return false }
+        let truncate = r9 == win32_crt.CRT_TRUNCATE
+        let limit = if truncate { rdx } else { std.num.min(r9, rdx) }
+        let slen = win32_crt.crt_strnlen(r8, limit)
+        if slen < rdx {
+            let _ = win32_crt.crt_memmove(rcx, r8, slen)
+            port_guest_mem.GuestMemSys.wr_u8(rcx + slen, 0u8)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if truncate {
+            let copy_n = rdx - 1u64
+            let _ = win32_crt.crt_memmove(rcx, r8, copy_n)
+            port_guest_mem.GuestMemSys.wr_u8(rcx + copy_n, 0u8)
+            cpu.write_gpr(.RAX, win32_crt.STRUNCATE.cast_unsigned().to_u64())
+            return true
+        }
+        return false
+    }
+    if id == win32_crt.EXP_TOLOWER {
+        cpu.write_gpr(.RAX, win32_crt.crt_tolower(rcx.to_u32().cast_signed()).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_TOUPPER {
+        cpu.write_gpr(.RAX, win32_crt.crt_toupper(rcx.to_u32().cast_signed()).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_WCSCPY_S {
+        if rcx == 0u64 || rdx == 0u64 || r8 == 0u64 { return false }
+        let slen = win32_crt.crt_wcsnlen(r8, rdx)
+        if slen >= rdx { return false }
+        let _ = win32_crt.crt_memmove(rcx, r8, slen * 2u64)
+        port_guest_mem.GuestMemSys.wr_u16(rcx + slen * 2u64, 0u16)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_WCSNCPY_S {
+        if r9 == 0u64 && rcx == 0u64 && rdx == 0u64 {
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if rcx == 0u64 || rdx == 0u64 { return false }
+        if r9 == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u16(rcx, 0u16)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if r8 == 0u64 { return false }
+        let truncate = r9 == win32_crt.CRT_TRUNCATE
+        let limit = if truncate { rdx } else { std.num.min(r9, rdx) }
+        let slen = win32_crt.crt_wcsnlen(r8, limit)
+        if slen < rdx {
+            let _ = win32_crt.crt_memmove(rcx, r8, slen * 2u64)
+            port_guest_mem.GuestMemSys.wr_u16(rcx + slen * 2u64, 0u16)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if truncate {
+            let copy_n = rdx - 1u64
+            let _ = win32_crt.crt_memmove(rcx, r8, copy_n * 2u64)
+            port_guest_mem.GuestMemSys.wr_u16(rcx + copy_n * 2u64, 0u16)
+            cpu.write_gpr(.RAX, win32_crt.STRUNCATE.cast_unsigned().to_u64())
+            return true
+        }
+        return false
+    }
+    if id == win32_crt.EXP_STRCPY_S {
+        if rcx == 0u64 || rdx == 0u64 || r8 == 0u64 { return false }
+        let slen = win32_crt.crt_strnlen(r8, rdx)
+        if slen >= rdx { return false }
+        let _ = win32_crt.crt_memmove(rcx, r8, slen)
+        port_guest_mem.GuestMemSys.wr_u8(rcx + slen, 0u8)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_CEIL {
+        let bits = win32_crt.crt_ceil(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_CEILF {
+        let bits = win32_crt.crt_ceilf(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FLOOR {
+        let bits = win32_crt.crt_floor(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FLOORF {
+        let bits = win32_crt.crt_floorf(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FREE
+        || id == win32_crt.EXP_OP_DELETE
+        || id == win32_crt.EXP_OP_DELETE_SIZED
+        || id == win32_crt.EXP_OP_DELETE_ARR
+        || id == win32_crt.EXP_OP_DELETE_ARR_SIZED
+    {
+        win32_crt.crt_free(rcx)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_MALLOC || id == win32_crt.EXP_OP_NEW || id == win32_crt.EXP_OP_NEW_ARR {
+        if rcx == 0u64 && (id == win32_crt.EXP_OP_NEW || id == win32_crt.EXP_OP_NEW_ARR) {
+            return false
+        }
+        let p = win32_crt.CrtAllocator.alloc(rcx, false)
+        if p == 0u64 { return false }
+        cpu.write_gpr(.RAX, p)
+        return true
+    }
+    if id == win32_crt.EXP_CALLOC {
+        let .Ok(total) = try port_bytes.checked_mul_u64(rcx, rdx) else { return false }
+        let p = win32_crt.CrtAllocator.alloc(total, true)
+        if p == 0u64 { return false }
+        cpu.write_gpr(.RAX, p)
+        return true
+    }
+    if id == win32_crt.EXP_REALLOC {
+        if rdx == 0u64 { return false }
+        let p = if rcx == 0u64 {
+            win32_crt.CrtAllocator.alloc(rdx, false)
+        } else {
+            win32_crt.CrtAllocator.realloc(rcx, rdx)
+        }
+        if p == 0u64 { return false }
+        cpu.write_gpr(.RAX, p)
+        return true
+    }
+    if id == win32_crt.EXP_STRCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_strcmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRNCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_strncmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRICMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_stricmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRNICMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_strnicmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRNCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_strncpy(rcx, rdx, r8))
+        return true
+    }
+    if id == win32_crt.EXP_STRCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_strcpy(rcx, rdx))
+        return true
+    }
+    if id == win32_crt.EXP_STRLEN {
+        cpu.write_gpr(.RAX, win32_crt.crt_strlen(rcx))
+        return true
+    }
+    if id == win32_crt.EXP_STRNLEN {
+        cpu.write_gpr(.RAX, win32_crt.crt_strnlen(rcx, rdx))
+        return true
+    }
+    if id == win32_crt.EXP_STRCHR {
+        cpu.write_gpr(.RAX, win32_crt.crt_strchr(rcx, rdx.to_u32().cast_signed()))
+        return true
+    }
+    if id == win32_crt.EXP_STRRCHR {
+        cpu.write_gpr(.RAX, win32_crt.crt_strrchr(rcx, rdx.to_u32().cast_signed()))
+        return true
+    }
+    if id == win32_crt.EXP_WCSLEN {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcslen(rcx))
+        return true
+    }
+    if id == win32_crt.EXP_WCSCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcscmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_WCSCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcscpy(rcx, rdx))
+        return true
+    }
+    if id == win32_crt.EXP_WCSNCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcsncmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_WCSICMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcsicmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_MEMCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_memcpy(rcx, rdx, r8))
+        return true
+    }
+    if id == win32_crt.EXP_MEMMOVE {
+        cpu.write_gpr(.RAX, win32_crt.crt_memmove(rcx, rdx, r8))
+        return true
+    }
+    if id == win32_crt.EXP_MEMSET {
+        cpu.write_gpr(.RAX, win32_crt.crt_memset(rcx, rdx.to_u32().cast_signed(), r8))
+        return true
+    }
+    if id == win32_crt.EXP_MEMCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_memcmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_MEMCHR {
+        cpu.write_gpr(.RAX, win32_crt.crt_memchr(rcx, rdx.to_u32().cast_signed(), r8))
+        return true
+    }
+    if id == win32_crt.EXP_ISNAN {
+        cpu.write_gpr(.RAX, if std.f64.is_nan(std.f64.from_bits(cpu.xmm_get(0u8).0)) { 1u64 } else { 0u64 })
+        return true
+    }
+    if id == win32_crt.EXP_FMAXF {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.max(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FMAX {
+        let a = std.f64.from_bits(cpu.xmm_get(0u8).0)
+        let b = std.f64.from_bits(cpu.xmm_get(1u8).0)
+        cpu.xmm_set(0u8, std.f64.max(a, b).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FMINF {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.min(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FMIN {
+        let a = std.f64.from_bits(cpu.xmm_get(0u8).0)
+        let b = std.f64.from_bits(cpu.xmm_get(1u8).0)
+        cpu.xmm_set(0u8, std.f64.min(a, b).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_ROUNDF {
+        cpu.xmm_set(0u8, std.f32.round(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_ROUND {
+        cpu.xmm_set(0u8, std.f64.round(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_TRUNCF {
+        cpu.xmm_set(0u8, std.f32.trunc(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_TRUNC {
+        cpu.xmm_set(0u8, std.f64.trunc(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FABSF {
+        cpu.xmm_set(0u8, std.f32.abs(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FABS {
+        cpu.xmm_set(0u8, std.f64.abs(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_EXP2F {
+        cpu.xmm_set(0u8, std.f32.exp2(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_EXP2 {
+        cpu.xmm_set(0u8, std.f64.exp2(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_LOG2F {
+        cpu.xmm_set(0u8, std.f32.log2(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_LOG2 {
+        cpu.xmm_set(0u8, std.f64.log2(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_SINF {
+        cpu.xmm_set(0u8, std.f32.sin(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_COSF {
+        cpu.xmm_set(0u8, std.f32.cos(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_POWF {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.pow(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_ATAN2F {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.atan2(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    false
+}
+
+priv enum RuntimeExcOutcome {
+    Resumed
+    Done(GuestCallResult)
+    Unhandled
+}
+
+priv fn eh_fault_record_from_signal(
+    fault: port_signals.FaultInfo,
+    guest_rip: u64,
+) -> win32_abi_core.ExceptionRecord {
+    let rec = port_signals.fault_to_exception_record(fault, guest_rip)
+    if rec.code != 0u32 {
+        return rec
+    }
+    let code: u32 = match fault.sig {
+        port_signals.SIGSEGV => port_signals.EXCEPTION_ACCESS_VIOLATION
+        port_signals.SIGBUS => port_signals.EXCEPTION_DATATYPE_MISALIGNMENT
+        port_signals.SIGFPE => port_signals.EXCEPTION_INT_DIVIDE_BY_ZERO
+        port_signals.SIGILL => port_signals.EXCEPTION_ILLEGAL_INSTRUCTION
+        port_signals.SIGTRAP => port_signals.EXCEPTION_BREAKPOINT
+        _ => port_signals.EXCEPTION_ACCESS_VIOLATION
+    }
+    if code == port_signals.EXCEPTION_ACCESS_VIOLATION {
+        win32_abi_core.ExceptionRecord.for_guest(code, guest_rip, [fault.access_kind.to_raw(), fault.fault_addr])
+    } else {
+        win32_abi_core.ExceptionRecord.for_guest(code, guest_rip, [])
+    }
+}
+
+priv fn capitalize_ascii(s: str) -> str {
+    if s.is_empty() { return s.clone() }
+    let first = s.byte(0u64)
+    if first < 97u8 || first > 122u8 {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_byte(first - 32u8)
+    for i in 1u64..s.len() {
+        b.push_byte(s.byte(i))
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn decode_insn_len_at(rip: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rip == 0u64 { return 0u64 }
+    let buf: [u8; 15] = [0u8; 15]
+    let have: u64 = 0u64
+    for i in 0u64..15u64 {
+        let .Ok(addr) = try std.u64.checked_add(rip, i) else { break }
+        let .Ok(b) = try port_guest_mem.probe_ld8(addr) else { break }
+        buf[i] = b
+        have += 1u64
+    }
+    if have == 0u64 { return 0u64 }
+    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0u64..have], rip) else { return 0u64 }
+    insn.len.to_u64()
+}
+
+priv fn handle_unimpl_op_stop(
+    h: RunnerHandle,
+    rip: u64,
+    mn_raw: str,
+    mut cpu: x86_cpu.Cpu,
+) -> Option<GuestCallResult> needs { OutputSink, port_guest_mem.GuestMemSys } {
+    let mn_name = capitalize_ascii(mn_raw)
+    let sym = symbolize_addr(h, rip)
+    let fail_loud = with_meta(h) { mut m => m.fail_on_unimpl_op }
+    if fail_loud {
+        emit_stderr_line("emu: UNIMPLEMENTED mnemonic $mn_name at $sym — aborting (exit 86; disable with --no-fail-on-unimpl-op)")
+        return .Some(.Stopped(.Fault { exit_code: EXIT_UNIMPL_OP, reason: "UNIMPLEMENTED mnemonic $mn_name at $sym" }))
+    }
+    let key = "unimpl_op:$rip"
+    let first = with_meta(h) { mut m => m.unimpl_logged.insert(key.clone()) }
+    if first {
+        emit_stderr_line("emu: UNIMPLEMENTED mnemonic $mn_name at $sym")
+    }
+    let ilen = decode_insn_len_at(rip)
+    if ilen == 0u64 {
+        emit_stderr_line("emu: cannot advance past UNIMPLEMENTED mnemonic $mn_name at $sym")
+        return .Some(.Stopped(.Fault { exit_code: EXIT_UNIMPL_OP, reason: "UNIMPLEMENTED mnemonic $mn_name at $sym" }))
+    }
+    cpu.rip = rip + ilen
+    .None
+}
+
+priv fn format_hex4_lower(v: u32) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    b.push_str("0x")
+    let shift: u32 = 12u32
+    loop {
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        b.push_byte(hex.byte(nib))
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+    (try b.to_str()).ok() ?? "0x0000"
+}
+
+priv fn nt_timeout_to_ms(timeout_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if timeout_va == 0u64 { return std.u32.MAX }
+    let .Ok(raw) = try port_guest_mem.rd_u64(timeout_va) else { return 0u32 }
+    let signed = raw.cast_signed()
+    if signed == 0i64 { return 0u32 }
+    if signed < 0i64 {
+        let abs100 = (std.u64.MAX - raw) + 1u64
+        let ms = (abs100 + 9_999u64) / 10_000u64
+        if ms >= std.u32.MAX.to_u64() { return std.u32.MAX - 1u32 }
+        return ms.to_u32()
+    }
+    0u32
+}
+
+priv fn dispatch_syscall_remove_iocp(
+    h: RunnerHandle,
+    h_port: u64,
+    key_va: u64,
+    apc_va: u64,
+    iosb_va: u64,
+    timeout_va: u64,
+) -> u64 needs { RunnerHostServices } {
+    if iosb_va == 0u64 {
+        return 0xC000_000Du64
+    }
+    let ring_opt: Option<u64> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let r = win32_kernel32.iocp_acquire_ring(k32, h_port)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        r
+    } else {
+        return 0xC000_0008u64
+    }
+    let .Some(ring_va) = ring_opt else {
+        return 0xC000_0008u64
+    }
+    defer win32_kernel32.iocp_release_ring(ring_va)
+    let timeout_ms = nt_timeout_to_ms(timeout_va)
+    win32_kernel32.remove_native_completion(ring_va, key_va, apc_va, iosb_va, timeout_ms).to_u64()
+}
+
+// `handle_syscall_stop` moved to `runner_syscalls.blood` (all 30 Win10 SSNs + 0x0009/0x0043).
+
+priv fn is_fastfail_at_rip(
+    rip: u64,
+    mnemonic: x86_ir.Mnemonic,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !(mnemonic is .Int) || rip == 0u64 {
+        return false
+    }
+    let buf: [u8; 15] = [0u8; 15]
+    let have: u64 = 0u64
+    for i in 0u64..15u64 {
+        let .Ok(addr) = try std.u64.checked_add(rip, i) else { break }
+        let .Ok(b) = try port_guest_mem.probe_ld8(addr) else { break }
+        buf[i] = b
+        have += 1u64
+    }
+    if have == 0u64 {
+        return false
+    }
+    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0u64..have], rip) else { return false }
+    let stop = x86_interp.StepStop.Unimplemented { rip, mnemonic }
+    x86_interp.step_exception_status_for_insn(stop, insn) == .Some(win32_abi_core.STATUS_STACK_BUFFER_OVERRUN)
+}
+
+priv fn try_dispatch_runtime_exception(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+    orig_rsp: u64,
+    sentinel: u64,
+    is_frame_setup: bool,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    try_dispatch_runtime_exception_esr(h, mut cpu, code, flags, num_args, args, orig_rsp, sentinel, is_frame_setup, 0u32)
+}
+
+priv fn try_dispatch_runtime_exception_esr(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+    orig_rsp: u64,
+    sentinel: u64,
+    is_frame_setup: bool,
+    esr: u32,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let trace = meta_trace_exceptions(h)
+    let entry_rip = cpu.rip
+    let fault_addr = eh_trace_fault_addr(code, num_args, args)
+    let max_depth = if is_frame_setup { 1u32 } else { MAX_EH_FAULT_DEPTH }
+    let cur_depth = with_meta(h) { mut m =>
+        let d = m.eh_fault_depth.lookup(os_tid) ?? 0u32
+        if d < max_depth {
+            m.eh_fault_depth.insert(os_tid, d + 1u32)
+        }
+        d
+    }
+    if cur_depth >= max_depth {
+        let code_hex = win32_abi_core.format_hex_u64(code.to_u64())
+        emit_stderr_line("DOUBLE_FAULT depth=$cur_depth code=$code_hex rip=${symbolize_addr(h, cpu.rip)}")
+        if trace { eh_trace_emit(h, "double_fault", code, entry_rip, fault_addr, esr, 0u64, "unhandled") }
+        return .Unhandled
+    }
+    defer {
+        with_meta(h) { mut m =>
+            if m.eh_fault_depth.lookup(os_tid) is .Some(d) {
+                if d <= 1u32 {
+                    let _ = m.eh_fault_depth.remove(os_tid)
+                } else {
+                    m.eh_fault_depth.insert(os_tid, d - 1u32)
+                }
+            }
+        }
+    }
+    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+    let act = provide { RunnerGuestDispatch(h) } {
+        dispatch_guest_exception_at_esr(h, mut cpu, code, flags, num_args, args, 0u64, esr)
+    }
+    match move act {
+        .Continue { rax } => {
+            if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "continue") }
+            cpu.write_gpr(.RAX, rax)
+            if cpu.rip == sentinel {
+                cpu.write_gpr(.RSP, orig_rsp)
+                .Done(.Returned { rax })
+            } else {
+                .Resumed
+            }
+        }
+        .ContinueCpu => {
+            if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, cpu.rip, "continue_execution") }
+            if cpu.rip == sentinel {
+                cpu.write_gpr(.RSP, orig_rsp)
+                .Done(.Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] })
+            } else {
+                .Resumed
+            }
+        }
+        .Stop(ps) => match move ps {
+            .Unwind { target } => {
+                let cur_tf = get_thread_frame(h)
+                let has_bounds = cur_tf.stack_limit != 0u64 || cur_tf.stack_base != 0u64
+                let orig_on_cur = !has_bounds || (orig_rsp >= cur_tf.stack_limit && orig_rsp <= cur_tf.stack_base)
+                let target_on_cur = has_bounds && target.target_frame >= cur_tf.stack_limit && target.target_frame <= cur_tf.stack_base
+                if target.target_frame == 0u64
+                    || (orig_on_cur && target.target_frame <= orig_rsp)
+                    || (!orig_on_cur && target_on_cur)
+                {
+                    if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, target.rip, "unwind_resumed") }
+                    apply_unwind_target(mut cpu, target)
+                    eh_free_temp_unwind_page(h)
+                    meta_clear_pending(h)
+                    .Resumed
+                } else {
+                    if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, target.rip, "unwind_propagate") }
+                    .Done(.Stopped(.Unwind { target }))
+                }
+            }
+            .Exit { code: c, reason } => {
+                if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "exit") }
+                .Done(.Stopped(.Exit { code: c, reason }))
+            }
+            .ThreadExit { code: c } => {
+                if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "thread_exit") }
+                .Done(.Stopped(.ThreadExit { code: c }))
+            }
+            .Fault { reason, .. } => {
+                if trace {
+                    let disp = if reason.is_empty() { "unhandled" } else { "unhandled($reason)" }
+                    eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, disp)
+                }
+                .Unhandled
+            }
+            .None => {
+                if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "unhandled") }
+                .Unhandled
+            }
+        }
+    }
+}
+
+priv fn release_held_jit_slot(
+    h: RunnerHandle,
+    mut held_slot: Vec<RunnerJitSlot>,
+    mut cpu: x86_cpu.Cpu,
+    x87_addr: u64,
+    avx_addr: u64,
+) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if !held_slot.is_empty() {
+        if cpu.jx.x87_state == x87_addr {
+            if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
+                held_slot[0].eng.set_x87_state(move st)
+            }
+            cpu.jx.x87_state = 0u64
+        }
+        if cpu.jx.avx512_state == avx_addr {
+            if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
+                held_slot[0].eng.set_avx512_state(move ast)
+            }
+            cpu.jx.avx512_state = 0u64
+        }
+        put_jit_slot(h, std.mem.replace(mut held_slot, []))
+    }
+}
+
+/// Lazily register an internal sharded COM/vtable VA (`0xFFFF_4000_XX...`) into
+/// `meta.hook_vas` when the owning shard confirms membership. Releases
+/// `held_slot` before calling into the shard and returns `true` iff registered.
+priv fn try_lazy_install_wshard_hook(
+    h: RunnerHandle,
+    mut held_slot: Vec<RunnerJitSlot>,
+    mut cpu: x86_cpu.Cpu,
+    x87_addr: u64,
+    avx_addr: u64,
+    va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal, W2Dispatch } {
+    let .Some(.WShard(sid, _)) = resolve_w_shard_dispatch_va(va) else {
+        return false
+    }
+    if !held_slot.is_empty() && held_slot[0].eng.hooks.is_host_target(va) {
+        return false
+    }
+    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+    if !W2Dispatch.call_w2_shard_contains(sid, va) {
+        return false
+    }
+    let new_len = with_meta(h) { mut m =>
+        m.hook_vas.push(va)
+        m.hook_dirty = true
+        m.hook_vas.len()
+    }
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.hooks_len.store(new_len, .Release)
+        ri.atomics.hook_dirty.store(1u32, .Release)
+    }
+    true
+}
+
+/// Both #UD stops (no error) and failed decodes can come from bytes the host
+/// can read but the guest cannot execute. Check the guest page first. Release
+/// the JIT slot before calling this helper since exception handlers re-enter.
+priv fn handle_instruction_fault(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    rip: u64,
+    decode_err: Option<x86_decode_mini.DecodeError>,
+    scratch: u64,
+    orig_rsp: u64,
+    sentinel: u64,
+) -> Option<GuestCallResult> needs { RunnerHostServices, RunnerBaseLayers } {
+    cpu.rip = rip
+    let (status, addr) = probe_faulting_fetch(h, rip, scratch)
+    let outcome = if status != 0u8 {
+        dispatch_subpage_probe_err(h, mut cpu, status, addr, false, .Execute, orig_rsp, sentinel)
+    } else {
+        if decode_err is .Some(err) && !err.raises_ud() {
+            let msg = format_decode_err_value(rip, err)
+            emit_stderr_line("UNIMPL_OP $msg")
+            return .Some(.Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" }))
+        }
+        dispatch_subpage_exc(
+            h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, 0u64,
+            rip, "EXCEPTION_ILLEGAL_INSTRUCTION", orig_rsp, sentinel,
+        )
+    }
+    match outcome {
+        .Resumed => .None
+        .Done(r) => .Some(r)
+        .Unhandled => .Some(.Stopped(.Fault { exit_code: EXIT_FAULT, reason: "unhandled instruction fault" }))
+    }
+}

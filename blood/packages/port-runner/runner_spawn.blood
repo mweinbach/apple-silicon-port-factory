@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// UCRT spawn, exec and nonlocal jump dispatch.
+namespace port_runner
+
+priv fn ucrt_win32_to_errno(code: u32) -> i32 {
+    match code {
+        2u32 | 3u32 | 15u32 | 123u32 | 161u32 | 267u32 => 2i32  // ENOENT
+        5u32 | 19u32 | 32u32 | 33u32 => 13i32                   // EACCES
+        8u32 | 14u32 | 1455u32 => 12i32                         // ENOMEM
+        50u32 => 40i32                                          // ENOSYS
+        87u32 => 22i32                                          // EINVAL
+        193u32 => 8i32                                          // ENOEXEC
+        206u32 => 38i32                                         // ENAMETOOLONG
+        298u32 => 11i32                                         // EAGAIN
+        _ => 2i32                                               // ENOENT
+    }
+}
+
+priv fn ucrt_read_str_vec_checked(
+    h: RunnerHandle,
+    vec_va: u64,
+    wide: bool,
+    is_env: bool,
+) -> Option<Vec<str>> needs { port_guest_mem.GuestMemSys } {
+    if vec_va == 0u64 { return .None }
+    let items: Vec<str> = []
+    let used_units: u64 = 0u64
+    let reserve: u64 = if is_env { 1u64 } else { 0u64 }
+    let pbuf: [u8; 8] = [0u8; 8]
+    for i in 0u64..(CP_UCRT_MAX_UNITS + 1u64) {
+        let .Ok(off) = try std.u64.checked_mul(i, 8u64) else { return .None }
+        let .Ok(slot_va) = try std.u64.checked_add(vec_va, off) else { return .None }
+        if !runner_subpage_read(h, slot_va, mut pbuf) { return .None }
+        let item_va = std.bytes.load_u64_le(pbuf, 0u64)
+        if item_va == 0u64 {
+            if !is_env && items.is_empty() { return .None }
+            return .Some(move items)
+        }
+        if used_units + reserve >= CP_UCRT_MAX_UNITS { return .None }
+        let cap = CP_UCRT_MAX_UNITS - used_units - reserve
+        let part_res = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+            win32_ucrt_sys.read_strict_proc_str_with_io(item_va, wide, cap)
+        }
+        let .Ok(part) = part_res else { return .None }
+        if i == 0u64 && !is_env && part.is_empty() { return .None }
+        used_units += win32_rt_base.utf16_code_unit_len(part) + 1u64
+        items.push(move part)
+    }
+    .None
+}
+
+priv fn ucrt_read_varargs_checked(
+    h: RunnerHandle,
+    args: win32_crt.Win64Args,
+    start_idx: u64,
+    wide: bool,
+    has_env: bool,
+) -> Option<(Vec<str>, u64)> needs { port_guest_mem.GuestMemSys } {
+    let items: Vec<str> = []
+    let used_units: u64 = 0u64
+    let pbuf: [u8; 8] = [0u8; 8]
+    for i in 0u64..(CP_UCRT_MAX_UNITS + 1u64) {
+        let idx = start_idx + i
+        let item_va: u64 = if idx == 0u64 {
+            args.rcx
+        } else if idx == 1u64 {
+            args.rdx
+        } else if idx == 2u64 {
+            args.r8
+        } else if idx == 3u64 {
+            args.r9
+        } else {
+            if args.stack_args_va == 0u64 { return .None }
+            let .Ok(off) = try std.u64.checked_mul(idx - 4u64, 8u64) else { return .None }
+            let .Ok(slot_va) = try std.u64.checked_add(args.stack_args_va, off) else { return .None }
+            if !runner_subpage_read(h, slot_va, mut pbuf) { return .None }
+            std.bytes.load_u64_le(pbuf, 0u64)
+        }
+        if item_va == 0u64 {
+            if items.is_empty() { return .None }
+            let envp: u64 = if has_env {
+                let eidx = idx + 1u64
+                if eidx == 0u64 { args.rcx }
+                else if eidx == 1u64 { args.rdx }
+                else if eidx == 2u64 { args.r8 }
+                else if eidx == 3u64 { args.r9 }
+                else {
+                    if args.stack_args_va == 0u64 { return .None }
+                    let .Ok(off) = try std.u64.checked_mul(eidx - 4u64, 8u64) else { return .None }
+                    let .Ok(slot_va) = try std.u64.checked_add(args.stack_args_va, off) else { return .None }
+                    if !runner_subpage_read(h, slot_va, mut pbuf) { return .None }
+                    std.bytes.load_u64_le(pbuf, 0u64)
+                }
+            } else {
+                0u64
+            }
+            return .Some((move items, envp))
+        }
+        if used_units >= CP_UCRT_MAX_UNITS { return .None }
+        let cap = CP_UCRT_MAX_UNITS - used_units
+        let part_res = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+            win32_ucrt_sys.read_strict_proc_str_with_io(item_va, wide, cap)
+        }
+        let .Ok(part) = part_res else { return .None }
+        if i == 0u64 && part.is_empty() { return .None }
+        used_units += win32_rt_base.utf16_code_unit_len(part) + 1u64
+        items.push(move part)
+    }
+    .None
+}
+
+priv fn ucrt_spawn_spec_for_id(id: u64) -> Option<(bool, bool, bool, bool, bool)> {
+    // Returns (is_list, overlay, wide, use_path, has_env).
+    if id >= 94u64 && id <= 101u64 {
+        let k = id - 94u64
+        return .Some((k < 4u64, true, false, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    if id >= 289u64 && id <= 296u64 {
+        let k = id - 289u64
+        return .Some((k < 4u64, false, false, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    if id >= 336u64 && id <= 343u64 {
+        let k = id - 336u64
+        return .Some((k < 4u64, true, true, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    if id >= 363u64 && id <= 370u64 {
+        let k = id - 363u64
+        return .Some((k < 4u64, false, true, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    .None
+}
+
+priv fn try_dispatch_ucrt_proc(
+    h: RunnerHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, win32_ws2.EventSignaler } {
+    if va < win32_ucrt_sys.DISPATCH_BASE || va >= win32_ucrt_sys.DISPATCH_END {
+        return .None
+    }
+    let delta = va - win32_ucrt_sys.DISPATCH_BASE
+    if (delta & (win32_ucrt_sys.DISPATCH_STRIDE - 1u64)) != 0u64 {
+        return .None
+    }
+    let id = delta / win32_ucrt_sys.DISPATCH_STRIDE
+    if id == CP_UCRT_ID_CWAIT {
+        let status_va = rcx
+        let child_h = rdx
+        let .Some(ci) = lookup_k32_child_info_blocking(h, child_h, true, false) else {
+            return .None
+        }
+        match wait_single_unlocked(h, child_h, INFINITE_MS, 0u32) {
+            .Done(0u32) => {}
+            .Timeout => return .Some(.Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in _cwait" }))
+            .Exiting => return .Some(.Stop(.ThreadExit { code: 0u32 }))
+            .Done(_) => {
+                if status_va != 0u64 {
+                    let ff: [u8; 4] = [0xFFu8; 4]
+                    let _ = runner_subpage_write(h, status_va, ff)
+                }
+                set_runner_errno_dos(h, 10i32, CP_ERR_INVALID_HANDLE)
+                return .Some(.Continue { rax: std.u64.MAX })
+            }
+        }
+        let (_, code) = poll_child_host_id(h, ci.host_handle_id, child_h)
+        let _ = close_child_handle_runner(h, child_h)
+        if status_va != 0u64 {
+            let cb: [u8; 4] = [0u8; 4]
+            std.bytes.store_u32_le_slice(mut cb, 0u64, code)
+            let _ = runner_subpage_write(h, status_va, cb)
+        }
+        return .Some(.Continue { rax: child_h })
+    }
+    let .Some((is_list, overlay, wide, use_path, has_env)) = ucrt_spawn_spec_for_id(id) else {
+        return .None
+    }
+    if !port_wave_abi.proc_spawn_has_cb() {
+        return .None
+    }
+    let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let mode: i32 = if overlay { win32_ucrt_sys.P_OVERLAY } else { u32_lo(args.rcx).cast_signed() }
+    if mode < win32_ucrt_sys.P_WAIT || mode > win32_ucrt_sys.P_DETACH {
+        return .None
+    }
+    let name_va = if overlay { args.rcx } else { args.rdx }
+    if name_va == 0u64 {
+        return .None
+    }
+    let (argv_items, envp_va): (Vec<str>, u64) = if is_list {
+        let start_idx: u64 = if overlay { 1u64 } else { 2u64 }
+        let .Some(pair) = ucrt_read_varargs_checked(h, args, start_idx, wide, has_env) else {
+            return .None
+        }
+        move pair
+    } else {
+        let argv_va = if overlay { args.rdx } else { args.r8 }
+        let ev = if has_env { if overlay { args.r8 } else { args.r9 } } else { 0u64 }
+        let .Some(items) = ucrt_read_str_vec_checked(h, argv_va, wide, false) else {
+            return .None
+        }
+        (move items, ev)
+    }
+    let file_res = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+        win32_ucrt_sys.read_strict_proc_str_with_io(name_va, wide, CP_UCRT_MAX_UNITS)
+    }
+    let .Ok(file) = file_res else { return .None }
+    if file.is_empty() { return .None }
+    let env_pairs_opt: Option<Vec<(str, str)>> = if envp_va == 0u64 {
+        .None
+    } else {
+        let .Some(lines) = ucrt_read_str_vec_checked(h, envp_va, wide, true) else {
+            return .None
+        }
+        let pairs: Vec<(str, str)> = Vec.with_capacity(lines.len())
+        for line in lines {
+            let start: u64 = if !line.is_empty() && line.byte(0u64) == '=' { 1u64 } else { 0u64 }
+            let eq = std.text.find_byte_in(line, start, line.len(), '=')
+            if eq < line.len() && eq > 0u64 {
+                pairs.push((line[0u64..eq].clone(), line[(eq + 1u64)..line.len()].clone()))
+            }
+        }
+        .Some(move pairs)
+    }
+    let command = std.text.join(argv_items, " ")
+    let .Some(ctx) = snapshot_child_spawn_ctx(h, true, true, use_path, false, false, 0u64, 0u64, 0u64) else {
+        set_runner_errno_dos(h, 12i32, CP_ERR_NOT_ENOUGH_MEMORY)
+        return .Some(.Continue { rax: std.u64.MAX })
+    }
+    let req = win32_kernel32.ProcessSpawnRequest {
+        exe_win: move file
+        cmdline: move command
+        cwd: .None
+        flags: 0u32
+        inherit_handles: false
+        env_block: move env_pairs_opt
+    }
+    let ci = match execute_child_spawn_req(h, mut ctx, req, 1u32) {
+        .Ok(info) => info
+        .Err(we) => {
+            close_fd_pair_best_effort(ctx.stdin_fd, ctx.stdout_fd, ctx.stderr_fd)
+            let code = if we.code == 0u32 { CP_ERR_GEN_FAILURE } else { we.code }
+            set_runner_errno_dos(h, ucrt_win32_to_errno(code), code)
+            return .Some(.Continue { rax: std.u64.MAX })
+        }
+    }
+    close_fd_pair_best_effort(ctx.stdin_fd, ctx.stdout_fd, ctx.stderr_fd)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        abort_unreturned_child_proc(h, ci.host_handle_id)
+        set_runner_errno_dos(h, 12i32, CP_ERR_NOT_ENOUGH_MEMORY)
+        return .Some(.Continue { rax: std.u64.MAX })
+    }
+    let h_opt = k32.alloc_child_process_handle(ci, false)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    let .Some(h_proc) = h_opt else {
+        abort_unreturned_child_proc(h, ci.host_handle_id)
+        set_runner_errno_dos(h, 12i32, CP_ERR_NOT_ENOUGH_MEMORY)
+        return .Some(.Continue { rax: std.u64.MAX })
+    }
+    if mode == win32_ucrt_sys.P_NOWAIT || mode == win32_ucrt_sys.P_NOWAITO {
+        return .Some(.Continue { rax: h_proc })
+    }
+    if mode == win32_ucrt_sys.P_DETACH {
+        let _ = close_child_handle_runner(h, h_proc)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    match wait_single_unlocked(h, h_proc, INFINITE_MS, 0u32) {
+        .Done(0u32) => {}
+        .Timeout => {
+            let _ = close_child_handle_runner(h, h_proc)
+            return .Some(.Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in _spawn" }))
+        }
+        .Exiting => {
+            let _ = close_child_handle_runner(h, h_proc)
+            return .Some(.Stop(.ThreadExit { code: 0u32 }))
+        }
+        .Done(_) => {
+            let _ = close_child_handle_runner(h, h_proc)
+            set_runner_errno_dos(h, 10i32, CP_ERR_INVALID_HANDLE)
+            return .Some(.Continue { rax: std.u64.MAX })
+        }
+    }
+    let (_, code) = poll_child_host_id(h, ci.host_handle_id, h_proc)
+    let _ = close_child_handle_runner(h, h_proc)
+    if mode == win32_ucrt_sys.P_OVERLAY {
+        record_child_exit_code_u32(h, code)
+        mark_process_exiting(h)
+        return .Some(.Stop(.Exit { code, reason: "_exec($code)" }))
+    }
+    .Some(.Continue { rax: code.cast_signed().to_i64().cast_unsigned() })
+}
+
+priv fn apply_unwind_target(
+    mut cpu: x86_cpu.Cpu,
+    target: win32_ntdll.UnwindTarget,
+) needs { port_guest_mem.GuestMemSys } {
+    if target.context_va != 0u64 {
+        if (try x86_eh.read_context_raw(target.context_va)) is .Ok(ctx) {
+            apply_context_to_cpu(mut cpu, ctx)
+        }
+    }
+    if target.rsp != 0u64 {
+        cpu.write_gpr(.RSP, target.rsp)
+    }
+    if target.rip != 0u64 {
+        cpu.rip = target.rip
+    }
+    cpu.write_gpr(.RAX, target.return_value)
+}
+
+priv fn apply_longjmp(
+    mut cpu: x86_cpu.Cpu,
+    target: win32_crt.LongJmpTarget,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(jb) = target.read_buffer() else {
+        return false
+    }
+    cpu.write_gpr(.RBX, jb.rbx)
+    cpu.write_gpr(.RSP, jb.rsp)
+    cpu.write_gpr(.RBP, jb.rbp)
+    cpu.write_gpr(.RSI, jb.rsi)
+    cpu.write_gpr(.RDI, jb.rdi)
+    cpu.write_gpr(.R12, jb.r12)
+    cpu.write_gpr(.R13, jb.r13)
+    cpu.write_gpr(.R14, jb.r14)
+    cpu.write_gpr(.R15, jb.r15)
+    cpu.rip = jb.rip
+    if jb.mx_csr != 0u32 {
+        cpu.set_mxcsr(jb.mx_csr)
+    }
+    for i in 0u8..10u8 {
+        let v = jb.xmm[i.to_u64()]
+        cpu.xmm_set(6u8 + i, v.low, v.high)
+    }
+    let rv = if target.return_value == 0i32 { 1i32 } else { target.return_value }
+    cpu.write_gpr(.RAX, rv.to_i64().cast_unsigned())
+    true
+}

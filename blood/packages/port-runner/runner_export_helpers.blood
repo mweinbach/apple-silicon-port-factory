@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Guest strings, exception routes and COM calls.
+namespace port_runner
+
+priv fn write_bounded_cstr(dst_va: u64, s: str, max_bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 || max_bytes == 0u64 {
+        return
+    }
+    let copy_n = s.floor_char_boundary(std.num.min(s.len(), max_bytes - 1u64))
+    if copy_n > 0u64 {
+        let slice: view str = s[0u64..copy_n]
+        let raw: [u8] = slice
+        port_guest_mem.GuestMemSys.write_from(dst_va, raw, copy_n)
+    }
+    port_guest_mem.GuestMemSys.wr_u8(dst_va + copy_n, 0u8)
+}
+
+priv fn intern_wine_stub_cstr(
+    h: RunnerHandle,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_bytes()
+    let max_len = std.num.min(s.len(), 511u64)
+    let need = max_len + 1u64
+    with_meta(h) { mut m =>
+        if m.wine_stub_strs.lookup(s) is .Some(va) {
+            return va
+        }
+        if m.wine_stub_cur_va == 0u64 || m.wine_stub_cur_rem < need {
+            let alloc_len = std.num.max(ps, port_bytes.align_up_u64(need, ps) ?? ps)
+            let .Ok(page) = try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false) else {
+                return 0u64
+            }
+            m.wine_stub_pages.push((page, alloc_len))
+            m.wine_stub_cur_va = page
+            m.wine_stub_cur_rem = alloc_len
+        }
+        let va = m.wine_stub_cur_va
+        write_bounded_cstr(va, s, need)
+        m.wine_stub_cur_va += need
+        m.wine_stub_cur_rem -= need
+        m.wine_stub_strs.insert(s.clone(), va)
+        va
+    }
+}
+
+priv fn strip_ascii_dll_suffix(name: str) -> str {
+    let n = name.len()
+    if n >= 4u64
+        && name.byte(n - 4u64) == '.'
+        && (name.byte(n - 3u64) | 0x20u8) == 'd'
+        && (name.byte(n - 2u64) | 0x20u8) == 'l'
+        && (name.byte(n - 1u64) | 0x20u8) == 'l'
+    {
+        return name[0u64..n - 4u64].clone()
+    }
+    name.clone()
+}
+
+priv fn dispatch_wine_stub_exception(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    dll: str,
+    name: str,
+    importer: str,
+    call_rip: u64,
+    target_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let label = "$dll!$name"
+    let caller = win32_abi_core.format_hex_u64(call_rip)
+    record_runner_stub_hit(h, label, "wine_stub", importer)
+    emit_stderr_line("WINE_STUB $label (from $importer, rip=$caller)")
+    let info_opt: Option<port_mapper.WineStubInfo> = if target_va != 0u64 {
+        with_mapper(h) { mut slot =>
+            if slot is .Some(m) { m.wine_stub_info(target_va) } else { .None }
+        }
+    } else {
+        .None
+    }
+    let args: [u64; 15] = [0u64; 15]
+    let exc_addr: u64 = 0u64
+    match move info_opt {
+        .Some(info) => {
+            let mod_label = if info.syscall { strip_ascii_dll_suffix(info.module) } else { info.module.clone() }
+            args[0] = intern_wine_stub_cstr(h, mod_label)
+            args[1] = match info.key {
+                .Name(n) => intern_wine_stub_cstr(h, n)
+                .Ordinal(ord) => ord.to_u64()
+            }
+            exc_addr = if info.syscall { cpu.rip } else { target_va }
+        }
+        .None => {
+            args[0] = intern_wine_stub_cstr(h, dll)
+            args[1] = intern_wine_stub_cstr(h, name)
+            exc_addr = if target_va != 0u64 { target_va } else { 0u64 }
+        }
+    }
+    let act = provide { RunnerGuestDispatch(h) } {
+        dispatch_guest_exception_at(
+            h,
+            mut cpu,
+            win32_abi_core.EXCEPTION_WINE_STUB,
+            win32_abi_core.EXCEPTION_NONCONTINUABLE,
+            2u32,
+            args,
+            exc_addr,
+        )
+    }
+    match move act {
+        .Stop(.Fault { exit_code, .. }) => .Stop(.Fault { exit_code, reason: "WINE_STUB $label" })
+        other => other
+    }
+}
+
+priv fn read_guest_guid_va(va: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return .None
+    }
+    let .Ok(lo) = (try port_guest_mem.rd_u64(va)) else { return .None }
+    let .Ok(hi) = (try port_guest_mem.rd_u64(va + 8u64)) else { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut raw, 0u64, lo)
+    std.bytes.store_u64_le_slice(mut raw, 8u64, hi)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+priv fn call_guest_com_method(
+    h: RunnerHandle,
+    this_va: u64,
+    slot_idx: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Result<u64, u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if this_va == 0u64 {
+        return .Err(1u64)
+    }
+    let .Ok(vtbl) = (try port_guest_mem.rd_u64(this_va)) else { return .Err(1u64) }
+    if vtbl == 0u64 {
+        return .Err(1u64)
+    }
+    let .Ok(fn_va) = (try port_guest_mem.rd_u64(vtbl + slot_idx * 8u64)) else { return .Err(1u64) }
+    if fn_va == 0u64 {
+        return .Err(1u64)
+    }
+    invoke_guest_callback(h, fn_va, this_va, a1, a2, a3)
+}

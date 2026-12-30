@@ -2177,11 +2177,20 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
             let _ = (try eng.destroy_jit()).is_ok()
         }
 
-        // `open_guest_thread` must NOT return CURRENT_THREAD_HANDLE for tid == 1 when caller TID differs.
+        // An unslotted main thread defaults to TID 1 before TEB installation.
+        // Another caller gets an owned handle, never the current-thread pseudo handle.
         let cur_tid = win32_kernel32.get_current_thread_id()
         assert open_guest_thread(h, cur_tid) == win32_kernel32.CURRENT_THREAD_HANDLE
         if cur_tid != 1u32 {
-            assert open_guest_thread(h, 1u32) == 0u64
+            let main = open_guest_thread(h, 1u32)
+            assert is_thread_handle(main)
+            assert main != win32_kernel32.CURRENT_THREAD_HANDLE
+            assert !is_current_guest_thread_handle(h, main)
+            assert close_thread_handle(h, main) == 1u32
+        }
+        // The synthetic guest has no workers yet.
+        if cur_tid != 0xfffe_0001u32 {
+            assert open_guest_thread(h, 0xfffe_0001u32) == 0u64
         }
 
         // Create a manual-reset event + a synthetic thread entry with a non-zero priority.
@@ -5206,8 +5215,18 @@ test "wave W2, 0x70, and 0x71 wiring: domain-sharded W2 + direct 0x15/0x70, Data
         assert init_and_register_w45(pa_range, mut mapper.registry, mut w2)
         let _ = load_registry_tsv_tables(mut mapper.registry, .None, false)
 
-        // 58 direct DataPtrs: 0x70 (54 msvcirt) + 0xA2 (3 winscard PCI) + 0xA3 (1 aclui IID).
-        assert w2.direct_data_entries.len() == 58u64
+        // Only the 54 msvcirt entries remain direct. The smart-card PCI and
+        // ACL interface identifier moved into shards. Verify all four actual
+        // registry bindings below rather than adding them to the direct count.
+        assert w2.direct_data_entries.len() == 54u64
+        for pair in [
+            ("winscard.dll", "g_rgSCardRawPci")
+            ("winscard.dll", "g_rgSCardT0Pci")
+            ("winscard.dll", "g_rgSCardT1Pci")
+            ("aclui.dll", "IID_ISecurityInformation")
+        ] {
+            assert mapper.registry.resolve_name(pair.0, pair.1)? is .DataPtr(ptr) && ptr != 0u64
+        }
         // Sharded DataPtrs from domain shards (0x12 rpcrt4, 0x1C ntdll, etc.).
         assert mapper.registry.resolve_name("rpcrt4.dll", "NdrTypeFlags")? is .DataPtr(_)
         assert mapper.registry.resolve_name("ntdll.dll", "NlsMbCodePageTag")? is .DataPtr(_)

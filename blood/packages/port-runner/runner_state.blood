@@ -1,0 +1,1431 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Shared runtime state, handle ownership and per-thread synchronization.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Shared runtime state and linear `RunnerHandle`
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct TrapInfo {
+    dll: str
+    name: str
+    importer: str
+    is_wine_stub: bool
+}
+
+@derive(Eq, Show)
+priv enum PendingStop {
+    None
+    Exit { code: u32, reason: str }
+    ThreadExit { code: u32 }
+    Fault { exit_code: u8, reason: str }
+    Unwind { target: win32_ntdll.UnwindTarget }
+}
+
+priv struct FiberRegState {
+    rbx: u64
+    rbp: u64
+    rdi: u64
+    rsi: u64
+    r12: u64
+    r13: u64
+    r14: u64
+    r15: u64
+    rsp: u64
+    rip: u64
+    xmm_lo: [u64; 10]
+    xmm_hi: [u64; 10]
+    mxcsr: u32
+    eflags: u32
+    stack_limit: u64
+    stack_base: u64
+    dealloc_stack: u64
+}
+
+priv struct SharedMeta {
+    teb_va: u64
+    stack_limit: u64
+    stack_base: u64
+    win_dir: str
+    search_dirs: Vec<str>
+    verbose: bool
+    fail_on_unimpl_op: bool
+    jit_enabled: bool
+    jit_lse2: bool
+    fast_thunks_enabled: bool
+    guest_pid: u32
+    pointer_cookie: u64
+    fast_thunk_entries: Vec<(u64, x86_jit.FastThunkKind)>
+    static_fast_thunk_code_base: u64
+    aot_enabled: bool
+    aot_only: bool
+    aot_mode: u8
+    windowed: bool
+    live_audio: bool
+    trace_gpu: bool
+    trace_exceptions: bool
+    v8_jitless: bool
+    win_pump_active: bool
+    pso_cache_root: Option<str>
+    pso_cache_fallback: Option<str>
+    pso_env: Vec<(str, str)>
+    dxc_config: shader_tools.DxcConfig
+    vulkan_env: Vec<(str, str)>
+    net_online: bool
+    interp_arm64: bool
+    interp_hw_tso: bool
+    msvcp_meta_lo: u64
+    msvcp_meta_hi: u64
+    w1_meta: W1MetaRanges
+    sdk_version_page: win32_d3d12_com.SdkVersionPage
+    type_info_vftable_page: (u64, u64)
+    reent_tm_pages: Vec<(u64, u64)>
+    reent_tm_cur: (u64, u64)
+    reent_tm_next: u64
+    reent_tm_slots: Map<u64, u64>
+    eh_catch_plans: Map<u64, win32_crt.CxxCatchPlan>
+    dxgi_waitables: Map<u64, u64>
+    thread_aliases: Map<u64, u64> = Map.new()
+    crt_locale_lock_owner: u64 = 0u64
+    crt_locale_lock_depth: u32 = 0u32
+    boot_ns: u64
+    kuser_va: u64
+    kuser_is_direct: bool
+    kuser_last_refresh_ns: u64
+    wow64_prepare_slot: Option<u64>
+    tsv_builtin_dlls: Set<str>
+    jit_synced_hooks: Map<u64, u64>
+    limits: port_runner_config.RunLimits
+    host_calls: u64
+    callback_depth: u64
+    active_rsp: u64
+    synced_thunk_count: u64
+    synced_fn_tables: u64
+    synced_vm_images: u64
+    synced_unresolved_count: u64
+    synced_wine_stub_count: u64
+    init_cursor: u64
+    thunk_map: Map<u64, u64>
+    leaf_k32_thunks: Vec<(u64, u32)>
+    leaf_crt_thunks: Vec<(u64, u32)>
+    d3d12_thunks: Vec<u64>
+    trap_map: Map<u64, TrapInfo>
+    unresolved_labels: Vec<str>
+    hook_vas: Vec<u64>
+    sync_hooks: Vec<ResolvedSyncHook> = []
+    hook_buf_va: u64
+    hook_buf_bytes: u64
+    hook_buf_len: u64
+    hook_dirty: bool
+    retired_hook_bufs: Vec<(u64, u64)>
+    pending_stop: PendingStop
+    burst_pages: Vec<(u64, u64)>
+    thread_coproc_pages: Map<u64, (u64, u64)>
+    unimpl_logged: Set<str>
+    // Tracked atexit callbacks so `exit`/`_cexit` can invoke them without holding `CrtState`.
+    crt_atexit: Vec<u64>
+    crt_atexit_ran: bool
+    // Multithreading & async threadpool state (hot flags/owners/counts live in `RunnerAtomics`).
+    thread_frames: Map<u64, ThreadFrame>
+    eh_raise_ctx_vas: Map<u64, Vec<u64>>
+    eh_unwind_pages: Map<u64, (u64, u64)>
+    crt_invparam_global: u64 = 0u64
+    crt_invparam_tls: Map<u64, u64> = Map.new()
+    eh_fault_depth: Map<u64, u32>
+    eh_unhandled_active: Set<u64>
+    threads: Map<u64, GuestThreadInfo>
+    thread_contexts: Map<u64, GuestThreadContextState>
+    next_thread_seq: u64
+    next_tid: u32
+    disabled_thread_notify: Set<u64>
+    tp_work_inflight: Map<u64, u64>
+    tp_group_inflight: Map<u64, u64>
+    wait_buf_va: u64
+    wait_buf_len: u64
+    sync_cache_va: u64
+    sync_cache_len: u64
+    host_windows: Map<u64, u64>
+    win_to_hwnd: Map<u64, u64>
+    host_window_layers: Map<u64, u64>
+    headless_vulkan_layers: Map<u64, port_metal4.MetalLayer>
+    host_window_sizes: Map<u64, (u32, u32)>
+    win_cmds: Vec<HostWinCmd>
+    win_cmd_results: Map<u64, u64>
+    next_win_cmd_id: u64
+    wsa_events: Map<u64, (u64, u32)>
+    ws2_rcv_timeouts: Map<u64, u32>
+    steam_app_id: Option<u32>
+    steam_env: Vec<(str, str)>
+    fiber_contexts: Map<u64, FiberRegState>
+    terminating_handles: Map<u64, u32>
+    terminating_tids: Map<u32, u32>
+    wine_stub_pages: Vec<(u64, u64)>
+    wine_stub_cur_va: u64
+    wine_stub_cur_rem: u64
+    wine_stub_strs: Map<str, u64>
+    gpu_err_logged: Set<str>
+    gpu_exec_lists: u64
+    gpu_pso_ok: u64
+    gpu_pso_err: u64
+    gpu_presents: u64
+    call_counts: Map<u64, u64>
+    app_name: str
+    computer_name: Option<str>
+    pin_ymm_hi: bool
+    upscaler_mode: u8
+    nvapi_enabled: bool
+    d3d11_disabled: bool
+    gl_programmable: bool
+    dxr_enabled: bool
+    cs_implicit_uav_barrier: bool
+    vsync: bool
+    shader_pso_opt_v2: bool
+    input_live: bool
+    hdc_to_hwnd: Map<u64, u64>
+    d3d12_trace_path: Option<str>
+    d3d12_behaviors: Option<str>
+    icb_tracker: IcbReclaimTracker = IcbReclaimTracker {}
+    dpapi_keychain: bool
+    pending_audio_notifies: Vec<PendingAudioNotify>
+    last_pso_tick_secs: u64
+    last_input_hid_ns: u64
+    last_watchdog_ns: u64
+    call_export: Option<str>
+    call_export_args: Vec<str>
+    exe_base: u64
+    sspi_ctx_bufs: Set<u64> = Set.new()
+    pinned_dll_fds: Map<u64, i32> = Map.new()
+    next_pin_id: u64 = 1u64
+    file_map_sizes: Map<u64, u64> = Map.new()
+    loaded_dll_host_paths: Map<u64, str> = Map.new()
+    child_procs: Map<u64, ChildProcEntry> = Map.new()
+    child_proc_by_pid: Map<u32, u64> = Map.new()
+    next_child_host_id: u64 = 1u64
+    child_depth: u32 = 0u32
+    runner_drive_c: str = ""
+    runner_game_dir: str = ""
+    runner_aot_dir: str = ""
+    reg_persist_path: Option<str> = .None
+    runner_has_fail_on_unimpl: bool = false
+    child_exit_code_u32: Option<u32> = .None
+    gpu_vendor: Option<win32_dxgi.GpuVendorOverride> = .None
+    dxgi_vendor_applied: bool = false
+    sysmisc_vendor_applied: bool = false
+    uga_focus_depth: u32 = 0u32
+    removable_drives_mask: u64 = 0u64
+    main_os_tid: u64 = 0u64
+    token_sec_views: Map<u64, u64> = Map.new()
+    cs_locks: Map<u64, W26CsLockStats> = Map.new()
+    tp_wait_gen: Map<u64, u64> = Map.new()
+    tp_wait_cfg: Map<u64, W26TpWaitCfg> = Map.new()
+    tp_wait_pending: Map<u64, u64> = Map.new()
+    tp_wait_running: Map<u64, u64> = Map.new()
+    tp_wait_group: Map<u64, u64> = Map.new()
+    next_tp_wait_tag: u64 = 1u64
+    dir_watch_tracked: Set<u64> = Set.new()
+    dir_watch_signaled: Set<u64> = Set.new()
+    dir_watches: Map<u64, W26DirWatch> = Map.new()
+    next_dir_watch_id: u64 = 1u64
+    mountmgr_handles: Map<u64, u32> = Map.new()
+    next_mountmgr_id: u64 = 1u64
+    sync_io_waiters: Map<u32, u64> = Map.new()
+    sync_io_cancelled: Set<u32> = Set.new()
+    ngx_host_modules: Set<u64> = Set.new()
+    ngx_host_module_paths: Map<str, u64> = Map.new()
+    next_ngx_host_mod_seq: u64 = 1u64
+}
+
+priv struct RunnerFastThunkCfg {
+    enabled: bool = false
+    synced: u64 = 0u64
+    aot_only: bool = false
+    static_base: u64 = 0u64
+    static_addrs: Vec<u64> = []
+    registered_count: u64 = 0u64
+}
+
+priv struct RunnerJitSlot {
+    eng: x86_exec.ExecEngine
+    leaf_k32: Map<u64, u32>
+    leaf_crt: Map<u64, u32>
+    d3d12_thunks: Set<u64>
+    hooks_synced: u64 = 0u64
+    leaf_synced: u64
+    leaf_crt_synced: u64
+    d3d12_synced: u64
+    last_decode_code_gen: u64
+    seen_inv_seq: u64 = 0u64
+    teb_tls_registered: u64
+    ft: RunnerFastThunkCfg
+    fast_thunk_tls_mask_synced: u64
+}
+
+priv const CALL_COUNT_SHARDS: u64 = 64u64
+
+priv struct CallCountShard {
+    mu: std.sync.Mutex<Map<u64, u64>>
+    _pad: [u64; 10]
+}
+
+priv fn new_call_count_shard() -> CallCountShard {
+    CallCountShard {
+        mu: std.sync.Mutex.new(Map.new())
+        _pad: [0u64; 10]
+    }
+}
+
+priv fn close_call_count_shard(move sh: CallCountShard) {
+    let CallCountShard { mu, _pad: _ } = sh
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+priv struct CallCountShards16 {
+    s0: CallCountShard, s1: CallCountShard, s2: CallCountShard, s3: CallCountShard
+    s4: CallCountShard, s5: CallCountShard, s6: CallCountShard, s7: CallCountShard
+    s8: CallCountShard, s9: CallCountShard, s10: CallCountShard, s11: CallCountShard
+    s12: CallCountShard, s13: CallCountShard, s14: CallCountShard, s15: CallCountShard
+}
+
+priv fn new_call_count_shards_16() -> CallCountShards16 {
+    CallCountShards16 {
+        s0: new_call_count_shard(), s1: new_call_count_shard(), s2: new_call_count_shard(), s3: new_call_count_shard()
+        s4: new_call_count_shard(), s5: new_call_count_shard(), s6: new_call_count_shard(), s7: new_call_count_shard()
+        s8: new_call_count_shard(), s9: new_call_count_shard(), s10: new_call_count_shard(), s11: new_call_count_shard()
+        s12: new_call_count_shard(), s13: new_call_count_shard(), s14: new_call_count_shard(), s15: new_call_count_shard()
+    }
+}
+
+priv fn close_call_count_shards_16(move v: CallCountShards16) {
+    let CallCountShards16 { s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 } = v
+    close_call_count_shard(move s0); close_call_count_shard(move s1); close_call_count_shard(move s2); close_call_count_shard(move s3)
+    close_call_count_shard(move s4); close_call_count_shard(move s5); close_call_count_shard(move s6); close_call_count_shard(move s7)
+    close_call_count_shard(move s8); close_call_count_shard(move s9); close_call_count_shard(move s10); close_call_count_shard(move s11)
+    close_call_count_shard(move s12); close_call_count_shard(move s13); close_call_count_shard(move s14); close_call_count_shard(move s15)
+}
+
+priv fn call_count_shards_16_get(v: view CallCountShards16, idx: u64) -> view CallCountShard {
+    match idx {
+        0u64 => v.s0, 1u64 => v.s1, 2u64 => v.s2, 3u64 => v.s3
+        4u64 => v.s4, 5u64 => v.s5, 6u64 => v.s6, 7u64 => v.s7
+        8u64 => v.s8, 9u64 => v.s9, 10u64 => v.s10, 11u64 => v.s11
+        12u64 => v.s12, 13u64 => v.s13, 14u64 => v.s14, _ => v.s15
+    }
+}
+
+priv struct CallCountShards64 {
+    r0: CallCountShards16
+    r1: CallCountShards16
+    r2: CallCountShards16
+    r3: CallCountShards16
+}
+
+priv fn new_call_count_shards() -> std.sync.Shared<CallCountShards64> {
+    std.sync.Shared.new(CallCountShards64 {
+        r0: new_call_count_shards_16()
+        r1: new_call_count_shards_16()
+        r2: new_call_count_shards_16()
+        r3: new_call_count_shards_16()
+    })
+}
+
+priv fn close_call_count_shards(move shards: std.sync.Shared<CallCountShards64>) {
+    std.sync.Shared.release_with(move shards) { move v =>
+        let CallCountShards64 { r0, r1, r2, r3 } = v
+        close_call_count_shards_16(move r0)
+        close_call_count_shards_16(move r1)
+        close_call_count_shards_16(move r2)
+        close_call_count_shards_16(move r3)
+    }
+}
+
+priv fn call_count_shards_64_row(v: view CallCountShards64, hi: u64) -> view CallCountShards16 {
+    match hi {
+        0u64 => v.r0
+        1u64 => v.r1
+        2u64 => v.r2
+        _ => v.r3
+    }
+}
+
+priv fn call_count_shards_64_get(v: view CallCountShards64, idx: u64) -> view CallCountShard {
+    call_count_shards_16_get(call_count_shards_64_row(v, (idx >> 4u32) & 3u64), idx & 15u64)
+}
+
+priv struct RunnerInner {
+    nt: std.sync.Mutex<Option<win32_ntdll.NtdllState>>
+    k32: std.sync.Mutex<Option<win32_kernel32.Kernel32State>>
+    crt: std.sync.Mutex<Option<win32_crt.CrtState>>
+    crt_files: std.sync.Mutex<CrtFileTable>
+    winmm: std.sync.Mutex<Option<win32_winmm.WinmmState>>
+    uga: std.sync.Mutex<Vec<win32_user_gdi_advapi.UserGdiAdvapiState>>
+    ws2: std.sync.Mutex<Option<win32_ws2.Ws2State>>
+    reg_state: std.sync.Mutex<Option<win32_registry.RegistryState>>
+    com: std.sync.Mutex<Option<win32_com_shell.ComShellState>>
+    ext: ExtStates
+    jit_engines: std.sync.Mutex<Map<u64, Vec<RunnerJitSlot>>>
+    aot_table: std.sync.Mutex<x86_jit_exec.AotCodeTable>
+    aot_rt: std.sync.Mutex<AotRuntime>
+    mapper: std.sync.Mutex<Option<port_mapper.ImageMapper>>
+    meta: std.sync.Mutex<SharedMeta>
+    call_counts: std.sync.Shared<CallCountShards64>
+    next_call_shard: std.sync.Atomic<u64>
+    atomics: RunnerAtomics
+    cv_wakes: std.sync.Shared<port_runner_config.WakeBucket256>
+    sync_wakes: std.sync.Shared<port_runner_config.WakeBucket256>
+    sync_global_wake: port_runner_config.WakeBucket
+    exit_wake: port_runner_config.WakeBucket
+    uga_msg_wake: port_runner_config.WakeBucket
+    slot_wakes: port_runner_config.WakeBucket9
+    last_code_gen: std.sync.Atomic<u64>
+    code_inv: std.sync.Mutex<CodeInvRing>
+    code_inv_seq: std.sync.Atomic<u64>
+    tls_alloc_mask_lo: std.sync.Atomic<u64>
+    pinned_tls_mask_lo: std.sync.Atomic<u64>
+    terminating_threads: std.sync.Atomic<u32>
+    spawn_tx: std.sync.Sink<SpawnMsg>
+}
+
+priv linear struct RunnerHandle {
+    inner: std.sync.Shared<RunnerInner>
+}
+
+priv fn new_runner_handle(
+    move nt: Option<win32_ntdll.NtdllState>,
+    move k32: Option<win32_kernel32.Kernel32State>,
+    move crt: Option<win32_crt.CrtState>,
+    move crt_files: CrtFileTable,
+    move winmm: Option<win32_winmm.WinmmState>,
+    move uga: Option<win32_user_gdi_advapi.UserGdiAdvapiState>,
+    move ws2: Option<win32_ws2.Ws2State>,
+    move reg_state: Option<win32_registry.RegistryState>,
+    move com: Option<win32_com_shell.ComShellState>,
+    move ext: ExtStates,
+    move aot_rt: AotRuntime,
+    move mapper: Option<port_mapper.ImageMapper>,
+    move meta: SharedMeta,
+    cpu_count: u32,
+    interp_loops: bool,
+    limits: port_runner_config.RunLimits,
+    move spawn_tx: std.sync.Sink<SpawnMsg>,
+) -> RunnerHandle needs { port_guest_mem.GuestMemSys } {
+    let atomics = new_runner_atomics(cpu_count, interp_loops, limits, meta)
+    let init_code_gen = win32_ntdll.code_gen()
+    let inner = RunnerInner {
+        nt: std.sync.Mutex.new(move nt)
+        k32: std.sync.Mutex.new(move k32)
+        crt: std.sync.Mutex.new(move crt)
+        crt_files: std.sync.Mutex.new(move crt_files)
+        winmm: std.sync.Mutex.new(move winmm)
+        uga: std.sync.Mutex.new(opt_into_boxed_vec(move uga))
+        ws2: std.sync.Mutex.new(move ws2)
+        reg_state: std.sync.Mutex.new(move reg_state)
+        com: std.sync.Mutex.new(move com)
+        ext: move ext
+        jit_engines: std.sync.Mutex.new(Map.new())
+        aot_table: std.sync.Mutex.new(x86_jit_exec.AotCodeTable.new())
+        aot_rt: std.sync.Mutex.new(move aot_rt)
+        mapper: std.sync.Mutex.new(move mapper)
+        meta: std.sync.Mutex.new(move meta)
+        call_counts: new_call_count_shards()
+        next_call_shard: std.sync.Atomic.new(0u64)
+        atomics: move atomics
+        cv_wakes: new_wake_table_256()
+        sync_wakes: new_wake_table_256()
+        sync_global_wake: new_wake_bucket()
+        exit_wake: new_wake_bucket()
+        uga_msg_wake: new_wake_bucket()
+        slot_wakes: new_slot_wakes()
+        last_code_gen: std.sync.Atomic.new(init_code_gen)
+        code_inv: std.sync.Mutex.new(new_code_inv_ring(init_code_gen))
+        code_inv_seq: std.sync.Atomic.new(0u64)
+        tls_alloc_mask_lo: std.sync.Atomic.new(0u64)
+        pinned_tls_mask_lo: std.sync.Atomic.new(0u64)
+        terminating_threads: std.sync.Atomic.new(0u32)
+        spawn_tx: move spawn_tx
+    }
+    RunnerHandle { inner: std.sync.Shared.new(move inner) }
+}
+
+priv fn share_runner_handle(h: RunnerHandle) -> RunnerHandle {
+    RunnerHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn close_runner_inner(move r: RunnerInner) {
+    let RunnerInner {
+        nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext,
+        jit_engines, aot_table, aot_rt, mapper, meta, call_counts, next_call_shard: _, atomics: _,
+        cv_wakes, sync_wakes, sync_global_wake, exit_wake, uga_msg_wake, slot_wakes,
+        last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, pinned_tls_mask_lo: _, terminating_threads: _, spawn_tx,
+    } = r
+    let _ = std.sync.Mutex.into_inner(move code_inv)
+    std.sync.Sink.release(move spawn_tx)
+    close_slot_wakes(move slot_wakes)
+    close_wake_bucket(move uga_msg_wake)
+    close_wake_bucket(move exit_wake)
+    close_wake_bucket(move sync_global_wake)
+    close_wake_table_256(move sync_wakes)
+    close_wake_table_256(move cv_wakes)
+    close_call_count_shards(move call_counts)
+    let _ = std.sync.Mutex.into_inner(move jit_engines)
+    let aot_table_val = std.sync.Mutex.into_inner(move aot_table)
+    aot_table_val.destroy()
+    let _ = std.sync.Mutex.into_inner(move aot_rt)
+    let _ = std.sync.Mutex.into_inner(move ws2)
+    close_ext_states(move ext)
+    let _ = std.sync.Mutex.into_inner(move com)
+    let _ = std.sync.Mutex.into_inner(move reg_state)
+    let _ = std.sync.Mutex.into_inner(move uga)
+    let _ = std.sync.Mutex.into_inner(move winmm)
+    let _ = std.sync.Mutex.into_inner(move crt_files)
+    let _ = std.sync.Mutex.into_inner(move crt)
+    let _ = std.sync.Mutex.into_inner(move k32)
+    let _ = std.sync.Mutex.into_inner(move nt)
+    let _ = std.sync.Mutex.into_inner(move mapper)
+    let _ = std.sync.Mutex.into_inner(move meta)
+}
+
+priv fn close_runner_handle(move h: RunnerHandle) {
+    let RunnerHandle { inner } = h
+    std.sync.Shared.release_with(move inner) { move r => close_runner_inner(move r) }
+}
+
+priv fn set_pending_stop_flag(h: RunnerHandle, tag: u32) {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.pending_stop_flag.store(tag, .Release) }
+}
+
+priv fn publish_hook_buf_atomic(h: RunnerHandle, va: u64, len: u64) {
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.hook_buf_va.store(va, .Release)
+        ri.atomics.hook_buf_len.store(len, .Release)
+        ri.atomics.hook_dirty.store(0u32, .Release)
+    }
+}
+
+priv fn with_meta<R: ?Discard>(h: RunnerHandle, f: |mut SharedMeta| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.meta.with(f) }
+}
+
+priv fn next_call_count_shard(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.next_call_shard.fetch_add(1u64, .Relaxed) & (CALL_COUNT_SHARDS - 1u64)
+    }
+}
+
+priv fn with_crt_files<R: ?Discard>(h: RunnerHandle, f: |mut CrtFileTable| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.crt_files.with(f) }
+}
+
+priv fn with_mapper<R: ?Discard>(h: RunnerHandle, f: |mut Option<port_mapper.ImageMapper>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.mapper.with(f) }
+}
+
+priv fn with_fence_waits<R: ?Discard>(h: RunnerHandle, f: |mut FenceWaitQueue| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.ext.fence_waits.with(f) }
+}
+
+priv fn with_mixers<R: ?Discard>(h: RunnerHandle, f: |mut MixerStreams| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.ext.mixers.with(f) }
+}
+
+priv fn with_diag<R: ?Discard>(h: RunnerHandle, f: |mut Option<DiagState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.ext.diag.with(f) }
+}
+
+priv fn with_aot_rt<R: ?Discard>(h: RunnerHandle, f: |mut AotRuntime| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.aot_rt.with(f) }
+}
+
+priv fn with_aot_table<R: ?Discard>(h: RunnerHandle, f: |mut x86_jit_exec.AotCodeTable| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.aot_table.with(f) }
+}
+
+priv fn with_jit_engines<R: ?Discard>(h: RunnerHandle, f: |mut Map<u64, Vec<RunnerJitSlot>>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.jit_engines.with(f) }
+}
+
+priv fn with_nt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_ntdll.NtdllState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.nt.with(f) }
+}
+
+/// Borrow `NtdllState` in place inside `ri.nt`, waiting on `SLOT_NT` when
+/// another thread transiently holds `SLOT_NT` via `take_slot_mt`.
+///
+/// Keeps the zero-move fast path (no `NtdllState` pop, no `thr_self_id`) when
+/// uncontended, and returns `.None` immediately on runner teardown or
+/// same-thread `SLOT_NT` re-entrancy (avoiding self-deadlock). Callers must
+/// never invoke guest callbacks, blocking waits, or nested `ri.nt`/`SLOT_NT`
+/// operations inside `f`, and must not hold `h.mapper` or `h.meta` across the
+/// call (canonical order: `SLOT_WS2`/`SLOT_UGA`/`SLOT_CRT`/`SLOT_COM` ->
+/// `SLOT_K32` -> `SLOT_NT` -> `h.mapper` -> `h.meta`).
+priv fn with_nt_slot_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |win32_ntdll.NtdllState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_NT)
+        let got: Option<R> = with_nt_slot(h) { mut slot =>
+            if slot is .Some(nt) { .Some(f(nt)) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_NT) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_NT, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+/// Mutably access `NtdllState` inside `ri.nt` without releasing the mutex or
+/// leaving `ri.nt` empty to other threads, waiting on `SLOT_NT` when another
+/// thread transiently holds it via `take_slot_mt`. Same safety and lock-order
+/// rules as `with_nt_slot_mt`.
+priv fn with_nt_slot_mut_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |mut win32_ntdll.NtdllState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_NT)
+        let got: Option<R> = with_nt_slot(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(nt) {
+                let res = f(mut nt)
+                slot = .Some(move nt)
+                .Some(move res)
+            } else {
+                .None
+            }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_NT) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_NT, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+priv fn with_k32_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_kernel32.Kernel32State>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.k32.with(f) }
+}
+
+/// Borrow `Kernel32State` in place inside `ri.k32`, waiting on `SLOT_K32` when
+/// another thread transiently holds `SLOT_K32` via `take_slot_mt`.
+///
+/// Keeps the zero-move fast path (no `Kernel32State` pop, no `thr_self_id`) when
+/// uncontended, and returns `.None` immediately on runner teardown or
+/// same-thread `SLOT_K32` re-entrancy (avoiding self-deadlock). Callers must
+/// never invoke guest callbacks, blocking waits, or nested `ri.k32`/`SLOT_K32`
+/// operations inside `f`, and must not hold `SLOT_NT`, `h.mapper`, or `h.meta`
+/// across the call (canonical order: `SLOT_WS2`/`SLOT_UGA`/`SLOT_CRT`/`SLOT_COM`
+/// -> `SLOT_K32` -> `SLOT_NT` -> `h.mapper` -> `h.meta`).
+priv fn with_k32_slot_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |win32_kernel32.Kernel32State| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_K32)
+        let got: Option<R> = with_k32_slot(h) { mut slot =>
+            if slot is .Some(k32) { .Some(f(k32)) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_K32) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_K32, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+/// Mutably access `Kernel32State` inside `ri.k32` without releasing the mutex or
+/// leaving `ri.k32` empty to other threads, waiting on `SLOT_K32` when another
+/// thread transiently holds it via `take_slot_mt`. Same safety and lock-order
+/// rules as `with_k32_slot_mt`.
+priv fn with_k32_slot_mut_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |mut win32_kernel32.Kernel32State| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_K32)
+        let got: Option<R> = with_k32_slot(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(k32) {
+                let res = f(mut k32)
+                slot = .Some(move k32)
+                .Some(move res)
+            } else {
+                .None
+            }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_K32) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_K32, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+priv fn with_crt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_crt.CrtState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.crt.with(f) }
+}
+
+/// Borrow `CrtState` in place inside `ri.crt`, waiting on `SLOT_CRT` when
+/// another thread transiently holds `SLOT_CRT` via `take_slot_mt`.
+///
+/// Keeps the zero-move fast path (no `CrtState` pop, no `thr_self_id`) when
+/// uncontended, and returns `.None` immediately on runner teardown or
+/// same-thread `SLOT_CRT` re-entrancy (avoiding self-deadlock). Callers must
+/// never invoke guest callbacks, blocking waits, or nested `ri.crt`/`SLOT_CRT`
+/// operations inside `f`, and must not hold `h.crt_files`, `w2_crt`,
+/// `SLOT_K32`, `SLOT_NT`, `h.mapper`, or `h.meta` across the call (canonical
+/// order: `SLOT_WS2`/`SLOT_UGA`/`SLOT_CRT`/`SLOT_COM` -> `SLOT_K32` ->
+/// `SLOT_NT` -> `h.mapper` -> `h.meta`).
+priv fn with_crt_slot_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |win32_crt.CrtState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_CRT)
+        let got: Option<R> = with_crt_slot(h) { mut slot =>
+            if slot is .Some(crt) { .Some(f(crt)) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_CRT) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_CRT, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+/// Mutably access `CrtState` inside `ri.crt` without releasing the mutex or
+/// leaving `ri.crt` empty to other threads, waiting on `SLOT_CRT` when another
+/// thread transiently holds it via `take_slot_mt`. Same safety and lock-order
+/// rules as `with_crt_slot_mt`.
+priv fn with_crt_slot_mut_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |mut win32_crt.CrtState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_CRT)
+        let got: Option<R> = with_crt_slot(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(crt) {
+                let res = f(mut crt)
+                slot = .Some(move crt)
+                .Some(move res)
+            } else {
+                .None
+            }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_CRT) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_CRT, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+priv fn with_winmm_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_winmm.WinmmState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.winmm.with(f) }
+}
+
+priv fn with_uga_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_user_gdi_advapi.UserGdiAdvapiState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.uga.with(f) }
+}
+
+/// Borrow `UserGdiAdvapiState` in place inside the heap-boxed `ri.uga` `Vec`,
+/// waiting on `SLOT_UGA` when another thread transiently holds `SLOT_UGA` via
+/// `take_boxed_slot_mt` / `try_take_boxed_slot_mt`.
+///
+/// Keeps the zero-move fast path (no `UserGdiAdvapiState` pop, no
+/// `thr_self_id`) when uncontended, and returns `.None` immediately on runner
+/// teardown or same-thread `SLOT_UGA` re-entrancy (avoiding self-deadlock).
+/// Callers must never invoke guest callbacks, blocking waits, host-call
+/// dispatch, or nested `ri.uga`/`SLOT_UGA` operations inside `f`, and must not
+/// hold `SLOT_K32`, `SLOT_NT`, `h.mapper`, or `h.meta` across the call
+/// (canonical order: `SLOT_WS2`/`SLOT_UGA`/`SLOT_CRT`/`SLOT_COM` -> `SLOT_K32`
+/// -> `SLOT_NT` -> `h.mapper` -> `h.meta`).
+priv fn with_uga_slot_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |win32_user_gdi_advapi.UserGdiAdvapiState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_UGA)
+        let got: Option<R> = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { .Some(f(slot[0])) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_UGA) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_UGA, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+/// Mutably access `UserGdiAdvapiState` in place inside the heap-boxed `ri.uga`
+/// `Vec` without releasing the mutex or leaving `ri.uga` empty to other
+/// threads, waiting on `SLOT_UGA` when another thread transiently holds it via
+/// `take_boxed_slot_mt` / `try_take_boxed_slot_mt`. Same safety and lock-order
+/// rules as `with_uga_slot_mt`.
+priv fn with_uga_slot_mut_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |mut win32_user_gdi_advapi.UserGdiAdvapiState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_UGA)
+        let got: Option<R> = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { .Some(f(mut slot[0])) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_UGA) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_UGA, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+priv fn with_ws2_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_ws2.Ws2State>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.ws2.with(f) }
+}
+
+priv fn with_reg_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_registry.RegistryState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.reg_state.with(f) }
+}
+
+/// Borrow `RegistryState` in place inside `ri.reg_state`, waiting on `SLOT_REG`
+/// when another thread transiently holds `SLOT_REG` via `take_slot_mt`.
+///
+/// `ri.reg_state` is eagerly initialized at `new_runner_handle` time, so
+/// `.None` while `!is_destroying(h)` means a holder currently owns `SLOT_REG`;
+/// callers must never construct a fallback `RegistryState.new()` (which would
+/// clobber the live registry when the holder puts it back). Keeps the zero-move
+/// fast path (no pop, no `thr_self_id`) when uncontended, and returns `.None`
+/// immediately on runner teardown or same-thread `SLOT_REG` re-entrancy.
+/// `SLOT_REG` is a pure leaf slot (`win32_registry` acquires no other runner
+/// locks or guest callbacks); callers must never invoke guest callbacks,
+/// blocking waits, or nested `ri.reg_state`/`SLOT_REG` operations inside `f`.
+priv fn with_reg_slot_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |win32_registry.RegistryState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_REG)
+        let got: Option<R> = with_reg_slot(h) { mut slot =>
+            if slot is .Some(reg) { .Some(f(reg)) } else { .None }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_REG) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_REG, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+/// Mutably access `RegistryState` inside `ri.reg_state` without releasing the
+/// mutex or leaving `ri.reg_state` empty to other threads, waiting on
+/// `SLOT_REG` when another thread transiently holds it via `take_slot_mt`. Same
+/// safety rules as `with_reg_slot_mt`.
+priv fn with_reg_slot_mut_mt<R: ?Discard>(
+    h: RunnerHandle,
+    f: |mut win32_registry.RegistryState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let self_tid: u64 = 0u64
+    loop {
+        let gen = load_slot_gen(h, SLOT_REG)
+        let got: Option<R> = with_reg_slot(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(reg) {
+                let res = f(mut reg)
+                slot = .Some(move reg)
+                .Some(move res)
+            } else {
+                .None
+            }
+        }
+        if move got is .Some(r) {
+            return .Some(move r)
+        }
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_REG) == tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_REG, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+priv fn opt_str_nonempty(opt: Option<str>) -> bool {
+    opt is .Some(s) && !s.trim().is_empty()
+}
+
+/// Resolve `<drive_c>/user.reg` when a live run has an explicit or configured
+/// virtual Windows root (`--drive-c`, `TRANSLATOR_HOME`, `AW2_DRIVE_C`, or
+/// `HOME`). Returns `.None` in offline AOT / `--no-run` modes or when `drive_c`
+/// fell back to the executable directory, and intentionally preserves symlinks
+/// so `win32_registry` can refuse symlinked prefix roots.
+priv fn resolve_user_reg_path(
+    cfg_drive_c: Option<str>,
+    env: port_runner_config.RunnerEnv,
+    drive_c: str,
+    offline_aot_mode: bool,
+    no_run: bool,
+) -> Option<str> {
+    if offline_aot_mode || no_run {
+        return .None
+    }
+    let has_configured = opt_str_nonempty(cfg_drive_c)
+        || opt_str_nonempty(env.translator_home)
+        || opt_str_nonempty(env.legacy_drive_c)
+        || opt_str_nonempty(env.home)
+    if !has_configured {
+        return .None
+    }
+    let trimmed = drive_c.trim()
+    if trimmed.is_empty() || str_contains_nul(trimmed) {
+        return .None
+    }
+    let base = trim_trailing_posix_slashes(trimmed)
+    if base == "/" {
+        .Some("/$USER_REG_FILENAME")
+    } else {
+        .Some("$base/$USER_REG_FILENAME")
+    }
+}
+
+priv fn load_runner_hkcu_registry(
+    mut reg: win32_registry.RegistryState,
+    reg_path_opt: Option<str>,
+    verbose: bool,
+) needs { std.sys.Fs, OutputSink } {
+    let .Some(reg_path) = reg_path_opt else { return }
+    match (try reg.load_hkcu_file(reg_path)) {
+        .Ok(true) => log_verbose(verbose, "loaded HKCU registry from $reg_path")
+        .Ok(false) => {}
+        .Err(err) => emit_stderr_line("warning: ignoring HKCU registry $reg_path: ${err.message()}")
+    }
+}
+
+/// Atomically persist dirty non-volatile `HKCU` entries to `meta.reg_persist_path`.
+/// Acquires and drops `meta` before touching `SLOT_REG`. Returns `true` when no
+/// persistence path is configured, `HKCU` is clean, or the save succeeded.
+priv fn flush_runner_hkcu_registry(
+    h: RunnerHandle,
+    nonblocking: bool,
+    verbose: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs, OutputSink } {
+    let reg_path_opt: Option<str> = if nonblocking {
+        std.sync.Shared.with(h.inner) { ri =>
+            ri.meta.try_with { mut m => m.reg_persist_path.clone() } ?? .None
+        }
+    } else {
+        with_meta(h) { mut m => m.reg_persist_path.clone() }
+    }
+    let .Some(reg_path) = reg_path_opt else { return true }
+    let res_opt: Option<Result<bool, win32_registry.RegFileError>> = if nonblocking {
+        let taken = std.sync.Shared.with(h.inner) { ri =>
+            ri.reg_state.try_with { mut slot =>
+                std.mem.take(mut slot)
+            } ?? .None
+        }
+        if move taken is .Some(reg) {
+            store_slot_owner(h, SLOT_REG, current_nt_tid_u64())
+            let r: Result<bool, win32_registry.RegFileError> = try reg.save_hkcu_if_dirty(reg_path)
+            put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+            .Some(move r)
+        } else {
+            .None
+        }
+    } else {
+        let .Some(reg) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_REG, ri_h.reg_state) } else {
+            return false
+        }
+        let r: Result<bool, win32_registry.RegFileError> = try reg.save_hkcu_if_dirty(reg_path)
+        put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+        .Some(move r)
+    }
+    match move res_opt {
+        .Some(.Ok(true)) => {
+            log_verbose(verbose, "saved HKCU registry to $reg_path")
+            true
+        }
+        .Some(.Ok(false)) => true
+        .Some(.Err(err)) => {
+            emit_stderr_line("warning: failed to save HKCU registry $reg_path: ${err.message()}")
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn with_com_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_com_shell.ComShellState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.com.with(f) }
+}
+
+/// Destroy all owned runtime states in safe dependency order (Ws2 workers
+/// join BEFORE Ntdll unmaps Event state slots!).
+priv fn destroy_runner_state(
+    h: RunnerHandle,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_metal4.Metal4Ffi,
+    win32_window.WindowAppkitFfi,
+    std.sys.Fs,
+    win32_ws2.Ws2Sys,
+    win32_bcrypt.BcryptAppleFfi,
+    win32_crypt32.Crypt32AppleFfi,
+    win32_steam.SteamBridgeSys,
+    win32_audio.CoreAudioSys,
+    bink2_vt.VideoToolbox,
+} {
+    // 0. Mark destroying and wake all waiters so no helper stays parked on taken slots.
+    mark_destroying(h)
+    // 1. Ws2 first so async recvmsg pthreads join while Event slabs are still mapped.
+    with_ws2_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(st) {
+            st.destroy()
+        }
+    }
+    // 1b. Inline extended packages (idempotent, only lazily created states are destroyed).
+    std.sync.Shared.with(h.inner) { ri => destroy_ext_states(ri.ext) }
+    // 1c. Unmap VFS-backed CRT `_iobuf` slabs and scratch pages before `nt.destroy()`.
+    destroy_crt_files(h)
+    with_meta(h) { mut meta =>
+        let fds = std.mem.replace(mut meta.pinned_dll_fds, Map.new())
+        for pid_k in fds.keys_view() {
+            if fds.lookup(pid_k) is .Some(raw_fd) && raw_fd >= 0i32 {
+                let _ = (try port_guest_mem.fd_close(raw_fd)).is_ok()
+            }
+        }
+    }
+    destroy_all_host_windows(h)
+    // 2. ComShell, Registry, UserGdiAdvapi, Winmm, CRT, Kernel32.
+    with_com_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(st) {
+            st.destroy()
+        }
+    }
+    with_reg_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(st) {
+            st.destroy()
+        }
+    }
+    with_uga_slot(h) { mut slot =>
+        if (try slot.pop()) is .Ok(st) {
+            st.destroy()
+        }
+    }
+    with_winmm_slot(h) { mut slot =>
+        let _ = std.mem.take(mut slot)
+    }
+    with_crt_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(st) {
+            st.destroy()
+        }
+    }
+    with_k32_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(st) {
+            st.destroy()
+        }
+    }
+    // 3. Ntdll (sync pool, heaps, VM, open FDs).
+    with_nt_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(st) {
+            st.destroy()
+        }
+    }
+    // 4. Release precompiled AOT arenas (after workers exit and table is cleared).
+    destroy_runner_aot(h)
+    // 5. ImageMapper (guest PEs, builtin PEs, PEB/TEB).
+    with_mapper(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(m) {
+            let _ = (try m.unload_all()).is_ok()
+        }
+    }
+    // 5. Burst pages & raw hook VA array.
+    with_meta(h) { mut meta =>
+        for p in meta.burst_pages {
+            if p.0 != 0u64 && p.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+            }
+        }
+        meta.burst_pages.clear()
+        for tid_k in meta.eh_unwind_pages.keys_view() {
+            if meta.eh_unwind_pages.get_cloned(tid_k) is .Some(p) && p.0 != 0u64 && p.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+            }
+        }
+        meta.eh_unwind_pages = Map.new()
+        meta.eh_fault_depth = Map.new()
+        meta.eh_unhandled_active = Set.new()
+        for tid_k in meta.thread_coproc_pages.keys_view() {
+            if meta.thread_coproc_pages.get_cloned(tid_k) is .Some(p) && p.0 != 0u64 && p.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+            }
+        }
+        meta.thread_coproc_pages = Map.new()
+        free_hook_buffers_meta(mut meta)
+        if meta.wait_buf_va != 0u64 && meta.wait_buf_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(meta.wait_buf_va, meta.wait_buf_len)).is_ok()
+            meta.wait_buf_va = 0u64
+            meta.wait_buf_len = 0u64
+        }
+        if meta.sync_cache_va != 0u64 && meta.sync_cache_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(meta.sync_cache_va, meta.sync_cache_len)).is_ok()
+            meta.sync_cache_va = 0u64
+            meta.sync_cache_len = 0u64
+        }
+        for wp in meta.wine_stub_pages {
+            if wp.0 != 0u64 && wp.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(wp.0, wp.1)).is_ok()
+            }
+        }
+        meta.wine_stub_pages.clear()
+        meta.wine_stub_cur_va = 0u64
+        meta.wine_stub_cur_rem = 0u64
+        meta.wine_stub_strs = Map.new()
+        meta.eh_catch_plans = Map.new()
+        meta.dxgi_waitables = Map.new()
+        meta.sdk_version_page.free()
+        if meta.type_info_vftable_page.0 != 0u64 && meta.type_info_vftable_page.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(meta.type_info_vftable_page.0, meta.type_info_vftable_page.1)).is_ok()
+            meta.type_info_vftable_page = (0u64, 0u64)
+        }
+        for tp in meta.reent_tm_pages {
+            if tp.0 != 0u64 && tp.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(tp.0, tp.1)).is_ok()
+            }
+        }
+        meta.reent_tm_pages.clear()
+        meta.reent_tm_cur = (0u64, 0u64)
+        meta.reent_tm_next = 0u64
+        meta.reent_tm_slots = Map.new()
+    }
+}
+
+/// Move a subsystem state out of its mutex slot so `dispatch_*_call` never holds
+/// a subsystem mutex across nested guest callbacks (preventing deadlock cycles).
+/// Same-subsystem re-entrancy (e.g. a callback invoked inside `qsort`,
+/// `SendMessageW`, `SubmitThreadpoolWork`, or `RtlRaiseException` calling back
+/// into the same busy subsystem outside the stateless `Ldr*`/`nt`-only fast
+/// paths) intentionally fails fast when `take_slot` returns `.None`.
+priv fn take_slot<T: std.Portable + std.Storable>(
+    cell: view std.sync.Mutex<Option<T>>,
+) -> Option<T> {
+    cell.with { mut slot => std.mem.take(mut slot) }
+}
+
+priv fn put_slot<T: std.Portable + std.Storable>(
+    cell: view std.sync.Mutex<Option<T>>,
+    move val: T,
+) {
+    let staged = std.sync.Mutex.new(Option<T>.Some(move val))
+    cell.with { mut slot =>
+        slot = staged.with { mut src => std.mem.take(mut src) }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn record_runner_steps(h: RunnerHandle, steps: u64) {
+    if steps == 0u64 { return }
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.steps_used.fetch_add(steps, .Relaxed)
+    }
+}
+
+priv fn meta_is_verbose(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.verbose.load(.Acquire) != 0u32 }
+}
+
+priv fn meta_trace_gpu(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.trace_gpu.load(.Acquire) != 0u32 }
+}
+
+priv fn meta_trace_exceptions(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.trace_exceptions.load(.Acquire) != 0u32 }
+}
+
+priv fn eh_trace_fault_addr(code: u32, num_args: u32, args: [u64; 15]) -> u64 {
+    if num_args >= 2u32
+        && (code == port_signals.EXCEPTION_ACCESS_VIOLATION
+            || code == port_signals.EXCEPTION_IN_PAGE_ERROR
+            || code == port_signals.EXCEPTION_GUARD_PAGE)
+    {
+        args[1]
+    } else {
+        0u64
+    }
+}
+
+priv fn eh_veh_disp_name(disp: u32) -> str {
+    if disp == win32_kernel32.EXCEPTION_CONTINUE_EXECUTION.cast_unsigned() {
+        "continue_execution"
+    } else if disp == 0u32 {
+        "continue_search"
+    } else {
+        win32_abi_core.format_hex_u64(disp.to_u64())
+    }
+}
+
+priv fn eh_seh_disp_name(disp: u32) -> str {
+    if disp == win32_abi_core.EXCEPTION_CONTINUE_EXECUTION_DISP {
+        "continue_execution"
+    } else if disp == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP {
+        "continue_search"
+    } else if disp == win32_abi_core.EXCEPTION_NESTED_EXCEPTION_DISP {
+        "nested_exception"
+    } else if disp == win32_abi_core.EXCEPTION_COLLIDED_UNWIND_DISP {
+        "collided_unwind"
+    } else {
+        win32_abi_core.format_hex_u64(disp.to_u64())
+    }
+}
+
+priv fn eh_trace_emit(
+    h: RunnerHandle,
+    stage: str,
+    code: u32,
+    rip: u64,
+    fault_addr: u64,
+    esr: u32,
+    handler: u64,
+    disposition: str,
+) needs { RunnerHostServices, OutputSink } {
+    let tid = port_guest_mem.thr_self_id()
+    let code_h = win32_abi_core.format_hex_u64(code.to_u64())
+    let rip_h = win32_abi_core.format_hex_u64(rip)
+    let sym = symbolize_addr(h, rip)
+    let fa_h = win32_abi_core.format_hex_u64(fault_addr)
+    let esr_h = win32_abi_core.format_hex_u64(esr.to_u64())
+    let h_h = win32_abi_core.format_hex_u64(handler)
+    let h_sym = if handler != 0u64 { symbolize_addr(h, handler) } else { "none" }
+    emit_stderr_line("[exc] tid=$tid stage=$stage code=$code_h rip=$rip_h module_rva=$sym fault_addr=$fa_h esr=$esr_h handler=$h_h handler_sym=$h_sym disposition=$disposition")
+}
+
+priv fn eh_read_u64_safe(h: RunnerHandle, addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !runner_subpage_read(h, addr, mut buf) { return .None }
+    .Some(std.bytes.load_u64_le(buf, 0u64))
+}
+
+priv fn eh_stop_trace_disp(prefix: str, stop: PendingStop) -> str {
+    match stop {
+        .Fault { reason, .. } => if reason.is_empty() { "$prefix(fault)" } else { "$prefix($reason)" }
+        .Exit { code, reason } => if reason.is_empty() { "$prefix(exit:$code)" } else { "$prefix(exit:$code:$reason)" }
+        .ThreadExit { code } => "$prefix(thread_exit:$code)"
+        .Unwind { .. } => "$prefix(unwind)"
+        .None => "$prefix(none)"
+    }
+}
+
+priv fn pending_stop_tag(stop: PendingStop) -> u32 {
+    match stop {
+        .None => 0u32
+        .Exit { .. } => 1u32
+        .ThreadExit { .. } => 2u32
+        .Fault { .. } => 3u32
+        .Unwind { .. } => 4u32
+    }
+}
+
+priv fn meta_set_pending_if_none(h: RunnerHandle, move stop: PendingStop) {
+    let tag = pending_stop_tag(stop)
+    let staged = std.sync.Mutex.new(Option<PendingStop>.Some(move stop))
+    with_meta(h) { mut m =>
+        if m.pending_stop is .None {
+            if (staged.with { mut src => std.mem.take(mut src) }) is .Some(s) {
+                m.pending_stop = move s
+                set_pending_stop_flag(h, tag)
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn meta_clear_pending(h: RunnerHandle) {
+    with_meta(h) { mut m =>
+        m.pending_stop = .None
+        set_pending_stop_flag(h, 0u32)
+    }
+}
+
+priv fn meta_get_pending(h: RunnerHandle) -> PendingStop {
+    let flag = std.sync.Shared.with(h.inner) { ri => ri.atomics.pending_stop_flag.load(.Acquire) }
+    if flag == 0u32 {
+        return .None
+    }
+    with_meta(h) { mut m =>
+            match m.pending_stop {
+                .None => .None
+                .Exit { code, reason } => .Exit { code, reason: reason.clone() }
+                .ThreadExit { code } => .ThreadExit { code }
+                .Fault { exit_code, reason } => .Fault { exit_code, reason: reason.clone() }
+                .Unwind { target } => .Unwind { target }
+            }
+        }
+}
+
+priv fn call_count_shard_inc(sh: view CallCountShard, rva: u64) {
+    sh.mu.with { mut cc =>
+        let prev = cc.lookup(rva) ?? 0u64
+        cc.insert(rva, prev + 1u64)
+    }
+}
+
+priv fn call_count_table_inc(t: std.sync.Shared<CallCountShards64>, idx: u64, rva: u64) {
+    std.sync.Shared.with(t) { tbl =>
+        call_count_shard_inc(call_count_shards_64_get(tbl, idx), rva)
+    }
+}
+
+priv fn record_call_count_shard(h: RunnerHandle, shard: u64, rva: u64) {
+    let idx = shard & (CALL_COUNT_SHARDS - 1u64)
+    std.sync.Shared.with(h.inner) { ri =>
+        call_count_table_inc(ri.call_counts, idx, rva)
+    }
+}
+
+priv fn record_call_count(h: RunnerHandle, rva: u64) needs { RunnerThreadLocal } {
+    record_call_count_shard(h, RunnerThreadLocal.call_shard(), rva)
+}
+
+priv fn snapshot_call_count_map(cc: Map<u64, u64>) -> Vec<(u64, u64)> {
+    if cc.len() == 0u64 {
+        return []
+    }
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(cc.len())
+    for k in cc.keys_view() {
+        if cc.lookup(k) is .Some(c) {
+            pairs.push((k, c))
+        }
+    }
+    pairs
+}
+
+priv fn call_count_shard_snapshot(sh: view CallCountShard, nonblocking: bool) -> Vec<(u64, u64)> {
+    if nonblocking {
+        sh.mu.try_with { mut cc => snapshot_call_count_map(cc) } ?? []
+    } else {
+        sh.mu.with { mut cc => snapshot_call_count_map(cc) }
+    }
+}
+
+priv fn call_count_table_snapshot_shard(
+    t: std.sync.Shared<CallCountShards64>,
+    idx: u64,
+    nonblocking: bool,
+) -> Vec<(u64, u64)> {
+    std.sync.Shared.with(t) { tbl =>
+        call_count_shard_snapshot(call_count_shards_64_get(tbl, idx), nonblocking)
+    }
+}
+
+priv fn collect_call_counts(h: RunnerHandle, nonblocking: bool) -> Vec<(u64, u64)> {
+    let merged: Map<u64, u64> = Map.new()
+    for i in 0u64..CALL_COUNT_SHARDS {
+        let shard_pairs = std.sync.Shared.with(h.inner) { ri =>
+            call_count_table_snapshot_shard(ri.call_counts, i, nonblocking)
+        }
+        for p in shard_pairs {
+            let prev = merged.lookup(p.0) ?? 0u64
+            merged.insert(p.0, prev + p.1)
+        }
+    }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(merged.len())
+    for k in merged.keys_view() {
+        if merged.lookup(k) is .Some(c) {
+            out.push((c, k))
+        }
+    }
+    out
+}
+
+priv fn set_runner_trace_gpu(h: RunnerHandle, enabled: bool) {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.trace_gpu.store(bool_to_u32(enabled), .Release) }
+    with_meta(h) { mut m => m.trace_gpu = enabled }
+}
+
+priv fn sync_runner_meta_flags_to_atomics(h: RunnerHandle) {
+    let snap = with_meta(h) { mut m =>
+        (
+            bool_to_u32(m.trace_gpu),
+            bool_to_u32(m.verbose),
+            bool_to_u32(m.jit_enabled),
+            bool_to_u32(m.aot_only),
+            bool_to_u32(m.fast_thunks_enabled),
+            m.guest_pid,
+            m.static_fast_thunk_code_base,
+            m.fast_thunk_entries.len(),
+            m.hook_vas.len(),
+            m.leaf_k32_thunks.len(),
+            m.leaf_crt_thunks.len(),
+            m.d3d12_thunks.len(),
+            m.pointer_cookie,
+        )
+    }
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.trace_gpu.store(snap.0, .Release)
+        ri.atomics.verbose.store(snap.1, .Release)
+        ri.atomics.jit_enabled.store(snap.2, .Release)
+        ri.atomics.aot_only.store(snap.3, .Release)
+        ri.atomics.fast_thunks_enabled.store(snap.4, .Release)
+        ri.atomics.guest_pid.store(snap.5, .Release)
+        ri.atomics.static_fast_thunk_code_base.store(snap.6, .Release)
+        ri.atomics.fast_thunk_entries_len.store(snap.7, .Release)
+        ri.atomics.hooks_len.store(snap.8, .Release)
+        ri.atomics.leaf_k32_len.store(snap.9, .Release)
+        ri.atomics.leaf_crt_len.store(snap.10, .Release)
+        ri.atomics.d3d12_thunks_len.store(snap.11, .Release)
+        ri.atomics.pointer_cookie.store(snap.12, .Release)
+    }
+}
+
+priv fn log_unimpl_once(h: RunnerHandle, label: str, detail: str) needs { OutputSink } {
+    let should_log = with_meta(h) { mut m =>
+        m.unimpl_logged.insert(label.clone())
+    }
+    if should_log {
+        record_runner_stub_hit(h, label, "unimpl", detail)
+        if detail.is_empty() {
+            emit_stderr_line("UNIMPLEMENTED $label")
+        } else {
+            emit_stderr_line("UNIMPLEMENTED $label ($detail)")
+        }
+    }
+}
+
+priv fn symbolize_addr(h: RunnerHandle, addr: u64) -> str {
+    with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            return m.symbolize(addr)
+        }
+        win32_abi_core.format_hex_u64(addr)
+    }
+}

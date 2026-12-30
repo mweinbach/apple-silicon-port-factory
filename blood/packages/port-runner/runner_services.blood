@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Non-recursive guest services.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Non-recursive service layers (7+ hooks)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerRuntimeClock: win32_abi_core.RuntimeClock needs { std.sys.Clock } {
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn frozen_filetime() -> Option<u64> { .None }
+}
+
+priv layer RunnerStdioSink: win32_kernel32.StdioSink needs { OutputSink } {
+    fn write_stdout(bytes: [u8]) { OutputSink.write_stdout(bytes) }
+    fn write_stderr(bytes: [u8]) { OutputSink.write_stderr(bytes) }
+}
+
+priv layer RunnerCrtStdio: win32_crt.CrtStdio needs { OutputSink } {
+    fn write(stream_id: u32, bytes: [u8]) -> u64 {
+        if stream_id == win32_crt.STREAM_STDOUT {
+            OutputSink.write_stdout(bytes)
+            return bytes.len()
+        }
+        if stream_id == win32_crt.STREAM_STDERR {
+            OutputSink.write_stderr(bytes)
+            return bytes.len()
+        }
+        0u64
+    }
+
+    fn flush(stream_id: u32) -> i32 {
+        if stream_id == win32_crt.STREAM_STDOUT || stream_id == win32_crt.STREAM_STDERR {
+            0i32
+        } else {
+            win32_crt.EOF
+        }
+    }
+}
+
+priv layer RunnerExternalHandleHook(
+    move h: RunnerHandle,
+): win32_kernel32.ExternalHandleHook {
+    defer close_runner_handle(move h)
+
+    fn try_close(handle: u64) -> bool {
+        if !is_token_handle(handle) {
+            return false
+        }
+        // Keep non-blocking: `win32_kernel32.close_handle` invokes `try_close`
+        // while holding `SLOT_NT` (or `SLOT_K32 -> SLOT_NT`), below `SLOT_UGA`
+        // in canonical lock order, so waiting on `SLOT_UGA` would invert order.
+        with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() {
+                return route_external_close(mut slot[0], handle)
+            }
+            false
+        }
+    }
+}
+
+priv layer RunnerEventSignaler(
+    move h: RunnerHandle,
+): win32_ws2.EventSignaler needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn signal_event(h_event: u64) {
+        let wake = with_nt_slot_mt(h) { nt =>
+            let manual = match nt.handles.get(h_event) {
+                .Some(.Event(ev)) => ev.is_manual_reset()
+                _ => true
+            }
+            let st = win32_ntdll.nt_set_event(nt, h_event, 0u64)
+            if st >= 0i32 {
+                if manual { SYNC_WAKE_ALL } else { 1u32 }
+            } else {
+                SYNC_WAKE_NONE
+            }
+        } ?? SYNC_WAKE_NONE
+        dispatch_sync_wake(h, h_event, wake)
+    }
+
+    fn event_state_slot(h_event: u64) -> u64 {
+        with_nt_slot_mt(h) { nt =>
+            if nt.handles.get(h_event) is .Some(obj) {
+                if obj is .Event(ev) {
+                    return ev.addr
+                }
+            }
+            0u64
+        } ?? 0u64
+    }
+}
+
+priv fn is_ngx_host_module(h: RunnerHandle, base: u64) -> bool {
+    if base == 0u64 { return false }
+    with_meta(h) { mut m => m.ngx_host_modules.contains(base) }
+}
+
+priv layer RunnerModuleInfoHooks(
+    move h: RunnerHandle,
+): win32_kernel32.ModuleInfoHooks needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn get_module_file_name(module_handle: u64) -> Option<str> {
+        if module_handle == win32_gpu_vendor.NGX_CORE_SYNTH_HMODULE {
+            return if runner_in_ngx_host_call(h) {
+                .Some("C:\\Windows\\System32\\_nvngx.dll")
+            } else {
+                .None
+            }
+        }
+        if module_handle != 0u64 && is_ngx_host_module(h, module_handle) && !runner_in_ngx_host_call(h) {
+            return .None
+        }
+        with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                if module_handle == 0u64 {
+                    if m.exe_module() is .Some(em) {
+                        return .Some(em.full_path.clone())
+                    }
+                    return .None
+                }
+                if m.module_by_base(module_handle) is .Some(lm) {
+                    return .Some(lm.full_path.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn module_from_address(addr: u64) -> Option<u64> {
+        let base_opt: Option<u64> = with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                if m.module_at(addr) is .Some(lm) {
+                    return .Some(lm.base)
+                }
+            }
+            .None
+        }
+        if base_opt is .Some(base) {
+            if is_ngx_host_module(h, base) && !runner_in_ngx_host_call(h) {
+                return .None
+            }
+            return .Some(base)
+        }
+        if addr == x86_exec.DEFAULT_RETURN_SENTINEL && runner_in_ngx_host_call(h) {
+            return .Some(win32_gpu_vendor.NGX_CORE_SYNTH_HMODULE)
+        }
+        .None
+    }
+
+    fn add_ref(module_handle: u64) -> bool {
+        if module_handle == win32_gpu_vendor.NGX_CORE_SYNTH_HMODULE {
+            return runner_in_ngx_host_call(h)
+        }
+        if is_ngx_host_module(h, module_handle) && !runner_in_ngx_host_call(h) {
+            return false
+        }
+        with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return false }
+            let found = for i in 0u64..m.state.modules.len() {
+                if m.state.modules[i].base == module_handle {
+                    let cur = m.state.modules[i].ref_count
+                    if !m.state.modules[i].pinned && cur != port_mapper.PINNED_REF_COUNT {
+                        m.state.modules[i].ref_count = std.num.min(cur + 1u32, port_mapper.PINNED_REF_COUNT - 1u32)
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            slot = .Some(move m)
+            found
+        }
+    }
+}
+
+priv layer RunnerChainHooks(
+    move h: RunnerHandle,
+): x86_eh.ChainHooks needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn lifted_info(_rec_addr: u64) -> Option<win32_abi_core.LiftedInfo> { .None }
+
+    fn read_cpu_callout(cpu_addr: u64) -> Option<win32_abi_core.Context> {
+        if cpu_addr == 0u64 {
+            return .None
+        }
+        let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_addr) else { return .None }
+        .Some(cpu_to_context(cpu))
+    }
+
+    fn insn_end(va: u64) -> u64 {
+        if va == 0u64 {
+            return 1u64
+        }
+        let buf: [u8; 15] = [0u8; 15]
+        let have: u64 = 0u64
+        for i in 0u64..15u64 {
+            let .Ok(addr) = try std.u64.checked_add(va, i) else { break }
+            let .Ok(b) = try port_guest_mem.probe_ld8(addr) else { break }
+            buf[i] = b
+            have += 1u64
+        }
+        if have > 0u64 {
+            if x86_decode_ext.decode_ir(buf[0..have], va) is .Ok(insn) && insn.len > 0u8 {
+                return std.u64.wrapping_add(va, insn.len.to_u64())
+            }
+        }
+        std.u64.wrapping_add(va, 1u64)
+    }
+
+    fn frame_ok(frame: u64) -> bool {
+        if frame == 0u64 {
+            return false
+        }
+        let os_tid = port_guest_mem.thr_self_id()
+        with_meta(h) { mut m =>
+            match m.thread_frames.get_cloned(os_tid) {
+                .Some(tf) => frame >= tf.stack_limit && frame <= tf.stack_base
+                .None => frame >= m.stack_limit && frame <= m.stack_base
+            }
+        }
+    }
+
+    fn describe_lifted(rec_addr: u64) -> str {
+        let hex = win32_abi_core.format_hex_u64(rec_addr)
+        "lifted frame at $hex"
+    }
+}

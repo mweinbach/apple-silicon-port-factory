@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Bounded guest DLL lookup and module installation.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Bounded, VFS-contained host file search helpers for guest DLL loading
+// ---------------------------------------------------------------------------
+
+priv fn str_contains_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_safe_dll_basename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_path_sep_or_colon(p: str) -> bool {
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b == '/' || b == '\\' || b == ':' {
+            return true
+        }
+    }
+    false
+}
+
+
+priv fn is_strictly_within_dir(canon_dir: str, canon_path: str) -> bool {
+    if canon_dir == "/" {
+        return canon_path.len() > 1u64 && canon_path.starts_with("/")
+    }
+    let dn = canon_dir.len()
+    canon_path.len() > dn && canon_path.starts_with(canon_dir) && canon_path.byte(dn) == '/'
+}
+
+priv fn read_regular_dll_bounded(host_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_GUEST_DLL_BYTES) else {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn read_bounded_dll_under_dir(
+    canon_dir: str,
+    candidate: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(resolved) = try std.sys.Fs.resolve(candidate) else { return .None }
+    let canon_cand = trim_trailing_posix_slashes(resolved)
+    if !is_strictly_within_dir(canon_dir, canon_cand) {
+        return .None
+    }
+    read_regular_dll_bounded(candidate)
+}
+
+priv fn read_guest_dll_bytes_with_path(
+    search_dirs: [str],
+    dll_name: str,
+) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    if str_contains_nul(dll_name) {
+        return .None
+    }
+    let base = path_basename(dll_name)
+    if !is_safe_dll_basename(base) {
+        return .None
+    }
+    let want = port_manifest.to_ascii_lower(base)
+    for dir in search_dirs {
+        let .Ok(raw_dir) = try std.sys.Fs.resolve(dir) else { continue }
+        let canon_dir = trim_trailing_posix_slashes(raw_dir)
+        let direct = std.path.join(dir, base)
+        if read_bounded_dll_under_dir(canon_dir, direct) is .Some(bytes) {
+            if !(pe_image.probe_pe_arch_bytes(bytes.view_of()) is .WrongArch(_)) {
+                return .Some((move direct, move bytes))
+            }
+        }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        for ent in entries {
+            if is_safe_dll_basename(ent.name) && port_manifest.to_ascii_lower(ent.name) == want {
+                let cand = std.path.join(dir, ent.name)
+                if read_bounded_dll_under_dir(canon_dir, cand) is .Some(bytes) {
+                    if !(pe_image.probe_pe_arch_bytes(bytes.view_of()) is .WrongArch(_)) {
+                        return .Some((move cand, move bytes))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_guest_dll_bytes(
+    search_dirs: [str],
+    dll_name: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match read_guest_dll_bytes_with_path(search_dirs, dll_name) {
+        .Some((_, bytes)) => .Some(move bytes)
+        .None => .None
+    }
+}
+
+priv fn read_and_verify_guest_dll(
+    h: RunnerHandle,
+    dirs: [str],
+    disk_name: str,
+    explicit_host: Option<str>,
+    base_name: str,
+) -> Result<Option<(Vec<u8>, bool)>, str> needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } {
+    let pair: Option<(str, Vec<u8>)> = match explicit_host {
+        .Some(hp) => match read_regular_dll_bounded(hp) {
+            .Some(b) => .Some((hp.clone(), move b))
+            .None => .None
+        }
+        .None => read_guest_dll_bytes_with_path(dirs, disk_name)
+    }
+    match move pair {
+        .None => .Ok(.None)
+        .Some((hp, data)) => match verify_pspc_loaded_image(h, base_name, hp, data.view_of()) {
+            .Ok(is_sdk) => .Ok(.Some((move data, is_sdk)))
+            .Err(msg) => .Err(msg)
+        }
+    }
+}
+
+priv fn install_pspc_hooks_for_module(
+    h: RunnerHandle,
+    mod_base: u64,
+    verbose: bool,
+) needs { port_guest_mem.GuestMemSys, OutputSink } {
+    let pairs: Vec<(u64, u64)> = with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return [] }
+        let out: Vec<(u64, u64)> = Vec.with_capacity(win32_pspc.PSPC_EXPORT_COUNT)
+        for i in 0u64..win32_pspc.PSPC_EXPORT_COUNT {
+            let name = win32_pspc.PSPC_EXPORT_NAMES[i]
+            if (try m.resolve_export(mod_base, .Name(name.clone()))) is .Ok(.Some(guest_va)) {
+                let synth_va = win32_pspc.DISPATCH_BASE + i * win32_pspc.DISPATCH_STRIDE
+                out.push((guest_va, synth_va))
+            }
+        }
+        slot = .Some(move m)
+        move out
+    }
+    if pairs.is_empty() { return }
+    let count = pairs.len()
+    let (hooks_len, k32_len, crt_len, d12_len, fast_len) = with_meta(h) { mut m =>
+        for p in pairs {
+            m.thunk_map.insert(p.0, p.1)
+            m.hook_vas.push(p.0)
+        }
+        m.hook_dirty = true
+        (m.hook_vas.len(), m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), m.fast_thunk_entries.len())
+    }
+    publish_synced_thunk_atomics(h, hooks_len, k32_len, crt_len, d12_len, fast_len, true, true)
+    log_verbose(verbose, "[pspc] installed $count/${win32_pspc.PSPC_EXPORT_COUNT} signed-out PsPcSdk.dll hooks at ${win32_abi_core.format_hex_u64(mod_base)}")
+}
+
+priv fn resolve_vfs_guest_path(
+    h: RunnerHandle,
+    guest_path: str,
+) -> Result<str, win32_rt_base.VfsError> needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
+    with_nt_slot_mt(h) { nt =>
+        try nt.vfs.resolve_case_insensitive(guest_path)
+    } ?? .Err(.Io)
+}

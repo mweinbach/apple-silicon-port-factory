@@ -1,0 +1,886 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Mapper, image table and burst page synchronization.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Synchronizing `ImageMapper` thunk table & static `.pdata` tables
+// ---------------------------------------------------------------------------
+
+priv fn host_page_bytes() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps >= 4096u64 { ps } else { 4096u64 }
+}
+
+priv fn data_va_fits_placement_arena(
+    pa_range: Option<(u64, u64)>,
+    data_va: u64,
+    data_span: u64,
+) -> bool {
+    let .Some((pa_start, pa_end)) = pa_range else { return true }
+    if data_va == 0u64 || data_va < pa_end {
+        return false
+    }
+    let end_va = if std.u64.MAX - data_va < data_span { std.u64.MAX } else { data_va + data_span }
+    end_va >= pa_start && end_va - pa_start <= 0xFFFF_0000u64
+}
+
+priv fn plug_vm_gaps_below(limit: u64) -> Vec<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let plugs: Vec<(u64, u64)> = []
+    let ps = host_page_bytes()
+    if limit <= ps || ps == 0u64 {
+        return plugs
+    }
+    let chunks: [u64; 6] = [
+        64u64 * 1024u64 * 1024u64
+        16u64 * 1024u64 * 1024u64
+        4u64 * 1024u64 * 1024u64
+        1024u64 * 1024u64
+        256u64 * 1024u64
+        64u64 * 1024u64
+    ]
+    let ci: u64 = 0u64
+    while ci < 7u64 && plugs.len() < 1024u64 {
+        let raw_chunk = if ci < 6u64 { chunks[ci] } else { ps }
+        let chunk = std.num.max(raw_chunk, ps)
+        if chunk < limit {
+            let cursor: u64 = 0u64
+            let iters: u64 = 0u64
+            while cursor < limit && limit - cursor >= chunk && plugs.len() < 1024u64 && iters < 512u64 {
+                iters += 1u64
+                let .Ok(gap) = try port_guest_mem.vm_find_gap(cursor, limit, chunk, ps) else { break }
+                if gap == 0u64 || gap >= limit || limit - gap < chunk {
+                    break
+                }
+                match (try port_guest_mem.vm_alloc(gap, chunk, port_guest_mem.PROT_NONE, false)) {
+                    .Ok(got) => {
+                        if got == gap {
+                            plugs.push((got, chunk))
+                            cursor = got + chunk
+                        } else if got < limit && limit - got >= chunk {
+                            plugs.push((got, chunk))
+                            cursor = if got > gap { got + chunk } else { gap + chunk }
+                        } else {
+                            let _ = (try port_guest_mem.vm_free(got, chunk)).is_ok()
+                            cursor = gap + chunk
+                        }
+                    }
+                    .Err(_) => {
+                        cursor = gap + chunk
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+    plugs
+}
+
+priv fn release_vm_plugs(mut plugs: Vec<(u64, u64)>) needs { port_guest_mem.GuestMemSys } {
+    for p in plugs {
+        if p.0 != 0u64 && p.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+        }
+    }
+    plugs.clear()
+}
+
+/// Allocate `CrtState` so `_fmode` sits strictly above `PlacementArena` (within a
+/// 32-bit unsigned RVA) for `strict_builtin_data_rva = true`. When macOS/OS
+/// `mmap(NULL, 16 KiB)` falls into a smaller hole below `PlacementArena`,
+/// temporarily plug unmapped gaps below `pa_start` with `PROT_NONE` (`fixed: false`)
+/// and retry once.
+priv fn create_crt_state_above_arena(
+    pa_range: Option<(u64, u64)>,
+    move argv: Vec<str>,
+    move env: Vec<str>,
+) -> win32_crt.CrtState needs { port_guest_mem.GuestMemSys } fails { win32_crt.CrtError } {
+    let first = win32_crt.CrtState.new(win32_crt.CrtConfig.new(argv.clone(), env.clone()))?
+    let (crt_lo, crt_span) = first.data_export_span()
+    let crt_ok = if crt_lo != 0u64 && crt_span != 0u64 {
+        data_va_fits_placement_arena(pa_range, crt_lo, crt_span)
+    } else {
+        data_va_fits_placement_arena(pa_range, first.fmode_va(), 8u64)
+    }
+    if crt_ok {
+        return first
+    }
+    first.destroy()
+    let .Some((pa_start, _)) = pa_range else {
+        return win32_crt.CrtState.new(win32_crt.CrtConfig.new(move argv, move env))?
+    }
+    let plugs = plug_vm_gaps_below(pa_start)
+    defer release_vm_plugs(mut plugs)
+    win32_crt.CrtState.new(win32_crt.CrtConfig.new(move argv, move env))?
+}
+
+/// Allocate `MsvcpState` so `_Byte_reverse_table` and the 4 `CODECVT_ID` slots
+/// sit strictly above `PlacementArena` (within a 32-bit unsigned RVA).
+priv fn create_msvcp_state_above_arena(
+    pa_range: Option<(u64, u64)>,
+    num_cpus: u32,
+) -> win32_msvcp.MsvcpState needs { port_guest_mem.GuestMemSys } fails { win32_msvcp.MsvcpError } {
+    let cfg = win32_msvcp.MsvcpConfig { num_cpus, utc_offset_ticks: 0i64 }
+    let span = win32_msvcp.CODECVT_ID_OFFSET + win32_msvcp.CODECVT_ID_COUNT * win32_msvcp.CODECVT_ID_STRIDE
+    let first = win32_msvcp.MsvcpState.new(cfg)?
+    let (slab_base, slab_size) = first.data_slab_span()
+    let msvcp_ok = if slab_base != 0u64 && slab_size != 0u64 {
+        data_va_fits_placement_arena(pa_range, slab_base, slab_size)
+    } else {
+        data_va_fits_placement_arena(pa_range, first.byte_reverse_table(), span)
+    }
+    if msvcp_ok {
+        return first
+    }
+    first.destroy()
+    let .Some((pa_start, _)) = pa_range else {
+        return win32_msvcp.MsvcpState.new(cfg)?
+    }
+    let plugs = plug_vm_gaps_below(pa_start)
+    defer release_vm_plugs(mut plugs)
+    win32_msvcp.MsvcpState.new(cfg)?
+}
+
+priv fn create_sdk_version_page_above_arena(
+    pa_range: Option<(u64, u64)>,
+) -> win32_d3d12_com.SdkVersionPage needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_bytes()
+    let .Ok(first) = try win32_d3d12_com.SdkVersionPage.alloc() else {
+        return win32_d3d12_com.SdkVersionPage.default()
+    }
+    if data_va_fits_placement_arena(pa_range, first.va(), ps) {
+        return first
+    }
+    first.free()
+    let .Some((pa_start, _)) = pa_range else {
+        return (try win32_d3d12_com.SdkVersionPage.alloc()).ok() ?? win32_d3d12_com.SdkVersionPage.default()
+    }
+    let plugs = plug_vm_gaps_below(pa_start)
+    defer release_vm_plugs(mut plugs)
+    (try win32_d3d12_com.SdkVersionPage.alloc()).ok() ?? win32_d3d12_com.SdkVersionPage.default()
+}
+
+priv fn win_path_to_nt_path(full_path: str, fallback_name: str) -> str {
+    let p = full_path.trim()
+    if p.is_empty() {
+        return "\\Device\\HarddiskVolume1\\$fallback_name"
+    }
+    if p.byte(0u64) == '\\' {
+        return p
+    }
+    if p.len() >= 2u64 && p.byte(1u64) == ':' {
+        let drive = p.byte(0u64)
+        if drive == 'C' || drive == 'c' {
+            let rest: view str = p[2u64..p.len()]
+            return "\\Device\\HarddiskVolume1$rest"
+        }
+        if drive == 'Z' || drive == 'z' {
+            let rest: view str = p[2u64..p.len()]
+            return "\\Device\\HarddiskVolume2$rest"
+        }
+        return "\\??\\$p"
+    }
+    "\\Device\\HarddiskVolume1\\$p"
+}
+
+priv fn register_loaded_module_in_vm(
+    mut vm: win32_ntdll.VmTable,
+    lm: port_mapper.LoadedModule,
+) {
+    let base = lm.mapped_base()
+    let sz = lm.image_size()
+    if base == 0u64 || sz == 0u64 {
+        return
+    }
+    let nt_path = win_path_to_nt_path(lm.full_path, lm.name)
+    let _ = vm.register_mapped_image(base, sz, nt_path)
+    let prots = lm.section_protections()
+    for pi in 0u64..prots.len() {
+        let sp = prots[pi]
+        if sp.end_va > sp.start_va {
+            let _ = vm.register_image_section(sp.start_va, sp.end_va - sp.start_va, sp.win_prot)
+        }
+    }
+}
+
+priv fn refresh_kuser_times_at(
+    kuser_va: u64,
+    boot_ns: u64,
+    now_ns: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if kuser_va == 0u64 {
+        return
+    }
+    let _ = boot_ns
+    let intr_100ns = now_ns / 100u64
+    let sys_ft = win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall())
+    let _ = (try port_mapper.update_kuser_shared_data_time(kuser_va, intr_100ns, sys_ft)).is_ok()
+}
+
+priv fn maybe_refresh_kuser_at(
+    h: RunnerHandle,
+    now_ns: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let target: Option<(u64, u64)> = std.sync.Shared.with(h.inner) { ri =>
+        let kva = ri.atomics.kuser_va
+        if kva == 0u64 {
+            return .None
+        }
+        let prev = ri.atomics.kuser_last_refresh_ns.load(.Relaxed)
+        if std.u64.saturating_sub(now_ns, prev) < KUSER_REFRESH_INTERVAL_NS {
+            return .None
+        }
+        let (_, won) = ri.atomics.kuser_last_refresh_ns.compare_exchange(prev, now_ns, .AcqRel, .Relaxed)
+        if won { .Some((kva, ri.atomics.boot_ns)) } else { .None }
+    }
+    if target is .Some((kva, bns)) {
+        refresh_kuser_times_at(kva, bns, now_ns)
+    }
+}
+
+priv fn maybe_refresh_kuser_throttled(
+    h: RunnerHandle,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let has_kuser = std.sync.Shared.with(h.inner) { ri => ri.atomics.kuser_va != 0u64 }
+    if !has_kuser { return }
+    maybe_refresh_kuser_at(h, std.sys.Clock.now())
+}
+
+priv const CODE_INV_RING_CAP: u64 = 256u64
+priv const CODE_INV_RING_MASK: u64 = 255u64
+priv const CODE_INV_SYNC_MAX_ITERS: u32 = 8u32
+
+/// One recorded guest code-invalidation range `(base, len)` (`(0, 0)` = full flush).
+@derive(Copy, Default, Eq, Show)
+priv struct CodeInvEntry {
+    base: u64 = 0u64
+    len: u64 = 0u64
+    cgen: u64 = 0u64
+}
+
+/// Bounded shared invalidation ring so lagging threads replay targeted
+/// `invalidate_range(base, len)` on their `JitCache` and `DecodeCache` instead
+/// of wiping their entire cache on every `win32_ntdll.code_gen()` bump.
+priv struct CodeInvRing {
+    seq: u64
+    last_cgen: u64
+    full_clear_seq: u64
+    entries: Vec<CodeInvEntry>
+}
+
+priv fn new_code_inv_ring(init_cgen: u64) -> CodeInvRing {
+    CodeInvRing {
+        seq: 0u64
+        last_cgen: init_cgen
+        full_clear_seq: 0u64
+        entries: Vec.filled(CODE_INV_RING_CAP, CodeInvEntry {})
+    }
+}
+
+priv fn advance_cgen_by(start: u64, count: u64) -> u64 {
+    let cur = start
+    let i: u64 = 0u64
+    while i < count {
+        let next = std.u64.wrapping_add(cur, 1u64)
+        cur = if next == 0u64 { 1u64 } else { next }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn code_inv_ring_push(mut ring: CodeInvRing, base: u64, len: u64, cgen: u64) {
+    let slot = ring.seq & CODE_INV_RING_MASK
+    ring.seq += 1u64
+    ring.entries[slot] = CodeInvEntry { base, len, cgen }
+    if base == 0u64 && len == 0u64 {
+        ring.full_clear_seq = ring.seq
+    }
+}
+
+priv fn code_inv_ring_snapshot(
+    ring: CodeInvRing,
+    seen_seq: u64,
+) -> (u64, u64, bool, Vec<(u64, u64)>) {
+    if seen_seq == ring.seq {
+        return (ring.seq, ring.last_cgen, false, [])
+    }
+    if seen_seq > ring.seq
+        || (ring.seq - seen_seq) > CODE_INV_RING_CAP
+        || ring.full_clear_seq > seen_seq
+    {
+        return (ring.seq, ring.last_cgen, true, [])
+    }
+    let count = ring.seq - seen_seq
+    let out: Vec<(u64, u64)> = Vec.with_capacity(count)
+    let s = seen_seq
+    while s < ring.seq {
+        let e = ring.entries[s & CODE_INV_RING_MASK]
+        out.push((e.base, e.len))
+        s += 1u64
+    }
+    (ring.seq, ring.last_cgen, false, move out)
+}
+
+priv fn with_code_inv<R: ?Discard>(h: RunnerHandle, f: |mut CodeInvRing| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.code_inv.with(f) }
+}
+
+priv fn load_code_inv_seq(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => ri.code_inv_seq.load(.Acquire) }
+}
+
+priv fn store_code_inv_seq(h: RunnerHandle, seq: u64) {
+    std.sync.Shared.with(h.inner) { ri => ri.code_inv_seq.store(seq, .Release) }
+}
+
+priv fn store_last_code_gen(h: RunnerHandle, cgen: u64) {
+    std.sync.Shared.with(h.inner) { ri => ri.last_code_gen.store(cgen, .Release) }
+}
+
+priv fn load_code_inv_cursor(h: RunnerHandle) -> (u64, u64) {
+    with_code_inv(h) { mut ring => (ring.last_cgen, ring.seq) }
+}
+
+/// Record a range invalidation triggered outside `NtdllState.vm` (e.g. `LdrUnloadDll`).
+priv fn push_code_invalidation_range(h: RunnerHandle, base: u64, len: u64) {
+    if len == 0u64 && base != 0u64 {
+        return
+    }
+    with_code_inv(h) { mut ring =>
+        let cg = ring.last_cgen
+        code_inv_ring_push(mut ring, base, len, cg)
+        store_code_inv_seq(h, ring.seq)
+    }
+}
+
+/// Synchronize code caches after a successful `VirtualProtect` / `VirtualProtectEx` /
+/// `NtProtectVirtualMemory` call.
+///
+/// `nt_protect_virtual_memory` already queues a 4 KiB-aligned invalidation when
+/// the old or new protection is executable (covering `RX -> RW/RO/NOACCESS/GUARD`).
+/// This helper additionally ensures non-exec -> `PAGE_NOACCESS` / `PAGE_GUARD`
+/// transitions invalidate on 4 KiB granularity and avoids reviving AOT blocks
+/// when `PAGE_GUARD` is set.
+priv fn note_virtual_protect_code_change(
+    h: RunnerHandle,
+    base: u64,
+    size: u64,
+    raw_prot: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || size == 0u64 {
+        return
+    }
+    let is_guard = (raw_prot & win32_ntdll.PAGE_GUARD) != 0u32
+    let is_noaccess = (raw_prot & 0xFFu32) == win32_ntdll.PAGE_NOACCESS
+    if is_guard || is_noaccess {
+        let seq_before = load_code_inv_seq(h)
+        drain_smc_invalidations(h)
+        let start = base & (std.u64.MAX ^ 4095u64)
+        let span: u64 = match (try std.u64.checked_add(base, size)).ok() {
+            .Some(end_raw) => match (try port_bytes.align_up_u64(end_raw, 4096u64)).ok() {
+                .Some(end_aligned) if end_aligned > start => end_aligned - start
+                _ => 0u64
+            }
+            .None => 0u64
+        }
+        if span == 0u64 {
+            push_code_invalidation_range(h, 0u64, 0u64)
+            with_aot_table(h) { mut tbl => let _ = tbl.invalidate_range(0u64, 0u64) }
+        } else {
+            let covered = with_code_inv(h) { mut ring =>
+                if ring.full_clear_seq > seq_before {
+                    return true
+                }
+                if ring.seq <= seq_before || (ring.seq - seq_before) > CODE_INV_RING_CAP {
+                    return false
+                }
+                for s in seq_before..ring.seq {
+                    let e = ring.entries[s & CODE_INV_RING_MASK]
+                    if e.base == start && e.len == span {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if !covered {
+                push_code_invalidation_range(h, start, span)
+                invalidate_aot_range(h, start, span, false)
+            }
+        }
+    } else if win32_ntdll.is_exec_protect(raw_prot) {
+        revive_aot_range(h, base, size)
+    }
+}
+
+priv fn record_drained_code_invalidations(
+    h: RunnerHandle,
+    inv: [(u64, u64)],
+    after_cgen: u64,
+) -> bool {
+    with_code_inv(h) { mut ring =>
+        if inv.is_empty() && after_cgen == ring.last_cgen {
+            return false
+        }
+        let untracked = advance_cgen_by(ring.last_cgen, inv.len()) != after_cgen
+        let full = untracked
+        if untracked {
+            code_inv_ring_push(mut ring, 0u64, 0u64, after_cgen)
+        } else {
+            for r in inv {
+                if r.0 == 0u64 && r.1 == 0u64 {
+                    full = true
+                }
+                code_inv_ring_push(mut ring, r.0, r.1, after_cgen)
+            }
+        }
+        ring.last_cgen = after_cgen
+        store_last_code_gen(h, after_cgen)
+        store_code_inv_seq(h, ring.seq)
+        full
+    }
+}
+
+priv fn drain_smc_invalidations(
+    h: RunnerHandle,
+) needs { port_guest_mem.GuestMemSys } {
+    let cgen = win32_ntdll.code_gen()
+    let prev = std.sync.Shared.with(h.inner) { ri => ri.last_code_gen.load(.Acquire) }
+    if cgen == prev {
+        return
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+        return
+    }
+    let inv = nt.take_code_invalidations()
+    let after_cgen = win32_ntdll.code_gen()
+    let has_full = record_drained_code_invalidations(h, inv.view_of(), after_cgen)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if has_full {
+        with_aot_table(h) { mut tbl => let _ = tbl.invalidate_range(0u64, 0u64) }
+    } else {
+        for r in inv {
+            invalidate_aot_range(h, r.0, r.1, false)
+        }
+    }
+}
+
+/// Catch the calling thread's `DecodeCache` and `JitExecState` up with `code_inv`
+/// using targeted `invalidate_range`, falling back to a local full clear only when
+/// the ring overflowed, an explicit `(0, 0)` flush occurred, or `code_gen` moved
+/// without a matching recorded range (preserving `AotCodeTable`).
+priv fn sync_thread_code_invalidations(
+    h: RunnerHandle,
+    mut jslot: RunnerJitSlot,
+) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } {
+    let jit_on = x86_exec.JitRunner.is_enabled()
+    for _ in 0u32..CODE_INV_SYNC_MAX_ITERS {
+        drain_smc_invalidations(h)
+        let seen = jslot.seen_inv_seq
+        let (ring_seq, ring_cgen, full_clear, ranges) = with_code_inv(h) { mut ring =>
+            code_inv_ring_snapshot(ring, seen)
+        }
+        let now_cgen = win32_ntdll.code_gen()
+        if full_clear {
+            jslot.eng.cache.clear()
+            if jit_on {
+                x86_exec.JitRunner.clear_cache()
+                let _ = (try x86_exec.JitRunner.invalidate_range(1u64, 0u64)).is_ok()
+            }
+        } else if !ranges.is_empty() {
+            for r in ranges {
+                let _ = jslot.eng.cache.invalidate_range(r.0, r.1)
+                if jit_on {
+                    let _ = (try x86_exec.JitRunner.invalidate_range(r.0, r.1)).is_ok()
+                }
+            }
+        } else if jslot.last_decode_code_gen != ring_cgen && jit_on {
+            let _ = (try x86_exec.JitRunner.invalidate_range(1u64, 0u64)).is_ok()
+        }
+        jslot.seen_inv_seq = ring_seq
+        jslot.last_decode_code_gen = ring_cgen
+        if now_cgen == ring_cgen
+            && win32_ntdll.code_gen() == ring_cgen
+            && load_code_inv_seq(h) == ring_seq
+        {
+            return
+        }
+    }
+    jslot.eng.cache.clear()
+    if jit_on {
+        x86_exec.JitRunner.clear_cache()
+    }
+}
+
+priv struct PendingVmImage {
+    base: u64
+    size: u64
+    nt_path: str
+    sections: Vec<(u64, u64, u32)>
+}
+
+priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let (prev_thunks, prev_mods, prev_vm_mods, prev_unres, prev_wine) = with_meta(h) { mut m =>
+        (m.synced_thunk_count, m.synced_fn_tables, m.synced_vm_images, m.synced_unresolved_count, m.synced_wine_stub_count)
+    }
+    let prev_unres_total = prev_unres + prev_wine
+    let new_builtins: Vec<(u64, u64)> = []
+    let new_traps: Vec<(u64, TrapInfo)> = []
+    let new_pdata: Vec<(u64, u64, Vec<pe_image.RuntimeFunction>)> = []
+    let new_vm_imgs: Vec<PendingVmImage> = []
+    let new_dataptr_vas: Vec<u64> = []
+    let new_snap_mods: Vec<(u64, u32, str, str)> = []
+    let next_thunks = prev_thunks
+    let next_mods = prev_mods
+    let next_unres = prev_unres
+    let next_wine = prev_wine
+    let rebuilt_unres = false
+    let unres_labels: Vec<str> = []
+
+    with_mapper(h) { mut slot =>
+        if slot is .Some(mapper) {
+            let tt = mapper.thunk_table()
+            let cur_len = tt.len()
+            let mods = mapper.modules()
+            let cur_mods = mods.len()
+            let unres = mapper.unresolved_imports()
+            let cur_unres_total = unres.len()
+            if cur_len == prev_thunks
+                && cur_mods == prev_mods
+                && cur_mods == prev_vm_mods
+                && cur_unres_total == prev_unres_total
+            {
+                return
+            }
+            let i = prev_thunks
+            while i < cur_len {
+                if tt.get_slot(i.to_u32()) is .Some(d) {
+                    match d.kind {
+                        .BuiltinExport { target } | .Trace { target, .. } | .FixedExtension { target } => {
+                            new_builtins.push((d.va, target))
+                        }
+                        .Trap { import_id } => {
+                            new_traps.push((d.va, TrapInfo {
+                                dll: import_id.dll.clone()
+                                name: import_id.name.clone()
+                                importer: import_id.importer.clone()
+                                is_wine_stub: import_id.is_wine_stub
+                            }))
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            next_thunks = cur_len
+
+            let mi = prev_mods
+            while mi < cur_mods {
+                if !mods[mi].is_builtin && !mods[mi].pdata.is_empty() {
+                    new_pdata.push((
+                        mods[mi].base,
+                        mods[mi].size_of_image.to_u64(),
+                        mods[mi].pdata.clone(),
+                    ))
+                }
+                mi += 1u64
+            }
+            let vi = prev_vm_mods
+            while vi < cur_mods {
+                let lm = mods[vi]
+                let base = lm.mapped_base()
+                let sz = lm.image_size()
+                if base != 0u64 && sz != 0u64 {
+                    let prots = lm.section_protections()
+                    let secs: Vec<(u64, u64, u32)> = Vec.with_capacity(prots.len())
+                    for pi in 0u64..prots.len() {
+                        let sp = prots[pi]
+                        if sp.end_va > sp.start_va {
+                            secs.push((sp.start_va, sp.end_va - sp.start_va, sp.win_prot))
+                        }
+                    }
+                    new_vm_imgs.push(PendingVmImage {
+                        base
+                        size: sz
+                        nt_path: win_path_to_nt_path(lm.full_path, lm.name)
+                        sections: move secs
+                    })
+                    new_snap_mods.push((lm.base, lm.size_of_image, lm.name.clone(), lm.full_path.clone()))
+                    if lm.is_builtin && wave_ascii_lower_str(lm.name) == "w32skrnl.dll" {
+                        if mapper.registry.lookup_direct("w32skrnl.dll", .Name("WIN32SYSDLL")) is .Some(.DataPtr(dva)) && dva != 0u64 {
+                            new_dataptr_vas.push(dva)
+                        }
+                    }
+                }
+                vi += 1u64
+            }
+            next_mods = cur_mods
+
+            if cur_unres_total != prev_unres_total {
+                let st = mapper.stats()
+                if st.unresolved_count != prev_unres || st.wine_stub_count != prev_wine {
+                    next_unres = st.unresolved_count
+                    next_wine = st.wine_stub_count
+                    rebuilt_unres = true
+                    for u in unres.view_of() {
+                        if !u.is_wine_stub {
+                            let k = std.text.show(u.key)
+                            unres_labels.push("${u.dll}!$k")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if next_thunks == prev_thunks
+        && next_mods == prev_mods
+        && next_mods == prev_vm_mods
+        && !rebuilt_unres
+    {
+        return
+    }
+
+    if !new_snap_mods.is_empty() {
+        let _ = with_k32_slot_mut_mt(h) { mut k32 =>
+            for sm in new_snap_mods {
+                win32_kernel32.register_snapshot_module(mut k32, sm.0, sm.1, sm.2, sm.3)
+            }
+            true
+        }
+        // `with_mapper` and `with_k32_slot_mut_mt` are already released here;
+        // `RunnerUcrtSysHost.{load_library,get_proc_address}` already hold
+        // `SLOT_CRT` on the same thread and return `.None` immediately.
+        let _ = with_crt_slot_mut_mt(h) { mut crt =>
+            for sm in new_snap_mods {
+                win32_crt.crt_register_module_range(mut crt, sm.0, sm.1.to_u64())
+            }
+            true
+        }
+    }
+
+    let nt_synced = true
+    if !new_pdata.is_empty() || !new_vm_imgs.is_empty() {
+        let pdata_box = std.sync.Mutex.new(move new_pdata)
+        let vm_imgs_box = std.sync.Mutex.new(move new_vm_imgs)
+        nt_synced = with_nt_slot_mut_mt(h) { mut nt =>
+            let pdata_vec = pdata_box.with { mut pv => std.mem.take(mut pv) }
+            let vm_imgs_vec = vm_imgs_box.with { mut vv => std.mem.take(mut vv) }
+            for pd in move pdata_vec {
+                let _ = nt.fn_tables.add_static_table(pd.0, pd.1, move pd.2)
+            }
+            for img in move vm_imgs_vec {
+                let _ = nt.vm.register_mapped_image(img.base, img.size, img.nt_path)
+                for sec in img.sections {
+                    let _ = nt.vm.register_image_section(sec.0, sec.1, sec.2)
+                }
+            }
+            let dhp = nt.vm.host_page_size()
+            let eff_dhp = if dhp == 0u64 { 4096u64 } else { dhp }
+            for dva in new_dataptr_vas.view_of() {
+                let pg = dva & (std.u64.MAX ^ (eff_dhp - 1u64))
+                let _ = nt.vm.register_private_rw(pg, eff_dhp, eff_dhp)
+            }
+            true
+        } ?? false
+        let _ = std.sync.Mutex.into_inner(move pdata_box)
+        let _ = std.sync.Mutex.into_inner(move vm_imgs_box)
+    }
+
+    let traps_box = std.sync.Mutex.new(move new_traps)
+    let labels_box = std.sync.Mutex.new(move unres_labels)
+    let builtins_non_empty = !new_builtins.is_empty()
+    with_meta(h) { mut meta =>
+        let traps_vec = traps_box.with { mut tv => std.mem.take(mut tv) }
+        let had_thunks = builtins_non_empty || !traps_vec.is_empty()
+        for pair in new_builtins {
+            if !meta.thunk_map.contains(pair.0) {
+                meta.hook_vas.push(pair.0)
+                meta.hook_dirty = true
+                if fast_thunk_kind_for_target(pair.1) is .Some(ftk) {
+                    meta.fast_thunk_entries.push((pair.0, ftk))
+                }
+                if band_slot(pair.1, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+                    let kid32 = kid.to_u32()
+                    if is_fast_leaf_k32_id(kid32) {
+                        meta.leaf_k32_thunks.push((pair.0, kid32))
+                    }
+                } else if band_slot(pair.1, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+                    let cid32 = cid.to_u32()
+                    if is_fast_leaf_crt_id(cid32) {
+                        meta.leaf_crt_thunks.push((pair.0, cid32))
+                    }
+                } else if win32_d3d12_com.is_d3d12_va(pair.1) {
+                    meta.d3d12_thunks.push(pair.0)
+                }
+            }
+            meta.thunk_map.insert(pair.0, pair.1)
+        }
+        for tr in move traps_vec {
+            if !meta.trap_map.contains(tr.0) {
+                meta.hook_vas.push(tr.0)
+                meta.hook_dirty = true
+            }
+            meta.trap_map.insert(tr.0, move tr.1)
+        }
+        meta.synced_thunk_count = next_thunks
+        if nt_synced {
+            meta.synced_fn_tables = next_mods
+            meta.synced_vm_images = next_mods
+        }
+        if rebuilt_unres {
+            meta.synced_unresolved_count = next_unres
+            meta.synced_wine_stub_count = next_wine
+            meta.unresolved_labels = labels_box.with { mut lv => std.mem.take(mut lv) }
+        }
+        publish_synced_thunk_atomics(
+            h,
+            meta.hook_vas.len(),
+            meta.leaf_k32_thunks.len(),
+            meta.leaf_crt_thunks.len(),
+            meta.d3d12_thunks.len(),
+            meta.fast_thunk_entries.len(),
+            meta.hook_dirty,
+            had_thunks,
+        )
+    }
+    let _ = std.sync.Mutex.into_inner(move traps_box)
+    let _ = std.sync.Mutex.into_inner(move labels_box)
+}
+
+priv fn publish_synced_thunk_atomics(
+    h: RunnerHandle,
+    hooks_len: u64,
+    leaf_k32_len: u64,
+    leaf_crt_len: u64,
+    d3d12_len: u64,
+    fast_thunk_len: u64,
+    hook_dirty: bool,
+    had_thunks: bool,
+) {
+    std.sync.Shared.with(h.inner) { ri_sync =>
+        ri_sync.atomics.hooks_len.store(hooks_len, .Release)
+        ri_sync.atomics.leaf_k32_len.store(leaf_k32_len, .Release)
+        ri_sync.atomics.leaf_crt_len.store(leaf_crt_len, .Release)
+        ri_sync.atomics.d3d12_thunks_len.store(d3d12_len, .Release)
+        ri_sync.atomics.fast_thunk_entries_len.store(fast_thunk_len, .Release)
+        if hook_dirty {
+            ri_sync.atomics.hook_dirty.store(1u32, .Release)
+        }
+        if had_thunks {
+            let _ = ri_sync.atomics.thunk_gen.fetch_add(1u64, .Release)
+        }
+    }
+}
+
+priv fn ensure_hook_buffer_meta(
+    mut meta: SharedMeta,
+    ps: u64,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if !meta.hook_dirty {
+        return (meta.hook_buf_va, meta.hook_buf_len)
+    }
+    meta.hook_vas.sort()
+    let count = meta.hook_vas.len()
+    if count == 0u64 {
+        meta.hook_buf_len = 0u64
+        meta.hook_dirty = false
+        return (0u64, 0u64)
+    }
+    let need = port_bytes.align_up_u64(count * 8u64, ps) ?? (count * 8u64 + ps)
+    if meta.hook_buf_va == 0u64 || meta.hook_buf_bytes < need {
+        let doubled = std.u64.saturating_mul(meta.hook_buf_bytes, 2u64)
+        let capped_doubled = std.num.min(doubled, std.u64.saturating_add(need, 16u64 << 20))
+        let alloc_sz = std.num.max(std.num.max(need, ps), capped_doubled)
+        let .Ok(new_va) = try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false) else {
+            return (meta.hook_buf_va, meta.hook_buf_len)
+        }
+        for i in 0u64..count {
+            port_guest_mem.GuestMemSys.wr_u64(new_va + i * 8u64, meta.hook_vas[i])
+        }
+        port_guest_mem.fence(.Release)
+        // Retire the previous backing allocation instead of freeing it immediately so
+        // concurrent worker threads scanning it inside `with_fault_trap` never UAF.
+        if meta.hook_buf_va != 0u64 && meta.hook_buf_bytes != 0u64 {
+            meta.retired_hook_bufs.push((meta.hook_buf_va, meta.hook_buf_bytes))
+        }
+        meta.hook_buf_va = new_va
+        meta.hook_buf_bytes = alloc_sz
+        meta.hook_buf_len = count
+        meta.hook_dirty = false
+        return (new_va, count)
+    }
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(meta.hook_buf_va + i * 8u64, meta.hook_vas[i])
+    }
+    meta.hook_buf_len = count
+    meta.hook_dirty = false
+    (meta.hook_buf_va, count)
+}
+
+priv fn free_hook_buffers_meta(mut meta: SharedMeta) needs { port_guest_mem.GuestMemSys } {
+    for old in meta.retired_hook_bufs {
+        if old.0 != 0u64 && old.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(old.0, old.1)).is_ok()
+        }
+    }
+    meta.retired_hook_bufs.clear()
+    if meta.hook_buf_va != 0u64 && meta.hook_buf_bytes != 0u64 {
+        let _ = (try port_guest_mem.vm_free(meta.hook_buf_va, meta.hook_buf_bytes)).is_ok()
+        meta.hook_buf_va = 0u64
+        meta.hook_buf_bytes = 0u64
+        meta.hook_buf_len = 0u64
+    }
+}
+
+priv fn ensure_thread_coproc_page(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let existing = with_meta(h) { mut m =>
+        match m.thread_coproc_pages.get_cloned(os_tid) {
+            .Some(p) => p.0
+            .None => 0u64
+        }
+    }
+    if existing != 0u64 {
+        return existing
+    }
+    let ps = host_page_bytes()
+    let sz = std.num.max(COPROC_MIN_BYTES, ps)
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false) else {
+        return 0u64
+    }
+    let _ = (try x86_interp.write_x87_raw(va + COPROC_OFF_X87, x86_cpu.X87State.new())).is_ok()
+    let _ = (try x86_avx512.write_avx512_raw(va + COPROC_OFF_AVX512, x86_avx512.Avx512State.new())).is_ok()
+    with_meta(h) { mut m =>
+        m.thread_coproc_pages.insert(os_tid, (va, sz))
+    }
+    va
+}
+
+priv fn free_thread_coproc_page(h: RunnerHandle, os_tid: u64) needs { port_guest_mem.GuestMemSys } {
+    let prev = with_meta(h) { mut m => m.thread_coproc_pages.remove(os_tid) }
+    if prev is .Some(p) && p.0 != 0u64 && p.1 != 0u64 {
+        let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BurstPage pool (reused across nested guest calls; 0 allocs after first call)
+// ---------------------------------------------------------------------------
+
+priv fn acquire_burst_page(h: RunnerHandle) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let popped = with_meta(h) { mut m => m.burst_pages.try_pop() }
+    if popped is .Some(p) {
+        return .Some(p)
+    }
+    let ps = host_page_bytes()
+    let sz = std.num.max(BP_MIN_BYTES, ps)
+    match (try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => .Some((va, sz))
+        .Err(_) => .None
+    }
+}
+
+priv fn release_burst_page(h: RunnerHandle, page: (u64, u64)) {
+    with_meta(h) { mut m =>
+        m.burst_pages.push(page)
+    }
+}

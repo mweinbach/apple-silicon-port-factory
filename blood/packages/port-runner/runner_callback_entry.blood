@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Execution results and nested guest entry.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Execution result & nested callback entry
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum GuestCallResult {
+    Returned { rax: u64 }
+    Stopped(PendingStop)
+}
+
+/// Validate that a Win64 call frame with `n_stack_args` outgoing stack arguments
+/// starting from `orig_rsp` neither underflows nor crosses the guest stack's
+/// `[stack_limit, stack_base]` guard/bounds (when configured).
+priv fn validate_win64_frame_bounds(
+    orig_rsp: u64,
+    n_stack_args: u64,
+    stack_limit: u64,
+    stack_base: u64,
+) -> Option<u64> {
+    if orig_rsp == 0u64 || n_stack_args > x86_exec.MAX_STACK_ARGS {
+        return .None
+    }
+    let .Ok(extra) = try std.u64.checked_mul(n_stack_args, 8u64) else { return .None }
+    let .Ok(frame_bytes) = try std.u64.checked_add(WIN64_SHADOW_SPACE_BYTES, extra) else { return .None }
+    if orig_rsp < frame_bytes {
+        return .None
+    }
+    let call_rsp = (orig_rsp - frame_bytes) & (std.u64.MAX ^ 15u64)
+    if call_rsp <= 8u64 {
+        return .None
+    }
+    let entry_rsp = call_rsp - 8u64
+    if stack_limit != 0u64 || stack_base != 0u64 {
+        if stack_base <= stack_limit || orig_rsp > stack_base || entry_rsp < stack_limit {
+            return .None
+        }
+    }
+    .Some(entry_rsp)
+}
+
+/// Compute a 16-byte-aligned nested callback base `RSP` leaving
+/// `CALLBACK_RSP_HEADROOM` bytes below `active_rsp`, requiring both `active_rsp`
+/// and a subsequent 0-stack-arg Win64 frame to stay within `[stack_limit, stack_base]`.
+priv fn callback_entry_rsp(
+    active_rsp: u64,
+    stack_limit: u64,
+    stack_base: u64,
+) -> Option<u64> {
+    if active_rsp <= CALLBACK_RSP_HEADROOM {
+        return .None
+    }
+    if (stack_limit != 0u64 || stack_base != 0u64) && active_rsp > stack_base {
+        return .None
+    }
+    let aligned = (active_rsp - CALLBACK_RSP_HEADROOM) & (std.u64.MAX ^ 15u64)
+    if validate_win64_frame_bounds(aligned, 0u64, stack_limit, stack_base).is_none() {
+        return .None
+    }
+    .Some(aligned)
+}
+
+priv fn invoke_guest_callback(
+    h: RunnerHandle,
+    fn_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Result<u64, u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if fn_va == 0u64 {
+        return .Err(1u64)
+    }
+    let tf = get_thread_frame(h)
+    let depth = with_meta(h) { mut m => m.callback_depth }
+    let rsp = tf.active_rsp
+    let teb = tf.teb_va
+    let stack_limit = tf.stack_limit
+    let stack_base = tf.stack_base
+    if depth >= MAX_CALLBACK_DEPTH {
+        return .Err(win32_abi_core.STATUS_STACK_OVERFLOW.cast_unsigned().to_u64())
+    }
+    let .Some(cb_rsp) = callback_entry_rsp(rsp, stack_limit, stack_base) else {
+        return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+    }
+    with_meta(h) { mut m => m.callback_depth += 1u64 }
+    defer {
+        with_meta(h) { mut m =>
+            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+        }
+    }
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, cb_rsp)
+    cpu.jx.teb = teb
+    let args = x86_exec.GuestArgs.regs(rcx, rdx, r8, r9)
+    match run_guest_call(h, mut cpu, fn_va, move args) {
+        .Returned { rax } => .Ok(rax)
+        .Stopped(ps) => {
+            meta_set_pending_if_none(h, ps)
+            .Err(2u64)
+        }
+    }
+}

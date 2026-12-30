@@ -1,0 +1,1094 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Interpreter burst page layout, trampolines and stop packets.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// BurstPage layout (16-byte aligned, mapped RW via `port_guest_mem.vm_alloc`)
+//   [0x000..0x160): `port_signals.GuardTrap` (352 bytes)
+//   [0x180..0x1C0): `x86_exec.CallCtx` (64 bytes)
+//   [0x200..0x590): `x86_cpu.Cpu` (912 bytes)
+//   [0x600..0x6B0): `BurstPacket` (176 bytes; burst mode 0 or setup-frame mode 1)
+//   [0x700..0xF00): outgoing Win64 stack args (`MAX_STACK_ARGS = 256` * 8 bytes)
+//   [0x1000..0x10A0): `x86_cpu.X87State` (160 bytes)
+// ---------------------------------------------------------------------------
+
+priv const BP_OFF_TRAP: u64 = 0x000u64
+priv const BP_OFF_CALL_CTX: u64 = 0x180u64
+priv const BP_OFF_CPU: u64 = 0x200u64
+priv const BP_OFF_PKT: u64 = 0x600u64
+priv const BP_OFF_STACK_ARGS: u64 = 0x700u64
+priv const BP_OFF_X87: u64 = 0x1000u64
+priv const BP_OFF_AVX512: u64 = 0x1100u64
+priv const BP_OFF_SUBPAGE_TMP: u64 = 0x1E00u64
+priv const BP_MIN_BYTES: u64 = 0x2000u64
+priv const JIT_HOST_CALL_STOP_CODE: u32 = 0x7FFF_F001u32
+priv const BP_PKT_TO_CPU_DELTA: u64 = BP_OFF_PKT - BP_OFF_CPU
+priv const BP_PKT_TO_ARGS_DELTA: u64 = BP_OFF_STACK_ARGS - BP_OFF_PKT
+
+priv const PKT_GS_BASE: u64 = 0x00u64
+priv const PKT_SENTINEL: u64 = 0x08u64
+priv const PKT_STEP_LIMIT: u64 = 0x10u64
+priv const PKT_TSO: u64 = 0x18u64
+priv const PKT_HOOK_PTR: u64 = 0x20u64
+priv const PKT_HOOK_LEN: u64 = 0x28u64
+priv const PKT_OUT_TAG: u64 = 0x30u64
+priv const PKT_OUT_STEPS: u64 = 0x38u64
+priv const PKT_OUT_A: u64 = 0x40u64
+priv const PKT_OUT_B: u64 = 0x48u64
+priv const PKT_OUT_C: u64 = 0x50u64
+priv const PKT_OUT_D: u64 = 0x58u64
+priv const PKT_MODE: u64 = 0x60u64
+priv const PKT_CPU_COUNT: u64 = 0x68u64
+priv const W45_SET_THREAD_CONTEXT_VA: u64 = 0xFFFF_4000_2300_0BB0u64
+priv const W45_NT_CONTINUE_VA: u64 = 0xFFFF_4000_1C00_02C0u64
+priv const W45_NT_CONTINUE_EX_VA: u64 = 0xFFFF_4000_1C00_02D0u64
+priv const W45_NT_GET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_0390u64
+priv const W45_NT_SET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_04F0u64
+priv const W45_NT_RELEASE_KEYED_EVENT_VA: u64 = 0xFFFF_4000_1F00_04D0u64
+priv const W45_NT_WAIT_FOR_KEYED_EVENT_VA: u64 = 0xFFFF_4000_1F00_05F0u64
+priv const W45_GET_PROCESS_ID_VA: u64 = 0xFFFF_4000_2300_05D0u64
+priv const W45_GET_PROCESS_ID_OF_THREAD_VA: u64 = 0xFFFF_4000_2300_05E0u64
+priv const W45_QUERY_FULL_PROCESS_IMAGE_NAME_W_VA: u64 = 0xFFFF_4000_2300_0A30u64
+priv const USER_REG_FILENAME: str = "user.reg"
+priv const W45_REG_FLUSH_KEY_VA: u64 = 0xFFFF_4000_0602_0000u64
+priv const W45_NT_FLUSH_KEY_VA: u64 = 0xFFFF_4000_1F00_02B0u64
+priv const REG_ERR_WRITE_FAULT: u64 = 29u64
+priv const NT_STATUS_REGISTRY_IO_FAILED: u64 = 0xC000_014Du64
+
+priv const PKT_MODE_BURST: u64 = 0u64
+priv const PKT_MODE_SETUP_FRAME: u64 = 1u64
+
+priv const PKT_SETUP_ENTRY: u64 = 0x00u64
+priv const PKT_SETUP_SENTINEL: u64 = 0x08u64
+priv const PKT_SETUP_RCX: u64 = 0x10u64
+priv const PKT_SETUP_RDX: u64 = 0x18u64
+priv const PKT_SETUP_R8: u64 = 0x20u64
+priv const PKT_SETUP_R9: u64 = 0x28u64
+priv const PKT_SETUP_NSTACK: u64 = 0x40u64
+priv const PKT_SETUP_XMM_MASK: u64 = 0x48u64
+priv const PKT_SETUP_XMM: u64 = 0x68u64
+priv const SETUP_OK: u64 = 0u64
+priv const SETUP_ERR_FRAME: u64 = 1u64
+priv const WIN64_SHADOW_SPACE_BYTES: u64 = 32u64
+priv const CALLBACK_RSP_HEADROOM: u64 = 128u64
+priv const MAX_GUEST_DLL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+priv const STOP_STEP_LIMIT: u64 = 0u64
+priv const STOP_RETURNED: u64 = 1u64
+priv const STOP_HOST_CALL: u64 = 2u64
+priv const STOP_SYSCALL: u64 = 3u64
+priv const STOP_BREAKPOINT: u64 = 4u64
+priv const STOP_UD2: u64 = 5u64
+priv const STOP_DIVIDE_ERROR: u64 = 6u64
+priv const STOP_UNIMPL_INSN: u64 = 7u64
+priv const EXIT_UNIMPL_OP: u8 = 86u8
+priv const STOP_DECODE_ERR: u64 = 8u64
+priv const STOP_MEM_FAULT: u64 = 9u64
+priv const STOP_DIVIDE_OVERFLOW: u64 = 10u64
+priv const STOP_GP: u64 = 11u64
+
+priv const COPROC_OFF_X87: u64 = 0x000u64
+priv const COPROC_OFF_AVX512: u64 = 0x100u64
+priv const COPROC_MIN_BYTES: u64 = 0x1000u64
+
+priv const MAX_EH_FAULT_DEPTH: u32 = 4u32
+priv const MAX_CONSEC_SAME_RIP_FAULTS: u32 = 8u32
+priv const KUSER_REFRESH_INTERVAL_NS: u64 = 1_000_000u64
+priv const BURST_DCACHE_MASK: u64 = 31u64
+
+priv const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001u32
+priv const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002u32
+priv const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020u32
+priv const LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE: u32 = 0x0000_0040u32
+
+priv const DEC_ERR_EMPTY: u64 = 1u64
+priv const DEC_ERR_TRUNCATED: u64 = 2u64
+priv const DEC_ERR_TOO_LONG: u64 = 3u64
+priv const DEC_ERR_UNSUPPORTED: u64 = 4u64
+priv const DEC_ERR_INVALID_MODRM: u64 = 5u64
+priv const DEC_ERR_INVALID_LOCK: u64 = 6u64
+
+/// Process-exit hook wired only from `main.blood` so `--timeout-secs` can exit
+/// promptly via `std.os.exit` when detached workers remain blocked in `MTL4Compiler`,
+/// while in-process tests inherit `RunnerFastExitNone` and return `RunOutput`.
+pub shareable service RunnerFastExit default RunnerFastExitNone {
+    fn exit_now(code: u8)
+}
+
+pub layer RunnerFastExitNone: RunnerFastExit {
+    fn exit_now(_code: u8) {}
+}
+
+/// Anchors the internal `@c_fn("aspf_runner_burst")` trampoline passed to
+/// `port_signals.with_fault_trap` and `@c_fn("aspf_runner_wave_host")` installed
+/// into the 19 domain staticlib shards. Zero external C symbols or C sources.
+pub shareable extern service RunnerSyms {
+    @c_symbol("aspf_runner_burst") fn burst() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_runner_wave_host") fn wave_host() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("aspf_runner_sys_helper") fn sys_helper() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("aspf_runner_avx512_helper") fn avx512_helper() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    fn set_layer_size(layer_raw: u64, width_px: f64, height_px: f64) = "aspf_runner_set_layer_size"
+    fn winusb_clear_scope(owner_scope: u64) = "aspf_runner_winusb_clear_scope"
+}
+
+/// Acyclic base host services required throughout `port-runner` execution.
+pub bundle RunnerHostServices = {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    x86_jit_exec.JitExecSyms,
+    x86_eh.EhCallbackSyms,
+    port_wave_abi.WaveHostSys,
+    RunnerSyms,
+    WaveShardFfi,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    OutputSink,
+    win32_ws2.Ws2Sys,
+    win32_bcrypt.BcryptAppleFfi,
+    win32_crypt32.Crypt32AppleFfi,
+    win32_net.NetAppleFfi,
+    win32_steam.SteamBridgeSys,
+    win32_audio.CoreAudioSys,
+    port_zlib.Zlib,
+    port_metal4.Metal4Ffi,
+    win32_window.WindowAppkitFfi,
+    win32_input.InputMacosFfi,
+    bink2_vt.VideoToolbox,
+    win32_d2d.DWriteAppleFfi,
+    shader_tools.DxcDylibSys,
+    win32_vulkan.MoltenVkSys,
+}
+
+/// Per-thread observer/control service wrapping the active thread's shared
+/// `x86_jit_exec.JitExecState` handle so `run_guest_call_jit` can retrieve
+/// `JitHwFault` records and sync fast-thunk registrations / TLS masks without
+/// touching `h.meta` or `h.jit_engines` or using global state.
+priv service RunnerJitObs default RunnerJitObsNone {
+    fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault>
+    fn set_fast_thunk_pid(pid: u32)
+    fn set_fast_thunk_pointer_cookie(cookie: u64)
+    fn set_fast_thunk_qpc_freq(freq: u64)
+    fn set_fast_thunk_tls_mask(mask: u64)
+    fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind)
+    fn register_static_fast_thunk(guest_va: u64, host_addr: u64, kind: x86_jit.FastThunkKind)
+}
+
+priv layer RunnerJitObsNone: RunnerJitObs {
+    fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
+    fn set_fast_thunk_pid(_pid: u32) {}
+    fn set_fast_thunk_pointer_cookie(_cookie: u64) {}
+    fn set_fast_thunk_qpc_freq(_freq: u64) {}
+    fn set_fast_thunk_tls_mask(_mask: u64) {}
+    fn register_fast_thunk(_guest_va: u64, _kind: x86_jit.FastThunkKind) {}
+    fn register_static_fast_thunk(_guest_va: u64, _host_addr: u64, _kind: x86_jit.FastThunkKind) {}
+}
+
+priv fn destroy_jit_obs(move st: x86_jit_exec.JitExecState) {
+    st.destroy()
+}
+
+priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState, aot_only: bool): RunnerJitObs {
+    defer destroy_jit_obs(move st)
+
+    fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> {
+        x86_jit_exec.take_last_hw_fault(st)
+    }
+
+    fn set_fast_thunk_pid(pid: u32) {
+        st.set_fast_thunk_pid(pid)
+    }
+
+    fn set_fast_thunk_pointer_cookie(cookie: u64) {
+        st.set_fast_thunk_pointer_cookie(cookie)
+    }
+
+    fn set_fast_thunk_qpc_freq(freq: u64) {
+        st.set_fast_thunk_qpc_freq(freq)
+    }
+
+    fn set_fast_thunk_tls_mask(mask: u64) {
+        st.set_fast_thunk_tls_mask(mask)
+    }
+
+    fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind) {
+        if !aot_only {
+            st.register_fast_thunk(guest_va, kind)
+        }
+    }
+
+    fn register_static_fast_thunk(guest_va: u64, host_addr: u64, kind: x86_jit.FastThunkKind) {
+        st.register_static_fast_thunk(guest_va, host_addr, kind)
+    }
+}
+
+@derive(Eq, Show)
+priv struct PendingWaveRaise {
+    code: u32
+    flags: u32
+    nargs: u32
+    args: [u64; 15]
+}
+
+priv struct ThreadLocalState {
+    teb_va: std.sync.Atomic<u64>
+    stack_limit: std.sync.Atomic<u64>
+    stack_base: std.sync.Atomic<u64>
+    is_worker: bool
+    call_shard: u64
+    active_rsp: std.sync.Atomic<u64>
+    has_jit: std.sync.Atomic<u32>
+    teb_tls_reg: std.sync.Atomic<u64>
+    thunk_gen: std.sync.Atomic<u64>
+    wave_ctx: std.sync.Atomic<u64>
+    last_race_retry_rip: std.sync.Atomic<u64>
+    last_race_retry_addr: std.sync.Atomic<u64>
+    crt_errno_va: std.sync.Atomic<u64>
+    com_apt_syncing: std.sync.Atomic<u32>
+    gdi_fb_active: std.sync.Atomic<u32>
+    jit_slot: std.sync.Mutex<Vec<RunnerJitSlot>>
+    thunk_cache: std.sync.Mutex<Map<u64, u64>>
+    pending_raise: std.sync.Mutex<Option<PendingWaveRaise>>
+}
+
+priv linear struct ThreadLocalHandle {
+    inner: std.sync.Shared<ThreadLocalState>
+}
+
+priv fn new_thread_local_state(
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    is_worker: bool,
+    call_shard: u64,
+) -> ThreadLocalHandle {
+    let st = ThreadLocalState {
+        teb_va: std.sync.Atomic.new(teb_va)
+        stack_limit: std.sync.Atomic.new(stack_limit)
+        stack_base: std.sync.Atomic.new(stack_base)
+        is_worker
+        call_shard: call_shard & (CALL_COUNT_SHARDS - 1u64)
+        active_rsp: std.sync.Atomic.new(stack_base)
+        has_jit: std.sync.Atomic.new(0u32)
+        teb_tls_reg: std.sync.Atomic.new(0u64)
+        thunk_gen: std.sync.Atomic.new(0u64)
+        wave_ctx: std.sync.Atomic.new(0u64)
+        last_race_retry_rip: std.sync.Atomic.new(0u64)
+        last_race_retry_addr: std.sync.Atomic.new(0u64)
+        crt_errno_va: std.sync.Atomic.new(0u64)
+        com_apt_syncing: std.sync.Atomic.new(0u32)
+        gdi_fb_active: std.sync.Atomic.new(0u32)
+        jit_slot: std.sync.Mutex.new([])
+        thunk_cache: std.sync.Mutex.new(Map.new())
+        pending_raise: std.sync.Mutex.new(.None)
+    }
+    ThreadLocalHandle { inner: std.sync.Shared.new(move st) }
+}
+
+priv fn close_thread_local_state(move st: ThreadLocalState) {
+    let ThreadLocalState {
+        teb_va: _, stack_limit: _, stack_base: _, is_worker: _, call_shard: _,
+        active_rsp: _, has_jit: _, teb_tls_reg: _, thunk_gen: _, wave_ctx: _,
+        last_race_retry_rip: _, last_race_retry_addr: _, crt_errno_va: _, com_apt_syncing: _,
+        gdi_fb_active: _,
+        jit_slot, thunk_cache, pending_raise,
+    } = st
+    let _ = std.sync.Mutex.into_inner(move pending_raise)
+    let _ = std.sync.Mutex.into_inner(move thunk_cache)
+    let _ = std.sync.Mutex.into_inner(move jit_slot)
+}
+
+priv fn share_thread_local(h: ThreadLocalHandle) -> ThreadLocalHandle {
+    ThreadLocalHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn close_thread_local_handle(move h: ThreadLocalHandle) {
+    let ThreadLocalHandle { inner } = h
+    std.sync.Shared.release_with(move inner) { move st => close_thread_local_state(move st) }
+}
+
+priv fn thread_local_frame(h: ThreadLocalHandle) -> ThreadFrame {
+    std.sync.Shared.with(h.inner) { st =>
+        ThreadFrame {
+            teb_va: st.teb_va.load(.Relaxed)
+            stack_limit: st.stack_limit.load(.Relaxed)
+            stack_base: st.stack_base.load(.Relaxed)
+            active_rsp: st.active_rsp.load(.Relaxed)
+            is_worker: st.is_worker
+        }
+    }
+}
+
+priv fn thread_local_set_frame(
+    h: ThreadLocalHandle,
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    active_rsp: u64,
+) {
+    std.sync.Shared.with(h.inner) { st =>
+        st.teb_va.store(teb_va, .Relaxed)
+        st.stack_limit.store(stack_limit, .Relaxed)
+        st.stack_base.store(stack_base, .Relaxed)
+        st.active_rsp.store(active_rsp, .Relaxed)
+    }
+}
+
+priv fn thread_local_set_wave_ctx(h: ThreadLocalHandle, ctx_h: u64) {
+    std.sync.Shared.with(h.inner) { st => st.wave_ctx.store(ctx_h, .Release) }
+}
+
+priv fn thread_local_get_wave_ctx(h: ThreadLocalHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { st => st.wave_ctx.load(.Acquire) }
+}
+
+priv fn thread_local_take_jit(s: ThreadLocalState) -> Vec<RunnerJitSlot> {
+    let v: Vec<RunnerJitSlot> = s.jit_slot.with { mut slot =>
+        if slot.is_empty() { [] } else { std.mem.replace(mut slot, []) }
+    }
+    if !v.is_empty() {
+        s.has_jit.store(0u32, .Relaxed)
+    }
+    move v
+}
+
+priv fn thread_local_store_jit(s: ThreadLocalState, move slot: Vec<RunnerJitSlot>) {
+    let p = move slot
+    s.jit_slot.with { mut dst =>
+        dst = std.mem.replace(mut p, [])
+    }
+    s.has_jit.store(1u32, .Relaxed)
+}
+
+priv fn thread_local_lookup_thunk(s: ThreadLocalState, va: u64, gen: u64) -> u64 {
+    if s.thunk_gen.load(.Relaxed) != gen {
+        return 0u64
+    }
+    s.thunk_cache.with { mut m => m.lookup(va) ?? 0u64 }
+}
+
+priv fn thread_local_cache_thunk(s: ThreadLocalState, va: u64, resolved: u64, gen: u64) {
+    s.thunk_cache.with { mut m =>
+        if s.thunk_gen.load(.Relaxed) != gen {
+            m.clear()
+            s.thunk_gen.store(gen, .Relaxed)
+        }
+        m.insert(va, resolved)
+    }
+}
+
+priv fn thread_local_set_pending_raise(s: ThreadLocalState, move pr: Option<PendingWaveRaise>) {
+    let pending = move pr
+    s.pending_raise.with { mut slot => slot = std.mem.take(mut pending) }
+}
+
+priv fn thread_local_take_pending_raise(s: ThreadLocalState) -> Option<PendingWaveRaise> {
+    s.pending_raise.with { mut slot => std.mem.take(mut slot) }
+}
+
+/// Thread-scoped active frame, `RunnerJitSlot`, and IAT thunk cache so hot bursts
+/// and host calls never lock `meta` or remove/insert into the global `jit_engines` map.
+priv service RunnerThreadLocal default RunnerThreadLocalNone {
+    fn get_frame() -> Option<ThreadFrame>
+    fn set_active_rsp(rsp: u64) -> bool
+    fn set_frame_stack(stack_limit: u64, stack_base: u64, active_rsp: u64) -> bool
+    fn call_shard() -> u64
+    fn has_jit() -> Option<bool>
+    fn take_jit() -> Option<Vec<RunnerJitSlot>>
+    fn put_jit(move slot: Vec<RunnerJitSlot>) -> Vec<RunnerJitSlot>
+    fn set_teb_tls_registered(teb: u64) -> bool
+    fn get_teb_tls_registered() -> u64
+    fn lookup_thunk(va: u64, gen: u64) -> u64
+    fn cache_thunk(va: u64, resolved: u64, gen: u64)
+    fn get_wave_ctx() -> u64
+    fn try_arm_subpage_race_retry(rip: u64, addr: u64) -> bool
+    fn set_pending_raise(move pr: PendingWaveRaise) -> bool
+    fn take_pending_raise() -> Option<PendingWaveRaise>
+    fn get_crt_errno_va() -> u64
+    fn set_crt_errno_va(va: u64)
+    fn is_com_apt_syncing() -> bool
+    fn set_com_apt_syncing(v: bool)
+    fn is_gdi_fb_active() -> bool
+    fn set_gdi_fb_active(v: bool)
+}
+
+priv layer RunnerThreadLocalNone: RunnerThreadLocal {
+    fn get_frame() -> Option<ThreadFrame> { .None }
+    fn set_active_rsp(_rsp: u64) -> bool { false }
+    fn set_frame_stack(_stack_limit: u64, _stack_base: u64, _active_rsp: u64) -> bool { false }
+    fn call_shard() -> u64 { 0u64 }
+    fn has_jit() -> Option<bool> { .None }
+    fn take_jit() -> Option<Vec<RunnerJitSlot>> { .None }
+    fn put_jit(move slot: Vec<RunnerJitSlot>) -> Vec<RunnerJitSlot> { move slot }
+    fn set_teb_tls_registered(_teb: u64) -> bool { false }
+    fn get_teb_tls_registered() -> u64 { 0u64 }
+    fn lookup_thunk(_va: u64, _gen: u64) -> u64 { 0u64 }
+    fn cache_thunk(_va: u64, _resolved: u64, _gen: u64) {}
+    fn get_wave_ctx() -> u64 { 0u64 }
+    fn try_arm_subpage_race_retry(_rip: u64, _addr: u64) -> bool { false }
+    fn set_pending_raise(move _pr: PendingWaveRaise) -> bool { false }
+    fn take_pending_raise() -> Option<PendingWaveRaise> { .None }
+    fn get_crt_errno_va() -> u64 { 0u64 }
+    fn set_crt_errno_va(_va: u64) {}
+    fn is_com_apt_syncing() -> bool { false }
+    fn set_com_apt_syncing(_v: bool) {}
+    fn is_gdi_fb_active() -> bool { false }
+    fn set_gdi_fb_active(_v: bool) {}
+}
+
+priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal {
+    defer close_thread_local_handle(move st)
+
+    fn get_frame() -> Option<ThreadFrame> {
+        .Some(thread_local_frame(st))
+    }
+
+    fn set_active_rsp(rsp: u64) -> bool {
+        std.sync.Shared.with(st.inner) { s => s.active_rsp.store(rsp, .Relaxed) }
+        true
+    }
+
+    fn set_frame_stack(stack_limit: u64, stack_base: u64, active_rsp: u64) -> bool {
+        std.sync.Shared.with(st.inner) { s =>
+            s.stack_limit.store(stack_limit, .Relaxed)
+            s.stack_base.store(stack_base, .Relaxed)
+            s.active_rsp.store(active_rsp, .Relaxed)
+        }
+        true
+    }
+
+    fn call_shard() -> u64 {
+        std.sync.Shared.with(st.inner) { s => s.call_shard }
+    }
+
+    fn has_jit() -> Option<bool> {
+        .Some(std.sync.Shared.with(st.inner) { s => s.has_jit.load(.Relaxed) != 0u32 })
+    }
+
+    fn take_jit() -> Option<Vec<RunnerJitSlot>> {
+        .Some(std.sync.Shared.with(st.inner) { s => thread_local_take_jit(s) })
+    }
+
+    fn put_jit(move slot: Vec<RunnerJitSlot>) -> Vec<RunnerJitSlot> {
+        let pending = move slot
+        std.sync.Shared.with(st.inner) { s =>
+            thread_local_store_jit(s, std.mem.replace(mut pending, []))
+        }
+        []
+    }
+
+    fn set_teb_tls_registered(teb: u64) -> bool {
+        std.sync.Shared.with(st.inner) { s => s.teb_tls_reg.store(teb, .Relaxed) }
+        true
+    }
+
+    fn get_teb_tls_registered() -> u64 {
+        std.sync.Shared.with(st.inner) { s => s.teb_tls_reg.load(.Relaxed) }
+    }
+
+    fn lookup_thunk(va: u64, gen: u64) -> u64 {
+        std.sync.Shared.with(st.inner) { s => thread_local_lookup_thunk(s, va, gen) }
+    }
+
+    fn cache_thunk(va: u64, resolved: u64, gen: u64) {
+        std.sync.Shared.with(st.inner) { s => thread_local_cache_thunk(s, va, resolved, gen) }
+    }
+
+    fn get_wave_ctx() -> u64 {
+        thread_local_get_wave_ctx(st)
+    }
+
+    fn try_arm_subpage_race_retry(rip: u64, addr: u64) -> bool {
+        std.sync.Shared.with(st.inner) { s =>
+            let prev_rip = s.last_race_retry_rip.load(.Relaxed)
+            let prev_addr = s.last_race_retry_addr.load(.Relaxed)
+            if prev_rip == rip && prev_addr == addr {
+                false
+            } else {
+                s.last_race_retry_rip.store(rip, .Relaxed)
+                s.last_race_retry_addr.store(addr, .Relaxed)
+                true
+            }
+        }
+    }
+
+    fn set_pending_raise(move pr: PendingWaveRaise) -> bool {
+        let pending: Option<PendingWaveRaise> = .Some(move pr)
+        std.sync.Shared.with(st.inner) { s => thread_local_set_pending_raise(s, std.mem.take(mut pending)) }
+        true
+    }
+
+    fn take_pending_raise() -> Option<PendingWaveRaise> {
+        std.sync.Shared.with(st.inner) { s => thread_local_take_pending_raise(s) }
+    }
+
+    fn get_crt_errno_va() -> u64 {
+        std.sync.Shared.with(st.inner) { s => s.crt_errno_va.load(.Acquire) }
+    }
+
+    fn set_crt_errno_va(va: u64) {
+        std.sync.Shared.with(st.inner) { s => s.crt_errno_va.store(va, .Release) }
+    }
+
+    fn is_com_apt_syncing() -> bool {
+        std.sync.Shared.with(st.inner) { s => s.com_apt_syncing.load(.Acquire) != 0u32 }
+    }
+
+    fn set_com_apt_syncing(v: bool) {
+        std.sync.Shared.with(st.inner) { s => s.com_apt_syncing.store(if v { 1u32 } else { 0u32 }, .Release) }
+    }
+
+    fn is_gdi_fb_active() -> bool {
+        std.sync.Shared.with(st.inner) { s => s.gdi_fb_active.load(.Acquire) != 0u32 }
+    }
+
+    fn set_gdi_fb_active(v: bool) {
+        std.sync.Shared.with(st.inner) { s => s.gdi_fb_active.store(if v { 1u32 } else { 0u32 }, .Release) }
+    }
+}
+
+/// Non-recursive Win32 and execution service layers provided once per guest run.
+priv bundle RunnerBaseLayers = {
+    win32_abi_core.RuntimeClock,
+    win32_kernel32.StdioSink,
+    win32_kernel32.ExternalHandleHook,
+    win32_kernel32.ModuleInfoHooks,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_ws2.EventSignaler,
+    win32_com_shell.ComRegistry,
+    x86_eh.ChainHooks,
+    x86_exec.JitRunner,
+    RunnerJitObs,
+    RunnerThreadLocal,
+    W2Dispatch,
+    ExtDispatch,
+}
+
+// ---------------------------------------------------------------------------
+// Zero-heap, lock-free `@c_fn` interpreter burst executed inside `with_fault_trap`
+// ---------------------------------------------------------------------------
+
+priv fn is_hook_target_raw(
+    target: u64,
+    hook_ptr: u64,
+    hook_len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if target >= DISPATCH_RANGE_LO && target < DISPATCH_RANGE_HI {
+        return true
+    }
+    if hook_ptr == 0u64 || hook_len == 0u64 {
+        return false
+    }
+    let first = port_guest_mem.GuestMemSys.rd_u64(hook_ptr)
+    if target < first {
+        return false
+    }
+    if target == first {
+        return true
+    }
+    if hook_len == 1u64 {
+        return false
+    }
+    let last = port_guest_mem.GuestMemSys.rd_u64(hook_ptr + (hook_len - 1u64) * 8u64)
+    if target > last {
+        return false
+    }
+    if target == last {
+        return true
+    }
+    let lo: u64 = 1u64
+    let hi: u64 = hook_len - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = port_guest_mem.GuestMemSys.rd_u64(hook_ptr + mid * 8u64)
+        if v == target {
+            return true
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn fetch_insn_bytes(
+    rip: u64,
+    mut buf: [u8; 15],
+    page_sz: u64,
+    cross_page: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rip == 0u64 {
+        return 0u64
+    }
+    let rem = std.u64.MAX - rip
+    let cap = if rem < 14u64 { rem + 1u64 } else { 15u64 }
+    let want = if cross_page {
+        cap
+    } else {
+        let mask = page_sz - 1u64
+        let page_rem = page_sz - (rip & mask)
+        if page_rem < cap { page_rem } else { cap }
+    }
+    if want == 0u64 {
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.read_into(rip, mut buf, want)
+    want
+}
+
+priv fn write_burst_stop(
+    pkt: u64,
+    tag: u64,
+    steps: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, tag)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_STEPS, steps)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_A, a)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_B, b)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_C, c)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_D, d)
+}
+
+/// Lock-free, zero-heap Win64 call-frame builder executed inside `with_fault_trap`
+/// so a guest `RSP` pointing at a `PROT_NONE` guard page or unmapped memory
+/// converts cleanly into `GuardOutcome.Faulted` instead of an untrapped host fault.
+priv fn runner_setup_frame_raw(pkt: u64, cpu_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_addr) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let entry_rip = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_ENTRY)
+    let sentinel = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_SENTINEL)
+    let rcx = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_RCX)
+    let rdx = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_RDX)
+    let r8 = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_R8)
+    let r9 = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_R9)
+    let n_stack = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_NSTACK)
+    let xmm_mask = (port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_XMM_MASK) & 0x0Fu64).to_u8()
+    let xmm: [port_guest_mem.U128; 4] = [port_guest_mem.U128.zero(); 4]
+    for i in 0u64..4u64 {
+        let base = pkt + PKT_SETUP_XMM + i * 16u64
+        xmm[i] = port_guest_mem.U128 {
+            lo: port_guest_mem.GuestMemSys.rd_u64(base)
+            hi: port_guest_mem.GuestMemSys.rd_u64(base + 8u64)
+        }
+    }
+    if n_stack == 0u64 {
+        let ga = x86_exec.GuestArgs {
+            rcx
+            rdx
+            r8
+            r9
+            xmm
+            xmm_mask
+            stack_args: []
+        }
+        match (try x86_exec.setup_win64_frame(mut cpu, entry_rip, ga, sentinel)) {
+            .Ok(orig_rsp) => {
+                let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+                port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_A, orig_rsp)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_OK)
+            }
+            .Err(_) => {
+                port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+            }
+        }
+        return
+    }
+    if entry_rip == 0u64 || sentinel == 0u64 || n_stack > x86_exec.MAX_STACK_ARGS {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let orig_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    let .Ok(extra) = try std.u64.checked_mul(n_stack, 8u64) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let .Ok(frame_bytes) = try std.u64.checked_add(WIN64_SHADOW_SPACE_BYTES, extra) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    if orig_rsp < frame_bytes {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let call_rsp = (orig_rsp - frame_bytes) & (std.u64.MAX ^ 15u64)
+    if call_rsp <= 8u64 {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let entry_rsp = call_rsp - 8u64
+    // Mirror `x86_exec.setup_win64_frame` stack writes directly from the inline
+    // `BurstPage` argument buffer (avoiding heap allocation under `with_fault_trap`).
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x00u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x08u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x10u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x18u64, 0u64)
+    let args_base = pkt + BP_PKT_TO_ARGS_DELTA
+    for i in 0u64..n_stack {
+        let v = port_guest_mem.GuestMemSys.rd_u64(args_base + i * 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(call_rsp + WIN64_SHADOW_SPACE_BYTES + i * 8u64, v)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(entry_rsp, sentinel)
+    cpu.write_gpr(.RCX, rcx)
+    cpu.write_gpr(.RDX, rdx)
+    cpu.write_gpr(.R8, r8)
+    cpu.write_gpr(.R9, r9)
+    for x in 0u8..4u8 {
+        if (xmm_mask & (1u8 << x)) != 0u8 {
+            let v = xmm[x.to_u64()]
+            cpu.xmm_set(x, v.lo, v.hi)
+        }
+    }
+    cpu.write_gpr(.RSP, entry_rsp)
+    cpu.rip = entry_rip
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_A, orig_rsp)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_OK)
+}
+
+priv fn insn_may_fault_mem(insn: x86_ir.DecodedInsn) -> bool {
+    if (insn.flags & (x86_ir.InsnFlags.LOCK | x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE)) != 0u32 {
+        return true
+    }
+    if insn.flow is .Call | .IndirectCall | .Return | .Interrupt | .Exception | .XbeginXabortXend {
+        return true
+    }
+    if insn.mnemonic != .Lea {
+        let n = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+        for i in 0u64..n {
+            if insn.ops[i].kind == .Mem {
+                return true
+            }
+        }
+    }
+    match insn.mnemonic {
+        .Push | .Pop | .Pushf | .Pushfd | .Pushfq | .Popf | .Popfd | .Popfq
+        | .Pusha | .Pushad | .Popa | .Popad | .Leave | .Enter | .Ret | .Retf
+        | .Iret | .Iretd | .Iretq | .Call
+        | .Movsb | .Movsw | .Movsq | .Stosb | .Stosw | .Stosd | .Stosq
+        | .Lodsb | .Lodsw | .Lodsd | .Lodsq | .Cmpsb | .Cmpsw | .Cmpsq
+        | .Scasb | .Scasw | .Scasd | .Scasq | .Xlatb
+        | .Maskmovq | .Maskmovdqu | .Vmaskmovdqu | .Vmaskmovps | .Vmaskmovpd
+        | .Insb | .Insw | .Insd | .Outsb | .Outsw | .Outsd
+        | .Clflush | .Clflushopt | .Clwb | .Cldemote | .Monitor | .Mwait
+        | .Fxsave | .Fxrstor | .Xsave | .Xrstor | .Ldmxcsr | .Stmxcsr
+        | .Fldenv | .Fstenv | .Fnstenv | .Fsave | .Fnsave | .Frstor
+        | .Fldcw | .Fstcw | .Fnstcw | .Fstsw | .Fnstsw
+        | .Lgdt | .Sgdt | .Lidt | .Sidt | .Invlpg | .Invpcid
+        | .Bound | .Into | .Int | .Int1 | .Int3
+        | .Syscall | .Sysenter | .Sysret | .Sysretq | .Ud2 | .Invalid => true
+        .Movsd | .Cmpsd => insn.op_count == 0u8
+        _ => false
+    }
+}
+
+priv fn pack_buf_u64_le(buf: [u8; 15], off: u64, have: u64) -> u64 {
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 && off + i < have {
+        out |= buf[off + i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    out
+}
+
+priv fn flush_burst_cpu(
+    cpu_addr: u64,
+    pkt: u64,
+    cpu: x86_cpu.Cpu,
+    steps: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_STEPS, steps)
+}
+
+priv fn empty_burst_dcache() -> [x86_ir.DecodedInsn; 32] {
+    [
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+    ]
+}
+
+@c_fn("aspf_runner_burst")
+priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    let cpu_addr = pkt - BP_PKT_TO_CPU_DELTA
+    if port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_MODE) == PKT_MODE_SETUP_FRAME {
+        runner_setup_frame_raw(pkt, cpu_addr)
+        return
+    }
+    let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_addr) else {
+        write_burst_stop(pkt, STOP_MEM_FAULT, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return
+    }
+    let gs_base = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_GS_BASE)
+    let sentinel = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SENTINEL)
+    let step_limit = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_STEP_LIMIT)
+    let tso = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_TSO) != 0u64
+    let hook_ptr = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_HOOK_PTR)
+    let hook_len = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_HOOK_LEN)
+    let raw_cpus = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_CPU_COUNT).to_u32()
+    let eff_cpus = if raw_cpus == 0u32 { win32_ntdll.DEFAULT_PROCESSOR_COUNT } else { raw_cpus }
+    let raw_ps = port_guest_mem.GuestMemSys.page_size()
+    let page_sz = if raw_ps >= 4096u64 { raw_ps } else { 4096u64 }
+    let page_off_mask = page_sz - 1u64
+    let page_mask = std.u64.MAX ^ page_off_mask
+
+    let ictx = x86_interp.InterpCtx.with_segments(gs_base, 0u64).with_return_sentinel(sentinel)
+    ictx.features = runner_cpuid_features()
+    ictx.topo = x86_cpu.CpuTopology.with_cores(eff_cpus)
+    ictx.tso = tso
+
+    // Zero-heap, `siglongjmp`-safe, SMC-checked 32-slot direct-mapped decode cache.
+    // (`x86_exec.DecodeCache` is heap-backed and cannot safely live across the
+    // `@c_fn` `with_fault_trap` `siglongjmp` boundary.)
+    let dcache_rip: [u64; 32] = [0u64; 32]
+    let dcache_lo: [u64; 32] = [0u64; 32]
+    let dcache_hi: [u64; 32] = [0u64; 32]
+    let dcache_have: [u8; 32] = [0u8; 32]
+    let dcache_insn = empty_burst_dcache()
+
+    let steps: u64 = 0u64
+    let cpu_dirty = false
+    let has_verified_page = false
+    let verified_fetch_page: u64 = 0u64
+    let buf: [u8; 15] = [0u8; 15]
+    let out_tag: u64 = STOP_STEP_LIMIT
+    let out_a: u64 = 0u64
+    let out_b: u64 = 0u64
+    let out_c: u64 = 0u64
+    let out_d: u64 = 0u64
+
+    loop {
+        let cur_rip = cpu.rip
+        if cur_rip == sentinel {
+            out_tag = STOP_RETURNED
+            break
+        }
+        if steps >= step_limit {
+            out_tag = STOP_STEP_LIMIT
+            out_a = cur_rip
+            break
+        }
+        if cur_rip == 0u64 {
+            out_tag = STOP_MEM_FAULT
+            out_a = 0u64
+            out_c = 0u64
+            break
+        }
+        // Dispatch directly when execution enters on a hooked VA (e.g. a
+        // host-initiated COM vtable callback via `invoke_guest_callback` or
+        // direct fallthrough) without fetching the synthetic dispatch address.
+        if is_hook_target_raw(cur_rip, hook_ptr, hook_len) {
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            if rsp == 0u64 {
+                out_tag = STOP_MEM_FAULT
+                out_a = 0u64
+                out_c = cur_rip
+                break
+            }
+            if cpu_dirty {
+                flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+                cpu_dirty = false
+            }
+            let ret_addr = port_guest_mem.GuestMemSys.rd_u64(rsp)
+            cpu.write_gpr(.RSP, rsp + 8u64)
+            cpu.rip = ret_addr
+            steps += 1u64
+            out_tag = STOP_HOST_CALL
+            out_a = cur_rip
+            out_b = ret_addr
+            out_c = 0u64
+            break
+        }
+        let p_start = cur_rip & page_mask
+        let p_off = cur_rip & page_off_mask
+        let may_cross_page = p_off > (page_sz - 15u64)
+        if cpu_dirty && (!has_verified_page || p_start != verified_fetch_page || may_cross_page) {
+            flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+            cpu_dirty = false
+        }
+        let have = fetch_insn_bytes(cur_rip, mut buf, page_sz, false)
+        if have == 0u64 {
+            out_tag = STOP_MEM_FAULT
+            out_a = cur_rip
+            out_c = cur_rip
+            break
+        }
+        if !may_cross_page {
+            verified_fetch_page = p_start
+            has_verified_page = true
+        }
+        let raw_lo = pack_buf_u64_le(buf, 0u64, have)
+        let raw_hi = pack_buf_u64_le(buf, 8u64, have)
+        let dslot = (std.u64.wrapping_mul(cur_rip, 0x9E37_79B9_7F4A_7C15u64) >> 59u64) & BURST_DCACHE_MASK
+        let cache_hit = dcache_rip[dslot] == cur_rip
+            && dcache_have[dslot].to_u64() == have
+            && dcache_lo[dslot] == raw_lo
+            && dcache_hi[dslot] == raw_hi
+        if !cache_hit {
+            let decoded = x86_decode_ext.decode_ir(buf[0..have], cur_rip)
+            let crossed = false
+            if decoded is .Err(.Truncated { .. }) && have < 15u64 {
+                if cpu_dirty {
+                    flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+                    cpu_dirty = false
+                }
+                let have2 = fetch_insn_bytes(cur_rip, mut buf, page_sz, true)
+                if have2 > have {
+                    crossed = true
+                    decoded = x86_decode_ext.decode_ir(buf[0..have2], cur_rip)
+                }
+            }
+            match decoded {
+                .Ok(i) => {
+                    dcache_insn[dslot] = move i
+                    if crossed {
+                        dcache_rip[dslot] = 0u64
+                    } else {
+                        dcache_rip[dslot] = cur_rip
+                        dcache_lo[dslot] = raw_lo
+                        dcache_hi[dslot] = raw_hi
+                        dcache_have[dslot] = have.to_u8()
+                    }
+                }
+                .Err(err) => {
+                    out_tag = STOP_DECODE_ERR
+                    out_a = cur_rip
+                    match err {
+                        .Empty => { out_b = DEC_ERR_EMPTY }
+                        .Truncated { need, have: h, .. } => {
+                            out_b = DEC_ERR_TRUNCATED
+                            out_d = need.to_u64() | (h.to_u64() << 8u64)
+                        }
+                        .TooLong { .. } => { out_b = DEC_ERR_TOO_LONG }
+                        .UnsupportedOpcode { prefix, opcode, opcode2, has_0f, .. } => {
+                            out_b = DEC_ERR_UNSUPPORTED
+                            let f_bit: u64 = if has_0f { 1u64 } else { 0u64 }
+                            out_d = prefix.to_u64()
+                                | (opcode.to_u64() << 8u64)
+                                | (opcode2.to_u64() << 16u64)
+                                | (f_bit << 24u64)
+                        }
+                        .InvalidModRm { .. } => { out_b = DEC_ERR_INVALID_MODRM }
+                        .InvalidLock { .. } => { out_b = DEC_ERR_INVALID_LOCK }
+                        _ => {
+                            out_b = DEC_ERR_UNSUPPORTED
+                            let b0 = buf[0].to_u64()
+                            let b1 = if have > 1u64 { buf[1].to_u64() } else { 0u64 }
+                            out_d = (b0 << 8u64) | (b1 << 16u64)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        // Flush `Cpu` lazily only before an instruction that may trap on guest memory
+        // (or on a page-crossing fetch above) so pure register/ALU/branch loops avoid
+        // per-instruction `write_cpu_raw` while preserving exact pre-fault RIP,
+        // registers, and `steps_used` across `siglongjmp`.
+        if cpu_dirty && insn_may_fault_mem(dcache_insn[dslot]) {
+            flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+            cpu_dirty = false
+        }
+        match (try x86_interp.step_detail_with(mut cpu, dcache_insn[dslot], ictx) { t => is_hook_target_raw(t, hook_ptr, hook_len) }) {
+            .Err(_) => {
+                cpu.rip = cur_rip
+                out_tag = STOP_MEM_FAULT
+                out_a = 0u64
+                out_c = cur_rip
+                break
+            }
+            .Ok(stop) => {
+                steps += 1u64
+                match stop {
+                    .Step => {
+                        cpu_dirty = true
+                    }
+                    .Returned => {
+                        out_tag = STOP_RETURNED
+                        break
+                    }
+                    .StepLimit => {
+                        out_tag = STOP_STEP_LIMIT
+                        out_a = cpu.rip
+                        break
+                    }
+                    .HostCall { target_va, return_rip } => {
+                        out_tag = STOP_HOST_CALL
+                        out_a = target_va
+                        out_b = return_rip
+                        out_c = cur_rip
+                        break
+                    }
+                    .Syscall { next_rip } => {
+                        out_tag = STOP_SYSCALL
+                        out_a = cur_rip
+                        out_b = next_rip
+                        break
+                    }
+                    .Breakpoint { rip } => {
+                        out_tag = STOP_BREAKPOINT
+                        out_a = rip
+                        break
+                    }
+                    .Ud2 { rip } => {
+                        out_tag = STOP_UD2
+                        out_a = rip
+                        break
+                    }
+                    .DivideByZero { rip } => {
+                        out_tag = STOP_DIVIDE_ERROR
+                        out_a = rip
+                        break
+                    }
+                    .DivideOverflow { rip } => {
+                        out_tag = STOP_DIVIDE_OVERFLOW
+                        out_a = rip
+                        break
+                    }
+                    .GeneralProtection { rip } => {
+                        out_tag = STOP_GP
+                        out_a = rip
+                        break
+                    }
+                    .Unimplemented { rip, mnemonic } => {
+                        out_tag = STOP_UNIMPL_INSN
+                        out_a = rip
+                        out_b = mnemonic.to_u16().to_u64()
+                        if x86_interp.step_exception_status_for_insn(stop, dcache_insn[dslot]) is .Some(st) {
+                            if st == win32_abi_core.STATUS_STACK_BUFFER_OVERRUN {
+                                out_c = st.cast_unsigned().to_u64()
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    write_burst_stop(pkt, out_tag, steps, out_a, out_b, out_c, out_d)
+}

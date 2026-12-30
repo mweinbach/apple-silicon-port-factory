@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Runner initialization, main guest entry and termination reporting.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Top-level runner orchestration (`run_config`, `run_args_with_env`, `run_args`)
+// ---------------------------------------------------------------------------
+
+priv fn make_empty_meta(
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    win_dir: str,
+    move search_dirs: Vec<str>,
+    verbose: bool,
+    fail_on_unimpl_op: bool,
+    jit_enabled: bool,
+    windowed: bool,
+    limits: port_runner_config.RunLimits,
+) -> SharedMeta {
+    SharedMeta {
+        teb_va
+        stack_limit
+        stack_base
+        win_dir: win_dir.clone()
+        search_dirs: move search_dirs
+        verbose
+        fail_on_unimpl_op
+        jit_enabled
+        jit_lse2: false
+        fast_thunks_enabled: false
+        guest_pid: 0u32
+        pointer_cookie: 0u64
+        fast_thunk_entries: []
+        static_fast_thunk_code_base: 0u64
+        aot_enabled: false
+        aot_only: false
+        aot_mode: 0u8
+        windowed
+        live_audio: false
+        trace_gpu: false
+        trace_exceptions: false
+        v8_jitless: false
+        win_pump_active: false
+        pso_cache_root: .None
+        pso_cache_fallback: .None
+        pso_env: []
+        dxc_config: shader_tools.DxcConfig {}
+        vulkan_env: []
+        net_online: false
+        interp_arm64: false
+        interp_hw_tso: false
+        msvcp_meta_lo: 0u64
+        msvcp_meta_hi: 0u64
+        w1_meta: empty_w1_meta_ranges()
+        sdk_version_page: win32_d3d12_com.SdkVersionPage.default()
+        type_info_vftable_page: (0u64, 0u64)
+        reent_tm_pages: []
+        reent_tm_cur: (0u64, 0u64)
+        reent_tm_next: 0u64
+        reent_tm_slots: Map.new()
+        eh_catch_plans: Map.new()
+        dxgi_waitables: Map.new()
+        boot_ns: limits.start_ns
+        kuser_va: 0u64
+        kuser_is_direct: false
+        kuser_last_refresh_ns: limits.start_ns
+        wow64_prepare_slot: .None
+        tsv_builtin_dlls: Set.new()
+        jit_synced_hooks: Map.new()
+        limits
+        host_calls: 0u64
+        callback_depth: 0u64
+        active_rsp: stack_base
+        synced_thunk_count: 0u64
+        synced_fn_tables: 0u64
+        synced_vm_images: 0u64
+        synced_unresolved_count: 0u64
+        synced_wine_stub_count: 0u64
+        init_cursor: 0u64
+        thunk_map: Map.new()
+        leaf_k32_thunks: []
+        leaf_crt_thunks: []
+        d3d12_thunks: []
+        trap_map: Map.new()
+        unresolved_labels: []
+        hook_vas: []
+        hook_buf_va: 0u64
+        hook_buf_bytes: 0u64
+        hook_buf_len: 0u64
+        hook_dirty: false
+        retired_hook_bufs: []
+        pending_stop: .None
+        burst_pages: []
+        thread_coproc_pages: Map.new()
+        unimpl_logged: Set.new()
+        crt_atexit: []
+        crt_atexit_ran: false
+        thread_frames: Map.new()
+        eh_raise_ctx_vas: Map.new()
+        eh_unwind_pages: Map.new()
+        eh_fault_depth: Map.new()
+        eh_unhandled_active: Set.new()
+        threads: Map.new()
+        thread_contexts: Map.new()
+        next_thread_seq: 1u64
+        next_tid: 2u32
+        disabled_thread_notify: Set.new()
+        tp_work_inflight: Map.new()
+        tp_group_inflight: Map.new()
+        wait_buf_va: 0u64
+        wait_buf_len: 0u64
+        sync_cache_va: 0u64
+        sync_cache_len: 0u64
+        host_windows: Map.new()
+        win_to_hwnd: Map.new()
+        host_window_layers: Map.new()
+        headless_vulkan_layers: Map.new()
+        host_window_sizes: Map.new()
+        win_cmds: []
+        win_cmd_results: Map.new()
+        next_win_cmd_id: 1u64
+        wsa_events: Map.new()
+        ws2_rcv_timeouts: Map.new()
+        steam_app_id: .None
+        steam_env: []
+        fiber_contexts: Map.new()
+        terminating_handles: Map.new()
+        terminating_tids: Map.new()
+        wine_stub_pages: []
+        wine_stub_cur_va: 0u64
+        wine_stub_cur_rem: 0u64
+        wine_stub_strs: Map.new()
+        gpu_err_logged: Set.new()
+        gpu_exec_lists: 0u64
+        gpu_pso_ok: 0u64
+        gpu_pso_err: 0u64
+        gpu_presents: 0u64
+        call_counts: Map.new()
+        app_name: ""
+        computer_name: .None
+        pin_ymm_hi: false
+        upscaler_mode: UPSCALER_MODE_TEMPORAL
+        nvapi_enabled: false
+        d3d11_disabled: false
+        gl_programmable: false
+        dxr_enabled: false
+        cs_implicit_uav_barrier: false
+        vsync: true
+        shader_pso_opt_v2: false
+        input_live: false
+        hdc_to_hwnd: Map.new()
+        d3d12_trace_path: .None
+        d3d12_behaviors: .None
+        dpapi_keychain: false
+        pending_audio_notifies: []
+        last_pso_tick_secs: 0u64
+        last_input_hid_ns: 0u64
+        last_watchdog_ns: 0u64
+        call_export: .None
+        call_export_args: []
+        exe_base: 0u64
+    }
+}
+
+priv fn run_main_guest_body(
+    handle: RunnerHandle,
+    ext: ExtHandle,
+    crt_heap: win32_crt.CrtHeap,
+    shards: ShardTableHandle,
+    ext_tx: std.sync.Sink<ExtCallReq>,
+    jit_enabled: bool,
+    aot_only: bool,
+    aot_enabled: bool,
+    teb_va: u64,
+    stack_base: u64,
+    entry_va: u64,
+    verbose: bool,
+) -> (u8, str) needs { RunnerHostServices } {
+    let main_stack_limit = with_meta(handle) { mut m => m.stack_limit }
+    let tl = new_thread_local_state(teb_va, main_stack_limit, stack_base, false, next_call_count_shard(handle))
+    defer close_thread_local_handle(move tl)
+    provide {
+        RunnerRuntimeClock,
+        RunnerStdioSink,
+        RunnerExternalHandleHook(share_runner_handle(handle)),
+        RunnerModuleInfoHooks(share_runner_handle(handle)),
+        win32_crt.CrtAllocator.SharedHeap(crt_heap.share()),
+        RunnerCrtStdio,
+        RunnerEventSignaler(share_runner_handle(handle)),
+        RunnerComRegistry(share_runner_handle(handle)),
+        RunnerChainHooks(share_runner_handle(handle)),
+        RunnerThreadLocalLive(share_thread_local(tl)),
+        W2DispatchLive(share_shard_table(shards)),
+        ExtDispatchLive(std.sync.Sink.share(ext_tx), share_thread_local(tl)),
+    } {
+        if jit_enabled || aot_only {
+            let (use_lse2, pin_ymm_hi) = with_meta(handle) { mut m => (m.jit_lse2, m.pin_ymm_hi) }
+            let pin_ymm_hi_eff = pin_ymm_hi && !aot_only
+            let jit_state = make_runner_jit_state(aot_only, 2048u32, use_lse2)
+            attach_runner_jit_helpers(jit_state, pin_ymm_hi_eff)
+            if pin_ymm_hi_eff {
+                jit_state.set_pin_ymm_hi(true)
+            }
+            if aot_only {
+                jit_state.set_aot_only(true)
+            }
+            if aot_enabled && aot_strict_recording_enabled(handle) {
+                jit_state.set_record_strict_sites(true)
+            }
+            if aot_enabled && !pin_ymm_hi_eff {
+                jit_state.set_aot_table(with_aot_table(handle) { mut tbl => tbl.share() })
+            }
+            let ft_cfg = configure_runner_jit_fast_thunks(handle, jit_state, aot_only)
+            let jit_obs = jit_state.share()
+            defer jit_obs.release()
+            defer jit_obs.restore_host_fpcr()
+            let jit_obs_arg = jit_obs.share()
+            let wave_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+                share_runner_handle(handle),
+                crt_heap.share(),
+                share_shard_table(shards),
+                single_ext_sink_vec(ext_tx),
+                share_thread_local(tl),
+                single_jit_state_vec(jit_obs),
+                aot_only,
+            ))
+            thread_local_set_wave_ctx(tl, wave_ctx_h)
+            let rem_mask_j = with_meta(handle) { mut m =>
+                m.main_os_tid = port_guest_mem.thr_self_id()
+                m.removable_drives_mask
+            }
+            if rem_mask_j != 0u64 { let _ = com_shared_set(W26_SHK_REMOVABLE_DRIVES, 0u64, rem_mask_j, 0u64) }
+            defer {
+                thread_local_set_wave_ctx(tl, 0u64)
+                wave_host_ctx_destroy(wave_ctx_h)
+            }
+            provide {
+                RunnerSubpageCodeFetch(share_runner_handle(handle)),
+                x86_jit_exec.JitRunnerLiveTrappedWithSubpage(move jit_state),
+                RunnerJitObsLive(move jit_obs_arg, aot_only),
+            } {
+                match (try make_runner_jit_engine(handle, teb_va, 65536u64)) {
+                    .Ok(eng) => {
+                        put_jit_engine(handle, move eng, move ft_cfg)
+                        defer destroy_jit_engine(handle)
+                        let run_res = execute_mapped_guest(handle, ext, teb_va, stack_base, entry_va)
+                        let jt_end = record_runner_jit_telemetry(handle, jit_obs, aot_enabled)
+                        if verbose || meta_trace_gpu(handle) {
+                            let jt = jt_end
+                            let jc = jit_obs.cache_stats()
+                            let je = jit_obs.ext_stats()
+                            let ah = jit_obs.aot_hits()
+                            emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} aot_hits=$ah misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses} aot_insns=${jt.aot_insns} runtime_jit_insns=${jt.runtime_jit_insns()} aot_misses=${jt.aot_misses} host_call_steps=${jt.host_call_steps} interp_fb=${jt.interp_fallback_insns()}")
+                        }
+                        run_res
+                    }
+                    .Err(e) => {
+                        let msg = e.to_string()
+                        emit_stderr_line("error: failed to initialize JIT engine: $msg")
+                        (EXIT_ERROR, "jit init error: $msg")
+                    }
+                }
+            }
+        } else {
+            let wave_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+                share_runner_handle(handle),
+                crt_heap.share(),
+                share_shard_table(shards),
+                single_ext_sink_vec(ext_tx),
+                share_thread_local(tl),
+                empty_jit_state_vec(),
+                false,
+            ))
+            thread_local_set_wave_ctx(tl, wave_ctx_h)
+            let rem_mask_j = with_meta(handle) { mut m =>
+                m.main_os_tid = port_guest_mem.thr_self_id()
+                m.removable_drives_mask
+            }
+            if rem_mask_j != 0u64 { let _ = com_shared_set(W26_SHK_REMOVABLE_DRIVES, 0u64, rem_mask_j, 0u64) }
+            defer {
+                thread_local_set_wave_ctx(tl, 0u64)
+                wave_host_ctx_destroy(wave_ctx_h)
+            }
+            provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
+                execute_mapped_guest(handle, ext, teb_va, stack_base, entry_va)
+            }
+        }
+    }
+}
+
+priv fn execute_mapped_guest(
+    handle: RunnerHandle,
+    ext: ExtHandle,
+    teb_va: u64,
+    stack_base: u64,
+    entry_va: u64,
+) -> (u8, str) needs { RunnerHostServices, RunnerBaseLayers } {
+    let ext_v = single_ext_handle_vec(ext)
+    defer close_ext_handle_vec(move ext_v)
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, stack_base)
+    cpu.jx.teb = teb_va
+    init_w1_standard_streams(handle)
+    w1_init_ucrt_env(handle)
+
+    // 1. Run `mapper.init_plan()` (TLS callbacks & `DllMain(DLL_PROCESS_ATTACH)`),
+    //    then deliver any APCs queued during initialization before entering the image.
+    let init_stop = run_pending_init_entries(handle, mut cpu)
+    if init_stop is .Some(ps) {
+        return match ps {
+            .Exit { code, reason } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), reason)
+            }
+            .ThreadExit { code } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), "ExitThread($code)")
+            }
+            .Fault { exit_code, reason } => (exit_code, reason)
+            _ => (EXIT_FAULT, "unexpected init unwind")
+        }
+    }
+    let _ = deliver_pending_apcs(handle)
+    let apc_stop = meta_get_pending(handle)
+    if !(apc_stop is .None) {
+        return match apc_stop {
+            .Exit { code, reason } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), reason)
+            }
+            .ThreadExit { code } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), "ExitThread($code)")
+            }
+            .Fault { exit_code, reason } => (exit_code, reason)
+            _ => (EXIT_FAULT, "unexpected apc unwind")
+        }
+    }
+    // 2. Run `--call-export` (if set) or `mapper.exe_entry_va()`.
+    let (ce_opt, ce_args, exe_base) = with_meta(handle) { mut m =>
+        (m.call_export.clone(), m.call_export_args.clone(), m.exe_base)
+    }
+    if ce_opt is .Some(spec) {
+        return run_call_export_on_guest(handle, mut cpu, exe_base, spec, ce_args.view_of())
+    }
+    let entry_args = x86_exec.GuestArgs.empty()
+    match run_guest_call_ext(handle, ext_v, mut cpu, entry_va, move entry_args) {
+        .Returned { rax } => {
+            let c32 = (rax & 0xFFFF_FFFFu64).to_u32()
+            record_child_exit_code_u32(handle, c32)
+            (win32_exit_to_u8(c32), "returned($c32)")
+        }
+        .Stopped(ps) => match ps {
+            .Exit { code, reason } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), reason)
+            }
+            .ThreadExit { code } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), "ExitThread($code)")
+            }
+            .Fault { exit_code, reason } => (exit_code, reason)
+            .Unwind { .. } => (EXIT_FAULT, "unhandled unwind")
+            .None => (EXIT_OK, "ok")
+        }
+    }
+}
+
+priv const PREFERRED_BASE_RETRY_MIN: u64 = 0x1_0000_0000u64
+priv const PREFERRED_BASE_RETRY_LIMIT: u64 = 0x1_7F00_0000u64
+priv const PREFERRED_BASE_RETRY_MAX_ATTEMPTS: u32 = 16u32
+
+/// Re-execute the standalone runner (up to 16 attempts via `PORT_BASE_RETRY_ATTEMPT`)
+/// when the manifest sets `preferred_base_retry = true`, the PE32+ preferred window
+/// lies below `0x1_7F00_0000`, and an exact `PROT_NONE` probe fails.
+priv fn maybe_reexec_preferred_base(
+    pe_bytes: [u8],
+    want_retry: bool,
+    static_exe_base: Option<u64>,
+    env: port_runner_config.RunnerEnv,
+    verbose: bool,
+) -> Option<RunOutput> needs { port_guest_mem.GuestMemSys, OutputSink } {
+    if !want_retry || !env.allow_base_reexec || env.no_base_retry {
+        return .None
+    }
+    if static_exe_base is .Some(b) && b != 0u64 {
+        return .None
+    }
+    let .Ok(pe) = try pe_image.Pe.parse(pe_bytes) else {
+        return .None
+    }
+    let pref_base = pe.headers.image_base
+    let pref_size = pe.headers.size_of_image.to_u64()
+    if pref_base < PREFERRED_BASE_RETRY_MIN
+        || pref_base >= PREFERRED_BASE_RETRY_LIMIT
+        || pref_size == 0u64
+        || pref_size > PREFERRED_BASE_RETRY_LIMIT - pref_base
+    {
+        return .None
+    }
+    if port_guest_mem.can_reserve_exact(pref_base, pref_size) {
+        return .None
+    }
+    let base_hex = win32_abi_core.format_hex_u64(pref_base)
+    let size_hex = win32_abi_core.format_hex_u64(pref_size)
+    if env.base_retry_attempt >= PREFERRED_BASE_RETRY_MAX_ATTEMPTS {
+        emit_stderr_line("warning: preferred base $base_hex+$size_hex still occupied after $PREFERRED_BASE_RETRY_MAX_ATTEMPTS ASLR retries; continuing with relocated base")
+        return .None
+    }
+    let next = env.base_retry_attempt + 1u32
+    log_verbose(verbose, "preferred base $base_hex+$size_hex occupied; re-execing ($next/$PREFERRED_BASE_RETRY_MAX_ATTEMPTS)")
+    match (try port_guest_mem.reexec_self(next)) {
+        .Ok(_) => .Some(RunOutput.with_code(EXIT_ERROR, "preferred base re-exec returned"))
+        .Err(e) => {
+            emit_stderr_line("error: preferred base re-exec failed: $e")
+            .Some(RunOutput.with_code(EXIT_ERROR, "preferred base re-exec failed"))
+        }
+    }
+}
+
+priv fn resolve_effective_cpu_count(
+    host_logical: u32,
+    host_pcores: u32,
+    env: port_runner_config.RunnerEnv,
+    cpu_cfg: Option<port_manifest.manifest.CpuManifestConfig>,
+) -> u32 {
+    let base = std.num.clamp(host_logical, 1u32, 64u32)
+    if env.num_cpus is .Some(n) {
+        return std.num.clamp(n, 1u32, 64u32)
+    }
+    let mode_opt: Option<port_manifest.manifest.CpuMode> = match env.cpu_mode {
+        .Some(raw) => port_manifest.manifest.CpuMode.parse(raw)
+        .None => match cpu_cfg {
+            .Some(c) => c.mode
+            .None => .None
+        }
+    }
+    let max_cores_opt: Option<u32> = match env.cpu_max_cores {
+        .Some(n) => .Some(n)
+        .None => match cpu_cfg {
+            .Some(c) => c.max_cores
+            .None => .None
+        }
+    }
+    let selected = match mode_opt {
+        .Some(.All) | .None => base
+        .Some(.PCores) => if host_pcores > 0u32 { std.num.clamp(host_pcores, 1u32, 64u32) } else { base }
+        .Some(.Cap) => match max_cores_opt {
+            .Some(cap) => std.num.min(base, std.num.clamp(cap, 1u32, 64u32))
+            .None => base
+        }
+    }
+    match max_cores_opt {
+        .Some(cap) => std.num.clamp(std.num.min(selected, std.num.clamp(cap, 1u32, 64u32)), 1u32, 64u32)
+        .None => std.num.clamp(selected, 1u32, 64u32)
+    }
+}
+
+priv fn maybe_log_bundled_plugins(
+    game_dir: str,
+    exe_name: str,
+    extras: port_runner_config.ManifestExtras,
+    verbose: bool,
+) needs { std.sys.Fs, OutputSink } {
+    if extras.bundled_plugins.is_empty() && extras.plugin_dirs.is_empty() {
+        return
+    }
+    let found = port_manifest.plugins.discover_bundled_plugins(
+        game_dir,
+        .None,
+        { dll => is_wired_builtin_dll(dll) },
+        extras.plugin_dirs.view_of(),
+        extras.bundled_plugins.view_of(),
+        .Some(exe_name.clone()),
+    )
+    log_verbose(verbose, "discovered ${found.len()} bundled plugin(s) from manifest")
+}
+
+priv fn apply_runner_meta_extras(
+    mut meta: SharedMeta,
+    cfg: port_runner_config.RunnerConfig,
+    env: port_runner_config.RunnerEnv,
+    extras: port_runner_config.ManifestExtras,
+    exe_base: u64,
+    all_guest_args: [str],
+) {
+    meta.app_name = extras.app_name.clone()
+    meta.computer_name = extras.computer_name.clone()
+    meta.pin_ymm_hi = env.pin_ymm_hi
+    meta.upscaler_mode = extras.upscaler_mode
+    meta.nvapi_enabled = extras.nvapi_enabled
+    let gv_opt: Option<win32_dxgi.GpuVendorOverride> = match env.gpu_vendor {
+        .Some(raw) => win32_dxgi.parse_gpu_vendor_override(raw)
+        .None => .None
+    }
+    meta.gpu_vendor = gv_opt
+    if env.nvapi.is_none() {
+        if gv_opt is .Some(gv) && gv.vendor_id == win32_dxgi.VENDOR_NVIDIA {
+            meta.nvapi_enabled = true
+        }
+    }
+    meta.d3d11_disabled = env.d3d11_disabled
+    meta.gl_programmable = env.gl_programmable
+    meta.dxr_enabled = env.dxr_enabled
+    meta.cs_implicit_uav_barrier = env.cs_implicit_uav_barrier ?? false
+    meta.vsync = env.vsync ?? true
+    meta.shader_pso_opt_v2 = env.shader_pso_opt_v2 ?? false
+    meta.d3d12_trace_path = env.d3d12_trace.clone()
+    meta.d3d12_behaviors = env.d3d12_behaviors.clone()
+    meta.dpapi_keychain = env.dpapi_keychain
+    meta.call_export = cfg.call_export.clone()
+    meta.exe_base = exe_base
+    if cfg.call_export.is_some() {
+        for a in all_guest_args {
+            meta.call_export_args.push(a.clone())
+        }
+    }
+    if env.pso_reset_batch is .Some(v) {
+        meta.pso_env.push(("PORT_IOS_PSO_RESET_BATCH", v.clone()))
+    }
+    if env.metal_pipeline_export is .Some(v) {
+        meta.pso_env.push(("PORT_METAL_PIPELINE_EXPORT", v.clone()))
+    }
+    if meta.steam_app_id.is_none() {
+        if env.steam_app_id is .Some(raw) {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            if parsed is .Some(n) && n > 0u64 && n <= std.u32.MAX.to_u64() {
+                meta.steam_app_id = .Some(n.to_u32())
+            }
+        }
+    }
+}
+
+priv fn exec_mode_label(jit_enabled: bool, aot_enabled: bool, aot_only: bool) -> str {
+    if aot_only { "aot-only" } else if jit_enabled && aot_enabled { "jit+aot" } else if jit_enabled { "jit" } else { "interp" }
+}
+
+priv fn try_sync_meta_for_timeout_report(
+    ri: RunnerInner,
+    steps_used: u64,
+    host_calls: u64,
+    gpu_exec: u64,
+    gpu_pso_ok: u64,
+    gpu_pso_err: u64,
+    gpu_presents: u64,
+) -> Vec<str> {
+    ri.meta.try_with { mut m =>
+        m.limits.steps_used = 0u64
+        m.limits.record_steps(steps_used)
+        m.host_calls = host_calls
+        m.gpu_exec_lists = gpu_exec
+        m.gpu_pso_ok = gpu_pso_ok
+        m.gpu_pso_err = gpu_pso_err
+        m.gpu_presents = gpu_presents
+        m.unresolved_labels.clone()
+    } ?? []
+}
+
+/// Flush `.aot` session marker, `--report-json`, `[gpu-summary]`/`[top-call]`,
+/// and any ready Tier-2 PSO archive shard without blocking on locks held by
+/// detached worker threads (e.g. inside `MTL4Compiler`), prior to calling
+/// `RunnerFastExit.exit_now(EXIT_TIMEOUT)`.
+priv fn finalize_aot_session_clean_nonblocking(h: RunnerHandle) needs { std.sys.Fs, std.sys.Clock, port_guest_mem.GuestMemSys } {
+    let now_secs = std.sys.Clock.now() / 1_000_000_000u64
+    let dir_opt: Option<str> = std.sync.Shared.with(h.inner) { ri =>
+        match (ri.aot_rt.try_with { mut rt =>
+            if rt.aot_dir is .Some(bg_dir) {
+                if std.mem.take(mut rt.bg) is .Some(bg) {
+                    let _ = (try bg.flush_all(bg_dir, now_secs)).is_ok()
+                    rt.bg = .Some(move bg)
+                }
+            }
+            if rt.session_active {
+                rt.session_active = false
+                match rt.aot_dir {
+                    .Some(d) => d.clone()
+                    .None => ""
+                }
+            } else {
+                ""
+            }
+        }) {
+            .Some(d) if !d.is_empty() => .Some(d)
+            _ => .None
+        }
+    }
+    if dir_opt is .Some(dir) {
+        let _ = (try x86_aot_cache.session_end_clean(dir)).is_ok()
+    }
+}
+
+priv fn emit_timeout_fast_exit_reports(
+    handle: RunnerHandle,
+    ext: ExtHandle,
+    report_json_path: Option<str>,
+    pe_path: str,
+    exit_code: u8,
+    stop_reason: str,
+    mod_count: u64,
+    json_out: bool,
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs, std.sys.Clock, OutputSink } {
+    let steps_used = load_steps_used(handle)
+    let host_calls = load_host_calls(handle)
+    let (gpu_exec, gpu_pso_ok, gpu_pso_err, gpu_presents) = std.sync.Shared.with(handle.inner) { ri =>
+        (
+            ri.atomics.gpu_exec_lists.load(.Acquire),
+            ri.atomics.gpu_pso_ok.load(.Acquire),
+            ri.atomics.gpu_pso_err.load(.Acquire),
+            ri.atomics.gpu_presents.load(.Acquire),
+        )
+    }
+    let labels: Vec<str> = std.sync.Shared.with(handle.inner) { ri =>
+        try_sync_meta_for_timeout_report(ri, steps_used, host_calls, gpu_exec, gpu_pso_ok, gpu_pso_err, gpu_presents)
+    }
+    let fast_leaf = collect_fast_leaf_histogram(handle)
+    let (pso_mem_hits, d11_arc, d11_comp, st_stats) = snapshot_ext_diag_stats(ext, true)
+    finalize_and_write_diag_reports_mode(
+        handle,
+        report_json_path,
+        pe_path,
+        exit_code,
+        stop_reason,
+        steps_used,
+        host_calls,
+        labels.view_of(),
+        mod_count,
+        fast_leaf.view_of(),
+        json_out,
+        true,
+        pso_mem_hits,
+        d11_arc,
+        d11_comp,
+        st_stats,
+    )
+    emit_gpu_and_call_summary_mode(handle, ext, true)
+    finalize_aot_session_clean_nonblocking(handle)
+    shutdown_pso_cache_nonblocking()
+}

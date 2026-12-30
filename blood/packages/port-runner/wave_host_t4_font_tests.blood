@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /// Live tests for Wave 25-1E `WaveHost` v2 extensions:
 /// - `0x1902:0` (CUPS printer discovery via `dlopen`)
-/// - `0x1801:0,213` (ICU console layout & line break; leaves `212` at `-3`)
+/// - `0x1801:0,212,213` (ICU console layout, iterator clone and line break)
 /// - `0x0D09:19` (`gdi_discover_session_font` VFS + CoreText)
 /// - `0x1606:64` (`gdi_blt_tile`), `65`/`72` (blob caches),
 ///   `70`/`71`/`79` (DWrite/D3DX26/USP10 validation),
 ///   `73..=77` (GDI+ TIFF/PNG/GIF/JPEG metadata & indexed TIFF),
 ///   `78` (ImageIO JPEG encode)
-/// - `0x1203:10` (live from `W25-1F`) and `0x0C04:10` (stub `-38` until `W25-2F`).
+/// - `0x1203:10` (live from `W25-1F`) and `0x0C04:10` (RichEdit `-38` until `W25-2F`).
 namespace port_runner
 
 priv fn w25_t4_crc32(d: [u8]) -> u32 {
@@ -159,7 +159,6 @@ priv fn w25_t4_verify_cups_icu_font() needs {
     let ok = port_wave_abi.WAVE_HOST_OK
     let inv = port_wave_abi.WAVE_HOST_INVALID_ARG
     let small = port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
-    let nf = port_wave_abi.WAVE_HOST_NOT_FOUND
     let unsup = port_wave_abi.WAVE_HOST_NOT_SUPPORTED
 
     // 1. 0x1902 CUPS discovery (macOS live via dlopen; zero libcups link).
@@ -191,15 +190,17 @@ priv fn w25_t4_verify_cups_icu_font() needs {
         assert pos == end
     }
 
-    // 2. 0x1203:10 NLS language-group LCIDs (from W25-1F) & 0x0C04:10 stub (-38).
+    // 2. 0x1203:10 NLS language-group LCIDs (from W25-1F) & 0x0C04:10 RichEdit registration.
     let lbuf = Vec.zeroed_u8(4096u64)
     let (rcl, rl) = w24_ct_call(port_wave_abi.WAVE_OP_LOCALE_INFO, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut lbuf.view_of_mut())
     assert rcl == ok && rl.out_len >= 400u32 && (rl.out_len % 4u32) == 0u32
     let rc_name = std.bytes.of_str("RICHEDIT")
-    let (rcr, _rr) = w24_ct_call(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, rc_name.view_of(), mut eo)
-    assert rcr == port_wave_abi.WAVE_HOST_UNAVAILABLE
+    let (rcr, rr) = w24_ct_call(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, rc_name.view_of(), mut eo)
+    assert rcr == ok && rr.r0 >= 0xC000u64 && rr.r0 <= 0xFFFFu64
+    let (reg_again, same) = w24_ct_call(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, rc_name.view_of(), mut eo)
+    assert reg_again == ok && same.r0 == rr.r0
 
-    // 3. 0x1801:0 (8 symbols), 212 untouched (-3), 213 console line break.
+    // 3. 0x1801:0 (8 symbols), 212 rejects a missing iterator before calling ICU, 213 console line break.
     let op_icu = port_wave_abi.WAVE_OP_ICU_OP
     let syms: [str; 8] = [
         "u_charType", "u_getIntPropertyValue", "u_hasBinaryProperty",
@@ -210,7 +211,7 @@ priv fn w25_t4_verify_cups_icu_font() needs {
         let (rc, rp) = w24_ct_call(op_icu, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, sb.view_of(), mut eo)
         assert rc == ok && rp.r0 == 1u64
     }
-    assert w24_ct_call(op_icu, 212u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == nf
+    assert w24_ct_call(op_icu, 212u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
     assert w24_ct_call(op_icu, 213u64, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
     let nul_loc: [u8; 10] = [2u8, 0u8, 0u8, 0u8, 97u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     assert w24_ct_call(op_icu, 213u64, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, nul_loc, mut eo).0 == inv
