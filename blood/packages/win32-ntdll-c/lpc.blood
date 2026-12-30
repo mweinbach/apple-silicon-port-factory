@@ -17,7 +17,9 @@ priv const LPC_PORT_CLOSED: u16 = 5u16
 priv const LPC_CLIENT_DIED: u16 = 6u16
 priv const LPC_CONNECT: u16 = 10u16
 priv const LPC_CONNECTION_REPLY: u16 = 11u16
-priv const LPC_CONTINUATION: u16 = 0x2000u16
+priv const ALPC_SECURITY_ATTR: u32 = 0x8000_0000u32
+priv const ALPC_WORK_ATTR: u32 = 0x0200_0000u32
+priv const ALPC_RELEASE_MESSAGE: u32 = 0x1_0000u32
 
 priv const ALPC_LPC_MODE: u32 = 0x1000u32
 priv const ALPC_ALLOW_LPC: u32 = 0x2_0000u32
@@ -33,6 +35,7 @@ priv const MEM_COMMIT_WIN: u32 = 0x1000u32
 @derive(Copy, Eq)
 priv struct LpcConfig {
     alpc: bool
+    static_identification: bool = false
     flags: u32
     max_message: u64
     max_connect: u64
@@ -90,18 +93,32 @@ priv struct DataEntry {
     stack: bool
 }
 
+// Win64 metadata captured before the shard lease is dropped. A caller's
+// message context stays local to its wait and is echoed only on its reply.
+@derive(Copy, Eq)
+priv struct AlpcSendAttrs {
+    port_context: u64 = 0u64
+    cookie: u64 = 0u64
+    message_id: u32 = 0u32
+    empty_work: bool = false
+    principal: u64 = 0u64
+}
+
 priv struct LpcMessage {
+    attrs: AlpcSendAttrs = AlpcSendAttrs {}
     bytes: Vec<u8>
     data: Vec<DataEntry>
 }
 
 priv struct LpcFrame {
+    empty_work: bool = false
     route: LpcRoute
     id: u32
     bytes: Vec<u8>
 }
 
 priv struct PendingReq {
+    principal: u64
     route: LpcRoute
     sender: LpcIdentity
     config: LpcConfig
@@ -129,8 +146,9 @@ priv struct DeathNotice {
 @derive(Copy, Eq)
 priv struct AttrsOut {
     base: u64
-    has_context: bool
     context_off: u64
+    work_off: u64 = 0u64
+    cookie: u64 = 0u64
 }
 
 @derive(Copy, Eq)
@@ -215,6 +233,10 @@ priv fn lpc_config_alpc(attrs_va: u64) -> Result<LpcConfig, u32> needs { port_gu
     let max_msg = if length == 0u64 { 0xFFFFu64 } else { length }
     .Ok(LpcConfig {
         alpc: true
+        // Win64 SECURITY_QUALITY_OF_SERVICE is inline at offset 4.
+        static_identification: sl_u32_le(b.view_of(), 4u64) == 12u32
+            && sl_u32_le(b.view_of(), 8u64) == 1u32
+            && b[12u64] == 0u8 && b[13u64] == 1u8
         flags
         max_message: max_msg
         max_connect: sat_sub64(max_msg, LPC_HEADER)
@@ -309,9 +331,10 @@ priv fn lpc_msg_capture(
     .Ok(LpcMessage { bytes: move body, data: move entries })
 }
 
-priv fn lpc_msg_mark(mut bytes: Vec<u8>, kind: u16, client: LpcIdentity, id: u32, alpc: bool) {
-    let ty = if alpc { kind | LPC_CONTINUATION } else { kind }
-    vec_put_u16_le(mut bytes, 4u64, ty)
+priv fn lpc_msg_mark(mut bytes: Vec<u8>, kind: u16, client: LpcIdentity, id: u32) {
+    // A plain ALPC frame has no continuation. The flag is reserved for
+    // messages that actually carry a resource requiring explicit release.
+    vec_put_u16_le(mut bytes, 4u64, kind)
     lpc_id_store(client, mut bytes)
     vec_put_u32_le(mut bytes, 24u64, id)
     for i in 28u64..LPC_HEADER { bytes[i] = 0u8 }
@@ -319,23 +342,28 @@ priv fn lpc_msg_mark(mut bytes: Vec<u8>, kind: u16, client: LpcIdentity, id: u32
 
 priv fn lpc_attrs_out_parse(base: u64) -> Result<AttrsOut, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if base == 0u64 {
-        return .Ok(AttrsOut { base: 0u64, has_context: false, context_off: 0u64 })
+        return .Ok(AttrsOut { base: 0u64, context_off: 0u64 })
     }
     let .Some(flags) = rd_u32_checked(base) else { return .Err(STATUS_ACCESS_VIOLATION) }
     if (flags & (ALPC_ALL_ATTRS ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(STATUS_INVALID_PARAMETER) }
     if !probe_write(base, alpc_header_size(flags)) { return .Err(STATUS_ACCESS_VIOLATION) }
-    if (flags & ALPC_CONTEXT_ATTR) != 0u32 {
-        .Ok(AttrsOut { base, has_context: true, context_off: alpc_header_size(flags & 0xC000_0000u32) })
-    } else {
-        .Ok(AttrsOut { base, has_context: false, context_off: 0u64 })
-    }
+    let work_off = if (flags & ALPC_WORK_ATTR) != 0u32 {
+        alpc_header_size(flags & (ALPC_WORK_ATTR ^ 0xFFFF_FFFFu32))
+    } else { 0u64 }
+    .Ok(AttrsOut {
+        base, work_off
+        context_off: if (flags & ALPC_CONTEXT_ATTR) != 0u32 {
+            alpc_header_size(flags & 0xC000_0000u32)
+        } else { 0u64 }
+    })
 }
 
-priv fn lpc_attrs_out_publish(a: AttrsOut, msg: [u8], context: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
+priv fn lpc_attrs_out_publish(a: AttrsOut, msg: [u8], context: u64, empty_work: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if a.base == 0u64 { return .Ok(()) }
-    let valid: u32 = if a.has_context {
-        let attr = zero_vec(28u64)
+    let valid: u32 = if a.context_off != 0u64 {
+        let attr = zero_vec(32u64)
         vec_put_u64_le(mut attr, 0u64, context)
+        vec_put_u64_le(mut attr, 8u64, a.cookie)
         vec_put_u32_le(mut attr, 20u64, sl_u32_le(msg, 24u64))
         vec_put_u32_le(mut attr, 24u64, sl_u32_le(msg, 32u64))
         if !wr_bytes_checked(a.base + a.context_off, attr.view_of()) { return .Err(STATUS_ACCESS_VIOLATION) }
@@ -343,8 +371,54 @@ priv fn lpc_attrs_out_publish(a: AttrsOut, msg: [u8], context: u64) -> Result<()
     } else {
         0u32
     }
+    if empty_work && a.work_off != 0u64 {
+        if !wr_u64_checked(a.base + a.work_off, 0u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+        valid |= ALPC_WORK_ATTR
+    }
     if !wr_u32_checked(a.base + 4u64, valid) { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(())
+}
+
+// ALPC_MESSAGE_ATTRIBUTES uses two DWORD masks, then the naturally aligned
+// slots in descending bit order. Allocated slots may be uninitialized.
+priv fn lpc_capture_attrs(
+    input: u64, cfg: LpcConfig,
+) -> Result<AlpcSendAttrs, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
+    if input == 0u64 { return .Ok(AlpcSendAttrs {}) }
+    let .Some(h) = rd_bytes_checked(input, 8u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let flags = sl_u32_le(h.view_of(), 0u64)
+    let valid = sl_u32_le(h.view_of(), 4u64)
+    if (flags & (ALPC_ALL_ATTRS ^ 0xFFFF_FFFFu32)) != 0u32 || (valid & (flags ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let supported = ALPC_CONTEXT_ATTR | ALPC_WORK_ATTR | ALPC_SECURITY_ATTR
+    if (valid & (supported ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(STATUS_NOT_SUPPORTED) }
+    let meta = AlpcSendAttrs {}
+    if valid == 0u32 { return .Ok(meta) }
+    let .Some(buf) = rd_bytes_checked(input, alpc_header_size(flags)) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if (valid & ALPC_CONTEXT_ATTR) != 0u32 {
+        let off = alpc_header_size(flags & 0xC000_0000u32)
+        meta.port_context = sl_u64_le(buf.view_of(), off)
+        meta.cookie = sl_u64_le(buf.view_of(), off + 8u64)
+        meta.message_id = sl_u32_le(buf.view_of(), off + 20u64)
+    }
+    if (valid & ALPC_WORK_ATTR) != 0u32 {
+        let off = alpc_header_size(flags) - 8u64
+        if sl_u64_le(buf.view_of(), off) != 0u64 { return .Err(STATUS_NOT_SUPPORTED) }
+        meta.empty_work = true
+    }
+    if (valid & ALPC_SECURITY_ATTR) != 0u32 {
+        // Only a static, EffectiveOnly SecurityIdentification request with
+        // no override and the no-context sentinel. Never import a guest token.
+        if !cfg.static_identification || sl_u32_le(buf.view_of(), 8u64) != 0u32
+            || sl_u64_le(buf.view_of(), 16u64) != 0u64
+            || sl_u64_le(buf.view_of(), 24u64) != 0xFFFF_FFFF_FFFF_FFFEu64
+        { return .Err(STATUS_NOT_SUPPORTED) }
+        let stamp = NtdllCHost.local_alpc_principal(.None)
+        if stamp == 0u64 { return .Err(STATUS_ACCESS_DENIED) }
+        meta.principal = stamp
+    }
+    .Ok(meta)
 }
 
 priv fn lpc_check_send_attrs(input: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
@@ -367,7 +441,7 @@ priv fn lpc_out_legacy(addr: u64, ctx_va: u64) -> Result<LpcOutput, u32> needs {
         capacity: 0xFFFFu64
         length_va: 0u64
         port_context_va: ctx_va
-        attrs: AttrsOut { base: 0u64, has_context: false, context_off: 0u64 }
+        attrs: AttrsOut { base: 0u64, context_off: 0u64 }
     })
 }
 
@@ -383,7 +457,7 @@ priv fn lpc_out_alpc(addr: u64, len_va: u64, attrs_va: u64) -> Result<LpcOutput,
     .Ok(LpcOutput { address: addr, capacity: cap, length_va: len_va, port_context_va: 0u64, attrs })
 }
 
-priv fn lpc_out_publish(out: LpcOutput, msg: [u8], ctx: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
+priv fn lpc_out_publish(out: LpcOutput, msg: [u8], ctx: u64, empty_work: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let n = msg.len()
     if n > out.capacity {
         if out.length_va != 0u64 && !wr_u64_checked(out.length_va, n) {
@@ -394,7 +468,7 @@ priv fn lpc_out_publish(out: LpcOutput, msg: [u8], ctx: u64) -> Result<(), u32> 
     if !probe_write(out.address, n) { return .Err(STATUS_ACCESS_VIOLATION) }
     if out.port_context_va != 0u64 && !probe_write(out.port_context_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
     if !wr_bytes_checked(out.address, msg) { return .Err(STATUS_ACCESS_VIOLATION) }
-    if lpc_attrs_out_publish(out.attrs, msg, ctx) is .Err(e) { return .Err(e) }
+    if lpc_attrs_out_publish(out.attrs, msg, ctx, empty_work) is .Err(e) { return .Err(e) }
     if out.port_context_va != 0u64 && !wr_u64_checked(out.port_context_va, ctx) { return .Err(STATUS_ACCESS_VIOLATION) }
     if out.length_va != 0u64 && !wr_u64_checked(out.length_va, n) { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(())
@@ -571,12 +645,12 @@ priv fn lpc_notify(mut st: NtdllCState, link: LpcLink, end: Endpoint, kind: u16,
     let .Ok(route) = lpc_link_route(link, end) else { return }
     let id = lpc_issue_id(mut st)
     let msg = lpc_msg_build(data)
-    lpc_msg_mark(mut msg.bytes, kind, sender, id, link.config.alpc)
+    lpc_msg_mark(mut msg.bytes, kind, sender, id)
     st.lpc.queue.push(LpcFrame { route, id, bytes: move msg.bytes })
 }
 
 priv fn clone_frame(f: LpcFrame) -> LpcFrame {
-    LpcFrame { route: f.route, id: f.id, bytes: f.bytes.clone() }
+    LpcFrame { route: f.route, id: f.id, empty_work: f.empty_work, bytes: f.bytes.clone() }
 }
 
 priv fn lpc_retain_queue_not_target(mut st: NtdllCState, end: Endpoint) {
@@ -797,11 +871,13 @@ priv fn lpc_enqueue(
         }
     }
     let id = lpc_issue_id(mut st)
+    let meta = msg.attrs
     let m_bytes = msg.bytes
     let m_data = msg.data
-    lpc_msg_mark(mut m_bytes, kind, sender, id, cfg.alpc)
+    lpc_msg_mark(mut m_bytes, kind, sender, id)
     if kind != LPC_DATAGRAM {
         st.lpc.pending.insert(id, PendingReq {
+            principal: meta.principal
             route
             sender
             config: cfg
@@ -811,7 +887,7 @@ priv fn lpc_enqueue(
             result: .None
         })
     }
-    st.lpc.queue.push(LpcFrame { route, id, bytes: move m_bytes })
+    st.lpc.queue.push(LpcFrame { route, id, empty_work: meta.empty_work, bytes: move m_bytes })
     .Ok(id)
 }
 
@@ -880,6 +956,7 @@ priv fn lpc_receive(
     listen: bool,
 ) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !lpc_port_active_id(st, pid) { return .Err(STATUS_PORT_DISCONNECTED) }
+    // A queued close notification remains readable after its link is removed.
     let found: Option<u64> = .None
     for i in 0u64..st.lpc.queue.len() {
         let r = st.lpc.queue[i].route
@@ -892,7 +969,7 @@ priv fn lpc_receive(
     }
     if found is .Some(idx) {
         let ctx = st.lpc.queue[idx].route.context
-        if lpc_out_publish(out, st.lpc.queue[idx].bytes.view_of(), ctx) is .Err(e) {
+        if lpc_out_publish(out, st.lpc.queue[idx].bytes.view_of(), ctx, st.lpc.queue[idx].empty_work) is .Err(e) {
             return .Err(e)
         }
         let consumed_id = st.lpc.queue[idx].id
@@ -911,6 +988,8 @@ priv fn lpc_receive(
         }
         return .Ok(())
     }
+    // Only report disconnect once all queued data (including the final
+    // close notification) has been consumed.
     if !ep_is_listener(ep) {
         if lpc_link_for(st, ep) is .Err(e) { return .Err(e) }
     }
@@ -977,7 +1056,12 @@ priv fn lpc_reply(
     if id == 0u32 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(req_val) = st.lpc.pending.remove(id) else { return .Err(STATUS_REPLY_MESSAGE_MISMATCH) }
     let req = req_val
-    if !lpc_pending_matches(req, msg.bytes.view_of(), true, ep) || ep_is_listener(req.route.target) {
+    // Reject a mismatched sender or stale context before resolving the
+    // request. A bad reply must leave the real request pending.
+    if !lpc_pending_matches(req, msg.bytes.view_of(), true, ep) || ep_is_listener(req.route.target)
+        || (msg.attrs.message_id != 0u32 && msg.attrs.message_id != id)
+        || (msg.attrs.port_context != 0u64 && msg.attrs.port_context != req.route.context)
+    {
         st.lpc.pending.insert(id, move req)
         return .Err(STATUS_REPLY_MESSAGE_MISMATCH)
     }
@@ -986,7 +1070,7 @@ priv fn lpc_reply(
         return .Err(STATUS_PORT_MESSAGE_TOO_LONG)
     }
     let resp = msg.bytes
-    lpc_msg_mark(mut resp, LPC_REPLY, req.sender, id, req.config.alpc)
+    lpc_msg_mark(mut resp, LPC_REPLY, req.sender, id)
     req.result = .Some(.Ok(move resp))
     st.lpc.pending.insert(id, move req)
     NtdllCHost.notify_port_waiters()

@@ -293,6 +293,26 @@ pub fn set_thread_token(
     WIN32_TRUE
 }
 
+/// A process-local ALPC port can identify the effective process principal
+/// only. A thread with its own identity, or a changed process token, cannot
+/// participate. Keep the version in runtime state and off the message wire.
+pub fn alpc_primary_version(mut state: Advapi32BState) -> u64 needs { Advapi32BHost } {
+    if current_thread_impersonation_token(state).is_some() { return 0u64 }
+    let id = ensure_process_token_data(mut state)
+    let .Some(data) = state.token_datas.get_view(id) else { return 0u64 }
+    data.modified_id
+}
+
+pub fn alpc_identify_primary(mut state: Advapi32BState, version: u64) -> bool needs { Advapi32BHost } {
+    if version == 0u64 || alpc_primary_version(mut state) != version { return false }
+    let src = make_process_token_handle(mut state, TOKEN_QUERY)
+    let .Some(snap) = snapshot_token_data(state, src.data_id) else { return false }
+    let active = duplicate_token_object(mut state, src, TOKEN_IMPERSONATION,
+        SECURITY_IDENTIFICATION, TOKEN_QUERY, move snap)
+    set_current_thread_impersonation_token(mut state, .Some(active))
+    true
+}
+
 pub fn impersonate_self(
     mut state: Advapi32BState,
     level: u32,

@@ -333,6 +333,46 @@ test "win32_ntdll_c standalone: directory, env, params, 8dot3, wnf, passive582, 
     }
 }
 
+test "ALPC capture validates masks, QoS and sender-only context on unaligned Win64 buffers" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, NtdllCHost.Unavailable } {
+        let (buf, len) = mk_alloc(1u64)
+        defer mk_free(buf, len)
+        let input = buf + 1u64
+        let cfg_va = buf + 201u64
+        port_guest_mem.GuestMemSys.zero(buf, 512u64)
+        let .Ok(cfg) = lpc_config_alpc(cfg_va) else { assert false; return }
+        wr_u32_raw(input, ALPC_CONTEXT_ATTR)
+        wr_u32_raw(input + 4u64, ALPC_CONTEXT_ATTR | ALPC_WORK_ATTR)
+        assert lpc_capture_attrs(input, cfg) == .Err(STATUS_INVALID_PARAMETER)
+        wr_u32_raw(input, 0xE200_0000u32)
+        wr_u64_raw(input + 96u64, 17u64)
+        assert lpc_capture_attrs(input, cfg) == .Err(STATUS_NOT_SUPPORTED)
+        wr_u64_raw(input + 96u64, 0u64)
+        wr_u64_raw(input + 72u64, 0x1234_5678_ABCD_EF01u64)
+        let .Ok(meta) = lpc_capture_attrs(input, cfg) else { assert false; return }
+        assert meta.empty_work && meta.cookie == 0x1234_5678_ABCD_EF01u64
+        let .Ok(output) = lpc_attrs_out_parse(input) else { assert false; return }
+        let msg = zero_vec(LPC_HEADER)
+        vec_put_u32_le(mut msg, 24u64, 37u32)
+        assert lpc_attrs_out_publish(output, msg.view_of(), 9u64, meta.empty_work).is_ok()
+        assert rd_u64_raw(input + 64u64) == 9u64 && rd_u32_raw(input + 84u64) == 37u32
+        assert rd_u64_raw(input + 72u64) == 0u64
+        assert rd_u32_raw(input + 4u64) == (ALPC_CONTEXT_ATTR | ALPC_WORK_ATTR)
+        wr_u32_raw(input + 4u64, ALPC_SECURITY_ATTR)
+        wr_u64_raw(input + 24u64, 0xFFFF_FFFF_FFFF_FFFEu64)
+        assert lpc_capture_attrs(input, cfg) == .Err(STATUS_NOT_SUPPORTED)
+        wr_u32_raw(cfg_va + 4u64, 12u32)
+        wr_u32_raw(cfg_va + 8u64, 1u32)
+        wr_u32_raw(cfg_va + 12u64, 256u32)
+        let .Ok(qos) = lpc_config_alpc(cfg_va) else { assert false; return }
+        assert qos.static_identification
+        // Even with the correct QoS a missing identity provider fails closed.
+        assert lpc_capture_attrs(input, qos) == .Err(STATUS_ACCESS_DENIED)
+        wr_u32_raw(input + 8u64, 1u32)
+        assert lpc_capture_attrs(input, qos) == .Err(STATUS_NOT_SUPPORTED)
+    }
+}
+
 test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
     provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (buf, buf_len) = mk_alloc(8u64)
@@ -411,9 +451,17 @@ test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
         assert nt_alpc_create_port(mut st, buf + 70368u64, oa_p, 0u64) == STATUS_OBJECT_NAME_COLLISION
         let .Ok(cid) = lpc_begin_connect(mut st, us_p, true, 1024u64, [1u8, 2u8]) else { assert false; return }
         let creq = buf + 70400u64
+        assert lpc_port_wait_state(st, lst) == 3u64 // not a waitable port
         assert nt_listen_port(mut st, lst, creq) == STATUS_SUCCESS
+        assert rd_u16_raw(creq + 4u64) == LPC_CONNECT
+        let saved_tid = rd_u64_raw(creq + 16u64)
+        wr_u64_raw(creq + 16u64, saved_tid + 1u64)
+        assert nt_alpc_impersonate_client_of_port(st, lst, creq, 0u64) == STATUS_INVALID_PARAMETER
+        wr_u64_raw(creq + 16u64, saved_tid)
+        assert nt_alpc_impersonate_client_of_port(st, lst, creq, 0u64) == STATUS_NOT_SUPPORTED
         assert nt_alpc_accept_connect_port(mut st, buf + 70600u64, lst, 0u32, 0u64, 0u64, 0xBEEFu64, creq, 0u64, 1u8) == STATUS_SUCCESS
         let srv = rd_u64_raw(buf + 70600u64)
+        assert nt_alpc_impersonate_client_of_port(st, lst, creq, 0u64) == STATUS_INVALID_PARAMETER
         let .Ok((cli, _)) = lpc_finish_connect(mut st, cid, 0u32) else { assert false; return }
 
         // Datagram send + receive + ALPC context attribute
@@ -430,6 +478,25 @@ test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
         assert nt_alpc_send_wait_receive_port(mut st, srv, 0u32, 0u64, 0u64, rmsg, buf + 70792u64, rattr, 0u64) == STATUS_SUCCESS
         assert rd_u32_raw(rmsg + 40u64) == 0xCAFE_BABEu32
         assert rd_u64_raw(rattr + 8u64) == 0xBEEFu64
+
+        // Validate context before consuming a delivered request. A wrong
+        // endpoint, stale ID or wrong accept context leaves it replyable.
+        let .Ok(rid_alpc) = lpc_begin_request(mut st, cli, dmsg, false) else { assert false; return }
+        wr_u64_raw(buf + 70792u64, 128u64)
+        assert nt_alpc_send_wait_receive_port(mut st, srv, 0u32, 0u64, 0u64, rmsg, buf + 70792u64, rattr, 0u64) == STATUS_SUCCESS
+        assert rd_u16_raw(rmsg + 4u64) == LPC_REQUEST && rd_u32_raw(rmsg + 24u64) == rid_alpc
+        assert nt_reply_port(mut st, cli, rmsg) == STATUS_REPLY_MESSAGE_MISMATCH
+        wr_u32_raw(rattr + 28u64, rid_alpc + 1u32)
+        assert nt_alpc_send_wait_receive_port(mut st, lst, ALPC_RELEASE_MESSAGE, rmsg, rattr, 0u64, 0u64, 0u64, 0u64) == STATUS_REPLY_MESSAGE_MISMATCH
+        wr_u32_raw(rattr + 28u64, rid_alpc)
+        wr_u64_raw(rattr + 8u64, 0xBADu64)
+        assert nt_alpc_send_wait_receive_port(mut st, lst, ALPC_RELEASE_MESSAGE, rmsg, rattr, 0u64, 0u64, 0u64, 0u64) == STATUS_REPLY_MESSAGE_MISMATCH
+        wr_u64_raw(rattr + 8u64, 0xBEEFu64)
+        assert nt_alpc_send_wait_receive_port(mut st, lst, ALPC_RELEASE_MESSAGE, rmsg, rattr, 0u64, 0u64, 0u64, 0u64) == STATUS_SUCCESS
+        assert nt_reply_port(mut st, srv, rmsg) == STATUS_REPLY_MESSAGE_MISMATCH
+        let .Ok(answer) = lpc_finish_request(mut st, rid_alpc) else { assert false; return }
+        assert sl_u16_le(answer.view_of(), 4u64) == LPC_REPLY
+        assert sl_u32_le(answer.view_of(), 24u64) == rid_alpc
 
         // Legacy LPC connect + DataEntry read/write + impersonate + reply + death notice
         let us_l = buf + 71200u64

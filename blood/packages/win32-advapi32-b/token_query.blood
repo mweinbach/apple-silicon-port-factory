@@ -153,6 +153,7 @@ pub fn open_thread_token_raw(
     mut state: Advapi32BState,
     thread: u64,
     access: u32,
+    open_as_self: bool,
 ) -> Result<u64, u32> needs { Advapi32BHost } {
     let tid = Advapi32BHost.thread_id_from_handle(thread)
     if tid == 0u32 { return .Err(ERROR_INVALID_HANDLE) }
@@ -160,10 +161,18 @@ pub fn open_thread_token_raw(
         return .Err(ERROR_NO_TOKEN)
     }
     if active.anonymous || active.imp_level == 0u32 { return .Err(ERROR_CANT_OPEN_ANONYMOUS) }
+    // An identification-level client can be queried by the server as
+    // itself. It cannot grant duplicate, adjust or impersonate rights.
+    let granted = token_access_mask(access)
+    if active.imp_level == SECURITY_IDENTIFICATION {
+        if !open_as_self || (granted & active.access) != granted || (access & 0xE200_0000u32) != 0u32 {
+            return .Err(ERROR_ACCESS_DENIED)
+        }
+    }
     let copy = TokenHandle {
         token_type: active.token_type
         imp_level: active.imp_level
-        access: token_access_mask(access)
+        access: granted
         token_id: active.token_id
         auth_id: active.auth_id
         data_id: active.data_id
@@ -176,14 +185,14 @@ pub fn open_thread_token_inner(
     mut state: Advapi32BState,
     thread: u64,
     access: u32,
-    _open_as_self: i32,
+    open_as_self: i32,
     out: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let r: Vec<(u64, u64)> = [(out, 8u64)]
     if !valid_outputs(r.view_of()) { return fail_bool(ERROR_NOACCESS) }
     let _ = guest_write_u64(out, 0u64)
-    match open_thread_token_raw(mut state, thread, access) {
+    match open_thread_token_raw(mut state, thread, access, open_as_self != 0i32) {
         .Ok(h) => {
             let _ = guest_write_u64(out, h)
             WIN32_TRUE

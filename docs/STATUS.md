@@ -91,12 +91,19 @@ authorization callback before invoking the manager. Synchronous NDR32 calls and
 listening inquiries are covered. The transport verifies the local peer's effective
 user ID. It does not implement Windows SSPI negotiation or network RPC.
 
-Run the three synthetic guests with a freshly built runner. Use `--mode aot-only`
+The NT port APIs also support process-local, waitable ALPC listeners. Two threads
+in one runner can accept or refuse a connection, exchange synchronous requests
+and replies, preserve message context and drain the disconnect notification.
+The supported security mode supplies a query-only guest identity for an outstanding
+connection with static, effective-only `SecurityIdentification` QoS. Other levels,
+dynamic tracking, handle transfer and cross-process ALPC remain unsupported.
+
+Run the four synthetic guests with a freshly built runner. Use `--mode aot-only`
 to exercise the prewarmed path.
 
 ```sh
 python3 tools/blood_guest_corpus.py --runner out/port-runner --suite os --mode jit \
-    -k '^(inherited_pipe|local_rpc|ipc_controls)$'
+    -k '^(inherited_pipe|local_rpc|local_port|ipc_controls)$'
 ```
 
 ### Windows API bindings

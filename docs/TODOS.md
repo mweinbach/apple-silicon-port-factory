@@ -307,6 +307,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] **Hand an inherited byte pipe to a worker after the launcher exits.**
       The `inherited_pipe` guest checks the selected process and pipe handles,
       a full 32-bit exit code and a request/reply after launcher shutdown.
+- [x] **Handle waitable local ALPC on two guest threads.** The `local_port`
+      guest checks connection identity, refusal and acceptance, request/reply
+      correlation, listener wakeups, caller context and the final close notice.
 - [x] **Dispatch a synchronous local RPC from a child runner.** The `local_rpc`
       guest exercises direct NDR server calls and a guest manager over `ncalrpc`.
       `ipc_controls` checks handle access, management denial and endpoint reuse.

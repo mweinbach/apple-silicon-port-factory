@@ -869,6 +869,29 @@ test "audit alarms catalog policy safer credentials protect efs and destroy" {
     }
 }
 
+test "static ALPC identification cannot change identity or acquire more than query access" {
+    provide { port_guest_mem.GuestMemSys, MockAdvapi32BHost, win32_rt_base.GuestIo.Direct } {
+        let st = Advapi32BState.new()
+        let current = win32_abi_core.CURRENT_THREAD_HANDLE
+        let version = alpc_primary_version(mut st)
+        assert version != 0u64
+        assert !alpc_identify_primary(mut st, version ^ 1u64)
+        assert current_thread_impersonation_token(st).is_none()
+        assert alpc_identify_primary(mut st, version)
+        let .Some(active) = current_thread_impersonation_token(st) else { assert false; return }
+        assert active.imp_level == SECURITY_IDENTIFICATION && active.access == TOKEN_QUERY
+        assert !alpc_identify_primary(mut st, version)
+        assert (try resolve_token_handle(mut st, CURRENT_THREAD_TOKEN_HANDLE, TOKEN_IMPERSONATE)) == .Err(HostWin32Error { code: ERROR_ACCESS_DENIED })
+        assert open_thread_token_raw(mut st, current, TOKEN_QUERY, false) == .Err(ERROR_ACCESS_DENIED)
+        assert open_thread_token_raw(mut st, current, TOKEN_DUPLICATE, true) == .Err(ERROR_ACCESS_DENIED)
+        let .Ok(h) = open_thread_token_raw(mut st, current, TOKEN_QUERY, true) else { assert false; return }
+        assert (try resolve_token_handle(mut st, h, TOKEN_QUERY)).is_ok()
+        assert (try resolve_token_handle(mut st, h, TOKEN_IMPERSONATE)) == .Err(HostWin32Error { code: ERROR_ACCESS_DENIED })
+        set_current_thread_impersonation_token(mut st, .None)
+        assert open_thread_token_raw(mut st, current, TOKEN_QUERY, true) == .Err(ERROR_NO_TOKEN)
+    }
+}
+
 test "duplicate_token_ex_windows_semantics_vs_nt_non_widening" {
     provide { port_guest_mem.GuestMemSys, MockAdvapi32BHost, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) else {
