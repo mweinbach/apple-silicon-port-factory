@@ -6,7 +6,7 @@
 /// `tbs.dll`: TPM Base Services (18 `impl` exports; 3 `stub` rows remain on
 /// `wine12_exports.tsv`). Implements TPM-absent TBS APIs, cached `GetDeviceID*`
 /// reads via `CryptoSec2Host.reg_query_hklm_values`, `Tbsi_ShaHash` via
-/// `win32_bcrypt.BcryptAppleFfi`, WBCL TPM 1.2 / TPM 2.0 Crypto-Agile event log
+/// `win32_bcrypt_abi.BcryptAppleFfi`, WBCL TPM 1.2 / TPM 2.0 Crypto-Agile event log
 /// parsing (`Tbsi_FilterLog`), and SIPA `0xC0010004` trust-point attestation
 /// blob assembly with PCR 0..23 replay (`Tbsi_Create_Attestation_From_Log`).
 namespace win32_t3_crypto_sec_2
@@ -244,12 +244,12 @@ pub fn tbs_get_device_id_string(
 }
 
 // ---------------------------------------------------------------------------
-// `Tbsi_ShaHash` (backed by `win32_bcrypt.BcryptAppleFfi`)
+// `Tbsi_ShaHash` (backed by `win32_bcrypt_abi.BcryptAppleFfi`)
 // ---------------------------------------------------------------------------
 
 pub fn tbs_sha_hash(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     let alg_va = a.rcx
     let secret_va = a.rdx
     let secret_len = low_u32(a.r8)
@@ -675,7 +675,7 @@ priv fn tbs_replay_pcrs(
     log: [u8],
     events: [WbclEvent],
     hash_alg: u16,
-) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt_abi.BcryptAppleFfi } {
     let (alg, dsz) = if hash_alg == TPM_ALG_SHA1 {
         (DigestAlg.Sha1, 20u64)
     } else if hash_alg == TPM_ALG_SHA256 {
@@ -723,7 +723,7 @@ priv fn tbs_replay_pcrs(
 
 pub fn tbs_create_attestation_from_log(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     let in_va = a.rcx
     let in_len = low_u32(a.rdx)
     let kn_va = a.r8

@@ -5619,7 +5619,7 @@ test "wave W3 wiring: domain-sharded 0x30..0x3C, D3DX DLLs, sub-bands, sret/XMM0
     }
 }
 
-test "direct W2-W5 wiring: 8 direct packages (0x15, 0x6B-0x6C, 0x70, 0x9E, 0xA1-0xA3), DataPtrs, sub-bands, and EAT" {
+test "direct W2-W5 wiring: 5 direct packages (0x15, 0x6B-0x6C, 0x70, 0xA1), DataPtrs, sub-bands, and EAT" {
     provide {
         std.sys.Host,
         port_guest_mem.GuestMemSys,
@@ -5632,10 +5632,9 @@ test "direct W2-W5 wiring: 8 direct packages (0x15, 0x6B-0x6C, 0x70, 0x9E, 0xA1-
     } {
         assert BUILTIN_DLL_NAMES.len() == 619u64
         assert is_wired_builtin_dll("ncrypt.dll")
-        for dll in win32_t3_middleware_1.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
         for dll in win32_t3_crypto_sec_1.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
-        for dll in win32_t3_crypto_sec_2.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
-        for dll in win32_t3_crypto_sec_3.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
+        assert is_wired_builtin_dll("lz4.dll") && is_wired_builtin_dll("zlib1.dll")
+        assert is_wired_builtin_dll("winscard.dll") && is_wired_builtin_dll("aclui.dll")
 
         let mcfg = port_mapper.MapperConfig.default()
         mcfg.preload_core_builtins = false
@@ -5663,8 +5662,8 @@ test "direct W2-W5 wiring: 8 direct packages (0x15, 0x6B-0x6C, 0x70, 0x9E, 0xA1-
         assert init_and_register_w45(pa_range, mut mapper.registry, mut w2)
         let _ = load_registry_tsv_tables(mut mapper.registry, .None, false)
 
-        // 58 eager DataPtrs: 54 msvcirt (0x70) + 3 winscard PCI (0xA2) + 1 aclui IID (0xA3).
-        assert w2.direct_data_entries.len() == 58u64
+        // 54 direct eager DataPtrs (0x70 msvcirt); 0xA2 winscard PCI (3) + 0xA3 aclui IID (1) come from wsysadmin.
+        assert w2.direct_data_entries.len() == 54u64
         assert mapper.registry.resolve_name("winscard.dll", "g_rgSCardRawPci")? is .DataPtr(p_raw) && port_guest_mem.rd_u32(p_raw)? == 0x0001_0000u32 && port_guest_mem.rd_u32(p_raw + 4u64)? == 8u32
         assert mapper.registry.resolve_name("winscard.dll", "g_rgSCardT0Pci")? is .DataPtr(p_t0) && port_guest_mem.rd_u32(p_t0)? == 0x0000_0001u32
         assert mapper.registry.resolve_name("winscard.dll", "g_rgSCardT1Pci")? is .DataPtr(p_t1) && port_guest_mem.rd_u32(p_t1)? == 0x0000_0002u32
@@ -5687,12 +5686,6 @@ test "direct W2-W5 wiring: 8 direct packages (0x15, 0x6B-0x6C, 0x70, 0x9E, 0xA1-
         assert mapper.registry.resolve_ordinal("cabinet.dll", 30u16)? == mapper.registry.resolve_name("cabinet.dll", "CreateCompressor")?
         assert mapper.registry.resolve_ordinal("slc.dll", 34u16)? == mapper.registry.resolve_name("slc.dll", "SLRegisterWindowsEvent")?
         assert mapper.registry.resolve_ordinal("kerberos.dll", 32u16)? == mapper.registry.resolve_name("kerberos.dll", "SpInstanceInit")?
-        for i in 0u64..win32_t3_crypto_sec_3.FWD_ORDINAL_COUNT {
-            let fo = win32_t3_crypto_sec_3.FWD_ORDINAL_ENTRIES[i]
-            let fe = win32_t3_crypto_sec_3.FORWARD_ENTRIES[fo.0.to_u64()]
-            assert mapper.registry.contains_direct(fe.0, .Name(fe.1.clone()))
-            assert mapper.registry.contains_direct(fe.0, .Ordinal(fo.1))
-        }
 
         // Primary + internal/COM/vtable sub-bands resolve to .WDirect; gaps stay unclaimed.
         assert resolve_dispatch_va(win32_crypt32_c.DISPATCH_BASE) is .Some(.WDirect(_))
@@ -5704,33 +5697,25 @@ test "direct W2-W5 wiring: 8 direct packages (0x15, 0x6B-0x6C, 0x70, 0x9E, 0xA1-
         assert resolve_dispatch_va(win32_bcrypt_sspi_ext.DISPATCH_BASE) is .Some(.WDirect(_))
         assert resolve_dispatch_va(win32_bcrypt_sspi_ext.SPI_THUNK_BASE) is .Some(.WDirect(_))
         assert resolve_dispatch_va(win32_bcrypt_sspi_ext.SPI_THUNK_END).is_none()
-        assert resolve_dispatch_va(win32_t3_middleware_1.DISPATCH_BASE) is .Some(.WDirect(_))
-        assert resolve_dispatch_va(win32_t3_middleware_1.VTABLE_BASE) is .Some(.WDirect(_))
-        assert resolve_dispatch_va(win32_t3_middleware_1.EXPORT_DISPATCH_END).is_none()
+        assert resolve_dispatch_va(0xFFFF_4000_9E00_0000u64) is .Some(.WShard(18u8, _))
         assert resolve_dispatch_va(win32_t3_crypto_sec_1.DISPATCH_BASE) is .Some(.WDirect(_))
         assert resolve_dispatch_va(win32_t3_crypto_sec_1.DISPATCH_BASE + win32_t3_crypto_sec_1.INTERNAL_BASE_INDEX * BAND_STRIDE) is .Some(.WDirect(_))
         assert resolve_dispatch_va(win32_t3_crypto_sec_1.DISPATCH_END).is_none()
-        assert resolve_dispatch_va(win32_t3_crypto_sec_2.DISPATCH_BASE) is .Some(.WDirect(_))
-        assert resolve_dispatch_va(win32_t3_crypto_sec_2.INTERNAL_DISPATCH_BASE) is .Some(.WDirect(_))
-        assert resolve_dispatch_va(win32_t3_crypto_sec_2.EXPORT_DISPATCH_END).is_none()
-        assert resolve_dispatch_va(win32_t3_crypto_sec_3.DISPATCH_BASE) is .Some(.WDirect(_))
-        assert resolve_dispatch_va(win32_t3_crypto_sec_3.COM_DISPATCH_BASE) is .Some(.WDirect(_))
-        assert resolve_dispatch_va(win32_t3_crypto_sec_3.EXPORT_DISPATCH_END).is_none()
+        assert resolve_dispatch_va(0xFFFF_4000_A200_0000u64) is .Some(.WShard(18u8, _))
+        assert resolve_dispatch_va(0xFFFF_4000_A300_0000u64) is .Some(.WShard(18u8, _))
         assert resolve_dispatch_va(0xFFFF_4000_6D00_0000u64).is_none()
         assert dispatch_target_label(.WDirect(win32_ncrypt_ext.DISPATCH_BASE)).starts_with("ncrypt.dll!")
 
-        // Synchronous ShardPkgTable dispatch lazily initializes 0x9E on first call.
-        assert w2.crypto_sec_2.is_some() && w2.crypto_sec_3.is_some() && w2.crt_residual.is_some()
-        let c2 = std.mem.take(mut w2.crypto_sec_2)
-        let c3 = std.mem.take(mut w2.crypto_sec_3)
-        let dh = create_w_direct_pkg_table(move c2, move c3)
+        // Synchronous ShardPkgTable dispatch lazily initializes 0x9E via wsysadmin.
+        assert w2.crt_residual.is_some()
+        let dh = create_w_direct_pkg_table()
         assert dh != 0u64
         defer destroy_w_direct_pkg_table(dh)
         let .FnPtr(lz4_ver_va) = mapper.registry.resolve_name("lz4.dll", "LZ4_versionNumber")? else {
             assert false
             return
         }
-        let lz4_out = dispatch_w_direct_pkg_table(dh, 0x9Eu64, lz4_ver_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let lz4_out = dispatch_wave_shard_handle(WSHARD_SYSADMIN, w2.shard_handles[WSHARD_SYSADMIN.to_u64()], 0u64, lz4_ver_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
         assert lz4_out is .Continue(v) && v > 0u64
 
         // Synthetic PE EAT synthesis succeeds across all touched + 45 new DLLs with zero `#` names.
@@ -5753,19 +5738,11 @@ test "direct W2-W5 wiring: 8 direct packages (0x15, 0x6B-0x6C, 0x70, 0x9E, 0xA1-
             let idx = mapper.load_builtin(dll)?
             assert mapper.modules()[idx].base != 0u64
         }
-        for dll in win32_t3_middleware_1.NEW_BUILTIN_DLL_NAMES {
-            let idx = mapper.load_builtin(dll)?
-            assert mapper.modules()[idx].base != 0u64
-        }
         for dll in win32_t3_crypto_sec_1.NEW_BUILTIN_DLL_NAMES {
             let idx = mapper.load_builtin(dll)?
             assert mapper.modules()[idx].base != 0u64
         }
-        for dll in win32_t3_crypto_sec_2.NEW_BUILTIN_DLL_NAMES {
-            let idx = mapper.load_builtin(dll)?
-            assert mapper.modules()[idx].base != 0u64
-        }
-        for dll in win32_t3_crypto_sec_3.NEW_BUILTIN_DLL_NAMES {
+        for dll in ["lz4.dll", "zlib1.dll", "winscard.dll", "aclui.dll", "cryptdll.dll", "kerberos.dll"] {
             let idx = mapper.load_builtin(dll)?
             assert mapper.modules()[idx].base != 0u64
         }
@@ -5931,7 +5908,7 @@ test "domain staticlib shard wiring: 19 shards, 619 DLLs, probe bounds, DataPtrs
         assert miss_out is .NotFound
         // Direct-linked slots remain on .WDirect.
         assert resolve_dispatch_va(win32_ncrypt_ext.DISPATCH_BASE) is .Some(.WDirect(_))
-        assert resolve_dispatch_va(win32_t3_middleware_1.DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_bcrypt_sspi_ext.DISPATCH_BASE) is .Some(.WDirect(_))
         assert resolve_dispatch_va(0xFFFF_4000_6D00_0000u64).is_none()
 
         // XMM ContinueXmm128 round-trip (`PropVariantToDoubleWithDefault(NULL, 42.5)`).

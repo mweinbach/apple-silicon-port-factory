@@ -639,12 +639,16 @@ priv fn wt_run_direct_hosts(root: str) needs { RunnerHostServices } fails {
         defer crt_heap.destroy()
         let empty_b = empty_w2_init_bundle()
         defer destroy_w2_init_bundle(mut empty_b)
-        with_mapper(h) { mut slot =>
+        let w45_ok = with_mapper(h) { mut slot =>
             if std.mem.take(mut slot) is .Some(m) {
-                init_and_register_w_direct(m.placement_arena_range(), mut m.registry, mut empty_b)
+                let pa = m.placement_arena_range()
+                init_and_register_w_direct(pa, mut m.registry, mut empty_b)
+                let ok = init_and_register_w45(pa, mut m.registry, mut empty_b)
                 slot = .Some(move m)
-            }
+                ok
+            } else { false }
         }
+        assert w45_ok
         let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
         defer {
             destroy_all_shard_table(shards)
@@ -711,13 +715,6 @@ priv fn wt_run_direct_hosts(root: str) needs { RunnerHostServices } fails {
                 assert win32_bcrypt_sspi_ext.BcryptSspiExtHost.event_set(ev.handle, ev.object_id)
                 assert win32_bcrypt_sspi_ext.BcryptSspiExtHost.event_close(ev.handle)
             }
-            // 4. win32-t3-middleware-1 (0x9E)
-            provide { RunnerMiddleware1Host(share_runner_handle(h)) } {
-                assert win32_t3_middleware_1.Middleware1Host.is_accessible(scratch, 16u64, false)
-                assert win32_t3_middleware_1.Middleware1Host.write_file("C:\\mw1.bin", [7u8, 8u8]).is_ok()
-                assert win32_t3_middleware_1.Middleware1Host.read_file("C:\\mw1.bin") == .Ok([7u8, 8u8])
-                assert win32_t3_middleware_1.Middleware1Host.delete_file("C:\\mw1.bin").is_ok()
-            }
             // 5. win32-t3-crypto-sec-1 (0xA1)
             provide { RunnerCryptoSec1Host(share_runner_handle(h)) } {
                 assert win32_t3_crypto_sec_1.CryptoSec1Host.is_accessible(scratch, 16u64, true)
@@ -727,45 +724,29 @@ priv fn wt_run_direct_hosts(root: str) needs { RunnerHostServices } fails {
                 let cp = win32_t3_crypto_sec_1.CryptoSec1Host.co_task_mem_alloc(24u64)
                 assert cp != 0u64 && win32_t3_crypto_sec_1.CryptoSec1Host.co_task_mem_free(cp)
             }
-            // 6. win32-t3-crypto-sec-2 (0xA2)
-            provide { RunnerCryptoSec2Host(share_runner_handle(h)) } {
-                assert win32_t3_crypto_sec_2.CryptoSec2Host.num_cpus() == 4u32
-                assert win32_t3_crypto_sec_2.CryptoSec2Host.system_time_utc().is_some()
-                let p = win32_t3_crypto_sec_2.CryptoSec2Host.local_alloc(32u64, true)
-                assert p != 0u64 && win32_t3_crypto_sec_2.CryptoSec2Host.local_free(p)
-            }
-            // 7. win32-t3-crypto-sec-3 (0xA3)
-            provide { RunnerCryptoSec3Host(share_runner_handle(h)) } {
-                assert win32_t3_crypto_sec_3.CryptoSec3Host.computer_name().is_some()
-                assert win32_t3_crypto_sec_3.CryptoSec3Host.current_user_info().is_some()
-                let .Ok(hs) = try win32_t3_crypto_sec_3.CryptoSec3Host.create_hstring("sec3") else {
-                    assert false; return
-                }
-                assert hs != 0u64
-                assert win32_t3_crypto_sec_3.CryptoSec3Host.hstring_to_str(hs) == .Some("sec3")
-                let _ = wdh_call_u64(h, "combase.dll", "WindowsDeleteString", [hs])
-            }
 
-            // End-to-end `dispatch_w_direct_target` routing via `wave_ctx` (LZ4_versionNumber == 10904).
+            // End-to-end `wsysadmin` shard routing for `0x9E` (`LZ4_versionNumber == 10904`).
             let lz4_va = wave_resolve_export_va(h, "lz4.dll", "LZ4_versionNumber") ?? 0u64
             assert lz4_va != 0u64
-            let .Some(tgt) = resolve_dispatch_va(lz4_va) else { assert false; return }
+            let .Some(lz4_tgt) = resolve_dispatch_va(lz4_va) else { assert false; return }
+            let .WShard(lz4_sid, _) = lz4_tgt else { assert false; return }
+            assert lz4_sid == WSHARD_SYSADMIN
             let cpu = x86_cpu.Cpu.new()
-            match dispatch_w_direct_target(h, tgt, lz4_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, mut cpu) {
+            match dispatch_w45_shard_target(h, lz4_tgt, lz4_sid, lz4_va, lz4_va, 0u64, 0u64, 0u64, 0u64, 0u64, mut cpu) {
                 .Continue { rax } => assert rax == 10904u64
                 _ => assert false
             }
 
-            // Same-thread re-entrant claim on slot 0x9E fails closed with `.Busy`.
+            // Same-thread re-entrant claim on slot 0x6C (`win32-bcrypt-sspi-ext`) fails closed with `.Busy`.
             let dh = shard_table_direct_handle(shards)
             let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { assert false; return }
             defer port_wave_abi.shared_table_release(move sh)
             let was_busy = sh.with { tbl =>
-                match tbl.claim<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1, 0u64) {
+                match tbl.claim<Vec<win32_bcrypt_sspi_ext.BcryptSspiExtState>>(WDIR_SLOT_BCRYPT_SSPI, 0u64) {
                     .Claimed { lease, value } => {
-                        let oc = claim_wdir_middleware_1_host(h, tbl, lz4_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                        let oc = claim_wdir_bcrypt_sspi_host(h, tbl, win32_bcrypt_sspi_ext.DISPATCH_BASE, 0u64, 0u64, 0u64, 0u64, 0u64)
                         let busy = oc is .Busy(_)
-                        tbl.release<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1, move lease, move value)
+                        tbl.release<Vec<win32_bcrypt_sspi_ext.BcryptSspiExtState>>(WDIR_SLOT_BCRYPT_SSPI, move lease, move value)
                         busy
                     }
                     .Reentrant | .Contended | .Invalid => false

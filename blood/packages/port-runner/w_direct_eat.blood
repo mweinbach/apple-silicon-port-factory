@@ -136,15 +136,6 @@ priv fn stage_forward_entry(
     })
 }
 
-priv fn crypto_sec_3_fwd_ordinal(fi: u32) -> Option<u16> {
-    for i in 0u64..win32_t3_crypto_sec_3.FWD_ORDINAL_COUNT {
-        if win32_t3_crypto_sec_3.FWD_ORDINAL_ENTRIES[i].0 == fi {
-            return .Some(win32_t3_crypto_sec_3.FWD_ORDINAL_ENTRIES[i].1)
-        }
-    }
-    .None
-}
-
 priv fn append_w_direct_mapper_exports(
     mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
     reg: win32_abi_core.DllRegistry,
@@ -208,19 +199,6 @@ priv fn append_w_direct_mapper_exports(
             win32_ncrypt_ext.DISPATCH_BASE + i * s,
         )
     }
-    // 0x9E win32_t3_middleware_1
-    for i in 0u64..win32_t3_middleware_1.EXPORT_COUNT {
-        let id = i.to_u32()
-        if win32_t3_middleware_1.export_dll_by_id(id) is .Some(dll) {
-            stage_code_entry(
-                mut fn_batch,
-                dll,
-                .Some(win32_t3_middleware_1.EXPORT_NAMES[i].clone()),
-                win32_t3_middleware_1.ordinal_for_id(id),
-                win32_t3_middleware_1.DISPATCH_BASE + i * s,
-            )
-        }
-    }
     // 0xA1 win32_t3_crypto_sec_1
     for i in 0u64..win32_t3_crypto_sec_1.EXPORT_COUNT {
         let e = win32_t3_crypto_sec_1.EXPORT_ENTRIES[i]
@@ -230,28 +208,6 @@ priv fn append_w_direct_mapper_exports(
             .Some(e.1.clone()),
             win32_t3_crypto_sec_1.ordinal_for_id(i.to_u32()),
             win32_t3_crypto_sec_1.DISPATCH_BASE + i * s,
-        )
-    }
-    // 0xA2 win32_t3_crypto_sec_2
-    for i in 0u64..win32_t3_crypto_sec_2.EXPORT_COUNT {
-        let e = win32_t3_crypto_sec_2.EXPORT_ENTRIES[i]
-        stage_code_entry(
-            mut fn_batch,
-            e.0,
-            .Some(e.1.clone()),
-            win32_t3_crypto_sec_2.ordinal_for_id(i.to_u32()),
-            win32_t3_crypto_sec_2.DISPATCH_BASE + i * s,
-        )
-    }
-    // 0xA3 win32_t3_crypto_sec_3
-    for i in 0u64..win32_t3_crypto_sec_3.EXPORT_COUNT {
-        let e = win32_t3_crypto_sec_3.EXPORT_ENTRIES[i]
-        stage_code_entry(
-            mut fn_batch,
-            e.0,
-            .Some(e.1.clone()),
-            win32_t3_crypto_sec_3.ordinal_for_id(i.to_u32()),
-            win32_t3_crypto_sec_3.DISPATCH_BASE + i * s,
         )
     }
 
@@ -286,32 +242,6 @@ priv fn append_w_direct_mapper_exports(
             .None,
             win32_ncrypt_ext.BCRYPT_DLL,
             .Name(nm.clone()),
-        )
-    }
-    for i in 0u64..win32_t3_crypto_sec_2.FORWARD_COUNT {
-        let f = win32_t3_crypto_sec_2.FORWARD_ENTRIES[i]
-        stage_forward_entry(
-            mut fn_batch,
-            reg,
-            pa_range,
-            f.0,
-            .Some(f.1.clone()),
-            .None,
-            f.2,
-            .Name(f.3.clone()),
-        )
-    }
-    for i in 0u64..win32_t3_crypto_sec_3.FORWARD_COUNT {
-        let f = win32_t3_crypto_sec_3.FORWARD_ENTRIES[i]
-        stage_forward_entry(
-            mut fn_batch,
-            reg,
-            pa_range,
-            f.0,
-            .Some(f.1.clone()),
-            crypto_sec_3_fwd_ordinal(i.to_u32()),
-            f.2,
-            .Name(f.3.clone()),
         )
     }
     merge_dll_batch_dedup_ords(mut lists, mut fn_batch)

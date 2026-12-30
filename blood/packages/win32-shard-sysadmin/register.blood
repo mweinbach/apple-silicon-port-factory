@@ -9,6 +9,8 @@ priv struct EagerStates {
     t3_dev_stor_1: Vec<win32_t3_dev_stor_1.DevStor1State>
     t3_os_admin_1: Vec<win32_t3_os_admin_1.OsAdmin1State>
     t3_os_admin_2: Vec<win32_t3_os_admin_2.OsAdmin2State>
+    t3_crypto_sec_2: Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>
+    t3_crypto_sec_3: Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>
 }
 
 priv fn empty_eager() -> EagerStates {
@@ -17,10 +19,14 @@ priv fn empty_eager() -> EagerStates {
         t3_dev_stor_1: []
         t3_os_admin_1: []
         t3_os_admin_2: []
+        t3_crypto_sec_2: []
+        t3_crypto_sec_3: []
     }
 }
 
-priv fn destroy_eager(mut e: EagerStates) needs { port_guest_mem.GuestMemSys } {
+priv fn destroy_eager(mut e: EagerStates) needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi } {
+    if !e.t3_crypto_sec_3.is_empty() { e.t3_crypto_sec_3[0].destroy() }
+    if !e.t3_crypto_sec_2.is_empty() { e.t3_crypto_sec_2[0].destroy() }
     if !e.t3_os_admin_2.is_empty() { e.t3_os_admin_2[0].destroy() }
     if !e.t3_os_admin_1.is_empty() { e.t3_os_admin_1[0].destroy() }
     if !e.t3_dev_stor_1.is_empty() { e.t3_dev_stor_1[0].destroy() }
@@ -36,6 +42,12 @@ priv fn init_eager(mut e: EagerStates) -> bool needs { port_guest_mem.GuestMemSy
     e.t3_os_admin_1.push(win32_t3_os_admin_1.OsAdmin1State.new())
     // 0xB6 win32-t3-os-admin-2 (2 DataPtr)
     e.t3_os_admin_2.push(win32_t3_os_admin_2.OsAdmin2State.new())
+    // 0xA2 win32-t3-crypto-sec-2 (3 DataPtr)
+    let .Ok(st_t3_crypto_sec_2) = try win32_t3_crypto_sec_2.Win32T3CryptoSec2State.new() else { return false }
+    e.t3_crypto_sec_2.push(move st_t3_crypto_sec_2)
+    // 0xA3 win32-t3-crypto-sec-3 (1 DataPtr)
+    let .Ok(st_t3_crypto_sec_3) = try win32_t3_crypto_sec_3.Win32T3CryptoSec3State.new() else { return false }
+    e.t3_crypto_sec_3.push(move st_t3_crypto_sec_3)
     true
 }
 
@@ -45,6 +57,9 @@ priv fn register_all(mut e: EagerStates, mut reg: win32_abi_core.DllRegistry) ->
     let _ = win32_t3_dev_stor_2.register_exports(mut reg)
     let _ = win32_t3_os_admin_1.register_all(mut e.t3_os_admin_1[0], mut reg)
     let _ = win32_t3_os_admin_2.register_all(mut e.t3_os_admin_2[0], mut reg)
+    let _ = win32_t3_middleware_1.register_exports(mut reg)
+    let _ = (try win32_t3_crypto_sec_2.register_exports_with_state(mut reg, e.t3_crypto_sec_2[0])).is_ok()
+    let _ = win32_t3_crypto_sec_3.register_all_exports(mut reg, e.t3_crypto_sec_3[0])
     true
 }
 
@@ -73,10 +88,22 @@ priv fn annotate_data_sizes(e: EagerStates, mut exports: port_wave_abi.FlatExpor
         if d.va == 0u64 { return false }
         if !exports.set_data_size(d.dll, d.name, d.va, d.size) { return false }
     }
+    let d_t3_crypto_sec_2 = win32_t3_crypto_sec_2.data_exports(e.t3_crypto_sec_2[0])
+    if d_t3_crypto_sec_2.len() != 3u64 { return false }
+    for d in move d_t3_crypto_sec_2 {
+        if d.va == 0u64 { return false }
+        if !exports.set_data_size(d.dll, d.name, d.va, d.size) { return false }
+    }
+    let d_t3_crypto_sec_3 = win32_t3_crypto_sec_3.data_exports(e.t3_crypto_sec_3[0])
+    if d_t3_crypto_sec_3.len() != 1u64 { return false }
+    for d in move d_t3_crypto_sec_3 {
+        if d.va == 0u64 { return false }
+        if !exports.set_data_size(d.dll, d.name, d.va, d.size) { return false }
+    }
     true
 }
 
-priv fn build_shard_table() -> Option<port_wave_abi.ShardPkgTable> needs { port_guest_mem.GuestMemSys } {
+priv fn build_shard_table() -> Option<port_wave_abi.ShardPkgTable> needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, win32_bcrypt_abi.BcryptAppleFfi } {
     let e = empty_eager()
     if !init_eager(mut e) {
         destroy_eager(mut e)
@@ -99,6 +126,9 @@ priv fn build_shard_table() -> Option<port_wave_abi.ShardPkgTable> needs { port_
     if ok && !tbl.install<Vec<win32_t3_dev_stor_2.DevStor2State>>(SLOT_T3_DEV_STOR_2, []) { ok = false }
     if ok && !tbl.install<Vec<win32_t3_os_admin_1.OsAdmin1State>>(SLOT_T3_OS_ADMIN_1, std.mem.take(mut e.t3_os_admin_1)) { ok = false }
     if ok && !tbl.install<Vec<win32_t3_os_admin_2.OsAdmin2State>>(SLOT_T3_OS_ADMIN_2, std.mem.take(mut e.t3_os_admin_2)) { ok = false }
+    if ok && !tbl.install<Vec<win32_t3_middleware_1.Middleware1State>>(SLOT_T3_MIDDLEWARE_1, []) { ok = false }
+    if ok && !tbl.install<Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>>(SLOT_T3_CRYPTO_SEC_2, std.mem.take(mut e.t3_crypto_sec_2)) { ok = false }
+    if ok && !tbl.install<Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>>(SLOT_T3_CRYPTO_SEC_3, std.mem.take(mut e.t3_crypto_sec_3)) { ok = false }
     if ok && !tbl.install<port_wave_abi.FlatExportTable>(SLOT_EXPORTS, move exports) { ok = false }
     if !ok {
         destroy_eager(mut e)

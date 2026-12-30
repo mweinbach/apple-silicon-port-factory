@@ -14,7 +14,7 @@
 /// - `Windows.Foundation.IAsyncOperation<Boolean>` + `IAsyncInfo`
 ///
 /// RNG, hashing, and constant-time comparison delegate exclusively to
-/// `win32_bcrypt.BcryptAppleFfi` / `win32_bcrypt.consttime_eq`.
+/// `win32_bcrypt_abi.BcryptAppleFfi` / `win32_bcrypt_abi.consttime_eq`.
 namespace win32_t3_crypto_sec_3
 
 // ---------------------------------------------------------------------------
@@ -229,7 +229,7 @@ priv fn cwinrt_add_ref(mut st: Win32T3CryptoSec3State, oid: u32) -> u32 {
 }
 
 priv fn cwinrt_release(mut st: Win32T3CryptoSec3State, oid: u32) -> u32
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let .Some(o0) = st.com_objects.get_cloned(oid) else { return 0u32 }
     let o = o0
@@ -510,7 +510,7 @@ priv fn decode_base64(s: str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_cb_statics(mut st: Win32T3CryptoSec3State, m: u16, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     match m {
         6u16 => {
@@ -520,7 +520,7 @@ priv fn dispatch_cb_statics(mut st: Win32T3CryptoSec3State, m: u16, a: Win64Args
             if a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
             let b1 = match read_cwinrt_ibuffer(mut st, a.rdx) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
             let b2 = match read_cwinrt_ibuffer(mut st, a.r8) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
-            let eq = b1.len() == b2.len() && win32_bcrypt.consttime_eq(b1.view_of(), b2.view_of())
+            let eq = b1.len() == b2.len() && win32_bcrypt_abi.consttime_eq(b1.view_of(), b2.view_of())
             wr_u8(a.r9, if eq { 1u8 } else { 0u8 })
             ret_i32(S_OK)
         }
@@ -670,7 +670,7 @@ pub fn dispatch_cwinrt_com_slot(
     mut st: Win32T3CryptoSec3State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host } {
     if st.destroyed || slot.to_u64() >= COM_METHOD_COUNT { return .None }
     if slot < 6u32 {
         return .Some(match slot {

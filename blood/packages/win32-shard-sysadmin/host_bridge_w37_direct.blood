@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 host bridge layers for `win32-t3-middleware-1` (`0x9E`),
+/// `win32-t3-crypto-sec-2` (`0xA2`), and `win32-t3-crypto-sec-3` (`0xA3`),
+/// migrated from `port-runner/w_direct_hosts_b.blood` into `wsysadmin`.
+namespace win32_shard_sysadmin
+
+priv const WS_MAX_CRYPTO_IO: u64 = 16u64 * 1024u64 * 1024u64
+priv const WS_SHK_CAB_DIR: u64 = 0x2506_0013u64
+priv const WS_NTE_PROVIDER_DLL_FAIL: u32 = 0x8009_001Du32
+priv const WS_U_UNSUPPORTED: i32 = 16i32
+priv const WS_U_INVALID_STATE: i32 = 27i32
+priv const WS_HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+priv fn ws_call_guest(fn_va: u64, args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if fn_va == 0u64 { return .None }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CALL_GUEST)
+    req.a0 = fn_va
+    let sc = ws_fill_call_args(mut req, args)?
+    defer ws_scratch_free(sc)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn ws_call_bool_err(
+    dll: str,
+    sym: str,
+    args: [u64],
+    fallback_err: u32,
+) -> (bool, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match ws_call_export(dll, sym, args) {
+        .Some(v) if v != 0u64 => (true, 0u32)
+        .Some(_) => (false, ws_last_err_or(fallback_err))
+        .None => (false, fallback_err)
+    }
+}
+
+priv fn ws_vfs_resolve(win_path: str) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    match ws_op_str(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, empty, win_path, 512u64) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ws_last_err_or(WS_ERR_PATH_NOT_FOUND))
+    }
+}
+
+priv fn ws_vfs_normalize(win_path: str) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    ws_op_str(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 1u64, empty, win_path, 512u64)
+}
+
+priv fn ws_vfs_read_all(win_path: str) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let fh = ws_file_open(win_path, 0x8000_0000u32, 7u32, 3u32)?
+    defer { let _ = ws_close_handle(fh) }
+    ws_file_read_handle(fh, WS_MAX_CRYPTO_IO)
+}
+
+priv fn ws_expand_env_w(raw: str) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let in_bytes = raw.len() * 2u64 + 4u64
+    let .Some(in_sc) = ws_scratch_alloc(in_bytes) else { return .None }
+    defer ws_scratch_free(in_sc)
+    if ws_stage_wstr(in_sc.0, in_sc.1, raw).is_none() { return .None }
+    let need = ws_u32(ws_call_export("kernel32.dll", "ExpandEnvironmentStringsW", [in_sc.0, 0u64, 0u64])?).to_u64()
+    if need == 0u64 || need > 65_536u64 { return .None }
+    let .Some(out_sc) = ws_scratch_alloc(need * 2u64 + 4u64) else { return .None }
+    defer ws_scratch_free(out_sc)
+    let got = ws_u32(ws_call_export("kernel32.dll", "ExpandEnvironmentStringsW", [in_sc.0, out_sc.0, need])?).to_u64()
+    if got == 0u64 || got > need { return .None }
+    .Some(ws_read_wstr(out_sc.0, got))
+}
+
+priv fn ws_hash_calg(alg_id: u32, data: [u8]) -> Option<Vec<u8>> needs { win32_bcrypt_abi.BcryptAppleFfi } {
+    let (bc_alg, dlen): (i32, u64) = match alg_id {
+        0x8003u32 => (win32_bcrypt_abi.SHIM_HASH_MD5, 16u64)
+        0x8004u32 => (win32_bcrypt_abi.SHIM_HASH_SHA1, 20u64)
+        0x800Cu32 => (win32_bcrypt_abi.SHIM_HASH_SHA256, 32u64)
+        _ => return .None
+    }
+    let dummy: [u8; 1] = [0u8]
+    let hh: u64 = 0u64
+    if win32_bcrypt_abi.BcryptAppleFfi.hash_create(bc_alg, 0i32, 0i32, dummy, 0u32, mut hh) != win32_bcrypt_abi.SHIM_OK {
+        return .None
+    }
+    defer { let _ = win32_bcrypt_abi.BcryptAppleFfi.hash_destroy(hh) }
+    if !data.is_empty() {
+        if win32_bcrypt_abi.BcryptAppleFfi.hash_update(hh, data, data.len().to_u32()) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+    }
+    let out = Vec.zeroed_u8(dlen)
+    if win32_bcrypt_abi.BcryptAppleFfi.hash_finish(hh, mut out.view_of_mut(), dlen.to_u32()) != win32_bcrypt_abi.SHIM_OK {
+        return .None
+    }
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn ws_cab_fnv1a64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..bytes.len() {
+        let lb = ws_ascii_lo(bytes[i])
+        h = (h ^ lb.to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn ws_cab_trim_seps(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 && (s.byte(n - 1u64) == 0x5Cu8 || s.byte(n - 1u64) == 0x2Fu8) { n -= 1u64 }
+    s[0u64..n].clone()
+}
+
+@overflow(wrap)
+priv fn ws_cab_file_id(win_path: str) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = ws_scratch_alloc(win_path.len() * 2u64 + 128u64) else { return .None }
+    defer ws_scratch_free(sc)
+    let info_va = sc.0
+    let path_va = sc.0 + 64u64
+    if ws_stage_wstr(path_va, sc.1 - 64u64, win_path).is_none() { return .None }
+    let hf = ws_call_export("kernel32.dll", "CreateFileW", [path_va, 0x80u64, 7u64, 0u64, 3u64, 0x0200_0000u64, 0u64]) ?? WS_INVALID_HANDLE
+    if hf == WS_INVALID_HANDLE || hf == 0u64 { return .None }
+    defer { let _ = ws_close_handle(hf) }
+    if (ws_call_export("kernel32.dll", "GetFileInformationByHandle", [hf, info_va]) ?? 0u64) == 0u64 { return .None }
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(info_va)
+    let vol = port_guest_mem.GuestMemSys.rd_u32(info_va + 28u64).to_u64()
+    let hi = port_guest_mem.GuestMemSys.rd_u32(info_va + 44u64).to_u64()
+    let lo = port_guest_mem.GuestMemSys.rd_u32(info_va + 48u64).to_u64()
+    let id = ((vol ^ (hi << 13u32)) * 0x0000_0100_0000_01B3u64) ^ (lo | (hi << 32u32))
+    .Some((attrs, if id == 0u64 { 1u64 } else { id }))
+}
+
+priv fn ws_cab_dir_open_check(win_dir: str) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let trimmed = ws_cab_trim_seps(win_dir)
+    if trimmed.is_empty() { return .Err(WS_ERR_PATH_NOT_FOUND) }
+    let host = ws_vfs_resolve(trimmed)?
+    let attrs = ws_file_attrs(trimmed)
+    if attrs == WS_INVALID_ATTRS { return .Err(WS_ERR_PATH_NOT_FOUND) }
+    if (attrs & 0x10u32) == 0u32 || (attrs & 0x400u32) != 0u32 { return .Err(WS_ERR_ACCESS_DENIED) }
+    let hb = std.bytes.of_str(host)
+    let tok = if ws_cab_file_id(trimmed) is .Some((_, id)) { id } else { ws_cab_fnv1a64(hb.view_of()) }
+    let raw = std.bytes.of_str(trimmed)
+    if !ws_sh_reg_bytes(WS_SHK_CAB_DIR, tok, tok, 0u64, raw.view_of()) { return .Err(WS_ERR_NOT_ENOUGH_MEMORY) }
+    .Ok(tok)
+}
+
+priv fn ws_cab_extract_write(
+    dt: u64,
+    rp: str,
+    d: [u8],
+    cp: [str],
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((_, _, raw_dir)) = ws_sh_lookup_bytes(WS_SHK_CAB_DIR, dt) else { return .Err(WS_ERR_INVALID_HANDLE) }
+    let .Ok(win_dir) = try std.text.from_utf8_slice(raw_dir.view_of()) else { return .Err(WS_ERR_INVALID_HANDLE) }
+    if rp.is_empty() || rp.starts_with("\\") || rp.starts_with("/") || rp.contains(":") { return .Err(123u32) }
+    let norm_rp = rp.replace("/", "\\")
+    let parts = norm_rp.split("\\")
+    for i in 0u64..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return .Err(123u32) }
+    }
+    let dir_host = ws_vfs_resolve(win_dir)?
+    let target_win = "${win_dir}\\${norm_rp}"
+    let target_host = ws_vfs_resolve(target_win)?
+    if !std.text.eq_ignore_ascii_case(target_host, dir_host) {
+        let prefix = if dir_host.ends_with("/") { dir_host.clone() } else { "${dir_host}/" }
+        if target_host.len() <= prefix.len() || !std.text.eq_ignore_ascii_case(target_host[0u64..prefix.len()].clone(), prefix) {
+            return .Err(WS_ERR_ACCESS_DENIED)
+        }
+    } else { return .Err(WS_ERR_ACCESS_DENIED) }
+    for i in 0u64..cp.len() {
+        if ws_vfs_resolve(cp[i]) is .Ok(ch) {
+            if std.text.eq_ignore_ascii_case(ch, target_host) { return .Err(WS_ERR_ACCESS_DENIED) }
+        }
+    }
+    if parts.len() > 1u64 {
+        let cur = win_dir.clone()
+        for i in 0u64..(parts.len() - 1u64) {
+            cur = "${cur}\\${parts[i]}"
+            let _ = ws_create_dir_all(cur)
+        }
+    }
+    let a = ws_file_attrs(target_win)
+    if a != WS_INVALID_ATTRS && (a & (0x10u32 | 0x400u32)) != 0u32 { return .Err(WS_ERR_ACCESS_DENIED) }
+    let werr = ws_file_write_all(target_win, d, 2u32)
+    if werr != 0u32 { return .Err(werr) }
+    let tb = std.bytes.of_str(target_host)
+    let id = if ws_cab_file_id(target_win) is .Some((_, fid)) { fid } else { ws_cab_fnv1a64(tb.view_of()) }
+    .Ok(id)
+}
+
+priv fn ws_cab_extract_delete(wd: str, rp: str, id: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if id == 0u64 { return .Ok(()) }
+    let trimmed = ws_cab_trim_seps(wd)
+    let target_win = "${trimmed}\\${rp.replace("/", "\\")}"
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let a = ws_file_attrs(target_win)
+    if a == WS_INVALID_ATTRS { return .Ok(()) }
+    if (a & (0x10u32 | 0x400u32)) != 0u32 { return .Err(WS_ERR_ACCESS_DENIED) }
+    if ws_cab_file_id(target_win) is .Some((_, cur_id)) {
+        if cur_id != id { return .Err(WS_ERR_ACCESS_DENIED) }
+    }
+    let err = ws_dir_op1(4u64, target_win, 0u64, false)
+    if err == 0u32 { .Ok(()) } else { .Err(err) }
+}
+
+priv fn ws_event_oid(handle: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [handle]
+    let k = ws_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 2u64, a)?
+    if k.r0 == 0u64 || k.r1 != 2u64 { return .None }
+    let o = ws_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 3u64, a)?
+    if o.r0 == 0u64 { .None } else { .Some(o.r0) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WaveMiddleware1Host` (`win32-t3-middleware-1`, slot `0x9E`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveMiddleware1Host: win32_t3_middleware_1.Middleware1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_bcrypt_abi.BcryptAppleFfi,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ws_probe(addr, len, write) }
+
+    fn call_guest8(va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        ws_call_guest(va, a)
+    }
+
+    fn read_file(win_path: str) -> Result<Vec<u8>, u32> { ws_vfs_read_all(win_path) }
+    fn write_file(win_path: str, data: [u8]) -> Result<(), u32> {
+        let err = ws_file_write_all(win_path, data, 2u32)
+        if err == 0u32 { .Ok(()) } else { .Err(err) }
+    }
+    fn delete_file(win_path: str) -> Result<(), u32> {
+        let err = ws_dir_op1(4u64, win_path, 0u64, false)
+        if err == 0u32 { .Ok(()) } else { .Err(err) }
+    }
+    fn expand_env(text: str) -> Option<str> { ws_expand_env_w(text) }
+
+    fn read_handle(handle: u64) -> Result<Vec<u8>, u32> {
+        let .Some(sc) = ws_scratch_alloc(16u64) else { return .Err(WS_ERR_NOT_ENOUGH_MEMORY) }
+        defer ws_scratch_free(sc)
+        if (ws_call_export("kernel32.dll", "GetFileSizeEx", [handle, sc.0]) ?? 0u64) == 0u64 {
+            return .Err(ws_last_err())
+        }
+        let total = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        if total == 0u64 { return .Ok([]) }
+        if total > WS_MAX_CRYPTO_IO { return .Err(WS_ERR_NOT_ENOUGH_MEMORY) }
+        let .Some(buf_sc) = ws_scratch_alloc(total) else { return .Err(WS_ERR_NOT_ENOUGH_MEMORY) }
+        defer ws_scratch_free(buf_sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, 0u32)
+        if (ws_call_export("kernel32.dll", "ReadFile", [handle, buf_sc.0, total, sc.0 + 8u64, 0u64]) ?? 0u64) == 0u64 {
+            return .Err(ws_last_err())
+        }
+        let got = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).to_u64()
+        let out = Vec.zeroed_u8(got)
+        if got > 0u64 { port_guest_mem.GuestMemSys.read_into(buf_sc.0, mut out.view_of_mut(), got) }
+        .Ok(move out)
+    }
+
+    fn truncate_handle(handle: u64) -> Result<(), u32> {
+        let (ok1, e1) = ws_call_bool_err("kernel32.dll", "SetFilePointerEx", [handle, 0u64, 0u64, 0u64], WS_ERR_INVALID_HANDLE)
+        if !ok1 { return .Err(e1) }
+        let (ok2, e2) = ws_call_bool_err("kernel32.dll", "SetEndOfFile", [handle], WS_ERR_INVALID_HANDLE)
+        if ok2 { .Ok(()) } else { .Err(e2) }
+    }
+
+    fn write_handle(handle: u64, data: [u8], filetime: Option<u64>) -> Result<(), u32> {
+        let .Some(sc) = ws_scratch_alloc(32u64) else { return .Err(WS_ERR_NOT_ENOUGH_MEMORY) }
+        defer ws_scratch_free(sc)
+        if !data.is_empty() {
+            let .Some(buf_sc) = ws_scratch_alloc(data.len()) else { return .Err(WS_ERR_NOT_ENOUGH_MEMORY) }
+            defer ws_scratch_free(buf_sc)
+            if (try port_guest_mem.write_from(buf_sc.0, data)).is_err() { return .Err(WS_ERR_ACCESS_DENIED) }
+            port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+            let (ok, err) = ws_call_bool_err("kernel32.dll", "WriteFile", [handle, buf_sc.0, data.len(), sc.0, 0u64], WS_ERR_INVALID_HANDLE)
+            if !ok { return .Err(err) }
+        }
+        if filetime is .Some(ft) {
+            port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, ft)
+            let _ = ws_call_export("kernel32.dll", "SetFileTime", [handle, 0u64, 0u64, sc.0 + 16u64])
+        }
+        .Ok(())
+    }
+
+    fn virtual_alloc(size: u64) -> u64 {
+        ws_call_export("kernel32.dll", "VirtualAlloc", [0u64, size, 0x3000u64, 0x04u64]) ?? 0u64
+    }
+
+    fn cab_dir_open_check(win_dir: str) -> Result<u64, u32> { ws_cab_dir_open_check(win_dir) }
+    fn cab_extract_write(dt: u64, rp: str, d: [u8], cp: [str]) -> Result<u64, u32> { ws_cab_extract_write(dt, rp, d, cp) }
+    fn cab_extract_delete(wd: str, rp: str, id: u64) -> Result<(), u32> { ws_cab_extract_delete(wd, rp, id) }
+
+    fn cab_heap_alloc(size: u64) -> Option<u64> {
+        let p = ws_heap_alloc(0u64, 0u32, size) ?? 0u64
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+    fn cab_heap_free(ptr: u64) -> bool { ws_heap_free(0u64, 0u32, ptr) ?? false }
+    fn cab_heap_size(ptr: u64) -> Option<u64> { ws_heap_size(0u64, ptr) }
+    fn hash_bytes(alg_id: u32, data: [u8]) -> Option<Vec<u8>> { ws_hash_calg(alg_id, data) }
+
+    fn px_alloc(_size: u64, _tn: str, _fn: str, _line: i32) -> Option<u64> { .None }
+    fn px_dealloc(_ptr: u64) -> bool { false }
+    fn icu_default_locale() -> Option<str> { .None }
+    fn icu_bidi_open_sized(_ml: i32, _mr: i32) -> Result<u64, i32> { .Err(WS_U_UNSUPPORTED) }
+    fn icu_bidi_close(_handle: u64) {}
+    fn icu_bidi_set_para(_h: u64, _t: [u16], _pl: u8, _el: Option<Vec<u8>>) -> win32_t3_middleware_1.IcuBidiSetParaResult {
+        win32_t3_middleware_1.IcuBidiSetParaResult { status: WS_U_UNSUPPORTED, resolved_levels: .None }
+    }
+    fn icu_bidi_get_direction(_handle: u64) -> i32 { 0i32 }
+    fn icu_bidi_get_base_direction(_text_u16: [u16]) -> Option<i32> { .None }
+    fn icu_bidi_count_runs(_handle: u64) -> Result<i32, i32> { .Err(WS_U_INVALID_STATE) }
+    fn icu_bidi_get_visual_run(_handle: u64, _idx: i32) -> Option<(i32, i32, i32)> { .None }
+    fn icu_brk_open(_kind: i32, _locale: str) -> Result<u64, i32> { .Err(WS_U_UNSUPPORTED) }
+    fn icu_brk_close(_handle: u64) {}
+    fn icu_brk_clone(_handle: u64) -> Option<u64> { .None }
+    fn icu_brk_set_text(_handle: u64, _t: [u16]) -> i32 { WS_U_UNSUPPORTED }
+    fn icu_brk_op(_handle: u64, _op: u32, _arg: i32) -> Option<i32> { .None }
+    fn icu_brk_rule_status_vec(_handle: u64, _cap: i32) -> Option<win32_t3_middleware_1.IcuRuleStatusVecResult> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveCryptoSec2Host` (`win32-t3-crypto-sec-2`, slot `0xA2`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveCryptoSec2Host: win32_t3_crypto_sec_2.CryptoSec2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_bcrypt_abi.BcryptAppleFfi,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ws_probe(addr, len, write) }
+    fn is_valid_callback(addr: u64) -> bool { ws_is_valid_cb(addr) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { ws_call_guest(fn_va, args) }
+
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { ws_heap_alloc(0u64, if zero { 0x08u32 } else { 0u32 }, bytes) ?? 0u64 }
+    fn heap_free(ptr: u64) -> bool { ws_heap_free(0u64, 0u32, ptr) ?? false }
+    fn local_alloc(bytes: u64, zero: bool) -> u64 {
+        ws_call_export("kernel32.dll", "LocalAlloc", [if zero { 0x40u64 } else { 0u64 }, bytes]) ?? 0u64
+    }
+    fn local_free(ptr: u64) -> bool {
+        (ws_call_export("kernel32.dll", "LocalFree", [ptr]) ?? 1u64) == 0u64
+    }
+
+    fn det_entropy_fill(_len: u64) -> Option<Vec<u8>> { .None }
+
+    fn md4_hash(data: [u8]) -> Option<Vec<u8>> {
+        if data.len() > WS_MAX_CRYPTO_IO { return .None }
+        let dummy: [u8; 1] = [0u8]
+        let hh: u64 = 0u64
+        if win32_bcrypt_abi.BcryptAppleFfi.hash_create(win32_bcrypt_abi.SHIM_HASH_MD4, 0i32, 0i32, dummy, 0u32, mut hh) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+        defer { let _ = win32_bcrypt_abi.BcryptAppleFfi.hash_destroy(hh) }
+        if !data.is_empty() {
+            if win32_bcrypt_abi.BcryptAppleFfi.hash_update(hh, data, data.len().to_u32()) != win32_bcrypt_abi.SHIM_OK {
+                return .None
+            }
+        }
+        let out = Vec.zeroed_u8(16u64)
+        if win32_bcrypt_abi.BcryptAppleFfi.hash_finish(hh, mut out.view_of_mut(), 16u32) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+        .Some(move out)
+    }
+
+    fn des_crypt(enc: bool, k: [u8], iv: [u8], d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        if k.len() != 8u64 || (!iv.is_empty() && iv.len() != 8u64) { return .None }
+        if d.len() > WS_MAX_CRYPTO_IO || (d.len() % 8u64) != 0u64 { return .None }
+        if d.is_empty() {
+            let niv: Vec<u8> = Vec.with_capacity(iv.len())
+            for i in 0u64..iv.len() { niv.push(iv[i]) }
+            return .Some(([], move niv))
+        }
+        let mode = if iv.is_empty() { win32_bcrypt_abi.SHIM_MODE_ECB } else { win32_bcrypt_abi.SHIM_MODE_CBC }
+        let ch: u64 = 0u64
+        if win32_bcrypt_abi.BcryptAppleFfi.cipher_create(win32_bcrypt_abi.SHIM_CIPHER_DES, mode, k, 8u32, mut ch) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+        defer { let _ = win32_bcrypt_abi.BcryptAppleFfi.cipher_destroy(ch) }
+        let iv_buf: [u8; 8] = [0u8; 8]
+        for i in 0u64..iv.len() { iv_buf[i] = iv[i] }
+        let out = Vec.zeroed_u8(d.len())
+        let olen: u32 = 0u32
+        let rc = win32_bcrypt_abi.BcryptAppleFfi.cipher_crypt(
+            ch, if enc { 1i32 } else { 0i32 }, 0i32, 0i32,
+            mut iv_buf, iv.len().to_u32(),
+            d, d.len().to_u32(),
+            mut out.view_of_mut(), d.len().to_u32(),
+            mut olen,
+        )
+        if rc != win32_bcrypt_abi.SHIM_OK || olen.to_u64() != d.len() { return .None }
+        let next_iv: Vec<u8> = Vec.with_capacity(iv.len())
+        for i in 0u64..iv.len() { next_iv.push(iv_buf[i]) }
+        .Some((move out, move next_iv))
+    }
+
+    fn rc4_apply(k: [u8], d: [u8]) -> Option<Vec<u8>> {
+        if k.is_empty() || k.len() > 512u64 || d.len() > WS_MAX_CRYPTO_IO { return .None }
+        let rh: u64 = 0u64
+        if win32_bcrypt_abi.BcryptAppleFfi.rc4_create(k, k.len().to_u32(), mut rh) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+        defer { let _ = win32_bcrypt_abi.BcryptAppleFfi.rc4_destroy(rh) }
+        if d.is_empty() { return .Some([]) }
+        let out = Vec.zeroed_u8(d.len())
+        if win32_bcrypt_abi.BcryptAppleFfi.rc4_update(rh, d, d.len().to_u32(), mut out.view_of_mut()) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+        .Some(move out)
+    }
+
+    fn rc4_stream_create(k: [u8]) -> Option<u64> {
+        if k.is_empty() || k.len() > 512u64 { return .None }
+        let rh: u64 = 0u64
+        if win32_bcrypt_abi.BcryptAppleFfi.rc4_create(k, k.len().to_u32(), mut rh) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+        .Some(rh)
+    }
+
+    fn rc4_stream_apply(rh: u64, d: [u8]) -> Option<Vec<u8>> {
+        if rh == 0u64 || d.len() > WS_MAX_CRYPTO_IO { return .None }
+        if d.is_empty() { return .Some([]) }
+        let out = Vec.zeroed_u8(d.len())
+        if win32_bcrypt_abi.BcryptAppleFfi.rc4_update(rh, d, d.len().to_u32(), mut out.view_of_mut()) != win32_bcrypt_abi.SHIM_OK {
+            return .None
+        }
+        .Some(move out)
+    }
+
+    fn rc4_stream_destroy(rh: u64) {
+        if rh != 0u64 { let _ = win32_bcrypt_abi.BcryptAppleFfi.rc4_destroy(rh) }
+    }
+
+    fn stat_file(win_path: str) -> win32_t3_crypto_sec_2.HostFileStat {
+        let attrs = ws_file_attrs(win_path)
+        if attrs == WS_INVALID_ATTRS {
+            let e = ws_last_err()
+            if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_PATH_NOT_FOUND || e == 0u32 { return .NotFound }
+            return .Error(e)
+        }
+        let key = ws_vfs_normalize(win_path) ?? win_path.clone()
+        .Found {
+            canonical_key: key
+            is_dir: (attrs & 0x10u32) != 0u32
+            readonly: (attrs & 0x01u32) != 0u32
+        }
+    }
+
+    fn canonical_path_key(win_path: str) -> Option<str> { ws_vfs_normalize(win_path) }
+    fn cryptext_open_cer(_hwnd: u64, _path: str) -> i32 { WS_E_NOTIMPL }
+
+    fn rsaenh_cp_acquire_context(ph_prov: u64, psz_container_a: u64, dw_flags: u32, p_vtable_a: u64) -> win32_t3_crypto_sec_2.HostBoolResult {
+        let (ok, last_error) = ws_call_bool_err("rsaenh.dll", "CPAcquireContext", [ph_prov, psz_container_a, dw_flags.to_u64(), p_vtable_a], WS_NTE_PROVIDER_DLL_FAIL)
+        win32_t3_crypto_sec_2.HostBoolResult { ok, last_error }
+    }
+
+    fn rsaenh_cp_get_prov_param(h_prov: u64, dw_param: u32, pb_data: u64, pdw_data_len: u64, dw_flags: u32) -> win32_t3_crypto_sec_2.HostBoolResult {
+        let (ok, last_error) = ws_call_bool_err("rsaenh.dll", "CPGetProvParam", [h_prov, dw_param.to_u64(), pb_data, pdw_data_len, dw_flags.to_u64()], WS_NTE_PROVIDER_DLL_FAIL)
+        win32_t3_crypto_sec_2.HostBoolResult { ok, last_error }
+    }
+
+    fn event_object_id(handle: u64) -> Option<u64> { ws_event_oid(handle) }
+    fn event_set_by_id(handle: u64, object_id: u64) -> bool {
+        if ws_event_oid(handle) != .Some(object_id) { return false }
+        ws_event_op(0u64, handle)
+    }
+    fn event_create(manual_reset: bool, initial_state: bool) -> Option<u64> {
+        let a: [u64; 4] = [0u64, if manual_reset { 1u64 } else { 0u64 }, if initial_state { 1u64 } else { 0u64 }, 0u64]
+        let r = ws_op(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a)?
+        if r.r0 == 0u64 { .None } else { .Some(r.r0) }
+    }
+    fn event_set(handle: u64) -> bool { ws_event_op(0u64, handle) }
+    fn event_close(handle: u64) -> bool { ws_close_handle(handle) }
+
+    fn is_administrator() -> bool {
+        let a: [u64; 0] = []
+        if ws_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 3u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+    }
+
+    fn num_cpus() -> u32 {
+        let .Some(sc) = ws_scratch_alloc(64u64) else { return 1u32 }
+        defer ws_scratch_free(sc)
+        if ws_call_export("kernel32.dll", "GetSystemInfo", [sc.0]).is_none() { return 1u32 }
+        let n = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 32u64)
+        if n == 0u32 { 1u32 } else { n }
+    }
+
+    fn system_time_utc() -> Option<win32_t3_crypto_sec_2.SystemTime> {
+        let .Some(sc) = ws_scratch_alloc(16u64) else { return .None }
+        defer ws_scratch_free(sc)
+        if ws_call_export("kernel32.dll", "GetSystemTime", [sc.0]).is_none() { return .None }
+        .Some(win32_t3_crypto_sec_2.SystemTime {
+            year: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 0u64)
+            month: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 2u64)
+            day_of_week: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 4u64)
+            day: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 6u64)
+            hour: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 8u64)
+            minute: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 10u64)
+            second: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 12u64)
+            milliseconds: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 14u64)
+        })
+    }
+
+    fn reg_query_hklm_values(subkey: str, value_names: [str]) -> Vec<win32_t3_crypto_sec_2.HostRegValue> {
+        let out: Vec<win32_t3_crypto_sec_2.HostRegValue> = Vec.with_capacity(value_names.len())
+        let .Ok(hk) = ws_reg_open(WS_HKEY_LOCAL_MACHINE, subkey, WS_KEY_READ) else {
+            for _ in value_names { out.push(.Missing) }
+            return move out
+        }
+        defer { let _ = ws_reg_close(hk) }
+        for vn in value_names {
+            match ws_reg_query(hk, .Some(vn.clone())) {
+                .Ok((reg_type, data)) => out.push(.Present { reg_type, data: move data })
+                .Err(_) => out.push(.Missing)
+            }
+        }
+        move out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `WaveCryptoSec3Host` (`win32-t3-crypto-sec-3`, slot `0xA3`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveCryptoSec3Host: win32_t3_crypto_sec_3.CryptoSec3Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ws_probe(addr, len, write) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { ws_call_guest(fn_va, args) }
+    fn co_task_mem_alloc(bytes: u64) -> u64 { ws_cotask_alloc(bytes) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) -> bool { ws_cotask_free(ptr) }
+    fn process_heap_free(ptr: u64) -> bool { ws_heap_free(0u64, 0u32, ptr) ?? false }
+
+    fn create_hstring(text: str) -> u64 fails { win32_t3_crypto_sec_3.HrError } {
+        let .Some(sc) = ws_scratch_alloc(16u64 + text.len() * 2u64 + 4u64) else {
+            fail .Hr(WS_E_NOTIMPL)
+        }
+        defer ws_scratch_free(sc)
+        let .Some(cch) = ws_stage_wstr(sc.0 + 16u64, sc.1 - 16u64, text) else {
+            fail .Hr(WS_E_NOTIMPL)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let .Some(hr_u) = ws_call_export("combase.dll", "WindowsCreateString", [sc.0 + 16u64, cch, sc.0]) else {
+            fail .Hr(WS_E_NOTIMPL)
+        }
+        let hr = ws_i32(hr_u)
+        if hr < 0i32 { fail .Hr(hr) }
+        port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    }
+
+    fn hstring_to_str(hs: u64) -> Option<str> {
+        let .Some(sc) = ws_scratch_alloc(16u64) else { return .None }
+        defer ws_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let buf_va = ws_call_export("combase.dll", "WindowsGetStringRawBuffer", [hs, sc.0]) ?? 0u64
+        let cch = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if cch == 0u64 { return .Some("") }
+        if buf_va == 0u64 || cch > 1_048_576u64 { return .None }
+        if !ws_probe(buf_va, cch * 2u64, false) { return .None }
+        .Some(ws_read_wstr(buf_va, cch))
+    }
+
+    fn get_token_user_sid(token_handle: u64) -> Option<Vec<u8>> {
+        let .Some(sc) = ws_scratch_alloc(4096u64 + 16u64) else { return .None }
+        defer ws_scratch_free(sc)
+        let ret_va = sc.0 + 4096u64
+        port_guest_mem.GuestMemSys.wr_u32(ret_va, 0u32)
+        if (ws_call_export("advapi32.dll", "GetTokenInformation", [token_handle, 1u64, sc.0, 4096u64, ret_va]) ?? 0u64) == 0u64 {
+            return .None
+        }
+        let psid = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        if psid == 0u64 || !ws_probe(psid, 8u64, false) { return .None }
+        let rev = port_guest_mem.GuestMemSys.rd_u8(psid)
+        let sub_cnt = port_guest_mem.GuestMemSys.rd_u8(psid + 1u64).to_u64()
+        if rev != 1u8 || sub_cnt > 15u64 { return .None }
+        let sid_len = 8u64 + sub_cnt * 4u64
+        if !ws_probe(psid, sid_len, false) { return .None }
+        let out = Vec.zeroed_u8(sid_len)
+        port_guest_mem.GuestMemSys.read_into(psid, mut out.view_of_mut(), sid_len)
+        .Some(move out)
+    }
+
+    fn cert_get_friendly_name_a(pccert: u64, buf_va: u64, cch: u32) -> u32 {
+        ws_u32(ws_call_export("crypt32.dll", "CertGetNameStringA", [pccert, 5u64, 0u64, 0u64, buf_va, cch.to_u64()]) ?? 0u64)
+    }
+
+    fn cert_get_friendly_name_w(pccert: u64, buf_va: u64, cch: u32) -> u32 {
+        ws_u32(ws_call_export("crypt32.dll", "CertGetNameStringW", [pccert, 5u64, 0u64, 0u64, buf_va, cch.to_u64()]) ?? 0u64)
+    }
+
+    fn rsaenh_get_prov_param(h_prov: u64, dw_param: u32, pb_data: u64, pdw_data_len: u64, dw_flags: u32) -> Option<bool> {
+        match ws_call_export("rsaenh.dll", "CPGetProvParam", [h_prov, dw_param.to_u64(), pb_data, pdw_data_len, dw_flags.to_u64()]) {
+            .Some(v) => .Some(v != 0u64)
+            .None => .None
+        }
+    }
+
+    fn dpapi_protect(_descr: str, _entropy: [u8], _plain: [u8]) -> Option<Vec<u8>> { .None }
+    fn dpapi_unprotect(_entropy: [u8], _blob: [u8]) -> Option<Vec<u8>> { .None }
+    fn cryptxml_verify_signature(_sig_va: u64, _key_va: u64, _flags: u32) -> i32 { WS_E_NOTIMPL }
+    fn rc4_apply(_key: [u8], _state: [u8], _input: [u8]) -> Option<(Vec<u8>, Vec<u8>)> { .None }
+
+    fn read_win_file(win_path: str) -> Option<Vec<u8>> { ws_vfs_read_all(win_path).ok() }
+    fn computer_name() -> Option<str> { ws_sys_name(2u64) }
+    fn current_user_info() -> Option<win32_t3_crypto_sec_3.HostUserInfo> {
+        let uname = ws_sys_name(3u64)?
+        .Some(win32_t3_crypto_sec_3.HostUserInfo { uid: 0u32, user_name: uname.clone(), full_name: uname })
+    }
+
+    fn asn1_enc_append(_enc: u64, _data: [u8]) -> bool { false }
+    fn asn1_enc_set_error(_enc: u64, _err: i32) {}
+    fn asn1_dec_take(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_peek(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_set_error(_dec: u64, _err: i32) {}
+    fn asn1_free(_ptr: u64) -> bool { false }
+}

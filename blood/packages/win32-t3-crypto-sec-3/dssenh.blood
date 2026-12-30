@@ -7,9 +7,9 @@
 /// Diffie-Hellman Cryptographic Provider.
 ///
 /// CSPRNG and MD5/SHA-1/SHA-256/SHA-384/SHA-512 hashing delegate exclusively
-/// to `win32_bcrypt.BcryptAppleFfi` (Apple `CommonCrypto` / `arc4random_buf`),
-/// signature verification compares `v == r` via `win32_bcrypt.consttime_eq`,
-/// and private/session key buffers are wiped via `win32_bcrypt.secure_zero`.
+/// to `win32_bcrypt_abi.BcryptAppleFfi` (Apple `CommonCrypto` / `arc4random_buf`),
+/// signature verification compares `v == r` via `win32_bcrypt_abi.consttime_eq`,
+/// and private/session key buffers are wiped via `win32_bcrypt_abi.secure_zero`.
 /// FIPS 186-2 DSA key generation, `DSS1`/`DSS2` blob import/export, signing,
 /// and verification use pure-Blood multi-precision integer arithmetic (`DssBigUint`).
 /// Legacy RC4 encryption/decryption (`CALG_RC4`) delegates through
@@ -370,7 +370,7 @@ priv fn bu_mod_inv_prime(a0: [u32], q: [u32]) -> Option<Vec<u32>> {
 }
 
 priv fn bu_random_nonzero_below(q: [u32]) -> Option<Vec<u32>>
-    needs { win32_bcrypt.BcryptAppleFfi }
+    needs { win32_bcrypt_abi.BcryptAppleFfi }
 {
     let nbytes = (bu_bit_len(q) + 7u64) / 8u64
     if nbytes == 0u64 { return .None }
@@ -378,7 +378,7 @@ priv fn bu_random_nonzero_below(q: [u32]) -> Option<Vec<u32>>
         let .Some(buf0) = crypto_random_bytes(nbytes) else { return .None }
         let buf = move buf0
         let raw = bu_from_be(buf.view_of())
-        win32_bcrypt.secure_zero(mut buf.view_of_mut())
+        win32_bcrypt_abi.secure_zero(mut buf.view_of_mut())
         let v = bu_rem(raw.view_of(), q)
         if v.len() > 0u64 { return .Some(move v) }
     }
@@ -406,7 +406,7 @@ priv fn dss_alg_to_digest(alg_id: u32) -> Option<Digest> {
     }
 }
 
-priv fn dss_hash_bytes(h: DssHash) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+priv fn dss_hash_bytes(h: DssHash) -> Option<Vec<u8>> needs { win32_bcrypt_abi.BcryptAppleFfi } {
     if h.has_override {
         return .Some(vec_from_slice(h.override_val.view_of()))
     }
@@ -499,7 +499,7 @@ priv fn dss_acquire_context(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
 }
 
 priv fn dss_gen_random(st: Win32T3CryptoSec3State, h_prov: u64, dw_len: u32, pb_buf: u64) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     if !st.dss_provs.contains(h_prov) { return fail_bool(NTE_BAD_UID) }
     if dw_len == 0u32 { return 1u64 }
@@ -510,7 +510,7 @@ priv fn dss_gen_random(st: Win32T3CryptoSec3State, h_prov: u64, dw_len: u32, pb_
 }
 
 priv fn dss_create_hash(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let h_prov = a.rcx
     let alg_id = low_u32(a.rdx)
@@ -536,7 +536,7 @@ priv fn dss_hash_data(
     h_hash: u64,
     pb_data: u64,
     dw_len: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host } {
     if dw_len > 0u32 && !accessible_bytes(pb_data, dw_len.to_u64(), false) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -564,7 +564,7 @@ priv fn dss_hash_session_key(
     h_prov: u64,
     h_hash: u64,
     h_key: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi } {
     let key_bytes: Vec<u8> = match st.dss_keys.get_view(h_key) {
         .Some(k) => {
             if k.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
@@ -580,7 +580,7 @@ priv fn dss_hash_session_key(
         return fail_bool(NTE_BAD_UID)
     }
     let ok = crypto_hash_update(entry.shim_handle, key_bytes.view_of())
-    win32_bcrypt.secure_zero(mut key_bytes.view_of_mut())
+    win32_bcrypt_abi.secure_zero(mut key_bytes.view_of_mut())
     entry.has_override = false
     entry.override_val = []
     st.dss_hashes.insert(h_hash, move entry)
@@ -588,7 +588,7 @@ priv fn dss_hash_session_key(
 }
 
 priv fn dss_get_hash_param(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let h_prov = a.rcx
     let h_hash = a.rdx
@@ -639,7 +639,7 @@ priv fn dss_set_hash_param(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
 }
 
 priv fn dss_destroy_hash(mut st: Win32T3CryptoSec3State, h_prov: u64, h_hash: u64) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi }
 {
     let .Some(entry) = st.dss_hashes.remove(h_hash) else { return fail_bool(NTE_BAD_HASH) }
     if entry.h_prov != h_prov {
@@ -651,7 +651,7 @@ priv fn dss_destroy_hash(mut st: Win32T3CryptoSec3State, h_prov: u64, h_hash: u6
 }
 
 priv fn dss_duplicate_hash(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let h_prov = a.rcx
     let h_hash = a.rdx
@@ -686,7 +686,7 @@ priv fn dss_duplicate_hash(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
 }
 
 priv fn dss_gen_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let h_prov = a.rcx
     let alg_id = low_u32(a.rdx)
@@ -771,7 +771,7 @@ priv fn dss_gen_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
 }
 
 priv fn dss_derive_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let h_prov = a.rcx
     let alg_id = low_u32(a.rdx)
@@ -971,7 +971,7 @@ priv fn dss_export_key(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
 }
 
 priv fn dss_destroy_key(mut st: Win32T3CryptoSec3State, h_prov: u64, h_key: u64) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi }
 {
     let .Some(k0) = st.dss_keys.remove(h_key) else { return fail_bool(NTE_BAD_KEY) }
     let k = move k0
@@ -979,9 +979,9 @@ priv fn dss_destroy_key(mut st: Win32T3CryptoSec3State, h_prov: u64, h_key: u64)
         st.dss_keys.insert(h_key, move k)
         return fail_bool(NTE_BAD_UID)
     }
-    if k.x_le.len() > 0u64 { win32_bcrypt.secure_zero(mut k.x_le.view_of_mut()) }
-    if k.rc4_key.len() > 0u64 { win32_bcrypt.secure_zero(mut k.rc4_key.view_of_mut()) }
-    if k.rc4_state.len() > 0u64 { win32_bcrypt.secure_zero(mut k.rc4_state.view_of_mut()) }
+    if k.x_le.len() > 0u64 { win32_bcrypt_abi.secure_zero(mut k.x_le.view_of_mut()) }
+    if k.rc4_key.len() > 0u64 { win32_bcrypt_abi.secure_zero(mut k.rc4_key.view_of_mut()) }
+    if k.rc4_state.len() > 0u64 { win32_bcrypt_abi.secure_zero(mut k.rc4_state.view_of_mut()) }
     1u64
 }
 
@@ -1045,7 +1045,7 @@ priv fn dss_crypt_rc4(
     pdw_len: u64,
     dw_buf_len: u32,
     is_encrypt: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host } {
     if !accessible_bytes(pdw_len, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
     let len = rd_u32(pdw_len)
     if pb_data == 0u64 {
@@ -1081,7 +1081,7 @@ priv fn dss_crypt_rc4(
         wr_bytes(pb_data, output.view_of())
     }
     if final_block != 0u32 {
-        if k.rc4_state.len() > 0u64 { win32_bcrypt.secure_zero(mut k.rc4_state.view_of_mut()) }
+        if k.rc4_state.len() > 0u64 { win32_bcrypt_abi.secure_zero(mut k.rc4_state.view_of_mut()) }
         k.rc4_state = []
     } else {
         k.rc4_state = move new_state
@@ -1094,7 +1094,7 @@ priv fn dss_crypt_rc4(
 }
 
 priv fn dss_sign_hash(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let h_prov = a.rcx
     let h_hash = a.rdx
@@ -1159,7 +1159,7 @@ priv fn dss_sign_hash(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
 }
 
 priv fn dss_verify_signature(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host }
 {
     let h_prov = a.rcx
     let h_hash = a.rdx
@@ -1208,7 +1208,7 @@ priv fn dss_verify_signature(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
     let v = bu_rem(prod.view_of(), q.view_of())
     let v_le = bu_to_le_padded(v.view_of(), 20u64)
     let r_le = bu_to_le_padded(r.view_of(), 20u64)
-    if win32_bcrypt.consttime_eq(v_le.view_of(), r_le.view_of()) {
+    if win32_bcrypt_abi.consttime_eq(v_le.view_of(), r_le.view_of()) {
         1u64
     } else {
         fail_bool(NTE_BAD_SIGNATURE)
@@ -1365,7 +1365,7 @@ pub fn dispatch_dssenh(
     mut st: Win32T3CryptoSec3State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec3Host } {
     match id {
         96u32 => dss_acquire_context(mut st, a)
         97u32 => dss_create_hash(mut st, a)

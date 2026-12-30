@@ -14,12 +14,9 @@ namespace port_runner
 priv const WDIR_SLOT_CRYPT32_C: u64 = 0u64
 priv const WDIR_SLOT_NCRYPT_EXT: u64 = 1u64
 priv const WDIR_SLOT_BCRYPT_SSPI: u64 = 2u64
-priv const WDIR_SLOT_MIDDLEWARE_1: u64 = 3u64
-priv const WDIR_SLOT_CRYPTO_SEC_1: u64 = 4u64
-priv const WDIR_SLOT_CRYPTO_SEC_2: u64 = 5u64
-priv const WDIR_SLOT_CRYPTO_SEC_3: u64 = 6u64
-priv const WDIR_SLOT_SHARED_HANDLES: u64 = 7u64
-priv const WDIR_SLOT_COUNT: u64 = 8u64
+priv const WDIR_SLOT_CRYPTO_SEC_1: u64 = 3u64
+priv const WDIR_SLOT_SHARED_HANDLES: u64 = 4u64
+priv const WDIR_SLOT_COUNT: u64 = 5u64
 
 priv fn w2_raise_exception(
     h: RunnerHandle,
@@ -117,16 +114,7 @@ priv fn destroy_w_direct_table_inner(
 ) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, port_zlib.Zlib } {
     tbl.begin_destroy()
     let _ = tbl.take<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES)
-    if tbl.take<Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>>(WDIR_SLOT_CRYPTO_SEC_3) is .Some(v) {
-        if !v.is_empty() { v[0].destroy() }
-    }
-    if tbl.take<Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>>(WDIR_SLOT_CRYPTO_SEC_2) is .Some(v) {
-        if !v.is_empty() { v[0].destroy() }
-    }
     if tbl.take<Vec<win32_t3_crypto_sec_1.CryptoSec1State>>(WDIR_SLOT_CRYPTO_SEC_1) is .Some(v) {
-        if !v.is_empty() { v[0].destroy() }
-    }
-    if tbl.take<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1) is .Some(v) {
         if !v.is_empty() { v[0].destroy() }
     }
     if tbl.take<Vec<win32_bcrypt_sspi_ext.BcryptSspiExtState>>(WDIR_SLOT_BCRYPT_SSPI) is .Some(v) {
@@ -140,27 +128,15 @@ priv fn destroy_w_direct_table_inner(
     }
 }
 
-priv fn create_w_direct_pkg_table(
-    move c2: Option<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>,
-    move c3: Option<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, port_zlib.Zlib } {
-    let v_c2: Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State> = []
-    if move c2 is .Some(s) { v_c2.push(move s) }
-    let v_c3: Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State> = []
-    if move c3 is .Some(s) { v_c3.push(move s) }
+priv fn create_w_direct_pkg_table() -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, port_zlib.Zlib } {
     let tbl = port_wave_abi.ShardPkgTable.new(WDIR_SLOT_COUNT)
     let ok = true
     if ok && !tbl.install<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, []) { ok = false }
     if ok && !tbl.install<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, []) { ok = false }
     if ok && !tbl.install<Vec<win32_bcrypt_sspi_ext.BcryptSspiExtState>>(WDIR_SLOT_BCRYPT_SSPI, []) { ok = false }
-    if ok && !tbl.install<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1, []) { ok = false }
     if ok && !tbl.install<Vec<win32_t3_crypto_sec_1.CryptoSec1State>>(WDIR_SLOT_CRYPTO_SEC_1, []) { ok = false }
-    if ok && !tbl.install<Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>>(WDIR_SLOT_CRYPTO_SEC_2, std.mem.replace(mut v_c2, [])) { ok = false }
-    if ok && !tbl.install<Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>>(WDIR_SLOT_CRYPTO_SEC_3, std.mem.replace(mut v_c3, [])) { ok = false }
     if ok && !tbl.install<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, new_wave_shared_handle_table()) { ok = false }
     if !ok {
-        if !v_c3.is_empty() { v_c3[0].destroy() }
-        if !v_c2.is_empty() { v_c2[0].destroy() }
         destroy_w_direct_table_inner(tbl)
         return 0u64
     }
@@ -228,31 +204,6 @@ priv fn claim_wdir_bcrypt_sspi(
     }
 }
 
-priv fn claim_wdir_middleware_1(
-    tbl: port_wave_abi.ShardPkgTable, va: u64,
-    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-    x0: u64, x1: u64, x2: u64, x3: u64,
-) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
-    match tbl.claim<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1, 0u64) {
-        .Claimed { lease, value } => {
-            if value.is_empty() { value.push(win32_t3_middleware_1.Middleware1State.new()) }
-            let a = win32_t3_middleware_1.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-            let out: W2CallOutcome = match win32_t3_middleware_1.dispatch_va(mut value[0], va, a) {
-                .Some(r) => if r.returns_xmm0 {
-                    .ContinueXmm { rax: r.rax, xmm0: r.xmm0 }
-                } else {
-                    .Continue(r.rax)
-                }
-                .None => .NotFound
-            }
-            tbl.release<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1, move lease, move value)
-            move out
-        }
-        .Reentrant | .Contended => .Busy("win32-t3-middleware-1")
-        .Invalid => .InitFail("win32-t3-middleware-1")
-    }
-}
-
 priv fn claim_wdir_crypto_sec_1(
     tbl: port_wave_abi.ShardPkgTable, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
@@ -270,68 +221,11 @@ priv fn claim_wdir_crypto_sec_1(
     }
 }
 
-priv fn claim_wdir_crypto_sec_2(
-    tbl: port_wave_abi.ShardPkgTable, va: u64,
-    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
-    match tbl.claim<Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>>(WDIR_SLOT_CRYPTO_SEC_2, 0u64) {
-        .Claimed { lease, value } => {
-            let ready = true
-            if value.is_empty() {
-                if (try win32_t3_crypto_sec_2.Win32T3CryptoSec2State.new()) is .Ok(st) {
-                    value.push(move st)
-                } else {
-                    ready = false
-                }
-            }
-            let out: W2CallOutcome = if ready {
-                let a = win32_t3_crypto_sec_2.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-                w2_opt_outcome(win32_t3_crypto_sec_2.dispatch_va(mut value[0], va, a))
-            } else {
-                .InitFail("win32-t3-crypto-sec-2")
-            }
-            tbl.release<Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>>(WDIR_SLOT_CRYPTO_SEC_2, move lease, move value)
-            move out
-        }
-        .Reentrant | .Contended => .Busy("win32-t3-crypto-sec-2")
-        .Invalid => .InitFail("win32-t3-crypto-sec-2")
-    }
-}
-
-priv fn claim_wdir_crypto_sec_3(
-    tbl: port_wave_abi.ShardPkgTable, va: u64,
-    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-    x0: u64, x1: u64, x2: u64, x3: u64,
-) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
-    match tbl.claim<Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>>(WDIR_SLOT_CRYPTO_SEC_3, 0u64) {
-        .Claimed { lease, value } => {
-            let ready = true
-            if value.is_empty() {
-                if (try win32_t3_crypto_sec_3.Win32T3CryptoSec3State.new()) is .Ok(st) {
-                    value.push(move st)
-                } else {
-                    ready = false
-                }
-            }
-            let out: W2CallOutcome = if ready {
-                let a = win32_t3_crypto_sec_3.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-                w2_opt_outcome(win32_t3_crypto_sec_3.dispatch_va(mut value[0], va, a))
-            } else {
-                .InitFail("win32-t3-crypto-sec-3")
-            }
-            tbl.release<Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>>(WDIR_SLOT_CRYPTO_SEC_3, move lease, move value)
-            move out
-        }
-        .Reentrant | .Contended => .Busy("win32-t3-crypto-sec-3")
-        .Invalid => .InitFail("win32-t3-crypto-sec-3")
-    }
-}
-
 priv fn dispatch_w_direct_pkg_table(
     tbl_h: u64,
     slot: u64, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-    x0: u64, x1: u64, x2: u64, x3: u64,
+    _x0: u64, _x1: u64, _x2: u64, _x3: u64,
 ) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, port_zlib.Zlib } {
     let .Some(sh) = port_wave_abi.shared_table_clone(tbl_h) else {
         return .InitFail("w-direct-closed")
@@ -342,10 +236,7 @@ priv fn dispatch_w_direct_pkg_table(
             0x15u64 => claim_wdir_crypt32_c(tbl, va, rcx, rdx, r8, r9, rsp)
             0x6Bu64 => claim_wdir_ncrypt_ext(tbl, va, rcx, rdx, r8, r9, rsp)
             0x6Cu64 => claim_wdir_bcrypt_sspi(tbl, va, rcx, rdx, r8, r9, rsp)
-            0x9Eu64 => claim_wdir_middleware_1(tbl, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
             0xA1u64 => claim_wdir_crypto_sec_1(tbl, va, rcx, rdx, r8, r9, rsp)
-            0xA2u64 => claim_wdir_crypto_sec_2(tbl, va, rcx, rdx, r8, r9, rsp)
-            0xA3u64 => claim_wdir_crypto_sec_3(tbl, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
             _ => .NotFound
         }
     }
@@ -551,33 +442,6 @@ priv fn claim_wdir_bcrypt_sspi_host(
     }
 }
 
-priv fn claim_wdir_middleware_1_host(
-    h: RunnerHandle, tbl: port_wave_abi.ShardPkgTable, va: u64,
-    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-    x0: u64, x1: u64, x2: u64, x3: u64,
-) -> W2CallOutcome needs { RunnerHostServices, RunnerBaseLayers } {
-    match tbl.claim<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1, 0u64) {
-        .Claimed { lease, value } => {
-            if value.is_empty() { value.push(win32_t3_middleware_1.Middleware1State.new()) }
-            let a = win32_t3_middleware_1.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-            let out: W2CallOutcome = provide { RunnerMiddleware1Host(share_runner_handle(h)) } {
-                match win32_t3_middleware_1.dispatch_va_with_host(mut value[0], va, a) {
-                    .Some(r) => if r.returns_xmm0 {
-                        .ContinueXmm { rax: r.rax, xmm0: r.xmm0 }
-                    } else {
-                        .Continue(r.rax)
-                    }
-                    .None => .NotFound
-                }
-            }
-            tbl.release<Vec<win32_t3_middleware_1.Middleware1State>>(WDIR_SLOT_MIDDLEWARE_1, move lease, move value)
-            move out
-        }
-        .Reentrant | .Contended => .Busy("win32-t3-middleware-1")
-        .Invalid => .InitFail("win32-t3-middleware-1")
-    }
-}
-
 priv fn claim_wdir_crypto_sec_1_host(
     h: RunnerHandle, tbl: port_wave_abi.ShardPkgTable, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
@@ -594,67 +458,6 @@ priv fn claim_wdir_crypto_sec_1_host(
         }
         .Reentrant | .Contended => .Busy("win32-t3-crypto-sec-1")
         .Invalid => .InitFail("win32-t3-crypto-sec-1")
-    }
-}
-
-priv fn claim_wdir_crypto_sec_2_host(
-    h: RunnerHandle, tbl: port_wave_abi.ShardPkgTable, va: u64,
-    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> W2CallOutcome needs { RunnerHostServices, RunnerBaseLayers } {
-    match tbl.claim<Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>>(WDIR_SLOT_CRYPTO_SEC_2, 0u64) {
-        .Claimed { lease, value } => {
-            let ready = true
-            if value.is_empty() {
-                if (try win32_t3_crypto_sec_2.Win32T3CryptoSec2State.new()) is .Ok(st) {
-                    value.push(move st)
-                } else {
-                    ready = false
-                }
-            }
-            let out: W2CallOutcome = if ready {
-                let a = win32_t3_crypto_sec_2.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-                provide { RunnerCryptoSec2Host(share_runner_handle(h)) } {
-                    w2_opt_outcome(win32_t3_crypto_sec_2.dispatch_va_with_host(mut value[0], va, a))
-                }
-            } else {
-                .InitFail("win32-t3-crypto-sec-2")
-            }
-            tbl.release<Vec<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>>(WDIR_SLOT_CRYPTO_SEC_2, move lease, move value)
-            move out
-        }
-        .Reentrant | .Contended => .Busy("win32-t3-crypto-sec-2")
-        .Invalid => .InitFail("win32-t3-crypto-sec-2")
-    }
-}
-
-priv fn claim_wdir_crypto_sec_3_host(
-    h: RunnerHandle, tbl: port_wave_abi.ShardPkgTable, va: u64,
-    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-    x0: u64, x1: u64, x2: u64, x3: u64,
-) -> W2CallOutcome needs { RunnerHostServices, RunnerBaseLayers } {
-    match tbl.claim<Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>>(WDIR_SLOT_CRYPTO_SEC_3, 0u64) {
-        .Claimed { lease, value } => {
-            let ready = true
-            if value.is_empty() {
-                if (try win32_t3_crypto_sec_3.Win32T3CryptoSec3State.new()) is .Ok(st) {
-                    value.push(move st)
-                } else {
-                    ready = false
-                }
-            }
-            let out: W2CallOutcome = if ready {
-                let a = win32_t3_crypto_sec_3.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-                provide { RunnerCryptoSec3Host(share_runner_handle(h)) } {
-                    w2_opt_outcome(win32_t3_crypto_sec_3.dispatch_va_with_host(mut value[0], va, a))
-                }
-            } else {
-                .InitFail("win32-t3-crypto-sec-3")
-            }
-            tbl.release<Vec<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>>(WDIR_SLOT_CRYPTO_SEC_3, move lease, move value)
-            move out
-        }
-        .Reentrant | .Contended => .Busy("win32-t3-crypto-sec-3")
-        .Invalid => .InitFail("win32-t3-crypto-sec-3")
     }
 }
 
@@ -857,7 +660,7 @@ priv fn dispatch_w_direct_pkg_table_with_host(
     tbl_h: u64,
     slot: u64, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-    x0: u64, x1: u64, x2: u64, x3: u64,
+    _x0: u64, _x1: u64, _x2: u64, _x3: u64,
 ) -> W2CallOutcome needs { RunnerHostServices, RunnerBaseLayers } {
     let .Some(sh) = port_wave_abi.shared_table_clone(tbl_h) else {
         return .InitFail("w-direct-closed")
@@ -926,10 +729,7 @@ priv fn dispatch_w_direct_pkg_table_with_host(
             0x15u64 => claim_wdir_crypt32_c_host(h, tbl, va, rcx, rdx, r8, r9, rsp)
             0x6Bu64 => claim_wdir_ncrypt_ext_host(h, tbl, va, rcx, rdx, r8, r9, rsp)
             0x6Cu64 => claim_wdir_bcrypt_sspi_host(h, tbl, va, rcx, rdx, r8, r9, rsp)
-            0x9Eu64 => claim_wdir_middleware_1_host(h, tbl, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
             0xA1u64 => claim_wdir_crypto_sec_1_host(h, tbl, va, rcx, rdx, r8, r9, rsp)
-            0xA2u64 => claim_wdir_crypto_sec_2_host(h, tbl, va, rcx, rdx, r8, r9, rsp)
-            0xA3u64 => claim_wdir_crypto_sec_3_host(h, tbl, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
             _ => .NotFound
         }
     }

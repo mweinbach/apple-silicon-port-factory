@@ -6,7 +6,7 @@
 /// `cryptdll.dll` registry (11 `.FnPtr` exports; `MD5{Init,Update,Final}` forward
 /// to `advapi32.dll`), guest-heap `KERB_ECRYPT` / `KERB_CHECKSUM` / `KERB_RNG`
 /// tables (16 + 16 + 1 builtins), non-cryptographic CRC-32, RFC 3961/3962
-/// composition helpers built on `win32_bcrypt.BcryptAppleFfi`, RNG callback,
+/// composition helpers built on `win32_bcrypt_abi.BcryptAppleFfi`, RNG callback,
 /// and all 16 builtin checksum callbacks (legacy MD4/DES delegate fail-closed
 /// through `CryptoSec2Host`).
 namespace win32_t3_crypto_sec_2
@@ -142,7 +142,7 @@ pub fn cd_aes_usage_constant(usage: u32, suffix: u8) -> [u8; 16] {
 }
 
 pub fn cd_aes_dk(base_key: [u8], c16: [u8; 16]) -> Option<Vec<u8>>
-    needs { win32_bcrypt.BcryptAppleFfi }
+    needs { win32_bcrypt_abi.BcryptAppleFfi }
 {
     if base_key.len() != 16u64 && base_key.len() != 32u64 { return .None }
     let derived: Vec<u8> = Vec.with_capacity(base_key.len())
@@ -159,7 +159,7 @@ pub fn cd_aes_cts_encrypt(
     key: [u8],
     iv: [u8; 16],
     pt: [u8],
-) -> Option<(Vec<u8>, [u8; 16])> needs { win32_bcrypt.BcryptAppleFfi } {
+) -> Option<(Vec<u8>, [u8; 16])> needs { win32_bcrypt_abi.BcryptAppleFfi } {
     let len = pt.len()
     if len < 16u64 { return .None }
     if len == 16u64 {
@@ -198,7 +198,7 @@ pub fn cd_aes_cts_decrypt(
     key: [u8],
     iv: [u8; 16],
     ct: [u8],
-) -> Option<(Vec<u8>, [u8; 16])> needs { win32_bcrypt.BcryptAppleFfi } {
+) -> Option<(Vec<u8>, [u8; 16])> needs { win32_bcrypt_abi.BcryptAppleFfi } {
     let len = ct.len()
     if len < 16u64 { return .None }
     if len == 16u64 {
@@ -366,7 +366,7 @@ pub fn cd_is_valid_callback(st: Win32T3CryptoSec2State, addr: u64) -> bool needs
 pub fn cd_rng_builtin_generate(
     buf_va: u64,
     len: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if len == 0u32 { return 1u64 }
     let n = len.to_u64()
     if n > CD_MAX_INPUT || !accessible_bytes(buf_va, n, true) { return 0u64 }
@@ -384,7 +384,7 @@ pub fn cd_generate_random_bits(
     mut st: Win32T3CryptoSec2State,
     buf_va: u64,
     len: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if !cd_ensure_init(mut st) { return 0u64 }
     let n = len.to_u64()
     if n > CD_MAX_INPUT || (n != 0u64 && !accessible_bytes(buf_va, n, true)) { return 0u64 }
@@ -403,7 +403,7 @@ pub fn cd_generate_random_bits(
 pub fn cd_active_random_bytes(
     mut st: Win32T3CryptoSec2State,
     len: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if len == 0u64 { return .Ok([]) }
     let tmp = state_heap_alloc(mut st, len, true)
     if tmp == 0u64 { return .Err(STATUS_INTERNAL_ERROR) }
@@ -824,7 +824,7 @@ pub fn cd_ck_hmac_md5_init_ex(
     usage: u32,
     old_mode: bool,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     let .Some(rk) = read_checked_bytes(key_va, key_len.to_u64(), CD_MAX_INPUT) else {
         return STATUS_INVALID_PARAMETER
     }
@@ -853,7 +853,7 @@ pub fn cd_ck_aes_init_ex(
     usage: u32,
     suffix: u8,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if key_len != 16u32 && key_len != 32u32 { return STATUS_INVALID_PARAMETER }
     let .Some(rk) = read_checked_bytes(key_va, key_len.to_u64(), 32u64) else {
         return STATUS_INVALID_PARAMETER
@@ -892,7 +892,7 @@ pub fn cd_ck_des_mac_init_ex2(
     key_len: u32,
     verify_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if key_len != 8u32 { return STATUS_INVALID_PARAMETER }
     let .Some(rk) = read_checked_bytes(key_va, 8u64, 8u64) else { return STATUS_INVALID_PARAMETER }
     let kx = vec_from_slice(rk.view_of())
@@ -992,7 +992,7 @@ pub fn cd_ck_finalize(
     st: Win32T3CryptoSec2State,
     ctx_h: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 { return STATUS_INVALID_PARAMETER }
     let .Some(c) = st.cd_cksums.get_view(low_u32(ctx_h)) else { return STATUS_INVALID_PARAMETER }
     let digest: Vec<u8> = match c.kind {
@@ -1056,15 +1056,15 @@ pub fn cd_ck_finalize(
 pub fn cd_ck_finish(
     mut st: Win32T3CryptoSec2State,
     ctx_ptr_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt_abi.BcryptAppleFfi, CryptoSec2Host } {
     if !accessible_bytes(ctx_ptr_va, 8u64, true) { return STATUS_INVALID_PARAMETER }
     let h = rd_u64(ctx_ptr_va)
     if h != 0u64 && h <= 0xFFFF_FFFFu64 {
         if st.cd_cksums.remove(low_u32(h)) is .Some(c) {
             let k = move c.key
             let kx = move c.key_xor
-            win32_bcrypt.secure_zero(mut k)
-            win32_bcrypt.secure_zero(mut kx)
+            win32_bcrypt_abi.secure_zero(mut k)
+            win32_bcrypt_abi.secure_zero(mut kx)
         }
     }
     wr_u64(ctx_ptr_va, 0u64)

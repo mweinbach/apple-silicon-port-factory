@@ -43,7 +43,7 @@ priv fn t_call(
     mut st: Middleware1State,
     name: str,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
     let .Some(r) = dispatch_by_name(mut st, name, a) else {
         assert false
         return DispatchResult.default()
@@ -55,7 +55,7 @@ priv fn t_call_host(
     mut st: Middleware1State,
     name: str,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, Middleware1Host } {
     let .Some(r) = dispatch_by_name_with_host(mut st, name, a) else {
         assert false
         return DispatchResult.default()
@@ -158,7 +158,7 @@ test "register_exports preserves concrete FnPtr/DataPtr and upgrades WineStub/Fo
 // ---------------------------------------------------------------------------
 
 test "lz4 compress, decompress, overlapping match, and error paths" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
         let st = new()
         assert data_exports(st).len() == 0u64
         assert t_call(mut st, "LZ4_versionNumber", Win64Args.default()).rax == 10904u64
@@ -205,7 +205,7 @@ test "lz4 compress, decompress, overlapping match, and error paths" {
 // ---------------------------------------------------------------------------
 
 test "zlib1 and v8_zlib deflate/inflate streaming, gzip header, and adler32" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
         let st = new()
         let ver_va = t_call(mut st, "zlibVersion", Win64Args.default()).rax
         assert ver_va != 0u64
@@ -221,7 +221,7 @@ test "zlib1 and v8_zlib deflate/inflate streaming, gzip header, and adler32" {
         let a0 = t_call(mut st, "Cr_z_adler32", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).rax
         assert a0 == 1u64
         let a1 = t_call(mut st, "Cr_z_adler32", Win64Args.from_regs(1u64, in_va, tlen, 0u64, 0u64)).rax
-        assert a1 == port_zlib.adler32(tbytes.view_of()).to_u64()
+        assert a1 == port_zlib_abi.adler32(tbytes.view_of()).to_u64()
 
         let bound = t_call(mut st, "Cr_z_compressBound", Win64Args.from_regs(tlen, 0, 0, 0, 0)).rax
         assert bound > tlen
@@ -330,7 +330,7 @@ priv fn t_build_identity_pa19(old: [u8]) -> Vec<u8> {
 }
 
 test "mspatcha CRC32 signatures, normalization, and PA19 + msdelta PA19/fail-closed" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
         let st = new()
         let data = std.bytes.of_str("123456789")
         let d_va = t_alloc(mut st, 16u64)
@@ -416,7 +416,7 @@ test "mspatcha CRC32 signatures, normalization, and PA19 + msdelta PA19/fail-clo
 // ---------------------------------------------------------------------------
 
 test "cabinet version, MSZIP compression API, and Extract/DeleteExtractedFiles fail-closed" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
         let st = new()
         let v_va = t_call(mut st, "GetDllVersion", Win64Args.default()).rax
         assert guest_rd_cstr_opt(v_va) == .Some("10.0.19041.1")
@@ -571,7 +571,7 @@ priv layer MockCabHost: Middleware1Host {
 }
 
 test "cabinet Extract fills FILELIST, rejects traversal, and DeleteExtractedFiles cleans up" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib, MockCabHost } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib, MockCabHost } {
         let st = new()
         let sess = t_alloc(mut st, 824u64)
         let _ = guest_wr_i32(sess + 28u64, EXTRACT_FILLFILELIST | EXTRACT_EXTRACTFILES)
@@ -604,7 +604,7 @@ test "cabinet Extract fills FILELIST, rejects traversal, and DeleteExtractedFile
 // ---------------------------------------------------------------------------
 
 test "cohtml_icuuc Locale, UnicodeString, BreakIterator fallback, and UBiDi" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
         let st = new()
         let loc = t_alloc(mut st, 64u64)
         let lang = t_write_cstr(mut st, "en")
@@ -665,7 +665,7 @@ test "cohtml_icuuc Locale, UnicodeString, BreakIterator fallback, and UBiDi" {
 // ---------------------------------------------------------------------------
 
 test "physx3common PxCollection, getWorldBounds, pointDistance, overlap, and raycast" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
         let st = new()
         let col = t_call(mut st, r"?PxCreateCollection@@YAPEAVPxCollection@physx@@XZ", Win64Args.default()).rax
         assert col != 0u64
@@ -767,7 +767,7 @@ test "physx3common PxCollection, getWorldBounds, pointDistance, overlap, and ray
 }
 
 test "cabinet raw MSZIP, cohtml singletons/fromUTF8/memfuncs, and msdelta/mspatcha extra entry points" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    provide { port_guest_mem.GuestMemSys, port_zlib_abi.Zlib } {
         let st = new()
         // Raw MSZIP roundtrip.
         let hc_va = t_alloc(mut st, 8u64)

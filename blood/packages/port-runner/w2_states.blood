@@ -26,8 +26,6 @@ priv struct W2DataEntry {
 /// and destroyed on any early exit.
 priv struct W2InitBundle {
     crt_residual: Option<win32_crt_residual_ext.CrtResidualState>
-    crypto_sec_2: Option<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>
-    crypto_sec_3: Option<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>
     shard_handles: [u64; 19]
     shard_loaded_mask: u32
     shard_exports: Vec<CachedShardExports>
@@ -37,8 +35,6 @@ priv struct W2InitBundle {
 priv fn empty_w2_init_bundle() -> W2InitBundle {
     W2InitBundle {
         crt_residual: .None
-        crypto_sec_2: .None
-        crypto_sec_3: .None
         shard_handles: [0u64; 19]
         shard_loaded_mask: 0u32
         shard_exports: []
@@ -59,8 +55,6 @@ priv fn destroy_w2_init_bundle(
     b.shard_loaded_mask = 0u32
     destroy_w45_handles(sh)
     b.shard_exports.clear()
-    if std.mem.take(mut b.crypto_sec_3) is .Some(st) { st.destroy() }
-    if std.mem.take(mut b.crypto_sec_2) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.crt_residual) is .Some(st) { st.destroy() }
     b.direct_data_entries.clear()
 }
@@ -195,9 +189,7 @@ priv fn create_shard_table_from_bundle(
     win32_bcrypt.BcryptAppleFfi,
     port_zlib.Zlib,
 } {
-    let c2 = std.mem.take(mut b.crypto_sec_2)
-    let c3 = std.mem.take(mut b.crypto_sec_3)
-    let direct_h = create_w_direct_pkg_table(move c2, move c3)
+    let direct_h = create_w_direct_pkg_table()
     if direct_h == 0u64 {
         return .None
     }

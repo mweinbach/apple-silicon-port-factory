@@ -6,7 +6,7 @@
 /// Shared Win32/NTSTATUS/HRESULT constants, checked/wrapping arithmetic,
 /// unaligned-safe `port_guest_mem` (`align 1`) accessors, disjoint output
 /// batch validation, UTF-16/ANSI/UNICODE_STRING/MULTI_SZ helpers, RFC 4648
-/// Base64 encoding/decoding, and `win32_bcrypt.BcryptAppleFfi` wrappers
+/// Base64 encoding/decoding, and `win32_bcrypt_abi.BcryptAppleFfi` wrappers
 /// (zero `std.crypto`, zero `pkg/tls`, zero hand-rolled crypto primitives).
 namespace win32_t3_crypto_sec_2
 
@@ -660,7 +660,7 @@ pub fn base64_decode(input: str) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// `win32_bcrypt.BcryptAppleFfi` wrappers (Apple CommonCrypto + arc4random_buf)
+// `win32_bcrypt_abi.BcryptAppleFfi` wrappers (Apple CommonCrypto + arc4random_buf)
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -684,85 +684,85 @@ pub fn DigestAlg.len(d: DigestAlg) -> u64 {
 
 priv fn DigestAlg.shim(d: DigestAlg) -> i32 {
     match d {
-        .Md5 => win32_bcrypt.SHIM_HASH_MD5
-        .Sha1 => win32_bcrypt.SHIM_HASH_SHA1
-        .Sha256 => win32_bcrypt.SHIM_HASH_SHA256
-        .Sha384 => win32_bcrypt.SHIM_HASH_SHA384
-        .Sha512 => win32_bcrypt.SHIM_HASH_SHA512
+        .Md5 => win32_bcrypt_abi.SHIM_HASH_MD5
+        .Sha1 => win32_bcrypt_abi.SHIM_HASH_SHA1
+        .Sha256 => win32_bcrypt_abi.SHIM_HASH_SHA256
+        .Sha384 => win32_bcrypt_abi.SHIM_HASH_SHA384
+        .Sha512 => win32_bcrypt_abi.SHIM_HASH_SHA512
     }
 }
 
-pub fn crypto_random_bytes(len: u64) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+pub fn crypto_random_bytes(len: u64) -> Option<Vec<u8>> needs { win32_bcrypt_abi.BcryptAppleFfi } {
     if len == 0u64 { return .Some([]) }
     if len > 0xFFFF_FFFFu64 { return .None }
     let out = Vec.zeroed_u8(len)
-    if win32_bcrypt.BcryptAppleFfi.random(mut out, len.to_u32()) != win32_bcrypt.SHIM_OK {
+    if win32_bcrypt_abi.BcryptAppleFfi.random(mut out, len.to_u32()) != win32_bcrypt_abi.SHIM_OK {
         return .None
     }
     .Some(move out)
 }
 
 pub fn crypto_hash(d: DigestAlg, data: [u8]) -> Option<Vec<u8>>
-    needs { win32_bcrypt.BcryptAppleFfi }
+    needs { win32_bcrypt_abi.BcryptAppleFfi }
 {
     if data.len() > 0xFFFF_FFFFu64 { return .None }
     let dummy: [u8; 1] = [0u8]
     let h: u64 = 0u64
-    if win32_bcrypt.BcryptAppleFfi.hash_create(d.shim(), 0i32, 0i32, dummy, 0u32, mut h)
-        != win32_bcrypt.SHIM_OK
+    if win32_bcrypt_abi.BcryptAppleFfi.hash_create(d.shim(), 0i32, 0i32, dummy, 0u32, mut h)
+        != win32_bcrypt_abi.SHIM_OK
     {
         return .None
     }
     let ok = true
     if data.len() > 0u64 {
-        if win32_bcrypt.BcryptAppleFfi.hash_update(h, data, data.len().to_u32())
-            != win32_bcrypt.SHIM_OK
+        if win32_bcrypt_abi.BcryptAppleFfi.hash_update(h, data, data.len().to_u32())
+            != win32_bcrypt_abi.SHIM_OK
         {
             ok = false
         }
     }
     let out = Vec.zeroed_u8(d.len())
     if ok {
-        if win32_bcrypt.BcryptAppleFfi.hash_finish(h, mut out, d.len().to_u32())
-            != win32_bcrypt.SHIM_OK
+        if win32_bcrypt_abi.BcryptAppleFfi.hash_finish(h, mut out, d.len().to_u32())
+            != win32_bcrypt_abi.SHIM_OK
         {
             ok = false
         }
     }
-    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    let _ = win32_bcrypt_abi.BcryptAppleFfi.hash_destroy(h)
     if !ok { return .None }
     .Some(move out)
 }
 
 pub fn crypto_hmac(d: DigestAlg, key: [u8], data: [u8]) -> Option<Vec<u8>>
-    needs { win32_bcrypt.BcryptAppleFfi }
+    needs { win32_bcrypt_abi.BcryptAppleFfi }
 {
     if key.len() > 0xFFFF_FFFFu64 || data.len() > 0xFFFF_FFFFu64 { return .None }
     let dummy: [u8; 1] = [0u8]
     let kref: [u8] = if key.is_empty() { dummy } else { key }
     let h: u64 = 0u64
-    if win32_bcrypt.BcryptAppleFfi.hash_create(d.shim(), 1i32, 0i32, kref, key.len().to_u32(), mut h)
-        != win32_bcrypt.SHIM_OK
+    if win32_bcrypt_abi.BcryptAppleFfi.hash_create(d.shim(), 1i32, 0i32, kref, key.len().to_u32(), mut h)
+        != win32_bcrypt_abi.SHIM_OK
     {
         return .None
     }
     let ok = true
     if data.len() > 0u64 {
-        if win32_bcrypt.BcryptAppleFfi.hash_update(h, data, data.len().to_u32())
-            != win32_bcrypt.SHIM_OK
+        if win32_bcrypt_abi.BcryptAppleFfi.hash_update(h, data, data.len().to_u32())
+            != win32_bcrypt_abi.SHIM_OK
         {
             ok = false
         }
     }
     let out = Vec.zeroed_u8(d.len())
     if ok {
-        if win32_bcrypt.BcryptAppleFfi.hash_finish(h, mut out, d.len().to_u32())
-            != win32_bcrypt.SHIM_OK
+        if win32_bcrypt_abi.BcryptAppleFfi.hash_finish(h, mut out, d.len().to_u32())
+            != win32_bcrypt_abi.SHIM_OK
         {
             ok = false
         }
     }
-    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    let _ = win32_bcrypt_abi.BcryptAppleFfi.hash_destroy(h)
     if !ok { return .None }
     .Some(move out)
 }
@@ -772,15 +772,15 @@ pub fn crypto_pbkdf2_sha1(
     salt: [u8],
     iters: u32,
     out_len: u64,
-) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+) -> Option<Vec<u8>> needs { win32_bcrypt_abi.BcryptAppleFfi } {
     if iters == 0u32 || out_len == 0u64 || out_len > 0xFFFF_FFFFu64 { return .None }
     if password.len() > 0xFFFF_FFFFu64 || salt.len() > 0xFFFF_FFFFu64 { return .None }
     let dummy: [u8; 1] = [0u8]
     let pref: [u8] = if password.is_empty() { dummy } else { password }
     let sref: [u8] = if salt.is_empty() { dummy } else { salt }
     let out = Vec.zeroed_u8(out_len)
-    let rc = win32_bcrypt.BcryptAppleFfi.pbkdf2(
-        win32_bcrypt.SHIM_HASH_SHA1,
+    let rc = win32_bcrypt_abi.BcryptAppleFfi.pbkdf2(
+        win32_bcrypt_abi.SHIM_HASH_SHA1,
         pref,
         password.len().to_u32(),
         sref,
@@ -789,7 +789,7 @@ pub fn crypto_pbkdf2_sha1(
         mut out,
         out_len.to_u32(),
     )
-    if rc != win32_bcrypt.SHIM_OK { return .None }
+    if rc != win32_bcrypt_abi.SHIM_OK { return .None }
     .Some(move out)
 }
 
@@ -797,23 +797,23 @@ pub fn crypto_aes_ecb_block(
     encrypt: bool,
     key: [u8],
     block: [u8; 16],
-) -> Option<[u8; 16]> needs { win32_bcrypt.BcryptAppleFfi } {
+) -> Option<[u8; 16]> needs { win32_bcrypt_abi.BcryptAppleFfi } {
     if key.len() != 16u64 && key.len() != 32u64 { return .None }
     let h: u64 = 0u64
-    if win32_bcrypt.BcryptAppleFfi.cipher_create(
-        win32_bcrypt.SHIM_CIPHER_AES,
-        win32_bcrypt.SHIM_MODE_ECB,
+    if win32_bcrypt_abi.BcryptAppleFfi.cipher_create(
+        win32_bcrypt_abi.SHIM_CIPHER_AES,
+        win32_bcrypt_abi.SHIM_MODE_ECB,
         key,
         key.len().to_u32(),
         mut h,
-    ) != win32_bcrypt.SHIM_OK
+    ) != win32_bcrypt_abi.SHIM_OK
     {
         return .None
     }
     let iv: [u8; 1] = [0u8]
     let out: [u8; 16] = [0u8; 16]
     let out_len: u32 = 0u32
-    let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+    let rc = win32_bcrypt_abi.BcryptAppleFfi.cipher_crypt(
         h,
         if encrypt { 1i32 } else { 0i32 },
         0i32,
@@ -826,7 +826,7 @@ pub fn crypto_aes_ecb_block(
         16u32,
         mut out_len,
     )
-    let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(h)
-    if rc != win32_bcrypt.SHIM_OK || out_len != 16u32 { return .None }
+    let _ = win32_bcrypt_abi.BcryptAppleFfi.cipher_destroy(h)
+    if rc != win32_bcrypt_abi.SHIM_OK || out_len != 16u32 { return .None }
     .Some(out)
 }
