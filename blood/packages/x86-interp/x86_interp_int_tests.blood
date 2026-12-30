@@ -641,6 +641,40 @@ test "shifts and rotates count zero masking flags and double shifts" {
         cpu.write_gpr(.AX, 0x8000u64)
         assert step(mut cpu, mk3(.Shrd, op_r(.AX), op_r(.BX), op_i8(16u8)), ctx)? == .Step
         assert cpu.read_gpr(.AX) == 0x2222u64 && cpu.cf
+
+        // Masked zero CL counts (0, 32 for 32-bit, 64 for 64-bit) preserve flags
+        // and still zero-extend a 32-bit GPR destination.
+        for c in [0u64, 32u64, 0xE0u64] {
+            cpu.write_gpr(.RAX, 0xDEAD_BEEF_1234_5678u64)
+            cpu.write_gpr(.RBX, 0xFFFF_FFFFu64)
+            cpu.write_gpr(.RCX, c)
+            cpu.cf = true; cpu.of = true; cpu.zf = true; cpu.sf = false
+            assert step(mut cpu, mk3(.Shld, op_r(.EAX), op_r(.EBX), op_r(.CL)), ctx)? == .Step
+            assert cpu.read_gpr(.RAX) == 0x0000_0000_1234_5678u64
+            assert cpu.cf && cpu.of && cpu.zf && !cpu.sf
+        }
+        for c in [0u64, 64u64, 0xC0u64] {
+            cpu.write_gpr(.RAX, 0xDEAD_BEEF_1234_5678u64)
+            cpu.write_gpr(.RBX, 0xFFFF_FFFF_FFFF_FFFFu64)
+            cpu.write_gpr(.RCX, c)
+            cpu.cf = false; cpu.of = true; cpu.zf = false; cpu.sf = true
+            assert step(mut cpu, mk3(.Shrd, op_r(.RAX), op_r(.RBX), op_r(.CL)), ctx)? == .Step
+            assert cpu.read_gpr(.RAX) == 0xDEAD_BEEF_1234_5678u64
+            assert !cpu.cf && cpu.of && !cpu.zf && cpu.sf
+        }
+        // Extreme valid counts (31/63) and 1-bit SHRD OF.
+        cpu.write_gpr(.RAX, 0x0000_0003u64)
+        cpu.write_gpr(.RBX, 0x0000_0002u64)
+        assert step(mut cpu, mk3(.Shld, op_r(.EAX), op_r(.EBX), op_i8(31u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x8000_0001u64 && cpu.cf
+        cpu.write_gpr(.RAX, 0x4000_0000_0000_0000u64)
+        cpu.write_gpr(.RBX, 0x0000_0000_0000_0000u64)
+        assert step(mut cpu, mk3(.Shrd, op_r(.RAX), op_r(.RBX), op_i8(63u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64 && cpu.cf && cpu.zf
+        cpu.write_gpr(.RAX, 0x0000_0000_0000_0002u64)
+        cpu.write_gpr(.RBX, 0x0000_0000_0000_0001u64)
+        assert step(mut cpu, mk3(.Shrd, op_r(.RAX), op_r(.RBX), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x8000_0000_0000_0001u64 && !cpu.cf && cpu.of
     }
 }
 

@@ -151,6 +151,21 @@ test "fast_op expanded scalar and simd parity with x86_interp" {
         let _ = ext_assert_parity(code, [0x48u8, 0xD3u8, 0xC8u8], base, K_ROR_RC, true)?
         let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xA4u8, 0xC8u8, 0x0Cu8], base, K_SHLD_R, true)?
         let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xADu8, 0xC8u8], base, K_SHRD_R, true)?
+        for c in [0u64, 1u64, 15u64, 16u64, 31u64, 32u64, 63u64, 64u64] {
+            let dcpu = base.clone()
+            dcpu.write_gpr(.RAX, 0x8123_4567_89AB_CDEFu64)
+            dcpu.write_gpr(.RBX, 0x7FED_CBA9_7654_3211u64)
+            dcpu.write_gpr(.RCX, c)
+            dcpu.cf = true; dcpu.of = true; dcpu.zf = true
+            let _ = ext_assert_parity(code, [0x0Fu8, 0xA5u8, 0xD8u8], dcpu, K_SHLD_R, true)? // shld eax, ebx, cl
+            let _ = ext_assert_parity(code, [0x0Fu8, 0xADu8, 0xD8u8], dcpu, K_SHRD_R, true)? // shrd eax, ebx, cl
+            let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xA5u8, 0xD8u8], dcpu, K_SHLD_R, true)? // shld rax, rbx, cl
+            let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xADu8, 0xD8u8], dcpu, K_SHRD_R, true)? // shrd rax, rbx, cl
+            if c <= 16u64 {
+                let _ = ext_assert_parity(code, [0x66u8, 0x0Fu8, 0xA5u8, 0xD8u8], dcpu, K_SHLD_R, true)? // shld ax, bx, cl
+                let _ = ext_assert_parity(code, [0x66u8, 0x0Fu8, 0xADu8, 0xD8u8], dcpu, K_SHRD_R, true)? // shrd ax, bx, cl
+            }
+        }
 
         // MUL / IMUL1 / DIV / IDIV (incl. zero & overflow).
         let _ = ext_assert_parity(code, [0x48u8, 0xF7u8, 0xE3u8], base, K_MUL1, true)?

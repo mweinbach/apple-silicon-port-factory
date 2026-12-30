@@ -3614,3 +3614,66 @@ test "g4p burst tail returns StepLimit without bailout or interp step and exact 
         }
     }
 }
+
+test "parity shld shrd with live flags across masked cl counts" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+        // Snippets take (rcx=count, rdx=dst, r8=src), run SHLD/SHRD on eax/rax (src=r8d/r8),
+        // materialize CF/OF/ZF/SF into r9/r10/r11/rsi so flags are live-out, then `ret`.
+        let pro: [u8; 3] = [0x48u8, 0x89u8, 0xD0u8] // mov rax, rdx
+        let epi: [u8; 16] = [
+            0x41u8, 0x0Fu8, 0x92u8, 0xC1u8, // setc r9b
+            0x41u8, 0x0Fu8, 0x90u8, 0xC2u8, // seto r10b
+            0x41u8, 0x0Fu8, 0x94u8, 0xC3u8, // setz r11b
+            0x40u8, 0x0Fu8, 0x98u8, 0xC6u8, // sets sil
+        ]
+        // 0: shld eax, r8d, cl (44 0f a5 c0); 1: shrd eax, r8d, cl (44 0f ad c0)
+        // 2: shld rax, r8, cl  (4c 0f a5 c0); 3: shrd rax, r8, cl  (4c 0f ad c0)
+        let ops: [[u8; 4]; 4] = [
+            [0x44u8, 0x0Fu8, 0xA5u8, 0xC0u8],
+            [0x44u8, 0x0Fu8, 0xADu8, 0xC0u8],
+            [0x4Cu8, 0x0Fu8, 0xA5u8, 0xC0u8],
+            [0x4Cu8, 0x0Fu8, 0xADu8, 0xC0u8],
+        ]
+        let eng_i = x86_exec.ExecEngine.new()
+        defer { let _ = try eng_i.close() }
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_j.destroy_jit() }
+            for k in 0u64..4u64 {
+                let rip = code_pg + k * 0x40u64
+                let seq: Vec<u8> = []
+                push_bytes(mut seq, pro)
+                push_bytes(mut seq, ops[k])
+                push_bytes(mut seq, epi)
+                seq.push(0xC3u8)
+                port_guest_mem.write_from(rip, seq.view_of())?
+                for c in [0u64, 1u64, 15u64, 31u64, 32u64, 63u64, 64u64, 0xE0u64] {
+                    let ci = x86_cpu.Cpu.new()
+                    let cj = x86_cpu.Cpu.new()
+                    ci.write_gpr(.RSP, rsp_top); cj.write_gpr(.RSP, rsp_top)
+                    ci.cf = true; ci.of = true; ci.zf = true; ci.sf = false
+                    cj.cf = true; cj.of = true; cj.zf = true; cj.sf = false
+                    let args = x86_exec.GuestArgs.regs(c, 0xC123_4567_89AB_CDEFu64, 0x7FED_CBA9_7654_3211u64, 0u64)
+                    let ri = eng_i.call_guest_no_hooks(mut ci, rip, clone_args(args), 64u64)?
+                    let rj = eng_j.call_guest_jit_no_hooks(mut cj, rip, args, 64u64)?
+                    assert ri == rj
+                    assert_cpu_arch_eq(ci, cj)
+                    assert eng_j.last_jit_stats().bailouts == 0u64
+                }
+            }
+        }
+    }
+}
