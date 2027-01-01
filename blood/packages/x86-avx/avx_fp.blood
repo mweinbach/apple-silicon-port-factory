@@ -1924,13 +1924,27 @@ priv fn exec_avx_fp(
             let lo = Xmm.zero()
             for i in 0u64..4u64 {
                 let x = xmm_get_u32(s.lo_xmm(), i)
-                lo = xmm_set_u32(lo, i, if is_rsqrt { fp_rsqrt32(x, mxcsr) } else { fp_rcp32(x, mxcsr) })
+                let rv = if cfg.use_rpres {
+                    if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(x) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(x) }
+                } else if is_rsqrt {
+                    fp_rsqrt32(x, mxcsr)
+                } else {
+                    fp_rcp32(x, mxcsr)
+                }
+                lo = xmm_set_u32(lo, i, rv)
             }
             let hi = Xmm.zero()
             if w.is_256() {
                 for i in 0u64..4u64 {
                     let x = xmm_get_u32(s.hi_xmm(), i)
-                    hi = xmm_set_u32(hi, i, if is_rsqrt { fp_rsqrt32(x, mxcsr) } else { fp_rcp32(x, mxcsr) })
+                    let rv = if cfg.use_rpres {
+                        if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(x) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(x) }
+                    } else if is_rsqrt {
+                        fp_rsqrt32(x, mxcsr)
+                    } else {
+                        fp_rcp32(x, mxcsr)
+                    }
+                    hi = xmm_set_u32(hi, i, rv)
                 }
             }
             write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
@@ -1942,7 +1956,14 @@ priv fn exec_avx_fp(
             let b_opt = read_xmm_or_mem32(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
             let .Some(b) = b_opt else { return .Unimplemented }
             let mxcsr = cpu.mxcsr()
-            let r = if mn == .Vrsqrtss { fp_rsqrt32(b, mxcsr) } else { fp_rcp32(b, mxcsr) }
+            let is_rsqrt = mn == .Vrsqrtss
+            let r = if cfg.use_rpres {
+                if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(b) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(b) }
+            } else if is_rsqrt {
+                fp_rsqrt32(b, mxcsr)
+            } else {
+                fp_rcp32(b, mxcsr)
+            }
             write_xmm_vex(mut cpu, d, xmm_set_u32(read_xmm(cpu, s1), 0u64, r))
             .Handled
         }

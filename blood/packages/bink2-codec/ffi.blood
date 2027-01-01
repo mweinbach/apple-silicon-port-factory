@@ -1,0 +1,120 @@
+namespace bink2_codec
+
+/// Clean-room ARM64 NEON DSP service backed by `native/bink2_neon.c`.
+///
+/// Zero-capability and framework-free (`caps: []`, linked via `common: Link` so
+/// both macOS and `ios-arm64` staticlibs compile it). Consumers with
+/// `Dep { name: "bink2_codec", allow_ffi: true }` wire this service explicitly
+/// via `provide { bink2_codec.Bink2NeonFfi } { ... }`.
+///
+/// Each transform returns `1i32` on little-endian AArch64 NEON and `0i32` on
+/// other targets (averages return `-1i32`), so `dsp.blood` falls back to its
+/// bit-exact pure-Blood scalar routines in a single call.
+pub shareable extern service Bink2NeonFfi {
+    fn available() -> i32 = "aspf_bink2_neon_available"
+    fn idct8x8(
+        @ptr coeffs: [i16],
+        coeffs_off: u64,
+        @ptr mut out: [i16],
+        out_off: u64,
+        out_stride: u64,
+    ) -> i32 = "aspf_bink2_idct8x8"
+    fn idct8x8_dc(
+        dc: i16,
+        @ptr mut out: [i16],
+        out_off: u64,
+        out_stride: u64,
+    ) -> i32 = "aspf_bink2_idct8x8_dc"
+    fn clamp_store_16x8(
+        @ptr mut dst: [u8],
+        dst_off: u64,
+        dst_stride: u64,
+        @ptr src: [i16],
+        src_off: u64,
+        src_stride: u64,
+    ) -> i32 = "aspf_bink2_clamp_store_16x8"
+    fn add_clamp_16x8(
+        @ptr mut dst: [u8],
+        dst_off: u64,
+        dst_stride: u64,
+        @ptr res: [i16],
+        res_off: u64,
+        res_stride: u64,
+        @ptr pred: [u8],
+        pred_off: u64,
+        pred_stride: u64,
+    ) -> i32 = "aspf_bink2_add_clamp_16x8"
+    fn copy_block(
+        @ptr src: [u8],
+        src_off: u64,
+        src_stride: u64,
+        @ptr mut dst: [u8],
+        dst_off: u64,
+        dst_stride: u64,
+        w: u32,
+        h: u32,
+    ) -> i32 = "aspf_bink2_copy_block"
+    fn mc_luma_16x16_interior(
+        @ptr src: [u8],
+        src_off: u64,
+        src_stride: u64,
+        @ptr mut dst: [u8],
+        dst_off: u64,
+        dst_stride: u64,
+        mode: u32,
+    ) -> i32 = "aspf_bink2_mc_luma_16x16_interior"
+    fn mc_chroma_8x8_interior(
+        @ptr src: [u8],
+        src_off: u64,
+        src_stride: u64,
+        @ptr mut dst: [u8],
+        dst_off: u64,
+        dst_stride: u64,
+        dx: u32,
+        dy: u32,
+    ) -> i32 = "aspf_bink2_mc_chroma_8x8_interior"
+    fn smooth_dc_block(
+        @ptr above: [u16],
+        @ptr curr: [u16],
+        @ptr below: [u16],
+        k: u64,
+        thresh: i16,
+        @ptr mut dst: [u8],
+        block_off: u64,
+        dst_stride: u64,
+    ) -> i32 = "aspf_bink2_smooth_dc_block"
+    fn deblock_vert_8(
+        @ptr mut dst: [u8],
+        dst_off: u64,
+        dst_stride: u64,
+        weight_mask: u32,
+    ) -> i32 = "aspf_bink2_deblock_vert_8"
+    fn deblock_horiz_16(
+        @ptr mut dst: [u8],
+        dst_off: u64,
+        dst_stride: u64,
+        left_mask: u32,
+        right_mask: u32,
+    ) -> i32 = "aspf_bink2_deblock_horiz_16"
+    fn smooth_inter_vert(
+        @ptr mut buf: [i16],
+        off: u64,
+        stride: u64,
+        mask: u32,
+    ) -> i32 = "aspf_bink2_smooth_inter_vert"
+    fn avg_8x8_pavgb(
+        @ptr src: [u8],
+        off: u64,
+        stride: u64,
+    ) -> i32 = "aspf_bink2_avg_8x8_pavgb"
+    fn avg_16x8_pavgb_packed(
+        @ptr src: [u8],
+        off: u64,
+        stride: u64,
+    ) -> i32 = "aspf_bink2_avg_16x8_pavgb_packed"
+}
+
+/// Return `true` when ARM64 NEON Bink 2 DSP acceleration is compiled in.
+pub fn neon_available() -> bool needs { Bink2NeonFfi } {
+    Bink2NeonFfi.available() != 0i32
+}

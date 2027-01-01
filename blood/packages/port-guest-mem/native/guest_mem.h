@@ -66,7 +66,8 @@ enum {
     ASPF_CPU_FEAT_FLAGM  = 1u << 9,
     ASPF_CPU_FEAT_FLAGM2 = 1u << 10,
     ASPF_CPU_FEAT_I8MM   = 1u << 11,
-    ASPF_CPU_FEAT_SHA3   = 1u << 12
+    ASPF_CPU_FEAT_SHA3   = 1u << 12,
+    ASPF_CPU_FEAT_RPRES  = 1u << 13
 };
 
 // ---------------------------------------------------------------------------
@@ -377,6 +378,13 @@ uint64_t aspf_asm_call_jit(uint64_t code_addr, uint64_t cpu_addr);
 
 // Probe host ARM64 optional CPU features once (ASPF_CPU_FEAT_* bitmask).
 uint32_t aspf_cpu_features(void);
+
+// Evaluate ARMv8.7 FEAT_RPRES 12-bit reciprocal / reciprocal-sqrt estimate on
+// one IEEE-754 binary32 lane under FPCR.AH=1 (saving and restoring host FPCR
+// when FPCR != 0x2). Matches JIT `frecpe`/`frsqrte` under `hw_fpcr && AFP && RPRES`
+// bit-for-bit without mutating host FPCR.
+uint32_t aspf_cpu_rpres_rcp_f32(uint32_t bits);
+uint32_t aspf_cpu_rpres_rsqrt_f32(uint32_t bits);
 
 // Fast leaf call with a zero-initialized 16-byte (2 x u64) stack scratch buffer
 // passed in `frame->gpr[out_gpr]` (when `out_gpr < 8`), copied back to `out0`/`out1`

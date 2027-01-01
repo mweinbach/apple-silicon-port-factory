@@ -335,17 +335,23 @@ priv fn p1e_run_suite(
         off += ((clen + 15u64) / 16u64) * 16u64
     }
 
+    let need_rpres = port_guest_mem.CPU_FEAT_AFP | port_guest_mem.CPU_FEAT_RPRES
+    let eff_ctx = ctx
+    if hw_fpcr && (cpu_feats & need_rpres) == need_rpres {
+        eff_ctx.use_rpres = true
+    }
+
     let u_opts = x86_jit.JitOptions.default()
     u_opts.cpu_feats = cpu_feats
     u_opts.hw_fpcr = hw_fpcr
     u_opts.tso = tso
     u_opts.exact_nan = exact_nan
-    p1e_assert_mode(cases, entries.view_of(), scratch_pg, stack_pg, ps, cpu_buf, mut arena, u_opts, "unpinned", ctx)?
+    p1e_assert_mode(cases, entries.view_of(), scratch_pg, stack_pg, ps, cpu_buf, mut arena, u_opts, "unpinned", eff_ctx)?
 
     let p_opts = u_opts
     p_opts.pin_regs = true
     p_opts.use_stubs = true
-    p1e_assert_mode(cases, entries.view_of(), scratch_pg, stack_pg, ps, cpu_buf, mut arena, p_opts, "pinned", ctx)?
+    p1e_assert_mode(cases, entries.view_of(), scratch_pg, stack_pg, ps, cpu_buf, mut arena, p_opts, "pinned", eff_ctx)?
 }
 
 priv fn p1e_default_ctx(tso: bool) -> x86_interp.InterpCtx {

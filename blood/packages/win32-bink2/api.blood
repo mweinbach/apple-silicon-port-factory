@@ -1873,7 +1873,7 @@ priv fn decode_frame_inner(
     mut state: Bink2State,
     mut inst: BinkInstance,
     t_now_us: u64,
-) -> (bool, str, u64) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
+) -> (bool, str, u64) needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let cur_frame = std.num.max(inst.frame_num, 1u32)
     if inst.last_decoded_frame == cur_frame {
         return (true, "", 0u64)
@@ -2179,7 +2179,7 @@ priv fn decode_frame_inner(
 priv fn decode_frame_with_timing(
     mut state: Bink2State,
     mut inst: BinkInstance,
-) -> (bool, str) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
+) -> (bool, str) needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let t0 = now_elapsed_us(mut state)
     let (ok, err_msg, audio_us) = decode_frame_inner(mut state, mut inst, t0)
     let t1 = now_elapsed_us(mut state)
@@ -2203,7 +2203,7 @@ priv fn decode_frame_with_timing(
 pub fn bink_do_frame_with_hooks(
     mut state: Bink2State,
     hbink: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let .Some((idx, inst)) = take_bink(mut state, hbink) else {
         set_error(mut state, "Invalid Bink handle.")
         return 1i32
@@ -2221,7 +2221,7 @@ pub fn bink_do_frame_with_hooks(
 }
 
 /// `BinkDoFrame(hbink)` — returns `0` on success, `1` on error/skipped.
-pub fn bink_do_frame(mut state: Bink2State, hbink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn bink_do_frame(mut state: Bink2State, hbink: u64) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi } {
     provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard } {
         bink_do_frame_with_hooks(mut state, hbink)
     }
@@ -2232,7 +2232,7 @@ pub fn bink_do_frame_plane_with_hooks(
     mut state: Bink2State,
     hbink: u64,
     which_planes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     if !state.is_live_bink(hbink) {
         set_error(mut state, "Invalid Bink handle.")
         return 1i32
@@ -2248,7 +2248,7 @@ pub fn bink_do_frame_plane(
     mut state: Bink2State,
     hbink: u64,
     which_planes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi } {
     provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard } {
         bink_do_frame_plane_with_hooks(mut state, hbink, which_planes)
     }
@@ -2262,7 +2262,7 @@ pub fn bink_do_frame_async_with_hooks(
     hbink: u64,
     thread_one: u32,
     thread_two: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook, OsFileHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook, OsFileHook } {
     let .Some((idx, inst)) = take_bink(mut state, hbink) else {
         set_error(mut state, "Invalid Bink handle.")
         return 0i32
@@ -2292,7 +2292,7 @@ pub fn bink_do_frame_async(
     hbink: u64,
     thread_one: u32,
     thread_two: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi } {
     provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
         bink_do_frame_async_with_hooks(mut state, hbink, thread_one, thread_two)
     }
@@ -2304,7 +2304,7 @@ pub fn bink_do_frame_async_multi_with_hooks(
     hbink: u64,
     threads_va: u64,
     thread_count: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook, OsFileHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook, OsFileHook } {
     if thread_count < 0i32 || (threads_va == 0u64 && thread_count > 0i32) {
         set_error(mut state, "Invalid thread array in BinkDoFrameAsyncMulti.")
         return 0i32
@@ -2331,7 +2331,7 @@ pub fn bink_do_frame_async_multi(
     hbink: u64,
     threads_va: u64,
     thread_count: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi } {
     provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
         bink_do_frame_async_multi_with_hooks(mut state, hbink, threads_va, thread_count)
     }
@@ -2634,7 +2634,7 @@ pub fn bink_goto_with_hooks(
     hbink: u64,
     frame: u32,
     flags: i32,
-) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
+) needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
     inst.async_pending = false
     if inst.is_kb2v && inst.kb2v_dec_handle != 0u64 {
@@ -2698,7 +2698,7 @@ pub fn bink_goto(
     hbink: u64,
     frame: u32,
     flags: i32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi } {
     provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard } {
         bink_goto_with_hooks(mut state, hbink, frame, flags)
     }

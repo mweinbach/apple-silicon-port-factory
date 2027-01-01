@@ -424,6 +424,7 @@ priv fn read_pkt_ctx(pkt: u64) -> x86_interp.InterpCtx needs { port_guest_mem.Gu
     let flags = port_guest_mem.GuestMemSys.rd_u32(pkt + SP_FLAGS_U32)
     let tso = (flags & 1u32) != 0u32
     let tsc_frozen = (flags & 2u32) != 0u32
+    let use_rpres = (flags & 4u32) != 0u32
     let feat_bits = ((flags >> 8u32) & 0xFFu32).to_u8()
     let tb = pkt + SP_TOPO_BASE
     let topo = x86_cpu.CpuTopology {
@@ -450,6 +451,7 @@ priv fn read_pkt_ctx(pkt: u64) -> x86_interp.InterpCtx needs { port_guest_mem.Gu
         tsc_value
         tsc_aux
         tso
+        use_rpres
     }
 }
 
@@ -462,6 +464,7 @@ priv fn write_pkt_ctx(pkt: u64, ctx: x86_interp.InterpCtx) needs { port_guest_me
     port_guest_mem.GuestMemSys.wr_u32(pkt + SP_TSC_AUX, ctx.tsc_aux)
     let flags: u32 = (if ctx.tso { 1u32 } else { 0u32 })
         | (if ctx.tsc_frozen { 2u32 } else { 0u32 })
+        | (if ctx.use_rpres { 4u32 } else { 0u32 })
         | (ctx.features.bits.to_u32() << 8u32)
     port_guest_mem.GuestMemSys.wr_u32(pkt + SP_FLAGS_U32, flags)
     let tb = pkt + SP_TOPO_BASE

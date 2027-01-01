@@ -2689,6 +2689,15 @@ priv fn restore_pinned_fpcr_locked(mut slot: JitExecInner) needs { port_guest_me
     }
 }
 
+priv fn sync_ctx_rpres(ctx: x86_interp.InterpCtx, opts: x86_jit.JitOptions) -> x86_interp.InterpCtx {
+    let out = ctx
+    let need = port_guest_mem.CPU_FEAT_AFP | port_guest_mem.CPU_FEAT_RPRES
+    if opts.hw_fpcr && (opts.cpu_feats & need) == need {
+        out.use_rpres = true
+    }
+    out
+}
+
 priv fn step_interp_synced(
     mut slot: JitExecInner,
     trap_buf: u64,
@@ -2777,7 +2786,7 @@ priv fn step_interp_synced(
 priv fn run_burst_locked(
     mut slot: JitExecInner,
     mut cpu: x86_cpu.Cpu,
-    ctx: x86_interp.InterpCtx,
+    ctx_in: x86_interp.InterpCtx,
     max_steps: u64,
     cpu_buf_addr: u64,
     mut decode_cache: x86_exec.DecodeCache,
@@ -2806,6 +2815,7 @@ priv fn run_burst_locked(
     if slot.cfg.max_block_insns == 0u32 || slot.cfg.max_block_bytes == 0u32 {
         return .Error { err: .InvalidArgument, stats }
     }
+    let ctx = sync_ctx_rpres(ctx_in, slot.cfg.opts)
     let eff_opts = slot.cfg.opts
     eff_opts.tso = ctx.tso
     eff_opts.gs_teb = slot.cfg.opts.gs_teb && (ctx.gs_base == 0u64 || ctx.gs_base == cpu.jx.teb)

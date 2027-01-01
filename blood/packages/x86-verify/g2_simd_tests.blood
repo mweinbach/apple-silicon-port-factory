@@ -732,5 +732,35 @@ test "arm64 flagm flagm2 i8mm sha3 and afp minmax match interp" {
             }
             p1e_run_suite(acases.view_of(), port_guest_mem.CPU_FEAT_AFP | feats_int, true, true, true, p1e_default_ctx(true))?
         }
+
+        // `FEAT_AFP | FEAT_RPRES` single-instruction `rcp*`/`rsqrt*` (all 8 forms, all FTZ/DAZ + RD, no bail).
+        let need_rpres = port_guest_mem.CPU_FEAT_AFP | port_guest_mem.CPU_FEAT_RPRES
+        if (hf & need_rpres) == need_rpres {
+            let rcases: Vec<P1eCase> = []
+            let modes: [(u32, u32); 5] = [(0u32, 0x1F80u32), (1u32, 0x9F80u32), (2u32, 0x1FC0u32), (3u32, 0x9FC0u32), (4u32, 0x3F80u32)]
+            for (mi, mx) in modes {
+                let c = p1e_base_cpu()
+                c.jx.mxcsr = mx
+                c.xmm_set(0u8, 0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64)
+                c.ymm_hi_set(0u8, 0xAAAA_BBBB_CCCC_DDDDu64, 0xEEEE_FFFF_1234_5678u64)
+                // Lanes: 1.0, -1.0, +0.0, -0.0 | hi: +subnorm, -subnorm, +FLT_MAX, -FLT_MAX
+                c.xmm_set(1u8, 0xBF80_0000_3F80_0000u64, 0x8000_0000_0000_0000u64)
+                c.ymm_hi_set(1u8, 0x8000_0001_0000_0001u64, 0xFF7F_FFFF_7F7F_FFFFu64)
+                // Worst-case mantissas + NaNs + Inf: 0x3f810fff, 0x40021fff, +sNaN, -qNaN | hi: -Inf, +Inf, -sNaN, 2^126-ulp
+                c.xmm_set(2u8, 0x4002_1FFF_3F81_0FFFu64, 0xFFC0_1234_7F80_0001u64)
+                c.ymm_hi_set(2u8, 0x7F80_0000_FF80_0000u64, 0x7E7F_FFFF_FF80_0001u64)
+                rcases.push(p1e_case("rpres_rcpps1_$mi", [0x0Fu8, 0x53u8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_rsqrtps1_$mi", [0x0Fu8, 0x52u8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_rcpss2_$mi", [0xF3u8, 0x0Fu8, 0x53u8, 0xC2u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_rsqrtss2_$mi", [0xF3u8, 0x0Fu8, 0x52u8, 0xC2u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_vrcpps256_1_$mi", [0xC5u8, 0xFCu8, 0x53u8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_vrsqrtps256_1_$mi", [0xC5u8, 0xFCu8, 0x52u8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_vrcpps128_2_$mi", [0xC5u8, 0xF8u8, 0x53u8, 0xC2u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_vrsqrtps256_2_$mi", [0xC5u8, 0xFCu8, 0x52u8, 0xC2u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_vrcpss_$mi", [0xC5u8, 0xEAu8, 0x53u8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                rcases.push(p1e_case("rpres_vrsqrtss_$mi", [0xC5u8, 0xEAu8, 0x52u8, 0xC1u8, 0xC3u8], move c, fm, true, P1E_JIT))
+            }
+            p1e_run_suite(rcases.view_of(), need_rpres | feats_int, true, true, true, p1e_default_ctx(true))?
+        }
     }
 }

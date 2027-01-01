@@ -1,8 +1,8 @@
 namespace bink2_codec
 
-// Unit tests for `dsp.blood` (all 10 non-NEON Rust tests from `crates/bink2-codec/src/dsp.rs`)
-// plus a sanity check on `tables.blood`. The 6 aarch64 NEON-vs-scalar equivalence tests are
-// skipped because `dsp_neon.rs` is deferred to Wave 2.
+// Unit tests for `dsp.blood` (all 10 DSP tests plus `tables.blood` sanity check)
+// and randomized + edge-case bit-exact NEON-vs-scalar equivalence tests covering
+// every `Bink2NeonFfi` kernel.
 
 priv fn assert_bytes_all(slice: [u8], expected: u8) needs { std.test.Asserts } {
     for b in slice {
@@ -31,8 +31,10 @@ test "idct8x8 dc matches fast path" {
         coeffs[0] = dc
         let out_full: [i16; 160] = [0x5555i16; 160]
         let out_dc: [i16; 160] = [0x5555i16; 160]
-        idct8x8(coeffs, mut out_full, 19, 16)
-        idct8x8_dc(dc, mut out_dc, 19, 16)
+        provide { Bink2NeonFfi } {
+            idct8x8(coeffs, mut out_full, 19, 16)
+            idct8x8_dc(dc, mut out_dc, 19, 16)
+        }
         assert_i16_eq_slice(out_full, out_dc)
         for y in 0u64..8 {
             for x in 0u64..8 {
@@ -51,7 +53,7 @@ test "idct8x8 orientation horizontal and vertical" {
     let coeffs_h: [i16; 64] = [0i16; 64]
     coeffs_h[8] = 64
     let out_h: [i16; 64] = [0i16; 64]
-    idct8x8(coeffs_h, mut out_h, 0, 8)
+    provide { Bink2NeonFfi } { idct8x8(coeffs_h, mut out_h, 0, 8) }
     for y in 0u64..8 {
         assert_i16_eq_slice(out_h[y * 8..y * 8 + 8], expected_wave)
     }
@@ -60,7 +62,7 @@ test "idct8x8 orientation horizontal and vertical" {
     let coeffs_v: [i16; 64] = [0i16; 64]
     coeffs_v[1] = 64
     let out_v: [i16; 64] = [0i16; 64]
-    idct8x8(coeffs_v, mut out_v, 0, 8)
+    provide { Bink2NeonFfi } { idct8x8(coeffs_v, mut out_v, 0, 8) }
     for y in 0u64..8 {
         for x in 0u64..8 {
             assert out_v[y * 8 + x] == expected_wave[y]
@@ -71,7 +73,7 @@ test "idct8x8 orientation horizontal and vertical" {
     let coeffs_h2: [i16; 64] = [0i16; 64]
     coeffs_h2[16] = 64
     let out_h2: [i16; 64] = [0i16; 64]
-    idct8x8(coeffs_h2, mut out_h2, 0, 8)
+    provide { Bink2NeonFfi } { idct8x8(coeffs_h2, mut out_h2, 0, 8) }
     let expected_h2: [i16; 8] = [1i16, 0, -1, -2, -2, -1, 0, 1]
     for y in 0u64..8 {
         assert_i16_eq_slice(out_h2[y * 8..y * 8 + 8], expected_h2)
@@ -96,7 +98,7 @@ test "clamp store and add clamp 16x8" {
         }
     }
     let dst: [u8; 192] = [0xAAu8; 192]
-    clamp_store_16x8(mut dst, 2, 24, src, 0, 20)
+    provide { Bink2NeonFfi } { clamp_store_16x8(mut dst, 2, 24, src, 0, 20) }
     for r in 0u64..8 {
         let base = 2 + r * 24
         assert dst[base] == 0
@@ -120,7 +122,7 @@ test "clamp store and add clamp 16x8" {
     res[2] = 23
     pred[5] = 1
     res[3] = std.i16.MAX
-    add_clamp_16x8(mut dst, 2, 24, res, 0, 20, pred, 2, 24)
+    provide { Bink2NeonFfi } { add_clamp_16x8(mut dst, 2, 24, res, 0, 20, pred, 2, 24) }
     assert dst[2] == 255
     assert dst[3] == 0
     assert dst[4] == 123
@@ -135,7 +137,7 @@ test "block copies respect strides" {
 
     let dst16 = filled_bytes(32 * 24, 0xEEu8)
     let d16 = dst16.view_of_mut()
-    copy_16x16(src, 32 * 2 + 5, 32, mut d16, 32 * 3 + 4, 32)
+    provide { Bink2NeonFfi } { copy_16x16(src, 32 * 2 + 5, 32, mut d16, 32 * 3 + 4, 32) }
     for r in 0u64..16 {
         assert_bytes_eq_slice(
             dst16[(3 + r) * 32 + 4..(3 + r) * 32 + 20],
@@ -147,7 +149,7 @@ test "block copies respect strides" {
 
     let dst16x8 = filled_bytes(24 * 12, 0xDDu8)
     let d16x8 = dst16x8.view_of_mut()
-    copy_16x8(src, 32 + 2, 32, mut d16x8, 24 + 3, 24)
+    provide { Bink2NeonFfi } { copy_16x8(src, 32 + 2, 32, mut d16x8, 24 + 3, 24) }
     for r in 0u64..8 {
         assert_bytes_eq_slice(
             dst16x8[(1 + r) * 24 + 3..(1 + r) * 24 + 19],
@@ -158,7 +160,7 @@ test "block copies respect strides" {
 
     let dst8 = filled_bytes(16 * 12, 0xCCu8)
     let d8 = dst8.view_of_mut()
-    copy_8x8(src, 32 + 1, 32, mut d8, 16 + 2, 16)
+    provide { Bink2NeonFfi } { copy_8x8(src, 32 + 1, 32, mut d8, 16 + 2, 16) }
     for r in 0u64..8 {
         assert_bytes_eq_slice(
             dst8[(1 + r) * 16 + 2..(1 + r) * 16 + 10],
@@ -176,7 +178,7 @@ test "mc luma 16x16 constant impulse and 2d unclamped" {
     for m in modes {
         for c in coords {
             let ds = dst.view_of_mut()
-            mc_luma_16x16(const_src, 32, c.0, c.1, mut ds, 0, 16, HalfPel { hx: m.0, hy: m.1 })
+            provide { Bink2NeonFfi } { mc_luma_16x16(const_src, 32, c.0, c.1, mut ds, 0, 16, HalfPel { hx: m.0, hy: m.1 }) }
             assert_bytes_all(dst, 137u8)
         }
     }
@@ -186,7 +188,7 @@ test "mc luma 16x16 constant impulse and 2d unclamped" {
         stripe_src[y * 32 + 12] = 100
     }
     let ds2 = dst.view_of_mut()
-    mc_luma_16x16(stripe_src, 32, 8, 4, mut ds2, 0, 16, HalfPel { hx: true, hy: false })
+    provide { Bink2NeonFfi } { mc_luma_16x16(stripe_src, 32, 8, 4, mut ds2, 0, 16, HalfPel { hx: true, hy: false }) }
     for r in 0u64..16 {
         let base = r * 16
         assert dst[base] == 0
@@ -202,7 +204,7 @@ test "mc luma 16x16 constant impulse and 2d unclamped" {
     let impulse_src = filled_bytes(32 * 32, 0u8)
     impulse_src[12 * 32 + 12] = 100
     let ds3 = dst.view_of_mut()
-    mc_luma_16x16(impulse_src, 32, 8, 8, mut ds3, 0, 16, HalfPel { hx: true, hy: true })
+    provide { Bink2NeonFfi } { mc_luma_16x16(impulse_src, 32, 8, 8, mut ds3, 0, 16, HalfPel { hx: true, hy: true }) }
     assert dst[2 * 16 + 2] == 2
     assert dst[3 * 16 + 3] == 35
     assert dst[4 * 16 + 4] == 35
@@ -213,9 +215,11 @@ test "mc chroma 8x8 exact qpel rounding" {
     let dst: [u8; 64] = [0u8; 64]
     for dx in 0u32..4 {
         for dy in 0u32..4 {
-            mc_chroma_8x8(const_src, 16, 4, 4, mut dst, 0, 8, dx, dy)
-            assert_bytes_all(dst, 91u8)
-            mc_chroma_8x8(const_src, 16, -2, -2, mut dst, 0, 8, dx, dy)
+            provide { Bink2NeonFfi } {
+                mc_chroma_8x8(const_src, 16, 4, 4, mut dst, 0, 8, dx, dy)
+                assert_bytes_all(dst, 91u8)
+                mc_chroma_8x8(const_src, 16, -2, -2, mut dst, 0, 8, dx, dy)
+            }
             assert_bytes_all(dst, 91u8)
         }
     }
@@ -226,35 +230,37 @@ test "mc chroma 8x8 exact qpel rounding" {
     src[16] = 200
     src[17] = 255
 
-    mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 1, 0)
-    assert dst[0] == 25
-    mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 2, 0)
-    assert dst[0] == 50
-    mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 3, 0)
-    assert dst[0] == 75
-    mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 1, 1)
-    assert dst[0] == 72
-    mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 2, 2)
-    assert dst[0] == 139
-    mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 3, 3)
-    assert dst[0] == 200
+    provide { Bink2NeonFfi } {
+        mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 1, 0)
+        assert dst[0] == 25
+        mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 2, 0)
+        assert dst[0] == 50
+        mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 3, 0)
+        assert dst[0] == 75
+        mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 1, 1)
+        assert dst[0] == 72
+        mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 2, 2)
+        assert dst[0] == 139
+        mc_chroma_8x8(src, 16, 0, 0, mut dst, 0, 8, 3, 3)
+        assert dst[0] == 200
+    }
 }
 
 test "smooth dc pair masks gating and ramp" {
     let flat: [u16; 4] = [0x6000u16 | 800u16; 4]
 
     let dst: [u8; 128] = [0xAAu8; 128]
-    smooth_dc_pair(flat, flat, flat, 256, mut dst, 0, 16, 0)
+    provide { Bink2NeonFfi } { smooth_dc_pair(flat, flat, flat, 256, mut dst, 0, 16, 0) }
     assert_bytes_all(dst, 0xAAu8)
 
-    smooth_dc_pair(flat, flat, flat, 256, mut dst, 0, 16, 1)
+    provide { Bink2NeonFfi } { smooth_dc_pair(flat, flat, flat, 256, mut dst, 0, 16, 1) }
     for y in 0u64..8 {
         assert_bytes_all(dst[y * 16..y * 16 + 8], 100u8)
         assert_bytes_all(dst[y * 16 + 8..y * 16 + 16], 0xAAu8)
     }
 
     let dst2: [u8; 128] = [0xAAu8; 128]
-    smooth_dc_pair(flat, flat, flat, 256, mut dst2, 0, 16, 2)
+    provide { Bink2NeonFfi } { smooth_dc_pair(flat, flat, flat, 256, mut dst2, 0, 16, 2) }
     for y in 0u64..8 {
         assert_bytes_all(dst2[y * 16..y * 16 + 8], 0xAAu8)
         assert_bytes_all(dst2[y * 16 + 8..y * 16 + 16], 100u8)
@@ -263,12 +269,12 @@ test "smooth dc pair masks gating and ramp" {
     let other_mode: [u16; 4] = [0x2000u16 | 1600u16; 4]
     let curr: [u16; 4] = [0x2000u16 | 1600u16, 0x6000u16 | 800u16, 0x6000u16 | 800u16, 0x2000u16 | 1600u16]
     let dst_gated: [u8; 128] = [0u8; 128]
-    smooth_dc_pair(other_mode, curr, other_mode, 256, mut dst_gated, 0, 16, 3)
+    provide { Bink2NeonFfi } { smooth_dc_pair(other_mode, curr, other_mode, 256, mut dst_gated, 0, 16, 3) }
     assert_bytes_all(dst_gated, 100u8)
 
     let ramp: [u16; 4] = [0x6000u16 | 400u16, 0x6000u16 | 800u16, 0x6000u16 | 1200u16, 0x6000u16 | 1600u16]
     let dst_ramp: [u8; 128] = [0u8; 128]
-    smooth_dc_pair(ramp, ramp, ramp, 600, mut dst_ramp, 0, 16, 1)
+    provide { Bink2NeonFfi } { smooth_dc_pair(ramp, ramp, ramp, 600, mut dst_ramp, 0, 16, 1) }
     for y in 0u64..8 {
         let base = y * 16
         assert dst_ramp[base] == 80
@@ -289,7 +295,7 @@ test "deblock vert and horiz weights" {
             buf[r * 16 + c] = 132
         }
     }
-    deblock_vert_8(mut buf, 8, 16, 10)
+    provide { Bink2NeonFfi } { deblock_vert_8(mut buf, 8, 16, 10) }
     for r in 0u64..8 {
         assert buf[r * 16 + 6] == 104
         assert buf[r * 16 + 7] == 108
@@ -300,7 +306,7 @@ test "deblock vert and horiz weights" {
     let hbuf: [u8; 64] = [0u8; 64]
     for i in 0u64..32 { hbuf[i] = 100 }
     for i in 32u64..64 { hbuf[i] = 132 }
-    deblock_horiz_16(mut hbuf, 0, 16, 10, 4)
+    provide { Bink2NeonFfi } { deblock_horiz_16(mut hbuf, 0, 16, 10, 4) }
     for c in 0u64..8 {
         assert hbuf[c] == 104
         assert hbuf[16 + c] == 108
@@ -340,7 +346,7 @@ test "smooth inter guards and filtering" {
     let vbuf: [i16; 32] = [0i16; 32]
     for i in 0u64..16 { vbuf[i] = -40 }
     for i in 16u64..32 { vbuf[i] = 40 }
-    smooth_inter_vert(mut vbuf, 0, 8, 2u16 << 13, 1u16 << 13)
+    provide { Bink2NeonFfi } { smooth_inter_vert(mut vbuf, 0, 8, 2u16 << 13, 1u16 << 13) }
     for c in 0u64..8 {
         assert vbuf[c] == -30
         assert vbuf[8 + c] == -20
@@ -351,25 +357,27 @@ test "smooth inter guards and filtering" {
 
 test "avg pavgb hierarchical tree" {
     let uniform: [u8; 64] = [73u8; 64]
-    assert avg_8x8_pavgb(uniform, 0, 8) == 73 * 8
+    provide { Bink2NeonFfi } {
+        assert avg_8x8_pavgb(uniform, 0, 8) == 73 * 8
 
-    let alt: [u8; 64] = [0u8; 64]
-    for r in 0u64..8 {
-        if (r & 1) == 1 {
-            for c in 0u64..8 { alt[r * 8 + c] = 1 }
+        let alt: [u8; 64] = [0u8; 64]
+        for r in 0u64..8 {
+            if (r & 1) == 1 {
+                for c in 0u64..8 { alt[r * 8 + c] = 1 }
+            }
         }
-    }
-    assert avg_8x8_pavgb(alt, 0, 8) == 8
+        assert avg_8x8_pavgb(alt, 0, 8) == 8
 
-    let wide: [u8; 256] = [0u8; 256]
-    for r in 0u64..8 {
-        for c in 0u64..8 { wide[r * 32 + c] = 10 }
-        for c in 8u64..16 { wide[r * 32 + c] = 20 }
-        for c in 16u64..24 { wide[r * 32 + c] = 30 }
-        for c in 24u64..32 { wide[r * 32 + c] = 40 }
+        let wide: [u8; 256] = [0u8; 256]
+        for r in 0u64..8 {
+            for c in 0u64..8 { wide[r * 32 + c] = 10 }
+            for c in 8u64..16 { wide[r * 32 + c] = 20 }
+            for c in 16u64..24 { wide[r * 32 + c] = 30 }
+            for c in 24u64..32 { wide[r * 32 + c] = 40 }
+        }
+        assert avg_16x8_pavgb(wide, 0, 32) == [80i32, 160i32]
+        assert avg_32x8_pavgb(wide, 0, 32) == [80i32, 160i32, 240i32, 320i32]
     }
-    assert avg_16x8_pavgb(wide, 0, 32) == [80i32, 160i32]
-    assert avg_32x8_pavgb(wide, 0, 32) == [80i32, 160i32, 240i32, 320i32]
 }
 
 test "tables zigzag symmetry and key entries" {
@@ -386,4 +394,211 @@ test "tables zigzag symmetry and key entries" {
     assert DEBLOCK_LUT_A[15] == 0 && DEBLOCK_LUT_B[15] == 0 && DEBLOCK_LUT_C[15] == 0
     assert std.f32.to_bits(FULLRANGE_BINK_COLORSPACE[0]) == std.f32.to_bits(1.402f32)
     assert std.f32.to_bits(FULLRANGE_BINK_COLORSPACE[10]) == std.f32.to_bits(-0.88947451f32)
+}
+
+priv fn dsp_rng(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+test "neon dsp matches scalar bit exact across all kernels" {
+    provide { Bink2NeonFfi } {
+        let avail = Bink2NeonFfi.available()
+        assert avail == 0i32 || avail == 1i32
+        assert neon_available() == (avail == 1i32)
+        assert fits_2d(100u64, 10u64, 10u64, 8u64, 8u64)
+        assert !fits_2d(100u64, 10u64, std.u64.MAX, 8u64, 8u64)
+        assert !fits_2d(100u64, std.u64.MAX, 8u64, 8u64, 8u64)
+
+        let st: u64 = 0xD5B2_4E09_C0DE_1235u64
+
+        // 1. idct8x8_at (with non-zero offset & wrapping extremes) + idct8x8_dc
+        let coeffs: [i16; 128] = [0i16; 128]
+        for iter in 0u64..128 {
+            for i in 0u64..128 {
+                coeffs[i] = if iter == 0u64 {
+                    if (i & 1u64) == 0u64 { std.i16.MAX } else { std.i16.MIN }
+                } else {
+                    dsp_rng(mut st).to_i16()
+                }
+            }
+            let coff = (iter & 7u64) * 3u64
+            let ooff = 5u64 + (iter & 3u64)
+            let ostr: u64 = 13u64
+            let got: [i16; 160] = [0x5A5Ai16; 160]
+            let want: [i16; 160] = [0x5A5Ai16; 160]
+            idct8x8_at(coeffs, coff, mut got, ooff, ostr)
+            idct8x8_at_scalar(coeffs, coff, mut want, ooff, ostr)
+            assert_i16_eq_slice(got, want)
+
+            let dc = coeffs[coff]
+            idct8x8_dc(dc, mut got, ooff, ostr)
+            idct8x8_dc_scalar(dc, mut want, ooff, ostr)
+            assert_i16_eq_slice(got, want)
+        }
+
+        // 2. clamp_store_16x8 and add_clamp_16x8
+        let rsrc: [i16; 256] = [0i16; 256]
+        let psrc: [u8; 256] = [0u8; 256]
+        for iter in 0u64..32 {
+            for i in 0u64..256 {
+                rsrc[i] = dsp_rng(mut st).to_i16()
+                psrc[i] = dsp_rng(mut st).to_u8()
+            }
+            let dg: [u8; 256] = [0xC3u8; 256]
+            let dw: [u8; 256] = [0xC3u8; 256]
+            let off = 3u64 + (iter & 3u64)
+            clamp_store_16x8(mut dg, off, 23u64, rsrc, 5u64, 21u64)
+            clamp_store_16x8_scalar(mut dw, off, 23u64, rsrc, 5u64, 21u64)
+            assert_bytes_eq_slice(dg, dw)
+
+            add_clamp_16x8(mut dg, off, 23u64, rsrc, 5u64, 21u64, psrc, 7u64, 19u64)
+            add_clamp_16x8_scalar(mut dw, off, 23u64, rsrc, 5u64, 21u64, psrc, 7u64, 19u64)
+            assert_bytes_eq_slice(dg, dw)
+        }
+
+        // 3. copy_16x16 / copy_16x8 / copy_8x8
+        let plane = filled_bytes(48 * 48, 0u8)
+        for i in 0u64..plane.len() { plane[i] = dsp_rng(mut st).to_u8() }
+        let cg = filled_bytes(48 * 32, 0x99u8)
+        let cw = filled_bytes(48 * 32, 0x99u8)
+        {
+            let cgv = cg.view_of_mut()
+            let cwv = cw.view_of_mut()
+            copy_16x16(plane, 53u64, 48u64, mut cgv, 41u64, 37u64)
+            copy_16x16_scalar(plane, 53u64, 48u64, mut cwv, 41u64, 37u64)
+        }
+        assert_bytes_eq_slice(cg, cw)
+        {
+            let cgv = cg.view_of_mut()
+            let cwv = cw.view_of_mut()
+            copy_16x8(plane, 19u64, 45u64, mut cgv, 11u64, 31u64)
+            copy_16x8_scalar(plane, 19u64, 45u64, mut cwv, 11u64, 31u64)
+        }
+        assert_bytes_eq_slice(cg, cw)
+        {
+            let cgv = cg.view_of_mut()
+            let cwv = cw.view_of_mut()
+            copy_8x8(plane, 7u64, 29u64, mut cgv, 3u64, 17u64)
+            copy_8x8_scalar(plane, 7u64, 29u64, mut cwv, 3u64, 17u64)
+        }
+        assert_bytes_eq_slice(cg, cw)
+
+        // 4. mc_luma_16x16 across all 4 modes & interior/edge coords
+        let modes: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)]
+        let coords: [(i32, i32); 6] = [(2i32, 2i32), (13i32, 17i32), (29i32, 29i32), (0i32, 5i32), (-3i32, 10i32), (35i32, 35i32)]
+        let lg = filled_bytes(512, 0x7Eu8)
+        let lw = filled_bytes(512, 0x7Eu8)
+        for m in modes {
+            for c in coords {
+                let lgv = lg.view_of_mut()
+                let lwv = lw.view_of_mut()
+                mc_luma_16x16(plane, 48u64, c.0, c.1, mut lgv, 7u64, 23u64, HalfPel { hx: m.0, hy: m.1 })
+                mc_luma_16x16_scalar(plane, 48u64, c.0, c.1, mut lwv, 7u64, 23u64, HalfPel { hx: m.0, hy: m.1 })
+                assert_bytes_eq_slice(lg, lw)
+            }
+        }
+
+        // 5. mc_chroma_8x8 across all 16 (dx, dy) combos
+        let chg: [u8; 160] = [0x6Du8; 160]
+        let chw: [u8; 160] = [0x6Du8; 160]
+        for dx in 0u32..4 {
+            for dy in 0u32..4 {
+                mc_chroma_8x8(plane, 48u64, 11i32, 13i32, mut chg, 5u64, 13u64, dx, dy)
+                mc_chroma_8x8_scalar(plane, 48u64, 11i32, 13i32, mut chw, 5u64, 13u64, dx, dy)
+                assert_bytes_eq_slice(chg, chw)
+                mc_chroma_8x8(plane, 48u64, 39i32, 39i32, mut chg, 5u64, 13u64, dx, dy)
+                mc_chroma_8x8_scalar(plane, 48u64, 39i32, 39i32, mut chw, 5u64, 13u64, dx, dy)
+                assert_bytes_eq_slice(chg, chw)
+            }
+        }
+
+        // 6. smooth_dc_pair across all 4 masks & randomized grids/thresholds
+        let threshs: [i16; 5] = [-10i16, 0i16, 64i16, 2040i16, std.i16.MAX]
+        for _ in 0u64..16 {
+            let ga: [u16; 4] = [dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16()]
+            let gc: [u16; 4] = [dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16()]
+            let gb: [u16; 4] = [dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16(), dsp_rng(mut st).to_u16()]
+            for th in threshs {
+                for mask in 0u32..4 {
+                    let sg: [u8; 200] = [0x42u8; 200]
+                    let sw: [u8; 200] = [0x42u8; 200]
+                    smooth_dc_pair(ga, gc, gb, th, mut sg, 3u64, 19u64, mask)
+                    smooth_dc_pair_scalar(ga, gc, gb, th, mut sw, 3u64, 19u64, mask)
+                    assert_bytes_eq_slice(sg, sw)
+                }
+            }
+        }
+
+        // 7. deblock_vert_8 across all 16 weights + overlapping stride fallback
+        for wi in 0u64..16 {
+            let vg: [u8; 200] = [0u8; 200]
+            let vw: [u8; 200] = [0u8; 200]
+            for i in 0u64..200 {
+                let b = dsp_rng(mut st).to_u8()
+                vg[i] = b
+                vw[i] = b
+            }
+            deblock_vert_8(mut vg, 7u64, 17u64, wi)
+            deblock_vert_8_scalar(mut vw, 7u64, 17u64, wi)
+            assert_bytes_eq_slice(vg, vw)
+            deblock_vert_8(mut vg, 5u64, 3u64, wi)
+            deblock_vert_8_scalar(mut vw, 5u64, 3u64, wi)
+            assert_bytes_eq_slice(vg, vw)
+        }
+
+        // 8. deblock_horiz_16 across all 16x16 weight pairs + touching/overlapping strides
+        for lwi in 0u64..16 {
+            for rwi in 0u64..16 {
+                let hg: [u8; 128] = [0u8; 128]
+                let hw: [u8; 128] = [0u8; 128]
+                for i in 0u64..128 {
+                    let b = dsp_rng(mut st).to_u8()
+                    hg[i] = b
+                    hw[i] = b
+                }
+                deblock_horiz_16(mut hg, 3u64, 19u64, lwi, rwi)
+                deblock_horiz_16_scalar(mut hw, 3u64, 19u64, lwi, rwi)
+                assert_bytes_eq_slice(hg, hw)
+                deblock_horiz_16(mut hg, 1u64, 8u64, lwi, rwi)
+                deblock_horiz_16_scalar(mut hw, 1u64, 8u64, lwi, rwi)
+                assert_bytes_eq_slice(hg, hw)
+                deblock_horiz_16(mut hg, 1u64, 4u64, lwi, rwi)
+                deblock_horiz_16_scalar(mut hw, 1u64, 4u64, lwi, rwi)
+                assert_bytes_eq_slice(hg, hw)
+            }
+        }
+
+        // 9. smooth_inter_vert across sparsity combos & wrapping extremes
+        for st_s in 0u16..4 {
+            for sb_s in 0u16..4 {
+                let ig: [i16; 96] = [0i16; 96]
+                let iw: [i16; 96] = [0i16; 96]
+                for i in 0u64..96 {
+                    let v = dsp_rng(mut st).to_i16()
+                    ig[i] = v
+                    iw[i] = v
+                }
+                let top = (st_s << 13) | 0x0100u16
+                let bot = (sb_s << 13) | 0x0500u16
+                smooth_inter_vert(mut ig, 3u64, 13u64, top, bot)
+                smooth_inter_vert_scalar(mut iw, 3u64, 13u64, top, bot)
+                assert_i16_eq_slice(ig, iw)
+                smooth_inter_vert(mut ig, 1u64, 4u64, top, bot)
+                smooth_inter_vert_scalar(mut iw, 1u64, 4u64, top, bot)
+                assert_i16_eq_slice(ig, iw)
+            }
+        }
+
+        // 10. avg_8x8_pavgb / avg_16x8_pavgb / avg_32x8_pavgb
+        for iter in 0u64..16 {
+            let off = 5u64 + iter * 7u64
+            let strd: u64 = 41u64 + (iter & 3u64)
+            assert avg_8x8_pavgb(plane, off, strd) == avg_8x8_pavgb_scalar(plane, off, strd)
+            assert avg_16x8_pavgb(plane, off, strd) == avg_16x8_pavgb_scalar(plane, off, strd)
+            assert avg_32x8_pavgb(plane, off, strd) == avg_32x8_pavgb_scalar(plane, off, strd)
+        }
+    }
 }

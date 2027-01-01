@@ -669,7 +669,7 @@ pub fn parsed_hevc_to_annex_b(
 pub fn transcode_bink2_to_kb2v(
     input_kb2: [u8],
     opts: bink2_codec.HevcTranscodeOptions,
-) -> TranscodeOutcome needs { VideoToolbox } fails { Bink2VtError } {
+) -> TranscodeOutcome needs { VideoToolbox, bink2_codec.Bink2NeonFfi } fails { Bink2VtError } {
     if input_kb2.len() < opts.min_input_bytes {
         return .Skipped("below min_input_bytes")
     }
@@ -715,20 +715,31 @@ pub fn transcode_bink2_to_kb2v(
     let effective_kbps = std.f64.min(std.f64.max(scaled_kbps, 400.0), std.u32.MAX.to_f64()).to_u32()
     let gop_size = std.num.max(opts.gop_size, 1u32)
 
-    let parsed = encode_yuv420p_to_hevc(
-        src_yuv_w,
-        src_yuv_h,
+    let enc_cfg = HevcEncoderConfig {
+        src_w: src_yuv_w,
+        src_h: src_yuv_h,
         dst_w,
         dst_h,
         fps_num,
         fps_den,
-        full_range,
-        effective_kbps,
+        color_range: ColorRange.from_bool(full_range),
+        bitrate_kbps: effective_kbps,
         gop_size,
-        { buf =>
-            try { dec.decode_next_yuv420p(mut buf)? } catch { e => fail Bink2VtError.Codec(e) }
-        },
-    )?
+    }
+    let parsed = {
+        let enc = HevcEncoder.open(enc_cfg)?
+        let HevcEncoder { raw, src_w: _, src_h: _, dst_w: _, dst_h: _, y_bytes: _, uv_bytes: _, frame_bytes } = enc
+        defer destroy_handle(raw)
+        let frame_buf: Vec<u8> = []
+        loop {
+            let has_next = try { dec.decode_next_yuv420p(mut frame_buf)? } catch { e => fail .Codec(e) }
+            if !has_next {
+                break
+            }
+            encode_frame_raw(raw, src_yuv_w, src_yuv_h, dst_w, dst_h, frame_bytes, frame_buf)?
+        }
+        finish_raw(raw, src_yuv_w, src_yuv_h, dst_w, dst_h)?
+    }
     if parsed.frames.len() != total_frames {
         fail .FrameCountMismatch { decoded: total_frames, encoded: parsed.frames.len() }
     }

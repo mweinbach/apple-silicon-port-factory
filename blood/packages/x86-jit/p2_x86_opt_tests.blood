@@ -544,5 +544,28 @@ test "p2 jit opt atomic and shuffle codegen and rdtsc cntfrq hoist" {
         let xp1 = p2_compile_via_mem(code_pg, xp_bytes, opt_sha3, 0u8)?
         assert xp1.block.aot_words.len() < xp0.block.aot_words.len()
         assert p2_has_word(xp1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_xar(vx(0u8), vx(1u8), V_T1, 47u32) })
+
+        let opt_rpres = opt_afp
+        opt_rpres.cpu_feats = port_guest_mem.CPU_FEAT_AFP | port_guest_mem.CPU_FEAT_RPRES
+        let rq_bytes: [u8; 3] = [0x0Fu8, 0x52u8, 0xC1u8] // rsqrtps xmm0, xmm1
+        let rq0 = p2_compile_via_mem(code_pg, rq_bytes, opt_afp, 0u8)?
+        let rq1 = p2_compile_via_mem(code_pg, rq_bytes, opt_rpres, 0u8)?
+        assert rq1.block.aot_words.len() + 10u64 <= rq0.block.aot_words.len()
+        assert p2_has_word(rq1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_frsqrte_4s(vx(0u8), vx(1u8)) })
+        let rc_bytes: [u8; 3] = [0x0Fu8, 0x53u8, 0xC1u8] // rcpps xmm0, xmm1
+        let rc1 = p2_compile_via_mem(code_pg, rc_bytes, opt_rpres, 0u8)?
+        assert p2_has_word(rc1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_frecpe_4s(vx(0u8), vx(1u8)) })
+        let rqs_bytes: [u8; 4] = [0xF3u8, 0x0Fu8, 0x52u8, 0xC1u8] // rsqrtss xmm0, xmm1
+        let rqs1 = p2_compile_via_mem(code_pg, rqs_bytes, opt_rpres, 0u8)?
+        assert p2_has_word(rqs1.block.aot_words.view_of(), a64_single_word() { mut a => a.s_frsqrte(V_T2, vx(1u8)) })
+        let rcs_bytes: [u8; 4] = [0xF3u8, 0x0Fu8, 0x53u8, 0xC1u8] // rcpss xmm0, xmm1
+        let rcs1 = p2_compile_via_mem(code_pg, rcs_bytes, opt_rpres, 0u8)?
+        assert p2_has_word(rcs1.block.aot_words.view_of(), a64_single_word() { mut a => a.s_frecpe(V_T2, vx(1u8)) })
+        let vrq_bytes: [u8; 4] = [0xC5u8, 0xFCu8, 0x52u8, 0xC1u8] // vrsqrtps ymm0, ymm1
+        let vrq0 = p2_compile_via_mem(code_pg, vrq_bytes, opt_afp, 0u8)?
+        let vrq1 = p2_compile_via_mem(code_pg, vrq_bytes, opt_rpres, 0u8)?
+        assert vrq1.block.aot_words.len() + 20u64 <= vrq0.block.aot_words.len()
+        assert p2_has_word(vrq1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_frsqrte_4s(vx(0u8), vx(1u8)) })
+        assert p2_has_word(vrq1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_frsqrte_4s(V_T2, V_T1) })
     }
 }

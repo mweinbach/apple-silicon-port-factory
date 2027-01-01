@@ -460,10 +460,38 @@ priv fn exec_sse_fp(
             let .Some((s_lo, s_hi)) = s_opt else { return .Unimplemented }
             let mxcsr = cpu.mxcsr()
             let is_rsqrt = mn == .Rsqrtps
-            let r0 = if is_rsqrt { sse_rsqrt32(get_u32(s_lo, s_hi, 0u64), mxcsr) } else { sse_rcp32(get_u32(s_lo, s_hi, 0u64), mxcsr) }
-            let r1 = if is_rsqrt { sse_rsqrt32(get_u32(s_lo, s_hi, 1u64), mxcsr) } else { sse_rcp32(get_u32(s_lo, s_hi, 1u64), mxcsr) }
-            let r2 = if is_rsqrt { sse_rsqrt32(get_u32(s_lo, s_hi, 2u64), mxcsr) } else { sse_rcp32(get_u32(s_lo, s_hi, 2u64), mxcsr) }
-            let r3 = if is_rsqrt { sse_rsqrt32(get_u32(s_lo, s_hi, 3u64), mxcsr) } else { sse_rcp32(get_u32(s_lo, s_hi, 3u64), mxcsr) }
+            let r0 = if cfg.use_rpres {
+                let b = get_u32(s_lo, s_hi, 0u64)
+                if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(b) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(b) }
+            } else if is_rsqrt {
+                sse_rsqrt32(get_u32(s_lo, s_hi, 0u64), mxcsr)
+            } else {
+                sse_rcp32(get_u32(s_lo, s_hi, 0u64), mxcsr)
+            }
+            let r1 = if cfg.use_rpres {
+                let b = get_u32(s_lo, s_hi, 1u64)
+                if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(b) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(b) }
+            } else if is_rsqrt {
+                sse_rsqrt32(get_u32(s_lo, s_hi, 1u64), mxcsr)
+            } else {
+                sse_rcp32(get_u32(s_lo, s_hi, 1u64), mxcsr)
+            }
+            let r2 = if cfg.use_rpres {
+                let b = get_u32(s_lo, s_hi, 2u64)
+                if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(b) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(b) }
+            } else if is_rsqrt {
+                sse_rsqrt32(get_u32(s_lo, s_hi, 2u64), mxcsr)
+            } else {
+                sse_rcp32(get_u32(s_lo, s_hi, 2u64), mxcsr)
+            }
+            let r3 = if cfg.use_rpres {
+                let b = get_u32(s_lo, s_hi, 3u64)
+                if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(b) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(b) }
+            } else if is_rsqrt {
+                sse_rsqrt32(get_u32(s_lo, s_hi, 3u64), mxcsr)
+            } else {
+                sse_rcp32(get_u32(s_lo, s_hi, 3u64), mxcsr)
+            }
             let (o_lo, o_hi) = pack_u32x4(r0, r1, r2, r3)
             cpu.xmm_set(d, o_lo, o_hi)
             .Handled
@@ -474,7 +502,14 @@ priv fn exec_sse_fp(
             let s_opt = read_xmm_or_mem32(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
             let .Some(s) = s_opt else { return .Unimplemented }
             let mxcsr = cpu.mxcsr()
-            let r = if mn == .Rsqrtss { sse_rsqrt32(s, mxcsr) } else { sse_rcp32(s, mxcsr) }
+            let is_rsqrt = mn == .Rsqrtss
+            let r = if cfg.use_rpres {
+                if is_rsqrt { port_guest_mem.GuestMemSys.cpu_rpres_rsqrt_f32(s) } else { port_guest_mem.GuestMemSys.cpu_rpres_rcp_f32(s) }
+            } else if is_rsqrt {
+                sse_rsqrt32(s, mxcsr)
+            } else {
+                sse_rcp32(s, mxcsr)
+            }
             let (d_lo, d_hi) = cpu.xmm_get(d)
             let (o_lo, o_hi) = set_u32(d_lo, d_hi, 0u64, r)
             cpu.xmm_set(d, o_lo, o_hi)

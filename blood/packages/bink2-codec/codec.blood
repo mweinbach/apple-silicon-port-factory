@@ -805,7 +805,7 @@ priv fn idct_quad(
     mut out: [i16],
     out_off: u64,
     out_stride: u64,
-) {
+) needs { Bink2NeonFfi } {
     let last_nz_packed = last_nz_in
     let offsets: [u64; 4] = [0u64, 8u64, out_stride * 8, out_stride * 8 + 8]
     for b in 0u64..4 {
@@ -832,7 +832,7 @@ priv fn decode_intra_plane16(
     flags: u32,
     q: u32,
     mut cbp_state: u32,
-) {
+) needs { Bink2NeonFfi } {
     let cbp = decode_cbp16(mut bs, cbp_state, flags)
     cbp_state = cbp
     decode_dc16(mut dc, above, true, q, mut bs, flags, 0i16, 0x7FFi16)
@@ -886,7 +886,7 @@ priv fn decode_intra_plane4(
     flags: u32,
     q: u32,
     mut cbp_state: u32,
-) {
+) needs { Bink2NeonFfi } {
     let cbp = decode_cbp4(mut bs, cbp_state)
     cbp_state = cbp
     decode_dc4(mut dc, above, true, q, mut bs, flags, 0i16, 0x7FFi16)
@@ -935,7 +935,7 @@ priv fn decode_inter_plane16(
     q: u32,
     mut cbp_state: u32,
     mut scratch: [u8; 256],
-) {
+) needs { Bink2NeonFfi } {
     let cbp = decode_cbp16(mut bs, cbp_state, flags)
     cbp_state = cbp
 
@@ -1074,7 +1074,7 @@ priv fn decode_inter_plane4(
     q: u32,
     mut cbp_state: u32,
     mut scratch: [u8; 128],
-) {
+) needs { Bink2NeonFfi } {
     let cbp = decode_cbp4(mut bs, cbp_state)
     cbp_state = cbp
 
@@ -1733,7 +1733,7 @@ priv fn copy_skip_plane16(
     stride: u64,
     f: u32,
     mut scratch: [u8; 256],
-) {
+) needs { Bink2NeonFfi } {
     if (f & 4u32) == 0 {
         copy_16x16(ref_buf, ref_off, stride, mut dst_buf, dst_off, stride)
         copy_16x16(ref_buf, ref_off + 16, stride, mut dst_buf, dst_off + 16, stride)
@@ -1759,7 +1759,7 @@ priv fn mc_only_plane16(
     cmv: [u32; 8],
     f: u32,
     mut scratch: [u8; 256],
-) {
+) needs { Bink2NeonFfi } {
     if (f & 4u32) == 0 {
         mc_luma_16x16(ref_buf, stride, (cmv[0] >> 1).to_i32(), (cmv[1] >> 1).to_i32(), mut dst_buf, off, stride, mv_half_pel(cmv[0], cmv[1]))
         mc_luma_16x16(ref_buf, stride, (cmv[2] >> 1).to_i32(), (cmv[3] >> 1).to_i32(), mut dst_buf, off + 16, stride, mv_half_pel(cmv[2], cmv[3]))
@@ -1786,7 +1786,7 @@ priv fn mc_only_chroma(
     f: u32,
     mut scratch_cr: [u8; 128],
     mut scratch_cb: [u8; 128],
-) {
+) needs { Bink2NeonFfi } {
     if (f & 4u32) == 0 {
         mc_chroma_8x8(ref_cr, stride, (cmv[0] >> 2).to_i32(), (cmv[1] >> 2).to_i32(), mut dst_cr, off, stride, cmv[0] & 3u32, cmv[1] & 3u32)
         mc_chroma_8x8(ref_cr, stride, (cmv[2] >> 2).to_i32(), (cmv[3] >> 2).to_i32(), mut dst_cr, off + 8, stride, cmv[2] & 3u32, cmv[3] & 3u32)
@@ -1832,7 +1832,7 @@ priv fn decode_macroblock(
     f: u32,
     mb_flags: u32,
     ab: AboveRowInfo,
-) -> MbInfo {
+) -> MbInfo needs { Bink2NeonFfi } {
     let ya_s = cfg.ya_s
     let c_s = cfg.c_s
     let x_px = mx * 32
@@ -2146,7 +2146,7 @@ priv fn decode_slice_pass1(
     mut mv_row_a: [i32],
     mut mv_row_b: [i32],
     mut ws: SliceScratch,
-) {
+) needs { Bink2NeonFfi } {
     let mb_cols = cfg.mb_cols
     let row_mv_len = mb_cols * 8
     let edge = edge_scratch_new()
@@ -2265,7 +2265,7 @@ pub fn decode_frame(
     slices: SliceInfo,
     opts: DecodeOptions,
     mut planes: FramePlanes,
-) fails { Bink2Error } {
+) needs { Bink2NeonFfi } fails { Bink2Error } {
     let scratch = DecodeScratch.new()
     decode_frame_with_scratch(packet, slices, opts, mut planes, mut scratch)?
 }
@@ -2283,7 +2283,7 @@ pub fn decode_frame_with_scratch(
     opts: DecodeOptions,
     mut planes: FramePlanes,
     mut scratch: DecodeScratch,
-) fails { Bink2Error } {
+) needs { Bink2NeonFfi } fails { Bink2Error } {
     decode_frame_with_scratch_mode(
         packet, slices, opts.is_keyframe, opts.has_alpha, opts.has_hdr, mut planes, mut scratch, 1,
     )?
@@ -2298,7 +2298,7 @@ priv fn decode_frame_with_scratch_mode(
     mut planes: FramePlanes,
     mut scratch: DecodeScratch,
     max_workers: u64,
-) fails { Bink2Error } {
+) needs { Bink2NeonFfi } fails { Bink2Error } {
     let has_dst_a = planes.dst_a.is_some()
     let has_dst_h = planes.dst_h.is_some()
     let dy = std.mem.replace(mut planes.dst_y, [])
@@ -2367,7 +2367,7 @@ priv fn decode_frame_vecs_mode(
     has_ref_h: bool,
     mut scratch: DecodeScratch,
     max_workers: u64,
-) fails { Bink2Error } {
+) needs { Bink2NeonFfi } fails { Bink2Error } {
     let dy = dst_y.view_of_mut()
     let dcr = dst_cr.view_of_mut()
     let dcb = dst_cb.view_of_mut()
@@ -2399,7 +2399,7 @@ pub fn decode_frame_slices(
     ref_a: [u8],
     ref_h: [u8],
     mut scratch: DecodeScratch,
-) fails { Bink2Error } {
+) needs { Bink2NeonFfi } fails { Bink2Error } {
     decode_frame_slices_inner(
         packet, slices, opts.is_keyframe, opts.has_alpha, opts.has_hdr, layout,
         mut dst_y, mut dst_cr, mut dst_cb, mut dst_a, present.dst_a, mut dst_h, present.dst_h,
@@ -2460,7 +2460,7 @@ priv fn decode_frame_slices_inner(
     has_ref_h: bool,
     mut scratch: DecodeScratch,
     max_workers: u64,
-) fails { Bink2Error } {
+) needs { Bink2NeonFfi } fails { Bink2Error } {
     if packet.len() < 8 {
         fail .PacketTooShort
     }

@@ -2393,6 +2393,7 @@ static void aspf_cpu_features_probe_once(void) {
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_FlagM2")) bits |= ASPF_CPU_FEAT_FLAGM2;
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_I8MM"))   bits |= ASPF_CPU_FEAT_I8MM;
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_SHA3"))   bits |= ASPF_CPU_FEAT_SHA3;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_RPRES"))  bits |= ASPF_CPU_FEAT_RPRES;
 #endif
     atomic_store_explicit(
         &aspf_cpu_ecv_state,
@@ -2408,6 +2409,50 @@ uint32_t aspf_cpu_features(void) {
         (void)pthread_once(&g_cpu_features_once, aspf_cpu_features_probe_once);
     }
     return atomic_load_explicit(&g_cpu_features, memory_order_relaxed);
+}
+
+uint32_t aspf_cpu_rpres_rcp_f32(uint32_t bits) {
+    float x = 0.0f;
+    memcpy(&x, &bits, sizeof(x));
+    float r = 0.0f;
+#if defined(__aarch64__)
+    uint64_t saved = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(saved));
+    if (saved != 2ull) {
+        __asm__ volatile("msr fpcr, %0" :: "r"(2ull));
+    }
+    __asm__ volatile("frecpe %s0, %s1" : "=w"(r) : "w"(x));
+    if (saved != 2ull) {
+        __asm__ volatile("msr fpcr, %0" :: "r"(saved));
+    }
+#else
+    r = (float)(1.0 / (double)x);
+#endif
+    uint32_t out = 0;
+    memcpy(&out, &r, sizeof(out));
+    return out;
+}
+
+uint32_t aspf_cpu_rpres_rsqrt_f32(uint32_t bits) {
+    float x = 0.0f;
+    memcpy(&x, &bits, sizeof(x));
+    float r = 0.0f;
+#if defined(__aarch64__)
+    uint64_t saved = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(saved));
+    if (saved != 2ull) {
+        __asm__ volatile("msr fpcr, %0" :: "r"(2ull));
+    }
+    __asm__ volatile("frsqrte %s0, %s1" : "=w"(r) : "w"(x));
+    if (saved != 2ull) {
+        __asm__ volatile("msr fpcr, %0" :: "r"(saved));
+    }
+#else
+    r = (float)(1.0 / __builtin_sqrt((double)x));
+#endif
+    uint32_t out = 0;
+    memcpy(&out, &r, sizeof(out));
+    return out;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,13 +1,32 @@
 namespace bink2_codec
 
-// Clean-room bit-exact scalar DSP primitives for the Bink 2 (`KB2f`..`KB2n`, integer path)
+// Clean-room bit-exact DSP primitives for the Bink 2 (`KB2f`..`KB2n`, integer path)
 // video decoder.
 //
 // All stride parameters are expressed in elements (`u8` for byte planes, `i16` for residual
 // buffers). Arithmetic matches the reference x86-64 SSE2/SSSE3 routines bit-for-bit, including
 // `i16` wrapping operations, rounding biases, and fixed-point shifts.
 //
-// NEON SIMD dispatch (`dsp_neon.rs`) is intentionally omitted and deferred to Wave 2.
+// On little-endian AArch64 hosts, `Bink2NeonFfi` (`native/bink2_neon.c`) accelerates the
+// hot interior/disjoint-stride kernels while keeping the `*_scalar` paths as both the
+// non-AArch64 / boundary-clamp fallback and the differential test oracle.
+
+priv fn fits_2d(len: u64, off: u64, stride: u64, rows: u64, cols: u64) -> bool {
+    if off > len || cols > len - off {
+        return false
+    }
+    let rem = len - off - cols
+    let gaps = rows - 1u64
+    gaps == 0u64 || stride <= rem / gaps
+}
+
+priv fn mask4(w: [bool; 4]) -> u32 {
+    let m0: u32 = if w[0] { 1u32 } else { 0u32 }
+    let m1: u32 = if w[1] { 2u32 } else { 0u32 }
+    let m2: u32 = if w[2] { 4u32 } else { 0u32 }
+    let m3: u32 = if w[3] { 8u32 } else { 0u32 }
+    m0 | m1 | m2 | m3
+}
 
 priv fn clamp_u8_i16(x: i16) -> u8 {
     if x <= 0 {
@@ -67,8 +86,8 @@ priv fn idct1d(x: [i16; 8]) -> [i16; 8] {
     ]
 }
 
-/// Internal 8x8 integer IDCT reading from `coeffs[coeffs_off..coeffs_off + 64]`.
-priv fn idct8x8_at(coeffs: [i16], coeffs_off: u64, mut out: [i16], out_off: u64, out_stride: u64) {
+/// Scalar 8x8 integer IDCT reading from `coeffs[coeffs_off..coeffs_off + 64]`.
+priv fn idct8x8_at_scalar(coeffs: [i16], coeffs_off: u64, mut out: [i16], out_off: u64, out_stride: u64) {
     let p1: [[i16; 8]; 8] = [[0i16; 8]; 8]
     for v in 0u64..8 {
         let base = coeffs_off + v
@@ -96,20 +115,42 @@ priv fn idct8x8_at(coeffs: [i16], coeffs_off: u64, mut out: [i16], out_off: u64,
     }
 }
 
+/// Internal 8x8 integer IDCT reading from `coeffs[coeffs_off..coeffs_off + 64]`.
+priv fn idct8x8_at(coeffs: [i16], coeffs_off: u64, mut out: [i16], out_off: u64, out_stride: u64) needs { Bink2NeonFfi } {
+    if coeffs.len() >= 64u64
+        && coeffs_off <= coeffs.len() - 64u64
+        && out_stride >= 8u64
+        && fits_2d(out.len(), out_off, out_stride, 8u64, 8u64)
+        && Bink2NeonFfi.idct8x8(coeffs, coeffs_off, mut out, out_off, out_stride) != 0i32
+    {
+        return
+    }
+    idct8x8_at_scalar(coeffs, coeffs_off, mut out, out_off, out_stride)
+}
+
 /// 8x8 integer IDCT.
 ///
 /// `coeffs` is indexed as `[u * 8 + v]` where `u` is X-frequency and `v` is Y-frequency.
 /// Writes spatial `[y][x]` outputs (shifted by `>> 6`, no rounding bias) to `out`.
-pub fn idct8x8(coeffs: [i16; 64], mut out: [i16], out_off: u64, out_stride: u64) {
+pub fn idct8x8(coeffs: [i16; 64], mut out: [i16], out_off: u64, out_stride: u64) needs { Bink2NeonFfi } {
     idct8x8_at(coeffs, 0, mut out, out_off, out_stride)
 }
 
-/// Fast-path DC-only 8x8 IDCT: fills an 8x8 tile with `dc >> 6`.
-pub fn idct8x8_dc(dc: i16, mut out: [i16], out_off: u64, out_stride: u64) {
+priv fn idct8x8_dc_scalar(dc: i16, mut out: [i16], out_off: u64, out_stride: u64) {
     let v = std.simd.i16x8.splat(dc >> 6)
     for y in 0u64..8 {
         std.simd.i16x8.store_slice(v, mut out, out_off + y * out_stride)
     }
+}
+
+/// Fast-path DC-only 8x8 IDCT: fills an 8x8 tile with `dc >> 6`.
+pub fn idct8x8_dc(dc: i16, mut out: [i16], out_off: u64, out_stride: u64) needs { Bink2NeonFfi } {
+    if fits_2d(out.len(), out_off, out_stride, 8u64, 8u64)
+        && Bink2NeonFfi.idct8x8_dc(dc, mut out, out_off, out_stride) != 0i32
+    {
+        return
+    }
+    idct8x8_dc_scalar(dc, mut out, out_off, out_stride)
 }
 
 priv fn pack_clamp_i16x8_pair(lo: simd<i16, 8>, hi: simd<i16, 8>) -> simd<u8, 16> {
@@ -125,8 +166,7 @@ priv fn pack_clamp_i16x8_pair(lo: simd<i16, 8>, hi: simd<i16, 8>) -> simd<u8, 16
     ])
 }
 
-/// Clamps a 16x8 `i16` block to `0..=255` and stores it into `dst`.
-pub fn clamp_store_16x8(
+priv fn clamp_store_16x8_scalar(
     mut dst: [u8],
     dst_off: u64,
     dst_stride: u64,
@@ -142,9 +182,25 @@ pub fn clamp_store_16x8(
     }
 }
 
-/// Adds a 16x8 `i16` residual to an 8-bit prediction block (wrapping in `i16`), clamps to
-/// `0..=255`, and stores into `dst`.
-pub fn add_clamp_16x8(
+/// Clamps a 16x8 `i16` block to `0..=255` and stores it into `dst`.
+pub fn clamp_store_16x8(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    src: [i16],
+    src_off: u64,
+    src_stride: u64,
+) needs { Bink2NeonFfi } {
+    if fits_2d(dst.len(), dst_off, dst_stride, 8u64, 16u64)
+        && fits_2d(src.len(), src_off, src_stride, 8u64, 16u64)
+        && Bink2NeonFfi.clamp_store_16x8(mut dst, dst_off, dst_stride, src, src_off, src_stride) != 0i32
+    {
+        return
+    }
+    clamp_store_16x8_scalar(mut dst, dst_off, dst_stride, src, src_off, src_stride)
+}
+
+priv fn add_clamp_16x8_scalar(
     mut dst: [u8],
     dst_off: u64,
     dst_stride: u64,
@@ -172,8 +228,34 @@ pub fn add_clamp_16x8(
     }
 }
 
-/// Copies a 16x16 byte block from `src` to `dst`.
-pub fn copy_16x16(
+/// Adds a 16x8 `i16` residual to an 8-bit prediction block (wrapping in `i16`), clamps to
+/// `0..=255`, and stores into `dst`.
+pub fn add_clamp_16x8(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    res: [i16],
+    res_off: u64,
+    res_stride: u64,
+    pred: [u8],
+    pred_off: u64,
+    pred_stride: u64,
+) needs { Bink2NeonFfi } {
+    if fits_2d(dst.len(), dst_off, dst_stride, 8u64, 16u64)
+        && fits_2d(res.len(), res_off, res_stride, 8u64, 16u64)
+        && fits_2d(pred.len(), pred_off, pred_stride, 8u64, 16u64)
+        && Bink2NeonFfi.add_clamp_16x8(
+            mut dst, dst_off, dst_stride,
+            res, res_off, res_stride,
+            pred, pred_off, pred_stride,
+        ) != 0i32
+    {
+        return
+    }
+    add_clamp_16x8_scalar(mut dst, dst_off, dst_stride, res, res_off, res_stride, pred, pred_off, pred_stride)
+}
+
+priv fn copy_16x16_scalar(
     src: [u8],
     src_off: u64,
     src_stride: u64,
@@ -186,8 +268,25 @@ pub fn copy_16x16(
     }
 }
 
-/// Copies a 16x8 byte block from `src` to `dst`.
-pub fn copy_16x8(
+/// Copies a 16x16 byte block from `src` to `dst`.
+pub fn copy_16x16(
+    src: [u8],
+    src_off: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+) needs { Bink2NeonFfi } {
+    if fits_2d(src.len(), src_off, src_stride, 16u64, 16u64)
+        && fits_2d(dst.len(), dst_off, dst_stride, 16u64, 16u64)
+        && Bink2NeonFfi.copy_block(src, src_off, src_stride, mut dst, dst_off, dst_stride, 16u32, 16u32) != 0i32
+    {
+        return
+    }
+    copy_16x16_scalar(src, src_off, src_stride, mut dst, dst_off, dst_stride)
+}
+
+priv fn copy_16x8_scalar(
     src: [u8],
     src_off: u64,
     src_stride: u64,
@@ -200,8 +299,25 @@ pub fn copy_16x8(
     }
 }
 
-/// Copies an 8x8 byte block from `src` to `dst`.
-pub fn copy_8x8(
+/// Copies a 16x8 byte block from `src` to `dst`.
+pub fn copy_16x8(
+    src: [u8],
+    src_off: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+) needs { Bink2NeonFfi } {
+    if fits_2d(src.len(), src_off, src_stride, 8u64, 16u64)
+        && fits_2d(dst.len(), dst_off, dst_stride, 8u64, 16u64)
+        && Bink2NeonFfi.copy_block(src, src_off, src_stride, mut dst, dst_off, dst_stride, 16u32, 8u32) != 0i32
+    {
+        return
+    }
+    copy_16x8_scalar(src, src_off, src_stride, mut dst, dst_off, dst_stride)
+}
+
+priv fn copy_8x8_scalar(
     src: [u8],
     src_off: u64,
     src_stride: u64,
@@ -212,6 +328,24 @@ pub fn copy_8x8(
     for r in 0u64..8 {
         copy_row_u8(mut dst, dst_off + r * dst_stride, src, src_off + r * src_stride, 8)
     }
+}
+
+/// Copies an 8x8 byte block from `src` to `dst`.
+pub fn copy_8x8(
+    src: [u8],
+    src_off: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+) needs { Bink2NeonFfi } {
+    if fits_2d(src.len(), src_off, src_stride, 8u64, 8u64)
+        && fits_2d(dst.len(), dst_off, dst_stride, 8u64, 8u64)
+        && Bink2NeonFfi.copy_block(src, src_off, src_stride, mut dst, dst_off, dst_stride, 8u32, 8u32) != 0i32
+    {
+        return
+    }
+    copy_8x8_scalar(src, src_off, src_stride, mut dst, dst_off, dst_stride)
 }
 
 priv fn sample_clamped(src: [u8], src_stride: u64, src_h: u64, x: i64, y: i64) -> u8 {
@@ -236,10 +370,7 @@ pub struct HalfPel {
     pub hy: bool
 }
 
-/// 16x16 luma motion compensation with 6-tap half-pel interpolation.
-///
-/// Out-of-bounds reference coordinates are defensively clamped to the source plane extents.
-pub fn mc_luma_16x16(
+priv fn mc_luma_16x16_scalar(
     src: [u8],
     src_stride: u64,
     src_x: i32,
@@ -268,7 +399,7 @@ pub fn mc_luma_16x16(
             && src_y.to_u64() + 16 <= src_h
         {
             let src_off = src_y.to_u64() * src_stride + src_x.to_u64()
-            copy_16x16(src, src_off, src_stride, mut dst, dst_off, dst_stride)
+            copy_16x16_scalar(src, src_off, src_stride, mut dst, dst_off, dst_stride)
         } else {
             for r in 0u64..16 {
                 let d_off = dst_off + r * dst_stride
@@ -411,6 +542,54 @@ pub fn mc_luma_16x16(
     }
 }
 
+/// 16x16 luma motion compensation with 6-tap half-pel interpolation.
+///
+/// Out-of-bounds reference coordinates are defensively clamped to the source plane extents.
+pub fn mc_luma_16x16(
+    src: [u8],
+    src_stride: u64,
+    src_x: i32,
+    src_y: i32,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    hp: HalfPel,
+) needs { Bink2NeonFfi } {
+    if !src.is_empty() && src_stride != 0u64 && dst_stride >= 16u64 && fits_2d(dst.len(), dst_off, dst_stride, 16u64, 16u64) {
+        let src_h = src.len() / src_stride
+        if src_h != 0u64 {
+            let hx = hp.hx
+            let hy = hp.hy
+            if !hx && !hy {
+                if src_x >= 0 && src_y >= 0 && src_x.to_u64() + 16u64 <= src_stride && src_y.to_u64() + 16u64 <= src_h {
+                    copy_16x16(src, src_y.to_u64() * src_stride + src_x.to_u64(), src_stride, mut dst, dst_off, dst_stride)
+                    return
+                }
+            } else if !hx && hy {
+                if src_x >= 0 && src_y >= 2 && src_x.to_u64() + 16u64 <= src_stride && src_y.to_u64() + 19u64 <= src_h {
+                    let src_off = (src_y.to_u64() - 2u64) * src_stride + src_x.to_u64()
+                    if Bink2NeonFfi.mc_luma_16x16_interior(src, src_off, src_stride, mut dst, dst_off, dst_stride, 1u32) != 0i32 {
+                        return
+                    }
+                }
+            } else if hx && !hy {
+                if src_x >= 2 && src_y >= 0 && src_x.to_u64() + 19u64 <= src_stride && src_y.to_u64() + 16u64 <= src_h {
+                    let src_off = src_y.to_u64() * src_stride + (src_x.to_u64() - 2u64)
+                    if Bink2NeonFfi.mc_luma_16x16_interior(src, src_off, src_stride, mut dst, dst_off, dst_stride, 2u32) != 0i32 {
+                        return
+                    }
+                }
+            } else if src_x >= 2 && src_y >= 2 && src_x.to_u64() + 19u64 <= src_stride && src_y.to_u64() + 19u64 <= src_h {
+                let src_off = (src_y.to_u64() - 2u64) * src_stride + (src_x.to_u64() - 2u64)
+                if Bink2NeonFfi.mc_luma_16x16_interior(src, src_off, src_stride, mut dst, dst_off, dst_stride, 3u32) != 0i32 {
+                    return
+                }
+            }
+        }
+    }
+    mc_luma_16x16_scalar(src, src_stride, src_x, src_y, mut dst, dst_off, dst_stride, hp)
+}
+
 /// Exact fixed-point `.4` 1D quarter-pel interpolation (`0..4` fraction).
 priv fn qpel_lerp(a: i16, b: i16, frac: u32) -> i16 {
     match frac & 3 {
@@ -421,11 +600,7 @@ priv fn qpel_lerp(a: i16, b: i16, frac: u32) -> i16 {
     }
 }
 
-/// 8x8 chroma quarter-pel bilinear motion compensation.
-///
-/// `dx` and `dy` are X and Y quarter-pel fractions (`0..4`, masked with `& 3`).
-/// Out-of-bounds reference coordinates are defensively clamped to the source plane extents.
-pub fn mc_chroma_8x8(
+priv fn mc_chroma_8x8_scalar(
     src: [u8],
     src_stride: u64,
     src_x: i32,
@@ -455,7 +630,7 @@ pub fn mc_chroma_8x8(
             && src_y.to_u64() + 8 <= src_h
         {
             let src_off = src_y.to_u64() * src_stride + src_x.to_u64()
-            copy_8x8(src, src_off, src_stride, mut dst, dst_off, dst_stride)
+            copy_8x8_scalar(src, src_off, src_stride, mut dst, dst_off, dst_stride)
         } else {
             for r in 0u64..8 {
                 let d_off = dst_off + r * dst_stride
@@ -512,6 +687,46 @@ pub fn mc_chroma_8x8(
     }
 }
 
+/// 8x8 chroma quarter-pel bilinear motion compensation.
+///
+/// `dx` and `dy` are X and Y quarter-pel fractions (`0..4`, masked with `& 3`).
+/// Out-of-bounds reference coordinates are defensively clamped to the source plane extents.
+pub fn mc_chroma_8x8(
+    src: [u8],
+    src_stride: u64,
+    src_x: i32,
+    src_y: i32,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    dx_in: u32,
+    dy_in: u32,
+) needs { Bink2NeonFfi } {
+    if !src.is_empty() && src_stride != 0u64 && dst_stride >= 8u64 && fits_2d(dst.len(), dst_off, dst_stride, 8u64, 8u64) {
+        let src_h = src.len() / src_stride
+        let dx = dx_in & 3u32
+        let dy = dy_in & 3u32
+        let need_x: u64 = if dx != 0u32 { 9u64 } else { 8u64 }
+        let need_y: u64 = if dy != 0u32 { 9u64 } else { 8u64 }
+        if src_h != 0u64
+            && src_x >= 0
+            && src_y >= 0
+            && src_x.to_u64() + need_x <= src_stride
+            && src_y.to_u64() + need_y <= src_h
+        {
+            let src_off = src_y.to_u64() * src_stride + src_x.to_u64()
+            if dx == 0u32 && dy == 0u32 {
+                copy_8x8(src, src_off, src_stride, mut dst, dst_off, dst_stride)
+                return
+            }
+            if Bink2NeonFfi.mc_chroma_8x8_interior(src, src_off, src_stride, mut dst, dst_off, dst_stride, dx, dy) != 0i32 {
+                return
+            }
+        }
+    }
+    mc_chroma_8x8_scalar(src, src_stride, src_x, src_y, mut dst, dst_off, dst_stride, dx_in, dy_in)
+}
+
 /// Signed 16x16 -> high 16 bits (`PMULHW`).
 priv fn pmulhw(a: i16, b: i16) -> i16 {
     ((a.to_i32() * b.to_i32()) >> 16).to_i16()
@@ -542,7 +757,7 @@ priv fn gate_dc_neighbor(n_raw: i16, c_raw: i16, thresh: i16, fallback: i16) -> 
     }
 }
 
-priv fn smooth_dc_block(
+priv fn smooth_dc_block_scalar(
     row_above: [u16; 4],
     row_curr: [u16; 4],
     row_below: [u16; 4],
@@ -588,6 +803,44 @@ priv fn smooth_dc_block(
     }
 }
 
+priv fn smooth_dc_block(
+    row_above: [u16; 4],
+    row_curr: [u16; 4],
+    row_below: [u16; 4],
+    k: u64,
+    thresh: i16,
+    mut dst: [u8],
+    block_off: u64,
+    dst_stride: u64,
+) needs { Bink2NeonFfi } {
+    if (k == 1u64 || k == 2u64)
+        && dst_stride >= 8u64
+        && fits_2d(dst.len(), block_off, dst_stride, 8u64, 8u64)
+        && Bink2NeonFfi.smooth_dc_block(row_above, row_curr, row_below, k, thresh, mut dst, block_off, dst_stride) != 0i32
+    {
+        return
+    }
+    smooth_dc_block_scalar(row_above, row_curr, row_below, k, thresh, mut dst, block_off, dst_stride)
+}
+
+priv fn smooth_dc_pair_scalar(
+    row_above: [u16; 4],
+    row_curr: [u16; 4],
+    row_below: [u16; 4],
+    thresh: i16,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    mask: u32,
+) {
+    if (mask & 1) != 0 {
+        smooth_dc_block_scalar(row_above, row_curr, row_below, 1, thresh, mut dst, dst_off, dst_stride)
+    }
+    if (mask & 2) != 0 {
+        smooth_dc_block_scalar(row_above, row_curr, row_below, 2, thresh, mut dst, dst_off + 8, dst_stride)
+    }
+}
+
 /// Smooths a pair of adjacent DC-only 8x8 blocks using their 3x4 neighbor DC grid.
 ///
 /// - `mask == 0`: no-op
@@ -602,7 +855,7 @@ pub fn smooth_dc_pair(
     dst_off: u64,
     dst_stride: u64,
     mask: u32,
-) {
+) needs { Bink2NeonFfi } {
     if (mask & 1) != 0 {
         smooth_dc_block(row_above, row_curr, row_below, 1, thresh, mut dst, dst_off, dst_stride)
     }
@@ -611,10 +864,7 @@ pub fn smooth_dc_pair(
     }
 }
 
-/// Vertical edge deblocking filter across 8 rows.
-///
-/// `dst_off` points to `(x_boundary, y_top)`; modifies columns `x - 2, x - 1, x, x + 1`.
-pub fn deblock_vert_8(mut dst: [u8], dst_off: u64, dst_stride: u64, weight_idx: u64) {
+priv fn deblock_vert_8_scalar(mut dst: [u8], dst_off: u64, dst_stride: u64, weight_idx: u64) {
     let w = DEBLOCK_WEIGHTS[weight_idx & 15]
     if !w[0] && !w[1] && !w[2] && !w[3] {
         return
@@ -637,6 +887,24 @@ pub fn deblock_vert_8(mut dst: [u8], dst_off: u64, dst_stride: u64, weight_idx: 
             dst[p + 1] = clamp_u8_i16(dst[p + 1].to_i16() - d2)
         }
     }
+}
+
+/// Vertical edge deblocking filter across 8 rows.
+///
+/// `dst_off` points to `(x_boundary, y_top)`; modifies columns `x - 2, x - 1, x, x + 1`.
+pub fn deblock_vert_8(mut dst: [u8], dst_off: u64, dst_stride: u64, weight_idx: u64) needs { Bink2NeonFfi } {
+    let wmask = mask4(DEBLOCK_WEIGHTS[weight_idx & 15])
+    if wmask == 0u32 {
+        return
+    }
+    if dst_off >= 2u64
+        && dst_stride >= 4u64
+        && fits_2d(dst.len(), dst_off - 2u64, dst_stride, 8u64, 4u64)
+        && Bink2NeonFfi.deblock_vert_8(mut dst, dst_off, dst_stride, wmask) != 0i32
+    {
+        return
+    }
+    deblock_vert_8_scalar(mut dst, dst_off, dst_stride, weight_idx)
 }
 
 priv fn deblock_horiz_half(mut dst: [u8], base: u64, dst_stride: u64, w: [bool; 4]) {
@@ -666,10 +934,7 @@ priv fn deblock_horiz_half(mut dst: [u8], base: u64, dst_stride: u64, w: [bool; 
     }
 }
 
-/// Horizontal edge deblocking filter across 16 columns (two 8-column halves).
-///
-/// `dst_off` points to `(x_left, y_boundary - 2)`; modifies rows `y - 2, y - 1, y, y + 1`.
-pub fn deblock_horiz_16(
+priv fn deblock_horiz_16_scalar(
     mut dst: [u8],
     dst_off: u64,
     dst_stride: u64,
@@ -680,6 +945,34 @@ pub fn deblock_horiz_16(
     let wr = DEBLOCK_WEIGHTS[right_weight_idx & 15]
     deblock_horiz_half(mut dst, dst_off, dst_stride, wl)
     deblock_horiz_half(mut dst, dst_off + 8, dst_stride, wr)
+}
+
+/// Horizontal edge deblocking filter across 16 columns (two 8-column halves).
+///
+/// `dst_off` points to `(x_left, y_boundary - 2)`; modifies rows `y - 2, y - 1, y, y + 1`.
+pub fn deblock_horiz_16(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    left_weight_idx: u64,
+    right_weight_idx: u64,
+) needs { Bink2NeonFfi } {
+    let lmask = mask4(DEBLOCK_WEIGHTS[left_weight_idx & 15])
+    let rmask = mask4(DEBLOCK_WEIGHTS[right_weight_idx & 15])
+    if lmask == 0u32 && rmask == 0u32 {
+        return
+    }
+    let ok_l = lmask == 0u32 || fits_2d(dst.len(), dst_off, dst_stride, 4u64, 8u64)
+    let ok_r = rmask == 0u32
+        || (dst_off <= std.u64.MAX - 8u64 && fits_2d(dst.len(), dst_off + 8u64, dst_stride, 4u64, 8u64))
+    if dst_stride >= 8u64
+        && ok_l
+        && ok_r
+        && Bink2NeonFfi.deblock_horiz_16(mut dst, dst_off, dst_stride, lmask, rmask) != 0i32
+    {
+        return
+    }
+    deblock_horiz_16_scalar(mut dst, dst_off, dst_stride, left_weight_idx, right_weight_idx)
 }
 
 priv fn should_smooth_inter(a: u16, b: u16) -> bool {
@@ -738,10 +1031,7 @@ pub fn smooth_inter_horiz(
     }
 }
 
-/// Smooths a horizontal boundary between two 8x8 inter-residual blocks vertically across 8 columns.
-///
-/// `off` points to row `y_boundary - 2`; modifies rows `r0, r1, r2, r3` separated by `stride`.
-pub fn smooth_inter_vert(
+priv fn smooth_inter_vert_scalar(
     mut buf: [i16],
     off: u64,
     stride: u64,
@@ -784,12 +1074,44 @@ pub fn smooth_inter_vert(
     }
 }
 
+/// Smooths a horizontal boundary between two 8x8 inter-residual blocks vertically across 8 columns.
+///
+/// `off` points to row `y_boundary - 2`; modifies rows `r0, r1, r2, r3` separated by `stride`.
+pub fn smooth_inter_vert(
+    mut buf: [i16],
+    off: u64,
+    stride: u64,
+    info_top: u16,
+    info_bot: u16,
+) needs { Bink2NeonFfi } {
+    if !should_smooth_inter(info_top, info_bot) {
+        return
+    }
+    let st = ((info_top >> 13) & 3u16).to_u64()
+    let sb = ((info_bot >> 13) & 3u16).to_u64()
+    let mask = mask4([
+        DEBLOCK_RESIDUAL_MASK[st],
+        DEBLOCK_RESIDUAL_MASK[st + 1],
+        DEBLOCK_RESIDUAL_MASK[sb + 1],
+        DEBLOCK_RESIDUAL_MASK[sb],
+    ])
+    if mask == 0u32 {
+        return
+    }
+    if stride >= 8u64
+        && fits_2d(buf.len(), off, stride, 4u64, 8u64)
+        && Bink2NeonFfi.smooth_inter_vert(mut buf, off, stride, mask) != 0i32
+    {
+        return
+    }
+    smooth_inter_vert_scalar(mut buf, off, stride, info_top, info_bot)
+}
+
 priv fn pavgb(a: u8, b: u8) -> u8 {
     ((a.to_u16() + b.to_u16() + 1) >> 1).to_u8()
 }
 
-/// Computes the 8x8 block average using the exact hierarchical `pavgb` tree (`0..=2040`).
-pub fn avg_8x8_pavgb(src: [u8], off: u64, stride: u64) -> i32 {
+priv fn avg_8x8_pavgb_scalar(src: [u8], off: u64, stride: u64) -> i32 {
     let o1 = off + stride
     let o2 = off + 2 * stride
     let o3 = off + 3 * stride
@@ -811,20 +1133,48 @@ pub fn avg_8x8_pavgb(src: [u8], off: u64, stride: u64) -> i32 {
     sum
 }
 
-/// Computes `pavgb`-tree averages for two adjacent 8x8 blocks (16x8).
-pub fn avg_16x8_pavgb(src: [u8], off: u64, stride: u64) -> [i32; 2] {
+/// Computes the 8x8 block average using the exact hierarchical `pavgb` tree (`0..=2040`).
+pub fn avg_8x8_pavgb(src: [u8], off: u64, stride: u64) -> i32 needs { Bink2NeonFfi } {
+    if fits_2d(src.len(), off, stride, 8u64, 8u64) {
+        let v = Bink2NeonFfi.avg_8x8_pavgb(src, off, stride)
+        if v >= 0i32 {
+            return v
+        }
+    }
+    avg_8x8_pavgb_scalar(src, off, stride)
+}
+
+priv fn avg_16x8_pavgb_scalar(src: [u8], off: u64, stride: u64) -> [i32; 2] {
     [
-        avg_8x8_pavgb(src, off, stride),
-        avg_8x8_pavgb(src, off + 8, stride),
+        avg_8x8_pavgb_scalar(src, off, stride),
+        avg_8x8_pavgb_scalar(src, off + 8, stride),
+    ]
+}
+
+/// Computes `pavgb`-tree averages for two adjacent 8x8 blocks (16x8).
+pub fn avg_16x8_pavgb(src: [u8], off: u64, stride: u64) -> [i32; 2] needs { Bink2NeonFfi } {
+    if fits_2d(src.len(), off, stride, 8u64, 16u64) {
+        let packed = Bink2NeonFfi.avg_16x8_pavgb_packed(src, off, stride)
+        if packed >= 0i32 {
+            let u = packed.to_u32()
+            return [(u & 0xFFFFu32).to_i32(), (u >> 16).to_i32()]
+        }
+    }
+    avg_16x8_pavgb_scalar(src, off, stride)
+}
+
+priv fn avg_32x8_pavgb_scalar(src: [u8], off: u64, stride: u64) -> [i32; 4] {
+    [
+        avg_8x8_pavgb_scalar(src, off, stride),
+        avg_8x8_pavgb_scalar(src, off + 8, stride),
+        avg_8x8_pavgb_scalar(src, off + 16, stride),
+        avg_8x8_pavgb_scalar(src, off + 24, stride),
     ]
 }
 
 /// Computes `pavgb`-tree averages for four adjacent 8x8 blocks (32x8).
-pub fn avg_32x8_pavgb(src: [u8], off: u64, stride: u64) -> [i32; 4] {
-    [
-        avg_8x8_pavgb(src, off, stride),
-        avg_8x8_pavgb(src, off + 8, stride),
-        avg_8x8_pavgb(src, off + 16, stride),
-        avg_8x8_pavgb(src, off + 24, stride),
-    ]
+pub fn avg_32x8_pavgb(src: [u8], off: u64, stride: u64) -> [i32; 4] needs { Bink2NeonFfi } {
+    let lo = avg_16x8_pavgb(src, off, stride)
+    let hi = avg_16x8_pavgb(src, off + 16, stride)
+    [lo[0], lo[1], hi[0], hi[1]]
 }

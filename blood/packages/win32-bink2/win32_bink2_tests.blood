@@ -296,7 +296,7 @@ priv fn call_export(
     mut st: Bink2State,
     name: str,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u64 needs { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, std.sys.Fs } {
     let .Some(va) = export_va(name) else {
         assert false
         return 0u64
@@ -394,7 +394,7 @@ test "export list matches db/win32_apis.tsv verbatim (80 exports)" {
 // ---------------------------------------------------------------------------
 
 test "synthetic KB2h round-trip, pixel parity, surface formats, and transport" {
-    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, bink2_codec.Bink2NeonFfi } {
         let (scratch, slen) = alloc_scratch()
         let st = Bink2State.new()
         let bk2 = make_3frame_kb2h()
@@ -627,7 +627,7 @@ test "synthetic KB2h round-trip, pixel parity, surface formats, and transport" {
 }
 
 test "BinkLogoAddress, BINKNOFRAMEBUFFERS allocation, and win64 dispatch stack args" {
-    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, bink2_codec.Bink2NeonFfi } {
         let (scratch, slen) = alloc_scratch()
         let st = Bink2State.new()
 
@@ -705,7 +705,7 @@ test "BinkLogoAddress, BINKNOFRAMEBUFFERS allocation, and win64 dispatch stack a
 // ---------------------------------------------------------------------------
 
 test "invalid, truncated, KB2v, BIK1, and corrupt frames rejected honestly" {
-    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, bink2_codec.Bink2NeonFfi } {
         let (scratch, slen) = alloc_scratch()
         let st = Bink2State.new()
 
@@ -801,7 +801,7 @@ test "invalid, truncated, KB2v, BIK1, and corrupt frames rejected honestly" {
 // ---------------------------------------------------------------------------
 
 test "VFS-only path enforcement, file offset, truncated file, and subtitles" {
-    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, bink2_codec.Bink2NeonFfi } {
         let (scratch, slen) = alloc_scratch()
         let path_va = scratch + 1u64
         let bk2 = make_3frame_kb2h()
@@ -906,7 +906,7 @@ test "VFS-only path enforcement, file offset, truncated file, and subtitles" {
 // ---------------------------------------------------------------------------
 
 test "audio track headers, utility malloc/mutex/buffer tags, config, and idempotent destroy" {
-    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, bink2_codec.Bink2NeonFfi } {
         let (scratch, slen) = alloc_scratch()
         let st = Bink2State.new()
 
@@ -1180,7 +1180,7 @@ priv layer MockAsyncHook: AsyncDecodeHook {
 }
 
 test "bink audio rdft dct decode track data fifo drain and truncation safety" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi } {
         let rd = BinkAudioDecoder.new(.Rdft, 16_000u32, 1u32)
         let target_dc: f32 = 8000.0f32
         let dc_raw = target_dc / rd.root
@@ -1265,7 +1265,7 @@ test "bink audio rdft dct decode track data fifo drain and truncation safety" {
 }
 
 test "kb2v videotoolbox end to end mock hook edge extend and async decode hook" {
-    provide { port_guest_mem.GuestMemSys, bink2_vt.VideoToolbox } {
+    provide { port_guest_mem.GuestMemSys, bink2_codec.Bink2NeonFfi, bink2_vt.VideoToolbox } {
         let (scratch, slen) = alloc_scratch()
         let sent = false
         let .Ok(parsed) = (try bink2_vt.encode_yuv420p_to_hevc(
@@ -1376,7 +1376,7 @@ priv layer TestOsFile(base: u64, length: u64): OsFileHook needs { port_guest_mem
 }
 
 test "registered OS file callbacks open a bounded archive member, decode it, and close on every path" {
-    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, bink2_codec.Bink2NeonFfi } {
         let (base, slen) = alloc_scratch()
         defer free_scratch(base, slen)
         let st = Bink2State.new()
