@@ -142,6 +142,18 @@ priv fn jt_regs_pack(src: JtRegs) -> Option<JtRegs> {
     .None
 }
 
+priv fn jt_regs_pack_consts(src: JtRegs) -> Option<JtRegs> {
+    let out: [JtVal; 16] = [JtVal {}; 16]
+    let any = false
+    for i in 0u64..16u64 {
+        if src.regs[i].tag == JT_CONST {
+            out[i] = src.regs[i]
+            any = true
+        }
+    }
+    if any { .Some(JtRegs { regs: out }) } else { .None }
+}
+
 priv fn jt_val_rank(v: JtVal) -> u8 {
     let hb = jt_has_flag(v, JTF_HAS_BOUND)
     match v.tag {
@@ -1241,7 +1253,8 @@ priv fn analyze_block_jt(
                 jt_unknown()
             }
             let targets = resolve_jt_targets(kind, data, exec_spans, ro_spans, pdata, cur_root, mod_base, pref_base, img_size)
-            JtBlockAnalysis { taken_regs: .None, fall_regs: .None, jt_targets: move targets, ends_indirect_jmp: true }
+            let const_hint: Option<JtRegs> = if targets.is_empty() { .None } else { jt_regs_pack_consts(regs) }
+            JtBlockAnalysis { taken_regs: move const_hint, fall_regs: .None, jt_targets: move targets, ends_indirect_jmp: true }
         }
         _ => JtBlockAnalysis { taken_regs: .None, fall_regs: .None, jt_targets: [], ends_indirect_jmp: false }
     }

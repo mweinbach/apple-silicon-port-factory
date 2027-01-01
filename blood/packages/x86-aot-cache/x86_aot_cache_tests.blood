@@ -4816,3 +4816,98 @@ test "w24 aot discovery handles and shr bounds soft byte zero holes unbounded le
     assert has_block(res.image, base + 0x1568u64).is_none()
     assert has_block(res.image, base + 0x1570u64).is_none()
 }
+
+test "nested leaf jump table inherits hoisted base constant and deep intra-pdata chain closes past 1024" {
+    let base: u64 = 0x1_8000_0000u64
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let secs: [(str, u32, u32, u32, u32, u32); 3] = [
+        (".text", 0x1000u32, 0x1000u32, 0x1000u32, 0x1000u32, rx),
+        (".rdata", 0x2000u32, 0x1000u32, 0x2000u32, 0x1000u32, ro),
+        (".pdata", 0x3000u32, 0x1000u32, 0x3000u32, 0x1000u32, ro),
+    ]
+    let buf = build_custom_pe(base, 0x4000u32, 0x4000u64, secs)?
+    let img = buf.slice_mut(0u64, buf.len())
+    let opt: u64 = 0x98u64
+
+    // Dummy `.pdata` entry at [0x1000, 0x1010) so `.pdata` tracking is active while
+    // `0x1100..` stays a `.pdata`-less leaf function.
+    img[0x1000u64] = 0xC3u8
+    img[0x2200u64] = 0x01u8
+    port_bytes.write_u32_le(mut img, 0x3000u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, 0x3004u64, 0x1010u32)?
+    port_bytes.write_u32_le(mut img, 0x3008u64, 0x2200u32)?
+    let pd = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8u64
+    port_bytes.write_u32_le(mut img, pd, 0x3000u32)?
+    port_bytes.write_u32_le(mut img, pd + 4u64, 12u32)?
+
+    // Outer `.pdata`-less switch @ 0x1100 hoisting `r9 = image_base` across `jmp rax`.
+    port_bytes.write_bytes(mut img, 0x1100u64, [
+        0x48u8, 0x83u8, 0xFAu8, 0x01u8,                         // cmp rdx, 1
+        0x77u8, 0x1Au8,                                         // ja 0x1120
+        0x4Cu8, 0x8Du8, 0x0Du8, 0xF3u8, 0xEEu8, 0xFFu8, 0xFFu8, // lea r9, [rip - 0x110d]
+        0x41u8, 0x8Bu8, 0x84u8, 0x91u8, 0x00u8, 0x20u8, 0x00u8, 0x00u8, // mov eax, [r9+rdx*4+0x2000]
+        0x49u8, 0x03u8, 0xC1u8,                                 // add rax, r9
+        0xFFu8, 0xE0u8,                                         // jmp rax
+    ])?
+    write_ret_case(mut img, 0x1120u64, 0u8)?
+    write_ret_case(mut img, 0x1130u64, 1u8)?
+    // Nested switch @ 0x1140 reusing inherited `r9` + byte indirection table @ 0x2010.
+    port_bytes.write_bytes(mut img, 0x1140u64, [
+        0x0Fu8, 0xBEu8, 0x01u8,                                 // movsx eax, byte [rcx]
+        0x83u8, 0xC0u8, 0xBFu8,                                 // add eax, -0x41
+        0x83u8, 0xF8u8, 0x02u8,                                 // cmp eax, 2
+        0x77u8, 0xD5u8,                                         // ja 0x1120
+        0x48u8, 0x98u8,                                         // cdqe
+        0x41u8, 0x0Fu8, 0xB6u8, 0x84u8, 0x01u8, 0x10u8, 0x20u8, 0x00u8, 0x00u8, // movzx eax, byte [r9+rax+0x2010]
+        0x41u8, 0x8Bu8, 0x8Cu8, 0x81u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, // mov ecx, [r9+rax*4+0x2020]
+        0x49u8, 0x03u8, 0xC9u8,                                 // add rcx, r9
+        0xFFu8, 0xE1u8,                                         // jmp rcx
+    ])?
+    write_ret_case(mut img, 0x1180u64, 11u8)?
+    write_ret_case(mut img, 0x1190u64, 22u8)?
+    port_bytes.write_u32_le(mut img, 0x2000u64, 0x1130u32)?
+    port_bytes.write_u32_le(mut img, 0x2004u64, 0x1140u32)?
+    port_bytes.write_bytes(mut img, 0x2010u64, [0u8, 1u8, 0u8])?
+    port_bytes.write_u32_le(mut img, 0x2020u64, 0x1180u32)?
+    port_bytes.write_u32_le(mut img, 0x2024u64, 0x1190u32)?
+
+    let extra: [u64; 1] = [base + 0x1100u64]
+    let res = prewarm_pe_bytes("nested_leaf.dll", buf.view_of(), .Mapped, .None, extra, PrewarmOptions.default())?
+    assert has_block(res.image, base + 0x1130u64).is_some()
+    assert has_block(res.image, base + 0x1140u64).is_some()
+    assert has_block(res.image, base + 0x1180u64).is_some()
+    assert has_block(res.image, base + 0x1190u64).is_some()
+
+    // Even when inner blocks are pre-seeded as profile roots without `r9`, hint reanalysis discovers targets.
+    let popts = PrewarmOptions.default()
+    popts.profile_roots = [0x1140u32, 0x114Bu32]
+    let pres = prewarm_pe_bytes("nested_leaf.dll", buf.view_of(), .Mapped, .None, extra, popts)?
+    assert has_block(pres.image, base + 0x1180u64).is_some()
+    assert has_block(pres.image, base + 0x1190u64).is_some()
+
+    // Deep intra-`.pdata` chain of 1,100 short-jump blocks closes under the default depth (8192).
+    let dbuf = build_custom_pe(base, 0x4000u32, 0x4000u64, secs)?
+    let dimg = dbuf.slice_mut(0u64, dbuf.len())
+    for i in 0u64..1100u64 {
+        dimg[0x1000u64 + i * 2u64] = 0xEBu8
+        dimg[0x1000u64 + i * 2u64 + 1u64] = 0x00u8
+    }
+    let tail_rva = 0x1000u64 + 1100u64 * 2u64
+    dimg[tail_rva] = 0xC3u8
+    dimg[0x2200u64] = 0x01u8
+    port_bytes.write_u32_le(mut dimg, 0x3000u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut dimg, 0x3004u64, (tail_rva + 16u64).to_u32())?
+    port_bytes.write_u32_le(mut dimg, 0x3008u64, 0x2200u32)?
+    port_bytes.write_u32_le(mut dimg, pd, 0x3000u32)?
+    port_bytes.write_u32_le(mut dimg, pd + 4u64, 12u32)?
+
+    let dres = prewarm_pe_bytes("deep_chain.dll", dbuf.view_of(), .Mapped, .None, [], PrewarmOptions.default())?
+    assert has_block(dres.image, base + tail_rva).is_some()
+    let cap_opts = PrewarmOptions.default()
+    cap_opts.max_intra_pdata_depth = 1024u32
+    let cres = prewarm_pe_bytes("deep_chain.dll", dbuf.view_of(), .Mapped, .None, [], cap_opts)?
+    assert has_block(cres.image, base + tail_rva).is_none()
+}

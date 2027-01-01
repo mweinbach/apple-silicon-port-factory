@@ -762,3 +762,126 @@ test "BURST_TAIL_MIN_STEPS avoids mid-block AOT slicing and slow HostCall counts
             && stats.interp_fallback_insns() == 1u64
     }
 }
+
+test "confirm_lazy_host_call credits once for matching unhooked xfer and fast-thunk sync respects active readers" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys, port_signals.SignalSyms, JitExecSyms } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let _ = (try port_signals.install()).is_ok()
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let aot_arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer {
+            let _ = (try aot_arena.destroy()).is_ok()
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(data_pg, data_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(cpu_pg, cpu_len)).is_ok()
+            assert_tls_eq(before)
+        }
+        port_guest_mem.zero(data_pg, data_len)?
+        port_guest_mem.zero(cpu_pg, cpu_len)?
+        let rsp_top = (stack_pg + stack_len - 0x100u64) & (std.u64.MAX ^ 15u64)
+        let sentinel: u64 = 0xFFFF_DEAD_BEEF_0000u64
+        let lazy_va1: u64 = 0xFFFF_4000_9F10_0000u64
+        let lazy_va2: u64 = 0xFFFF_4000_9F10_0010u64
+        let iat_va = data_pg + 0x10u64
+
+        let sb_img = x86_jit.emit_pinned_stub_bank_words(0x2000_0000_0000u64)?
+        let nop = 0xD503_201Fu32
+        let bank0_va = aot_arena.build_a64(1024u64) { mut asm =>
+            for wi in 0u64..1024u64 {
+                asm.emit(if wi < sb_img.words.len() { sb_img.words[wi] } else { nop })
+            }
+        }?
+        let rt_bank = x86_jit.PinnedStubBank.from_offsets(bank0_va, sb_img.offs)
+
+        let p_call = code_pg + 0x00u64
+        port_guest_mem.write_from(p_call, [0x41u8, 0xFFu8, 0x11u8, 0xC3u8])?
+        let p_jmp = code_pg + 0x20u64
+        port_guest_mem.write_from(p_jmp, [0x41u8, 0xFFu8, 0x21u8])?
+        let p_ret = code_pg + 0x40u64
+        port_guest_mem.write_from(p_ret, [0xC3u8])?
+        let p_noop_ft = code_pg + 0x60u64
+        let (hc, icc, gbc, hbc) = perf_test_compile_pinned_aot(p_call, rt_bank, true, mut aot_arena)?
+        let (hj, icj, gbj, hbj) = perf_test_compile_pinned_aot(p_jmp, rt_bank, false, mut aot_arena)?
+        let (hr, icr, gbr, hbr) = perf_test_compile_pinned_aot(p_ret, rt_bank, false, mut aot_arena)?
+
+        let tbl = AotCodeTable.new()
+        tbl.set_pinned(true)
+        assert tbl.insert_batch([
+            (p_call, AotBlockEntry { host_addr: hc, chain_addr: hc, insn_count: icc, guest_bytes: gbc, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: hbc }),
+            (p_jmp, AotBlockEntry { host_addr: hj, chain_addr: hj, insn_count: icj, guest_bytes: gbj, unguarded_ind_call: true, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: hbj }),
+            (p_ret, AotBlockEntry { host_addr: hr, chain_addr: hr, insn_count: icr, guest_bytes: gbr, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: hbr }),
+        ]) == 3u64
+        let tbl_hold = tbl.share()
+        defer tbl_hold.release()
+
+        let st = JitExecState.new_tuned(0u32, 0u32)
+        st.set_aot_only(true)
+        st.set_aot_table(move tbl)
+        defer st.release()
+
+        let hooks = x86_exec.HookRegistry.new()
+        let dc = x86_exec.DecodeCache.with_capacity(64u64)
+        let arena = x86_exec.JitArena.empty()
+        let ctx = x86_interp.InterpCtx.default().with_return_sentinel(sentinel)
+        let cpu = x86_cpu.Cpu.new()
+
+        // 1. Guarded indirect `call` to unregistered unmapped VA faults cleanly; only exact match credits once.
+        port_guest_mem.wr_u64(iat_va, lazy_va1)?
+        cpu.rip = p_call
+        cpu.write_gpr(.RSP, rsp_top)
+        cpu.write_gpr(.R9, iat_va)
+        assert st.run_burst_trapped(mut cpu, ctx, 64u64, cpu_pg, mut dc, mut arena, hooks) is .MemFault { rip, .. } && rip == lazy_va1
+        assert st.totals().interp_fallback_insns() == 1u64
+        assert st.totals().aot_misses == 0u64
+        st.confirm_lazy_host_call(0u64)
+        st.confirm_lazy_host_call(lazy_va1 + 0x10u64)
+        assert st.totals().interp_fallback_insns() == 1u64
+        st.confirm_lazy_host_call(lazy_va1)
+        assert st.totals().host_call_steps == 1u64 && st.totals().interp_fallback_insns() == 0u64
+        st.confirm_lazy_host_call(lazy_va1)
+        assert st.totals().host_call_steps == 1u64
+
+        // 2. Indirect tail `jmp` to unregistered unmapped VA also credits once on exact confirmation.
+        port_guest_mem.wr_u64(iat_va, lazy_va2)?
+        cpu.reset()
+        cpu.rip = p_jmp
+        cpu.write_gpr(.RSP, rsp_top)
+        cpu.write_gpr(.R9, iat_va)
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        assert st.run_burst_trapped(mut cpu, ctx, 64u64, cpu_pg, mut dc, mut arena, hooks) is .MemFault { rip, .. } && rip == lazy_va2
+        assert st.totals().interp_fallback_insns() == 1u64
+        st.confirm_lazy_host_call(lazy_va2)
+        assert st.totals().host_call_steps == 2u64 && st.totals().interp_fallback_insns() == 0u64
+
+        // 3. Running an AOT block clears `last_unhooked_xfer_target`, and syncing a fast thunk while a
+        //    reader is pinned rebuilds `ProbeTab` instead of unpublishing in place (`pubs + 1`).
+        port_guest_mem.wr_u64(iat_va, lazy_va1)?
+        cpu.reset()
+        cpu.rip = p_call
+        cpu.write_gpr(.RSP, rsp_top)
+        cpu.write_gpr(.R9, iat_va)
+        assert st.run_burst_trapped(mut cpu, ctx, 64u64, cpu_pg, mut dc, mut arena, hooks) is .MemFault { .. }
+        let pubs_before = aot_table_stats_for_test(tbl_hold).0
+        let tab_before = tbl_hold.probe_tab_ptr()
+        tbl_hold.reader_enter()
+        st.register_static_fast_thunk(p_noop_ft, hr, .GetCurrentThreadId)
+        cpu.reset()
+        cpu.rip = p_ret
+        cpu.write_gpr(.RSP, rsp_top)
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        assert st.run_burst_trapped(mut cpu, ctx, 64u64, cpu_pg, mut dc, mut arena, hooks) is .Stopped { stop: .Returned, .. }
+        assert tbl_hold.probe_tab_ptr() != 0u64 && tbl_hold.probe_tab_ptr() != tab_before
+        assert aot_table_stats_for_test(tbl_hold).0 == pubs_before + 1u64
+        tbl_hold.reader_exit()
+        assert tbl_hold.reclaim_retired() == 1u64
+        st.confirm_lazy_host_call(lazy_va1)
+        assert st.totals().host_call_steps == 2u64 && st.totals().interp_fallback_insns() == 1u64
+    }
+}

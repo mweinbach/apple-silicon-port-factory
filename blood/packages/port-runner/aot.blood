@@ -1431,8 +1431,20 @@ priv fn load_aot_for_runner_modules(
         let c_cg128 = x86_aot_cache.compute_codegen_hash_128(c_opts, 0u64)
         cand_specs.push((c_opts, c_cg128))
     }
-    with_aot_table(h) { mut tbl => tbl.set_defer_publish(true) }
-    defer publish_runner_aot_table(h)
+    let defer_pub = with_aot_table(h) { mut tbl =>
+        if tbl.probe_tab_ptr() == 0u64 && mods.len() > 1u64 {
+            tbl.set_defer_publish(true)
+            true
+        } else {
+            false
+        }
+    }
+    defer {
+        if defer_pub {
+            with_aot_table(h) { mut tbl => tbl.set_defer_publish(false) }
+        }
+        publish_runner_aot_table(h)
+    }
     for entry in mods {
         let mod_idx = entry.0
         let mod_name = x86_aot_cache.normalize_module_name(entry.1)

@@ -414,6 +414,7 @@ priv struct JitExecInner {
     trap_buf_va: u64
     trap_buf_len: u64
     last_hw_fault: Option<JitHwFault>
+    last_unhooked_xfer_target: u64
 }
 
 /// Inspectable linear handle holding the `x86_jit.JitCache`, lazily allocated
@@ -560,6 +561,7 @@ priv fn state_with_ic_capacity(
             trap_buf_va: 0u64
             trap_buf_len: 0u64
             last_hw_fault: .None
+            last_unhooked_xfer_target: 0u64
         }))
         aot: AotCodeTable.new()
     }
@@ -1057,6 +1059,23 @@ pub fn JitExecState.finish_aot_fault(state: JitExecState, fault: JitHwFault, res
             if n > 0u64 { _jv[0].strict_sites.insert(k, n - 1u64) }
         }
         _jv[0].recovered_aot_traps += 1u64
+    }
+}
+
+/// Attribute a single-stepped `call`/`jmp` to `host_call_steps` once the runner
+/// confirms that the unmapped transfer target `target_va` is a lazily registered
+/// host hook (and therefore genuinely dispatches as `.HostCall` on retry).
+/// Matches and clears `last_unhooked_xfer_target` atomically so each transfer is
+/// credited at most once and unrelated faults or direct AOT transfers are ignored.
+pub fn JitExecState.confirm_lazy_host_call(state: JitExecState, target_va: u64) {
+    if target_va == 0u64 { return }
+    std.sync.Shared.with_mutex(state.inner) { mut _jv =>
+        if _jv[0].last_unhooked_xfer_target == target_va {
+            _jv[0].last_unhooked_xfer_target = 0u64
+            if _jv[0].totals.host_call_steps < _jv[0].totals.interp_insns {
+                _jv[0].totals.host_call_steps += 1u64
+            }
+        }
     }
 }
 
@@ -2687,6 +2706,7 @@ priv fn step_interp_synced(
     hooks: x86_exec.HookRegistry,
     mut stats: x86_exec.JitBurstStats,
 ) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch, FastHostCall } {
+    slot.last_unhooked_xfer_target = 0u64
     if trap_buf != 0u64 && ExecTrap.is_trapped() {
         return step_interp_trapped(
             mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
@@ -2769,6 +2789,7 @@ priv fn run_burst_locked(
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch, FastHostCall } {
     let stats = x86_exec.JitBurstStats.zero()
     slot.last_hw_fault = .None
+    slot.last_unhooked_xfer_target = 0u64
     sync_generations(mut slot, arena, hooks, aot)
     sync_fast_cache_with_decode_cache(mut slot, decode_cache)
     let trap_buf: u64 = if ExecTrap.is_trapped() && port_signals.is_installed() {
@@ -3496,6 +3517,7 @@ priv fn run_burst_locked(
             0u32
         }
         let used_enter_va: u64 = 0u64
+        slot.last_unhooked_xfer_target = 0u64
         let exec_res = if blk_is_pinned {
             if use_stubs && use_pinned {
                 let cur_ctx = match ensure_pinned_stub_rt_locked(mut slot, mut arena) {

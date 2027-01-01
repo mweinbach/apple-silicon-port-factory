@@ -984,19 +984,21 @@ priv fn aot_sync_static_fast_thunks(
             // Will be inserted automatically on the next `publish()`.
             return
         }
-        // Try zero-allocation in-place insert when no reader is pinned (`SeqCst`).
-        let cur_va = st.active_tab.va
-        aot_store_published_va(table, st, 0u64)
-        let active_readers = aot_active_readers(table.readers)
-        if active_readers == 0u64 {
-            if probe_tab_try_insert_ft_inplace(st.active_tab, changed.view_of()) is .Some(new_max) {
-                st.active_tab.max_probe_dist = new_max
-                aot_store_published_va(table, st, cur_va)
-                return
+        // Try zero-allocation in-place insert only when no reader is pinned (`SeqCst`),
+        // avoiding a transient unpublish (`0`) while concurrent workers are executing.
+        if aot_active_readers(table.readers) == 0u64 {
+            let cur_va = st.active_tab.va
+            aot_store_published_va(table, st, 0u64)
+            if aot_active_readers(table.readers) == 0u64 {
+                if probe_tab_try_insert_ft_inplace(st.active_tab, changed.view_of()) is .Some(new_max) {
+                    st.active_tab.max_probe_dist = new_max
+                    aot_store_published_va(table, st, cur_va)
+                    return
+                }
             }
+            // Restore active pointer before rebuilding cleanly with `APFT` entries first.
+            aot_store_published_va(table, st, cur_va)
         }
-        // Restore active pointer before rebuilding cleanly with `APFT` entries first.
-        aot_store_published_va(table, st, cur_va)
         aot_publish_probe_locked(table, mut st)
     }
 }

@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_CLOSURE_DEPTH: u32 = 128u32
 
 /// Default intra-function BFS static CFG closure depth inside a `.pdata` function
 /// (including its `UNW_FLAG_CHAININFO` fragments).
-pub const DEFAULT_MAX_INTRA_PDATA_DEPTH: u32 = 1024u32
+pub const DEFAULT_MAX_INTRA_PDATA_DEPTH: u32 = 8192u32
 
 /// Maximum leading `0xCC` (`int3`) padding bytes skipped at a `.pdata` `begin_rva`.
 pub const MAX_LEADING_INT3_SKIP: u32 = 64u32
@@ -227,7 +227,7 @@ pub fn PrewarmOptions.effective_split_hot_cold(opts: PrewarmOptions) -> bool {
 }
 
 /// Default `PrewarmOptions` (`x86_jit.JitOptions.default()`, `standard_stub_offs()`,
-/// leaf depth `128`, intra-`.pdata` depth `1024`, `65_536` max blocks, `threads: 1`,
+/// leaf depth `128`, intra-`.pdata` depth `8192`, `65_536` max blocks, `threads: 1`,
 /// `schedule_layout: true`, `continue_after_bailout: true`, `flags_dead_at_call: false`).
 pub fn PrewarmOptions.default() -> PrewarmOptions {
     PrewarmOptions {
@@ -2200,12 +2200,16 @@ priv fn skip_or_reanalyze(va: u64, reanalyze: bool, rip: u64, reason: SkipReason
     }
 }
 
-priv fn append_jt_targets(targets: [u64], depth: u32, mut edges: Vec<EdgeSpec>) -> bool {
+priv fn append_jt_targets(targets: [u64], depth: u32, hint: Option<JtRegs>, mut edges: Vec<EdgeSpec>) -> bool {
     if targets.is_empty() {
         return false
     }
     for t in targets {
-        edges.push(EdgeSpec { target: t, depth, is_jt: true, same_pdata_root: true, hint: .None })
+        let th: Option<JtRegs> = match hint {
+            .Some(h) => .Some(jt_regs_clone(h))
+            .None => .None
+        }
+        edges.push(EdgeSpec { target: t, depth, is_jt: true, same_pdata_root: true, hint: move th })
     }
     true
 }
@@ -2914,7 +2918,7 @@ priv fn compile_one_item(
                         }
                     }
                     .IndirectBranch => {
-                        jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, mut edges)
+                        jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, analysis.taken_regs, mut edges)
                     }
                     _ => {}
                 }
@@ -3014,7 +3018,7 @@ priv fn compile_one_item(
                         cfg.pref_base,
                         cfg.img_size,
                     )
-                    jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, mut edges)
+                    jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, analysis.taken_regs, mut edges)
                     fall_hint = move analysis.fall_regs
                 }
                 if cfg.continue_after_bailout {
@@ -3066,7 +3070,7 @@ priv fn compile_one_item(
                     taken_hint = move analysis.taken_regs
                     fall_hint = move analysis.fall_regs
                     if block.exit_reason == .IndirectBranch || analysis.ends_indirect_jmp {
-                        jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, mut edges)
+                        jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, taken_hint, mut edges)
                     }
                 }
                 // Always discover the entry block's own outgoing edges (so merged forward blocks
