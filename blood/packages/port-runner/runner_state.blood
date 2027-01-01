@@ -121,6 +121,7 @@ priv struct SharedMeta {
     hook_dirty: bool
     retired_hook_bufs: Vec<(u64, u64)>
     pending_stop: PendingStop
+    process_exit_stop: PendingStop = .None
     burst_pages: Vec<(u64, u64)>
     thread_coproc_pages: Map<u64, (u64, u64)>
     unimpl_logged: Set<str>
@@ -1254,6 +1255,32 @@ priv fn meta_set_pending_if_none(h: RunnerHandle, move stop: PendingStop) {
         }
     }
     let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn clone_pending_stop(stop: PendingStop) -> PendingStop {
+    match stop {
+        .None => .None
+        .Exit { code, reason } => .Exit { code, reason: reason.clone() }
+        .ThreadExit { code } => .ThreadExit { code }
+        .Fault { exit_code, reason } => .Fault { exit_code, reason: reason.clone() }
+        .Unwind { target } => .Unwind { target }
+    }
+}
+
+priv fn meta_set_process_exit_if_none(h: RunnerHandle, move stop: PendingStop) {
+    let staged = std.sync.Mutex.new(Option<PendingStop>.Some(move stop))
+    with_meta(h) { mut m =>
+        if m.process_exit_stop is .None {
+            if (staged.with { mut src => std.mem.take(mut src) }) is .Some(s) {
+                m.process_exit_stop = move s
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn meta_get_process_exit(h: RunnerHandle) -> PendingStop {
+    with_meta(h) { mut m => clone_pending_stop(m.process_exit_stop) }
 }
 
 priv fn meta_clear_pending(h: RunnerHandle) {

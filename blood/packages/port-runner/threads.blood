@@ -585,6 +585,36 @@ priv fn mark_process_exiting(h: RunnerHandle) needs { port_guest_mem.GuestMemSys
     broadcast_all_sync_buckets(h)
 }
 
+/// Publish the first terminal process stop into the write-once
+/// `process_exit_stop` slot before flipping `process_exiting`, so the main
+/// guest thread observes the exact exit code/reason on wake or burst boundary
+/// without racing against a bare `mark_process_exiting` or callback
+/// `meta_clear_pending` calls on other threads.
+priv fn begin_process_exit(h: RunnerHandle, move stop: PendingStop) needs { port_guest_mem.GuestMemSys } {
+    meta_set_process_exit_if_none(h, move stop)
+    mark_process_exiting(h)
+}
+
+/// Resolve the terminal `PendingStop` for the main guest thread once
+/// `process_exiting` is set (for example by a worker calling `ExitProcess`,
+/// hitting a wait timeout, reaching `--max-frames`, or `live_ctl` `quit`).
+priv fn main_process_exit_stop(h: RunnerHandle) -> PendingStop {
+    let pe = meta_get_process_exit(h)
+    if !(pe is .None) {
+        return pe
+    }
+    let ps = meta_get_pending(h)
+    match ps {
+        .Exit { .. } | .Fault { .. } => return ps
+        _ => {}
+    }
+    if take_diag_pending_exit(h) is .Some((c, reason)) {
+        return .Exit { code: c.to_u32(), reason }
+    }
+    let code = with_meta(h) { mut m => m.child_exit_code_u32 } ?? 0u32
+    .Exit { code, reason: "ExitProcess($code)" }
+}
+
 priv fn is_destroying(h: RunnerHandle) -> bool {
     std.sync.Shared.with(h.inner) { ri => ri.atomics.destroying.load(.Acquire) != 0u64 }
 }
@@ -1726,8 +1756,10 @@ priv fn check_wait_abort(h: RunnerHandle) -> WaitAbort needs { std.sys.Clock, po
             ri.atomics.process_exiting.load(.Acquire) != 0u64,
         )
     }
-    if (max_steps != UNLIMITED_MAX_STEPS && steps >= max_steps) || (has_dl && std.sys.Clock.now() >= dl_ns) {
-        mark_process_exiting(h)
+    let step_tripped = max_steps != UNLIMITED_MAX_STEPS && steps >= max_steps
+    if step_tripped || (has_dl && std.sys.Clock.now() >= dl_ns) {
+        let reason = if step_tripped { "step limit reached" } else { "timeout in wait" }
+        begin_process_exit(h, .Fault { exit_code: EXIT_TIMEOUT, reason })
         return .Timeout
     }
     if exiting {
@@ -4412,8 +4444,7 @@ priv fn run_worker_body(
                         sync_ok = false
                     }
                     .Stopped(.Exit { code, reason }) => {
-                        mark_process_exiting(h)
-                        meta_set_pending_if_none(h, .Exit { code, reason })
+                        begin_process_exit(h, .Exit { code, reason })
                         exit_code = code
                         sync_ok = false
                     }
@@ -4467,8 +4498,7 @@ priv fn run_worker_body(
                     .Returned { rax } => (rax & 0xFFFF_FFFFu64).to_u32()
                     .Stopped(.ThreadExit { code }) => code
                     .Stopped(.Exit { code, reason }) => {
-                        mark_process_exiting(h)
-                        meta_set_pending_if_none(h, .Exit { code, reason })
+                        begin_process_exit(h, .Exit { code, reason })
                         code
                     }
                     .Stopped(ps) => {

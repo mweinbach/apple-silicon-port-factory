@@ -462,7 +462,7 @@ priv fn run_guest_call_jit(
         let now_ns = if has_dl || kuser_va != 0u64 { cached_now_ns } else { 0u64 }
         burst_iter += 1u64
         set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
-        let (steps_now, hooks_total, k32_total, crt_total, d3d_total, ft_total, active_sft_base) = std.sync.Shared.with(h.inner) { ri =>
+        let (steps_now, hooks_total, k32_total, crt_total, d3d_total, ft_total, active_sft_base, proc_exiting) = std.sync.Shared.with(h.inner) { ri =>
             let sft_base = if ri.atomics.fast_thunks_enabled.load(.Acquire) != 0u32 {
                 ri.atomics.static_fast_thunk_code_base.load(.Acquire)
             } else {
@@ -476,6 +476,7 @@ priv fn run_guest_call_jit(
                 ri.atomics.d3d12_thunks_len.load(.Acquire),
                 ri.atomics.fast_thunk_entries_len.load(.Acquire),
                 sft_base,
+                ri.atomics.process_exiting.load(.Acquire) != 0u64,
             )
         }
         if kuser_va != 0u64 {
@@ -506,6 +507,9 @@ priv fn run_guest_call_jit(
                     return .Stopped(.Fault { exit_code: EXIT_TIMEOUT, reason: "step limit at $rip_sym" })
                 }
             }
+        }
+        if proc_exiting {
+            return .Stopped(if is_worker { .ThreadExit { code: 0u32 } } else { main_process_exit_stop(h) })
         }
 
         if held_slot.is_empty() {
@@ -1689,6 +1693,9 @@ priv fn run_guest_call_ext_inner(
                     return .Stopped(.Fault { exit_code: EXIT_TIMEOUT, reason: "step limit at $rip_sym" })
                 }
             }
+        }
+        if is_process_exiting(h) {
+            return .Stopped(if is_worker { .ThreadExit { code: 0u32 } } else { main_process_exit_stop(h) })
         }
 
         let burst_cpu_count = runner_cpu_count(h)

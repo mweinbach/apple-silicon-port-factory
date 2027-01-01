@@ -1556,7 +1556,7 @@ priv fn dispatch_kernel32_call_body(
             let code = args.u32(0u64)
             record_child_exit_code_u32(h, code)
             let _ = win32_kernel32.exit_process(mut nt, code)
-            mark_process_exiting(h)
+            begin_process_exit(h, .Exit { code, reason: "ExitProcess($code)" })
             .Stop(.Exit { code, reason: "ExitProcess($code)" })
         } else {
             let target_proc = args.arg(0u64)
@@ -1572,7 +1572,7 @@ priv fn dispatch_kernel32_call_body(
             match win32_kernel32.terminate_process(mut nt, target_proc, code) {
                 .TerminateProcess(c) => {
                     record_child_exit_code_u32(h, c)
-                    mark_process_exiting(h)
+                    begin_process_exit(h, .Exit { code: c, reason: "TerminateProcess($c)" })
                     .Stop(.Exit { code: c, reason: "TerminateProcess($c)" })
                 }
                 .Return64(v) => .Continue { rax: v }
@@ -1851,7 +1851,8 @@ priv fn dispatch_kernel32_call_body(
             .Continue { rax: v }
         }
         .TerminateProcess(code) => {
-            mark_process_exiting(h)
+            record_child_exit_code_u32(h, code)
+            begin_process_exit(h, .Exit { code, reason: "ExitProcess($code)" })
             .Stop(.Exit { code, reason: "ExitProcess($code)" })
         }
         .TerminateThread(code) => .Stop(.ThreadExit { code })

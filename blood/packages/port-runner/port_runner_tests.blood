@@ -6635,3 +6635,281 @@ test "fast_plain C dispatcher sync, per-bucket multi-wait, invalidation, and CRT
         assert ok == 1u64 && rv == dst + 16u64 && port_guest_mem.GuestMemSys.rd_u8(dst + 18u64) == 99u8
     }
 }
+
+priv fn push_test_bytes(mut v: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        v.push(b)
+    }
+}
+
+priv fn push_rip_call_iat(mut code: Vec<u8>, iat_rva: u32) {
+    code.push(0xFFu8)
+    code.push(0x15u8)
+    let next_rva = TEST_TEXT_RVA + (code.len() + 4u64).to_u32()
+    push_u32_le(mut code, iat_rva - next_rva)
+}
+
+test "spinning and waiting main thread exits promptly when worker calls ExitProcess" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        port_wave_abi.WaveHostSys,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-worker-exit-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        let iat_create_thread = TEST_IAT_RVA
+        let iat_exit_process = TEST_IAT_RVA + 8u32
+        let iat_create_event = TEST_IAT_RVA + 16u32
+        let iat_wfso = TEST_IAT_RVA + 24u32
+
+        // 1. Main spawns worker(ExitProcess(42)) then spins in `pause; jmp -4` with zero host calls.
+        let spin_code: Vec<u8> = []
+        push_test_bytes(mut spin_code, [
+            0x48u8, 0x83u8, 0xECu8, 0x38u8, // sub rsp, 0x38 (16B-aligned + 2 stack args)
+            0x31u8, 0xC9u8,                 // xor ecx, ecx
+            0x31u8, 0xD2u8,                 // xor edx, edx
+            0x4Cu8, 0x8Du8, 0x05u8,         // lea r8, [rip + disp32]
+        ])
+        let spin_lea_patch = spin_code.len()
+        push_u32_le(mut spin_code, 0u32)
+        push_test_bytes(mut spin_code, [
+            0x45u8, 0x31u8, 0xC9u8,                                 // xor r9d, r9d
+            0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x20u8, 0u8, 0u8, 0u8, 0u8, // mov qword [rsp+0x20], 0
+            0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x28u8, 0u8, 0u8, 0u8, 0u8, // mov qword [rsp+0x28], 0
+        ])
+        push_rip_call_iat(mut spin_code, iat_create_thread)
+        push_test_bytes(mut spin_code, [0xF3u8, 0x90u8, 0xEBu8, 0xFCu8]) // pause; jmp -4
+        let spin_worker_off = spin_code.len()
+        wr32(mut spin_code, spin_lea_patch, (spin_worker_off - (spin_lea_patch + 4u64)).to_u32())
+        push_test_bytes(mut spin_code, [
+            0x48u8, 0x83u8, 0xECu8, 0x28u8,     // sub rsp, 0x28
+            0xB9u8, 42u8, 0u8, 0u8, 0u8,        // mov ecx, 42
+        ])
+        push_rip_call_iat(mut spin_code, iat_exit_process)
+        spin_code.push(0xCCu8)
+
+        let spin_syms: Vec<str> = ["CreateThread", "ExitProcess"]
+        let (spin_pe, spin_iat) = build_synthetic_pe(spin_code.view_of(), [("kernel32.dll", move spin_syms)], [])
+        assert spin_iat[0] == iat_create_thread && spin_iat[1] == iat_exit_process
+        let spin_path = std.path.join(tmp.path(), "spin.exe")
+        let spin_dc = std.path.join(tmp.path(), "drive_spin")
+        std.sys.Fs.write(spin_path.clone(), spin_pe)?
+
+        let out_jit = run_args(
+            ["--pe", spin_path.clone(), "--drive-c", spin_dc.clone(), "--timeout-secs", "10"],
+            port_runner_config.RunnerEnv {},
+        )
+        assert out_jit.exit_code == 42u8
+        assert out_jit.stop_reason == "ExitProcess(42)"
+
+        let out_interp = run_args(
+            ["--pe", spin_path, "--drive-c", spin_dc, "--no-jit", "--timeout-secs", "10"],
+            port_runner_config.RunnerEnv {},
+        )
+        assert out_interp.exit_code == 42u8
+        assert out_interp.stop_reason == "ExitProcess(42)"
+
+        // 2. Main blocks in WaitForSingleObject(INFINITE) while worker calls ExitProcess(42).
+        let wait_code: Vec<u8> = []
+        push_test_bytes(mut wait_code, [
+            0x53u8,                         // push rbx (16B-aligned)
+            0x48u8, 0x83u8, 0xECu8, 0x30u8, // sub rsp, 0x30 (stays 16B-aligned)
+            0x31u8, 0xC9u8,                 // xor ecx, ecx
+            0xBAu8, 1u8, 0u8, 0u8, 0u8,     // mov edx, 1 (manual reset)
+            0x45u8, 0x31u8, 0xC0u8,         // xor r8d, r8d (nonsignaled)
+            0x45u8, 0x31u8, 0xC9u8,         // xor r9d, r9d
+        ])
+        push_rip_call_iat(mut wait_code, iat_create_event)
+        push_test_bytes(mut wait_code, [
+            0x48u8, 0x89u8, 0xC3u8,         // mov rbx, rax
+            0x31u8, 0xC9u8,                 // xor ecx, ecx
+            0x31u8, 0xD2u8,                 // xor edx, edx
+            0x4Cu8, 0x8Du8, 0x05u8,         // lea r8, [rip + disp32]
+        ])
+        let wait_lea_patch = wait_code.len()
+        push_u32_le(mut wait_code, 0u32)
+        push_test_bytes(mut wait_code, [
+            0x45u8, 0x31u8, 0xC9u8,                                     // xor r9d, r9d
+            0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x20u8, 0u8, 0u8, 0u8, 0u8, // mov qword [rsp+0x20], 0
+            0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x28u8, 0u8, 0u8, 0u8, 0u8, // mov qword [rsp+0x28], 0
+        ])
+        push_rip_call_iat(mut wait_code, iat_create_thread)
+        push_test_bytes(mut wait_code, [
+            0x48u8, 0x89u8, 0xD9u8,             // mov rcx, rbx
+            0xBAu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, // mov edx, INFINITE
+        ])
+        push_rip_call_iat(mut wait_code, iat_wfso)
+        push_test_bytes(mut wait_code, [0xF3u8, 0x90u8, 0xEBu8, 0xFCu8]) // pause; jmp -4
+        let wait_worker_off = wait_code.len()
+        wr32(mut wait_code, wait_lea_patch, (wait_worker_off - (wait_lea_patch + 4u64)).to_u32())
+        push_test_bytes(mut wait_code, [
+            0x48u8, 0x83u8, 0xECu8, 0x28u8,
+            0xB9u8, 42u8, 0u8, 0u8, 0u8,
+        ])
+        push_rip_call_iat(mut wait_code, iat_exit_process)
+        wait_code.push(0xCCu8)
+
+        let wait_syms: Vec<str> = ["CreateThread", "ExitProcess", "CreateEventA", "WaitForSingleObject"]
+        let (wait_pe, wait_iat) = build_synthetic_pe(wait_code.view_of(), [("kernel32.dll", move wait_syms)], [])
+        assert wait_iat[2] == iat_create_event && wait_iat[3] == iat_wfso
+        let wait_path = std.path.join(tmp.path(), "wait.exe")
+        let wait_dc = std.path.join(tmp.path(), "drive_wait")
+        std.sys.Fs.write(wait_path.clone(), wait_pe)?
+
+        let out_wait = run_args(
+            ["--pe", wait_path.clone(), "--drive-c", wait_dc.clone(), "--timeout-secs", "10"],
+            port_runner_config.RunnerEnv {},
+        )
+        assert out_wait.exit_code == 42u8
+        assert out_wait.stop_reason == "ExitProcess(42)"
+
+        let out_wait_interp = run_args(
+            ["--pe", wait_path, "--drive-c", wait_dc, "--no-jit", "--timeout-secs", "10"],
+            port_runner_config.RunnerEnv {},
+        )
+        assert out_wait_interp.exit_code == 42u8
+        assert out_wait_interp.stop_reason == "ExitProcess(42)"
+    }
+}
+
+test "main_process_exit_stop preserves max_frames live_ctl_quit wait timeout and write-once" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        port_wave_abi.WaveHostSys,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-exit-stop-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        // 1. max_frames via record_runner_present_ex sets process_exit_stop before exiting.
+        let lim1 = port_runner_config.RunLimits.new(.None, .None, std.sys.Clock.now())
+        let (h1, sc1) = make_test_runner_handle(tmp.path(), 2u32, true, lim1)?
+        defer {
+            close_and_drop_spawn_ch(move sc1)
+            destroy_runner_state(h1)
+            close_runner_handle(move h1)
+        }
+        install_diag_state(h1, DiagState {
+            pipeline: port_loader_diag.RunnerPresentPipeline.new(port_loader_diag.PresentPipelineConfig {
+                app_name: "exit-stop-test"
+                max_frames: .Some(1u64)
+                launch_ns: 0u64
+                stall_threshold_ns: 0u64
+                breakdown_range: .None
+                control_dir: .None
+                capture_schedule: .None
+                pid: 1u64
+            })
+            frame_breakdown_path: .None
+            report_json_path: .None
+            stub_report: false
+            watchdog_enabled: false
+            pspc_plan: .None
+            pending_exit: .None
+            staged_ctl_polled: false
+            staged_had_cmd: false
+            staged_ctl_cmds: []
+            staged_ctl_errs: []
+        })
+        let (ex1, _) = record_runner_present_ex(h1, .D3d12, 0u64, 640u32, 360u32, 0u32)
+        assert ex1 is .Some((0u8, "max_frames"))
+        assert is_process_exiting(h1)
+        assert main_process_exit_stop(h1) is .Exit { code: 0u32, reason: "max_frames" }
+        assert finish_main_thread_exit(h1, 0u32) == (0u8, "max_frames")
+
+        // 2. live_ctl .Quit publishes live_ctl_quit and survives meta_clear_pending.
+        let lim2 = port_runner_config.RunLimits.new(.None, .None, std.sys.Clock.now())
+        let (h2, sc2) = make_test_runner_handle(tmp.path(), 2u32, true, lim2)?
+        defer {
+            close_and_drop_spawn_ch(move sc2)
+            destroy_runner_state(h2)
+            close_runner_handle(move h2)
+        }
+        assert finish_main_thread_exit(h2, 7u32) == (7u8, "ExitThread(7)")
+        apply_live_ctl_actions(h2, 0u64, [.Quit])
+        meta_clear_pending(h2)
+        assert is_process_exiting(h2)
+        assert main_process_exit_stop(h2) is .Exit { code: 0u32, reason: "live_ctl_quit" }
+
+        // 3. check_wait_abort past deadline publishes EXIT_TIMEOUT fault (never masked as 0).
+        let past_ns: u64 = 1u64
+        let lim3 = port_runner_config.RunLimits {
+            max_steps: UNLIMITED_MAX_STEPS
+            steps_used: 0u64
+            start_ns: 0u64
+            deadline_ns: .Some(past_ns)
+            burst_steps: 1024u64
+        }
+        let (h3, sc3) = make_test_runner_handle(tmp.path(), 2u32, true, lim3)?
+        defer {
+            close_and_drop_spawn_ch(move sc3)
+            destroy_runner_state(h3)
+            close_runner_handle(move h3)
+        }
+        assert check_wait_abort(h3) is .Timeout
+        assert is_process_exiting(h3)
+        assert main_process_exit_stop(h3) is .Fault { exit_code: 124u8, reason: "timeout in wait" }
+        assert finish_main_thread_exit(h3, 0u32) == (EXIT_TIMEOUT, "timeout in wait")
+
+        // 4. Write-once begin_process_exit preserves the first stop and ignores meta_clear_pending.
+        let lim4 = port_runner_config.RunLimits.new(.None, .None, std.sys.Clock.now())
+        let (h4, sc4) = make_test_runner_handle(tmp.path(), 2u32, true, lim4)?
+        defer {
+            close_and_drop_spawn_ch(move sc4)
+            destroy_runner_state(h4)
+            close_runner_handle(move h4)
+        }
+        meta_set_pending_if_none(h4, .ThreadExit { code: 3u32 })
+        begin_process_exit(h4, .Exit { code: 42u32, reason: "ExitProcess(42)" })
+        begin_process_exit(h4, .Fault { exit_code: 9u8, reason: "ignored" })
+        meta_clear_pending(h4)
+        assert main_process_exit_stop(h4) is .Exit { code: 42u32, reason: "ExitProcess(42)" }
+        assert finish_main_thread_exit(h4, 0u32) == (42u8, "ExitProcess(42)")
+    }
+}

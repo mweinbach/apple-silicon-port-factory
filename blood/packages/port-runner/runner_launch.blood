@@ -315,10 +315,7 @@ priv fn execute_mapped_guest(
                 record_child_exit_code_u32(handle, code)
                 (win32_exit_to_u8(code), reason)
             }
-            .ThreadExit { code } => {
-                record_child_exit_code_u32(handle, code)
-                (win32_exit_to_u8(code), "ExitThread($code)")
-            }
+            .ThreadExit { code } => finish_main_thread_exit(handle, code)
             .Fault { exit_code, reason } => (exit_code, reason)
             _ => (EXIT_FAULT, "unexpected init unwind")
         }
@@ -331,10 +328,7 @@ priv fn execute_mapped_guest(
                 record_child_exit_code_u32(handle, code)
                 (win32_exit_to_u8(code), reason)
             }
-            .ThreadExit { code } => {
-                record_child_exit_code_u32(handle, code)
-                (win32_exit_to_u8(code), "ExitThread($code)")
-            }
+            .ThreadExit { code } => finish_main_thread_exit(handle, code)
             .Fault { exit_code, reason } => (exit_code, reason)
             _ => (EXIT_FAULT, "unexpected apc unwind")
         }
@@ -358,15 +352,30 @@ priv fn execute_mapped_guest(
                 record_child_exit_code_u32(handle, code)
                 (win32_exit_to_u8(code), reason)
             }
-            .ThreadExit { code } => {
-                record_child_exit_code_u32(handle, code)
-                (win32_exit_to_u8(code), "ExitThread($code)")
-            }
+            .ThreadExit { code } => finish_main_thread_exit(handle, code)
             .Fault { exit_code, reason } => (exit_code, reason)
             .Unwind { .. } => (EXIT_FAULT, "unhandled unwind")
             .None => (EXIT_OK, "ok")
         }
     }
+}
+
+priv fn finish_main_thread_exit(handle: RunnerHandle, code: u32) -> (u8, str) {
+    if is_process_exiting(handle) {
+        return match main_process_exit_stop(handle) {
+            .Exit { code: ec, reason } => {
+                record_child_exit_code_u32(handle, ec)
+                (win32_exit_to_u8(ec), reason)
+            }
+            .Fault { exit_code, reason } => (exit_code, reason)
+            _ => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), "ExitThread($code)")
+            }
+        }
+    }
+    record_child_exit_code_u32(handle, code)
+    (win32_exit_to_u8(code), "ExitThread($code)")
 }
 
 priv const PREFERRED_BASE_RETRY_MIN: u64 = 0x1_0000_0000u64
