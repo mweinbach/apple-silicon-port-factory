@@ -972,7 +972,11 @@ priv fn run_guest_call_jit(
                                 cpu.write_gpr(.RSP, orig_rsp)
                                 return .Returned { rax: ret_rax }
                             }
-                            if pending_calls >= 4096u64 || stats.steps >= rem {
+                            if pending_calls >= 4096u64
+                                || stats.steps >= rem
+                                || (burst_cap >= x86_jit_exec.BURST_TAIL_MIN_STEPS
+                                    && rem - stats.steps < x86_jit_exec.BURST_TAIL_MIN_STEPS)
+                            {
                                 record_runner_steps(h, pending_steps)
                                 add_host_calls_shard(h, call_shard, pending_calls)
                                 pending_steps = 0u64
@@ -981,15 +985,29 @@ priv fn run_guest_call_jit(
                                 break
                             }
                             rem -= stats.steps
-                            burst = x86_exec.JitRunner.run_burst(
-                                mut cpu,
-                                ictx,
-                                rem,
-                                cpu_addr,
-                                mut held_slot[0].eng.cache,
-                                mut held_slot[0].eng.jit,
-                                held_slot[0].eng.hooks,
-                            )
+                            burst = if jst_cache.len_linear() > 0u64 {
+                                std.sync.Shared.with(fh_state) { s => s.active.store(1u32, .Relaxed) }
+                                let b_out = run_eng_burst_host(
+                                    jst_cache.view_linear()[0],
+                                    mut cpu,
+                                    ictx,
+                                    rem,
+                                    cpu_addr,
+                                    mut held_slot[0].eng,
+                                )
+                                std.sync.Shared.with(fh_state) { s => s.active.store(0u32, .Relaxed) }
+                                b_out
+                            } else {
+                                x86_exec.JitRunner.run_burst(
+                                    mut cpu,
+                                    ictx,
+                                    rem,
+                                    cpu_addr,
+                                    mut held_slot[0].eng.cache,
+                                    mut held_slot[0].eng.jit,
+                                    held_slot[0].eng.hooks,
+                                )
+                            }
                             continue
                         }
                         break

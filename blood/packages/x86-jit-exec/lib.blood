@@ -37,6 +37,11 @@
 /// `JitArena`'s `MAP_JIT` slabs.
 namespace x86_jit_exec
 
+/// Minimum `max_steps` burst budget at which `run_burst_locked` returns
+/// `.StepLimit` cleanly at a compiled block boundary when `remaining < blk_insns`
+/// instead of single-stepping `1..blk_insns - 1` tail instructions mid-block.
+pub const BURST_TAIL_MIN_STEPS: u64 = 1_048_576u64
+
 /// Default number of polymorphic inline-cache sites allocated lazily in `PROT_RW`
 /// memory (`1024 * 4 * 16 B = 64 KiB`).
 pub const DEFAULT_IC_CAPACITY: u32 = 1024u32
@@ -2435,31 +2440,6 @@ priv fn add_totals(mut dst: x86_exec.JitBurstStats, src: x86_exec.JitBurstStats)
     dst.host_call_steps += src.host_call_steps
 }
 
-priv fn map_outcome_stats(
-    o: x86_exec.JitBurstOutcome,
-    s: x86_exec.JitBurstStats,
-) -> x86_exec.JitBurstOutcome {
-    match o {
-        .Stopped { stop, call_rip, .. } => .Stopped { stop, call_rip, stats: s }
-        .NullRip { .. } => .NullRip { stats: s }
-        .DecodeErr { rip, err, .. } => .DecodeErr { rip, err, stats: s }
-        .MemFault { rip, err, .. } => .MemFault { rip, err, stats: s }
-        .Error { err, .. } => .Error { err, stats: s }
-    }
-}
-
-priv fn add_outcome_host_call_steps(
-    o: x86_exec.JitBurstOutcome,
-    delta: u64,
-) -> x86_exec.JitBurstOutcome {
-    if delta == 0u64 {
-        return o
-    }
-    let s = outcome_stats(o)
-    s.host_call_steps += delta
-    map_outcome_stats(o, s)
-}
-
 priv fn step_interp_detail(
     mut cpu: x86_cpu.Cpu,
     ctx: x86_interp.InterpCtx,
@@ -2507,6 +2487,9 @@ priv fn step_interp_detail(
         .Ok(stop) => {
             stats.steps += 1u64
             stats.interp_insns += 1u64
+            if stop is .HostCall { .. } {
+                stats.host_call_steps += 1u64
+            }
             if stop == .Step {
                 .None
             } else {
@@ -3252,12 +3235,7 @@ priv fn run_burst_locked(
             if has_hooks && is_direct_host_call(last_ins, hooks) && !is_last_fast_thunk {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
-                    let before_ii = stats.interp_insns
                     if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
-                        if done is .Stopped { stop: .HostCall { .. }, .. } {
-                            let d_ii = outcome_stats(done).interp_insns - before_ii
-                            return add_outcome_host_call_steps(done, d_ii)
-                        }
                         return done
                     }
                     continue
@@ -3268,12 +3246,7 @@ priv fn run_burst_locked(
             if has_hooks && is_indirect_call(insns[compile_n - 1u64]) && !can_use_ic {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
-                    let before_ii = stats.interp_insns
                     if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
-                        if done is .Stopped { stop: .HostCall { .. }, .. } {
-                            let d_ii = outcome_stats(done).interp_insns - before_ii
-                            return add_outcome_host_call_steps(done, d_ii)
-                        }
                         return done
                     }
                     continue
@@ -3426,7 +3399,6 @@ priv fn run_burst_locked(
         // return `.StepLimit` cleanly instead of single-stepping `1..max_block_insns - 1`
         // tail instructions in the interpreter. Small explicit budgets still step to exact
         // `max_steps` for strict `StepLimit` parity.
-        let burst_tail_min: u64 = 1_048_576u64
         let aot_only_pinned = blk_is_pinned && slot.aot_only && blk_is_aot && aot_enter_va != 0u64
         if host_addr != 0u64
             && blk_insns != 0u32
@@ -3434,7 +3406,7 @@ priv fn run_burst_locked(
             && !blk_static_host_call
             && !blk_unguarded_ind_call
             && stats.steps > 0u64
-            && max_steps >= burst_tail_min
+            && max_steps >= BURST_TAIL_MIN_STEPS
             && !(!aot_only_pinned && blk_is_pinned && slot.aot_only && slot.pinned_stub_banks.is_empty())
         {
             if cpu_in_buf {
@@ -3778,14 +3750,13 @@ priv fn run_burst_locked(
                 return .Stopped { stop: .Returned, call_rip: 0u64, stats }
             }
             if stats.steps >= max_steps
-                || (is_budget_exhaust && stats.steps > 0u64 && max_steps >= burst_tail_min)
+                || (is_budget_exhaust && stats.steps > 0u64 && max_steps >= BURST_TAIL_MIN_STEPS)
             {
                 if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
                     return .Error { err: e, stats }
                 }
                 return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
             }
-            let before_ii = stats.interp_insns
             let before_fh = slot.fh_calls
             if cpu_in_buf && slot.fh_enabled && try_fast_call_site_in_buf(mut slot, trap_buf, cpu_buf_addr, mut cpu, cpu.rip, ctx.tso, hooks, mut stats) {
                 continue
@@ -3793,10 +3764,6 @@ priv fn run_burst_locked(
             if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 if done is .Stopped { stop: .HostCall { target_va, .. }, .. } {
                     maybe_reinsert_static_fast_thunk_locked(mut slot, target_va)
-                    if is_guarded_call_miss {
-                        let d_ii = outcome_stats(done).interp_insns - before_ii
-                        return add_outcome_host_call_steps(done, d_ii)
-                    }
                 }
                 return done
             }
