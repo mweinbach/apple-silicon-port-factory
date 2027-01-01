@@ -62,7 +62,11 @@ enum {
     ASPF_CPU_FEAT_AES    = 1u << 5,
     ASPF_CPU_FEAT_CRC32  = 1u << 6,
     ASPF_CPU_FEAT_PMULL  = 1u << 7,
-    ASPF_CPU_FEAT_SHA1   = 1u << 8
+    ASPF_CPU_FEAT_SHA1   = 1u << 8,
+    ASPF_CPU_FEAT_FLAGM  = 1u << 9,
+    ASPF_CPU_FEAT_FLAGM2 = 1u << 10,
+    ASPF_CPU_FEAT_I8MM   = 1u << 11,
+    ASPF_CPU_FEAT_SHA3   = 1u << 12
 };
 
 // ---------------------------------------------------------------------------

@@ -646,6 +646,20 @@ priv fn lower_phminposuw(
 priv fn emit_vnni_128(mut em: Emitter, sub: u8, vd: u32, vacc: u32, va: u32, vb: u32) {
     match sub {
         0u8 | 1u8 => {
+            if opts_has_i8mm(em.opts) {
+                if sub == 0u8 {
+                    let dst = if vd == va || vd == vb { V_T2 } else { vd }
+                    em.a.v_mov(dst, vacc)
+                    em.a.v_usdot_4s(dst, va, vb)
+                    em.a.v_mov(vd, dst)
+                } else {
+                    // 4-term `(u8 * i8)` dot product stays in `[-130_560, +129_540]` (fits in `i32`).
+                    em.a.v_zero(V_T2)
+                    em.a.v_usdot_4s(V_T2, va, vb)
+                    em.a.neon_3same(false, 2u32, 1u32, vd, vacc, V_T2)
+                }
+                return
+            }
             em.a.v_uxtl_b(false, V_T2, va)
             em.a.v_sxtl_b(false, V_T3, vb)
             em.a.neon_3same(false, 1u32, 19u32, V_T2, V_T2, V_T3)
@@ -688,8 +702,13 @@ priv fn lower_vpdp(mut em: Emitter, ins: x86_ir.DecodedInsn, sub: u8) -> LowerSt
     let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T7)
     let va = emit_read_xmm128_reg(mut em, s1, V_T0)
     let vacc = emit_read_xmm128_reg(mut em, d, V_T5)
-    emit_vnni_128(mut em, sub, V_T6, vacc, va, vb)
-    emit_store_xmm128(mut em, d, V_T6)
+    let out_v = if em.opts.pin_regs && opts_has_i8mm(em.opts) && sub == 0u8 && d != s1 && (is_mem || d != s2) {
+        vx(d)
+    } else {
+        V_T6
+    }
+    emit_vnni_128(mut em, sub, out_v, vacc, va, vb)
+    emit_store_xmm128(mut em, d, out_v)
     if is_256 {
         emit_read_ymm_hi(mut em, s1, V_T0)
         emit_read_ymm_hi(mut em, d, V_T5)

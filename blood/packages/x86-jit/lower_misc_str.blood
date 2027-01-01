@@ -290,16 +290,24 @@ priv fn lower_ldmxcsr(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32)
         em.a.logic_rr(true, 1u32, R_T1, R_T1, R_T2, 0u32, 22u32)
         em.a.ubfx(R_T2, R_T0, 15u32, 1u32)
         em.a.logic_rr(true, 1u32, R_T1, R_T1, R_T2, 0u32, 24u32)
-        if has_afp || check_rt_afp {
-            // Match `x86_cpu.mxcsr_to_fpcr`: when `ftz != daz`, set `AH = ftz, FIZ = daz`
-            // (and leave both 0 when `ftz == daz`, safe on hosts without `FEAT_AFP`).
+        if has_afp {
+            // Match `x86_cpu.mxcsr_to_fpcr(..., true)`: AH=1, FZ=ftz, FIZ=daz for all modes.
+            emit_logic_imm(mut em, true, 1u32, R_T1, R_T1, x86_cpu.FPCR_AH_BIT, R_TMP2)
+            em.a.ubfx(R_T2, R_T0, 6u32, 1u32)
+            em.a.logic_rr(true, 1u32, R_T1, R_T1, R_T2, 0u32, 0u32)
+        } else if check_rt_afp {
+            // Match `x86_cpu.mxcsr_to_fpcr(mxcsr, StubCtx.HAS_AFP != 0)` even for `ftz == daz`
+            // so a portable block never drops `FPCR.AH` on a `FEAT_AFP` host.
             let xras_saved = emit_xras_save(mut em)
+            em.a.ldr(64u32, R_T5, PINNED_CPU_REG, O_TABLE)
+            let no_afp = em.a.cbz(true, R_T5)
+            em.a.ldr(64u32, R_T5, R_T5, STUB_CTX_OFF_HAS_AFP.to_u32())
+            let no_afp2 = em.a.cbz(true, R_T5)
+            emit_logic_imm(mut em, true, 1u32, R_T1, R_T1, x86_cpu.FPCR_AH_BIT, R_TMP2)
             em.a.ubfx(R_T4, R_T0, 6u32, 1u32)
-            em.a.logic_rr(true, 2u32, R_T5, R_T2, R_T4, 0u32, 0u32)
-            em.a.addsub_rr(.W64, .Sub, .No, R_T5, R_ZR, R_T5, 0u32)
-            em.a.logic_rr(true, 1u32, R_T4, R_T4, R_T2, 0u32, 1u32)
-            em.a.logic_rr(true, 0u32, R_T4, R_T4, R_T5, 0u32, 0u32)
             em.a.logic_rr(true, 1u32, R_T1, R_T1, R_T4, 0u32, 0u32)
+            em.a.bind(no_afp)
+            em.a.bind(no_afp2)
             emit_xras_restore(mut em, xras_saved)
         }
         em.a.logic_rr(true, 2u32, R_T2, R_T1, R_T3, 0u32, 0u32)
@@ -824,11 +832,22 @@ priv fn lower_adcx_adox(mut em: Emitter, ins: x86_ir.DecodedInsn, is_adox: bool)
     let flag_bit = if is_adox { F_OF } else { F_CF }
     let live_out = em.cur_live_out
     let need_out = (live_out & flag_bit) != 0u8
-    // Read carry-in (preserving `NZCV`), then flush all OTHER live flags before clobbering `NZCV`.
-    emit_flag_to_reg(mut em, flag_bit, R_T2)
-    flush_and_clobber_nzcv(mut em, live_out & clear_f(F_ALL, flag_bit))
     let rw: a64_encode.RegWidth = if bits == 64u32 { .W64 } else { .W32 }
-    em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 1u32, .Lsl0)
+    let cf_live_add_sub = !is_adox && opts_has_flagm(em.opts)
+        && (em.flags.host & F_CF) != 0u8
+        && (em.flags.src == .Add || em.flags.src == .Sub)
+    if cf_live_add_sub {
+        let was_sub = em.flags.src == .Sub
+        flush_and_clobber_nzcv(mut em, live_out & clear_f(F_ALL, flag_bit))
+        if was_sub {
+            em.a.cfinv()
+        }
+    } else {
+        // Read carry-in (preserving `NZCV`), then flush all OTHER live flags before clobbering `NZCV`.
+        emit_flag_to_reg(mut em, flag_bit, R_T2)
+        flush_and_clobber_nzcv(mut em, live_out & clear_f(F_ALL, flag_bit))
+        em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 1u32, .Lsl0)
+    }
     em.a.adcs(rw, if need_out { .Yes } else { .No }, R_T3, R_T0, R_T1)
     emit_store_gpr(mut em, dst_reg, R_T3)
     if need_out {
@@ -842,6 +861,20 @@ priv fn lower_adcx_adox(mut em: Emitter, ins: x86_ir.DecodedInsn, is_adox: bool)
 }
 
 priv fn lower_set_cf(mut em: Emitter, val: bool) -> LowerStep {
+    if (em.cur_live_out & F_CF) != 0u8 && opts_has_flagm(em.opts)
+        && (em.flags.src == .Add || em.flags.src == .Sub)
+    {
+        let want_c = if em.flags.src == .Add { val } else { !val }
+        if !want_c {
+            em.a.rmif(R_ZR, 0u32, 2u32)
+        } else {
+            em.a.movz(false, R_TMP, 1u32, 0u32)
+            em.a.rmif(R_TMP, 63u32, 2u32)
+        }
+        em.flags.host = em.flags.host | F_CF
+        em.flags.mem = clear_f(em.flags.mem, F_CF)
+        return .Continue
+    }
     em.flags.host = clear_f(em.flags.host, F_CF)
     if em.flags.host == 0u8 {
         em.flags.src = .None
@@ -861,6 +894,14 @@ priv fn lower_set_cf(mut em: Emitter, val: bool) -> LowerStep {
 }
 
 priv fn lower_cmc(mut em: Emitter) -> LowerStep {
+    if (em.cur_live_out & F_CF) != 0u8 && opts_has_flagm(em.opts)
+        && (em.flags.host & F_CF) != 0u8
+        && (em.flags.src == .Add || em.flags.src == .Sub)
+    {
+        em.a.cfinv()
+        em.flags.mem = clear_f(em.flags.mem, F_CF)
+        return .Continue
+    }
     if (em.cur_live_out & F_CF) != 0u8 {
         emit_flag_to_reg(mut em, F_CF, R_T0)
         emit_logic_imm(mut em, false, 2u32, R_T0, R_T0, 1u64, R_TMP)

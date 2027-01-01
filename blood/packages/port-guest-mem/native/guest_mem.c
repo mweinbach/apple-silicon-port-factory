@@ -2389,6 +2389,10 @@ static void aspf_cpu_features_probe_once(void) {
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_CRC32"))  bits |= ASPF_CPU_FEAT_CRC32;
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_PMULL"))  bits |= ASPF_CPU_FEAT_PMULL;
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_SHA1"))   bits |= ASPF_CPU_FEAT_SHA1;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_FlagM"))  bits |= ASPF_CPU_FEAT_FLAGM;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_FlagM2")) bits |= ASPF_CPU_FEAT_FLAGM2;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_I8MM"))   bits |= ASPF_CPU_FEAT_I8MM;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_SHA3"))   bits |= ASPF_CPU_FEAT_SHA3;
 #endif
     atomic_store_explicit(
         &aspf_cpu_ecv_state,

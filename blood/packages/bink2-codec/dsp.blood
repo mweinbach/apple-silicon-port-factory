@@ -20,8 +20,14 @@ priv fn clamp_u8_i16(x: i16) -> u8 {
 }
 
 priv fn copy_row_u8(mut dst: [u8], d: u64, src: [u8], s: u64, n: u64) {
-    for c in 0u64..n {
+    let c: u64 = 0u64
+    while c + 16u64 <= n {
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(src, s + c), mut dst, d + c)
+        c += 16u64
+    }
+    while c < n {
         dst[d + c] = src[s + c]
+        c += 1u64
     }
 }
 
@@ -100,13 +106,23 @@ pub fn idct8x8(coeffs: [i16; 64], mut out: [i16], out_off: u64, out_stride: u64)
 
 /// Fast-path DC-only 8x8 IDCT: fills an 8x8 tile with `dc >> 6`.
 pub fn idct8x8_dc(dc: i16, mut out: [i16], out_off: u64, out_stride: u64) {
-    let val = dc >> 6
+    let v = std.simd.i16x8.splat(dc >> 6)
     for y in 0u64..8 {
-        let row_start = out_off + y * out_stride
-        for x in 0u64..8 {
-            out[row_start + x] = val
-        }
+        std.simd.i16x8.store_slice(v, mut out, out_off + y * out_stride)
     }
+}
+
+priv fn pack_clamp_i16x8_pair(lo: simd<i16, 8>, hi: simd<i16, 8>) -> simd<u8, 16> {
+    let zero = std.simd.i16x8.splat(0i16)
+    let max_v = std.simd.i16x8.splat(255i16)
+    let a = std.simd.i16x8.to_array(std.simd.i16x8.min(std.simd.i16x8.max(lo, zero), max_v))
+    let b = std.simd.i16x8.to_array(std.simd.i16x8.min(std.simd.i16x8.max(hi, zero), max_v))
+    std.simd.u8x16.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(),
+        a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(),
+        b[4].to_u8(), b[5].to_u8(), b[6].to_u8(), b[7].to_u8(),
+    ])
 }
 
 /// Clamps a 16x8 `i16` block to `0..=255` and stores it into `dst`.
@@ -119,11 +135,10 @@ pub fn clamp_store_16x8(
     src_stride: u64,
 ) {
     for r in 0u64..8 {
-        let d_off = dst_off + r * dst_stride
         let s_off = src_off + r * src_stride
-        for c in 0u64..16 {
-            dst[d_off + c] = clamp_u8_i16(src[s_off + c])
-        }
+        let lo = std.simd.i16x8.load_slice(src, s_off)
+        let hi = std.simd.i16x8.load_slice(src, s_off + 8u64)
+        std.simd.u8x16.store_slice(pack_clamp_i16x8_pair(lo, hi), mut dst, dst_off + r * dst_stride)
     }
 }
 
@@ -141,13 +156,19 @@ pub fn add_clamp_16x8(
     pred_stride: u64,
 ) {
     for r in 0u64..8 {
-        let d_off = dst_off + r * dst_stride
         let r_off = res_off + r * res_stride
-        let p_off = pred_off + r * pred_stride
-        for c in 0u64..16 {
-            let sum = pred[p_off + c].to_i16().wrapping_add(res[r_off + c])
-            dst[d_off + c] = clamp_u8_i16(sum)
-        }
+        let p = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(pred, pred_off + r * pred_stride))
+        let p_lo = std.simd.i16x8.from_array([
+            p[0].to_i16(), p[1].to_i16(), p[2].to_i16(), p[3].to_i16(),
+            p[4].to_i16(), p[5].to_i16(), p[6].to_i16(), p[7].to_i16(),
+        ])
+        let p_hi = std.simd.i16x8.from_array([
+            p[8].to_i16(), p[9].to_i16(), p[10].to_i16(), p[11].to_i16(),
+            p[12].to_i16(), p[13].to_i16(), p[14].to_i16(), p[15].to_i16(),
+        ])
+        let lo = std.simd.i16x8.wrapping_add(p_lo, std.simd.i16x8.load_slice(res, r_off))
+        let hi = std.simd.i16x8.wrapping_add(p_hi, std.simd.i16x8.load_slice(res, r_off + 8u64))
+        std.simd.u8x16.store_slice(pack_clamp_i16x8_pair(lo, hi), mut dst, dst_off + r * dst_stride)
     }
 }
 

@@ -476,5 +476,73 @@ test "p2 jit opt atomic and shuffle codegen and rdtsc cntfrq hoist" {
         let tsc_bytes: [u8; 5] = [0x0Fu8, 0x31u8, 0x0Fu8, 0x01u8, 0xF9u8]
         let tsc_b = p2_compile_via_mem(code_pg, tsc_bytes, base, FLAG_ALL)?
         assert p2_count_mrs_cntfrq(tsc_b.block.aot_words.view_of()) == 1u64
+
+        // 7. Optional ARM64 extension lowerings (AFP, FlagM, FlagM2, I8MM, SHA3).
+        let base_hw = base
+        base_hw.hw_fpcr = true
+        let opt_afp = base_hw
+        opt_afp.cpu_feats = port_guest_mem.CPU_FEAT_AFP
+        let mp_bytes: [u8; 3] = [0x0Fu8, 0x5Du8, 0xC1u8] // minps xmm0, xmm1
+        let mp0 = p2_compile_via_mem(code_pg, mp_bytes, base_hw, 0u8)?
+        let mp1 = p2_compile_via_mem(code_pg, mp_bytes, opt_afp, 0u8)?
+        assert mp1.block.aot_words.len() + 3u64 <= mp0.block.aot_words.len()
+        assert p2_has_word(mp1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_fmin(false, vx(0u8), vx(0u8), vx(1u8)) })
+
+        let opt_fm = base
+        opt_fm.cpu_feats = port_guest_mem.CPU_FEAT_FLAGM | port_guest_mem.CPU_FEAT_FLAGM2
+        let ca_bytes: [u8; 4] = [0x39u8, 0xD8u8, 0x11u8, 0xD1u8] // cmp eax, ebx; adc ecx, edx
+        let ca0 = p2_compile_via_mem(code_pg, ca_bytes, base, 0u8)?
+        let ca1 = p2_compile_via_mem(code_pg, ca_bytes, opt_fm, 0u8)?
+        assert ca1.block.aot_words.len() < ca0.block.aot_words.len()
+        assert p2_has_word(ca1.block.aot_words.view_of(), a64_single_word() { mut a => a.cfinv() })
+
+        let cmc_bytes: [u8; 5] = [0x29u8, 0xD8u8, 0xF5u8, 0x11u8, 0xD1u8] // sub eax, ebx; cmc; adc ecx, edx
+        let cmc0 = p2_compile_via_mem(code_pg, cmc_bytes, base, 0u8)?
+        let cmc1 = p2_compile_via_mem(code_pg, cmc_bytes, opt_fm, 0u8)?
+        assert cmc1.block.aot_words.len() < cmc0.block.aot_words.len()
+        assert p2_has_word(cmc1.block.aot_words.view_of(), a64_single_word() { mut a => a.cfinv() })
+
+        let clc_bytes: [u8; 8] = [0x01u8, 0xD8u8, 0xF8u8, 0x0Fu8, 0x94u8, 0xC2u8, 0x11u8, 0xD1u8] // add eax, ebx; clc; sete dl; adc ecx, edx
+        let clc0 = p2_compile_via_mem(code_pg, clc_bytes, base, 0u8)?
+        let clc1 = p2_compile_via_mem(code_pg, clc_bytes, opt_fm, 0u8)?
+        assert clc1.block.aot_words.len() < clc0.block.aot_words.len()
+        assert p2_has_word(clc1.block.aot_words.view_of(), a64_single_word() { mut a => a.rmif(R_ZR, 0u32, 2u32) })
+
+        let tal_bytes: [u8; 2] = [0x84u8, 0xC0u8] // test al, al
+        let tal_no_of = p2_compile_via_mem(code_pg, tal_bytes, opt_fm, F_ZF | F_SF)?
+        assert p2_has_word(tal_no_of.block.aot_words.view_of(), a64_single_word() { mut a => a.setf8(R_T0) })
+        let tal_of = p2_compile_via_mem(code_pg, tal_bytes, opt_fm, F_ZF | F_SF | F_OF)?
+        assert !p2_has_word(tal_of.block.aot_words.view_of(), a64_single_word() { mut a => a.setf8(R_T0) })
+        assert p2_has_word(tal_of.block.aot_words.view_of(), a64_single_word() { mut a => a.addsub_rr(.W32, .Add, .Yes, R_ZR, R_ZR, R_T0, 24u32) })
+
+        let uc_bytes: [u8; 6] = [0x0Fu8, 0x2Eu8, 0xC1u8, 0x0Fu8, 0x44u8, 0xC3u8] // ucomiss xmm0, xmm1; cmove eax, ebx
+        let uc0 = p2_compile_via_mem(code_pg, uc_bytes, opt_afp, 0u8)?
+        let opt_afp_fm = opt_afp
+        opt_afp_fm.cpu_feats = port_guest_mem.CPU_FEAT_AFP | port_guest_mem.CPU_FEAT_FLAGM2
+        let uc1 = p2_compile_via_mem(code_pg, uc_bytes, opt_afp_fm, 0u8)?
+        assert uc1.block.aot_words.len() < uc0.block.aot_words.len()
+        assert p2_has_word(uc1.block.aot_words.view_of(), a64_single_word() { mut a => a.axflag() })
+
+        let opt_i8 = base
+        opt_i8.cpu_feats = port_guest_mem.CPU_FEAT_I8MM
+        let vn_bytes: [u8; 5] = [0xC4u8, 0xE2u8, 0x71u8, 0x50u8, 0xC2u8] // vpdpbusd xmm0, xmm1, xmm2
+        let vn0 = p2_compile_via_mem(code_pg, vn_bytes, base, 0u8)?
+        let vn1 = p2_compile_via_mem(code_pg, vn_bytes, opt_i8, 0u8)?
+        assert vn1.block.aot_words.len() + 8u64 <= vn0.block.aot_words.len()
+        assert p2_has_word(vn1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_usdot_4s(vx(0u8), vx(1u8), vx(2u8)) })
+
+        let opt_sha3 = base
+        opt_sha3.cpu_feats = port_guest_mem.CPU_FEAT_SHA3
+        let gf_bytes: [u8; 5] = [0x66u8, 0x0Fu8, 0x38u8, 0xCFu8, 0xC1u8] // gf2p8mulb xmm0, xmm1
+        let gf0 = p2_compile_via_mem(code_pg, gf_bytes, base, 0u8)?
+        let gf1 = p2_compile_via_mem(code_pg, gf_bytes, opt_sha3, 0u8)?
+        assert gf1.block.aot_words.len() + 2u64 <= gf0.block.aot_words.len()
+        assert p2_has_word(gf1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_bcax(V_T2, V_T2, V_T6, V_T4) })
+
+        let xp_bytes: [u8; 6] = [0x8Fu8, 0xE8u8, 0x78u8, 0xC3u8, 0xC1u8, 0x11u8] // vprotq xmm0, xmm1, 17
+        let xp0 = p2_compile_via_mem(code_pg, xp_bytes, base, 0u8)?
+        let xp1 = p2_compile_via_mem(code_pg, xp_bytes, opt_sha3, 0u8)?
+        assert xp1.block.aot_words.len() < xp0.block.aot_words.len()
+        assert p2_has_word(xp1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_xar(vx(0u8), vx(1u8), V_T1, 47u32) })
     }
 }

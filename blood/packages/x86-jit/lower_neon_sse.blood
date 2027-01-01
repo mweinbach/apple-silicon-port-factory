@@ -558,6 +558,14 @@ priv fn lower_packed_fp_minmax(
     // `min(a, b) = (b > a) ? a : b`; `max(a, b) = (a > b) ? a : b`.
     // Using strict `FCMGT + BSL` ensures NaN in either operand and `±0.0` ties both
     // return the second operand `b` unquieted; `DAZ == 1` flushes subnormals inline/cold.
+    if em.opts.pin_regs && em.opts.hw_fpcr && opts_has_afp(em.opts) {
+        if is_max {
+            em.a.v_fmax(is_f64, vx(d), va, vb)
+        } else {
+            em.a.v_fmin(is_f64, vx(d), va, vb)
+        }
+        return .Continue
+    }
     emit_minmax_vec(mut em, is_max, is_f64, va, vb)
     emit_store_xmm128(mut em, d, V_T2)
     .Continue

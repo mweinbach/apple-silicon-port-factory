@@ -165,13 +165,60 @@ priv fn make_vectors(b: Biquad) -> Vectors {
     }
 }
 
+priv struct SimdVectors {
+    xm2: simd<f32, 4>
+    xm1: simd<f32, 4>
+    b0: simd<f32, 4>
+    x2: simd<f32, 4>
+    x1: simd<f32, 4>
+    x0: simd<f32, 4>
+    ym1: simd<f32, 4>
+    ym2: simd<f32, 4>
+}
+
+priv fn to_simd_vectors(v: Vectors) -> SimdVectors {
+    SimdVectors {
+        xm2: std.simd.f32x4.from_array(v.xm2)
+        xm1: std.simd.f32x4.from_array(v.xm1)
+        b0: std.simd.f32x4.splat(v.b0)
+        x2: std.simd.f32x4.from_array(v.x2)
+        x1: std.simd.f32x4.from_array(v.x1)
+        x0: std.simd.f32x4.from_array(v.x0)
+        ym1: std.simd.f32x4.from_array(v.ym1)
+        ym2: std.simd.f32x4.from_array(v.ym2)
+    }
+}
+
+priv fn biquad_step4(
+    sv: SimdVectors,
+    xv: simd<f32, 4>,
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    xm2: f32,
+    xm1: f32,
+    ym1: f32,
+    ym2: f32,
+) -> simd<f32, 4> {
+    let acc = std.simd.f32x4.add(
+        std.simd.f32x4.mul(sv.xm2, std.simd.f32x4.splat(xm2)),
+        std.simd.f32x4.mul(sv.xm1, std.simd.f32x4.splat(xm1)),
+    )
+    acc = std.simd.f32x4.add(acc, std.simd.f32x4.mul(sv.b0, xv))
+    acc = std.simd.f32x4.add(acc, std.simd.f32x4.mul(sv.x2, std.simd.f32x4.splat(x2)))
+    acc = std.simd.f32x4.add(acc, std.simd.f32x4.mul(sv.x1, std.simd.f32x4.splat(x1)))
+    acc = std.simd.f32x4.add(acc, std.simd.f32x4.mul(sv.x0, std.simd.f32x4.splat(x0)))
+    acc = std.simd.f32x4.add(acc, std.simd.f32x4.mul(sv.ym1, std.simd.f32x4.splat(ym1)))
+    std.simd.f32x4.add(acc, std.simd.f32x4.mul(sv.ym2, std.simd.f32x4.splat(ym2)))
+}
+
 /// Filter `inp` into `out` (processing `min(inp.len(), out.len())` samples) with
 /// state `mem = [y[n-2], y[n-1], x[n-2], x[n-1]]`.
 ///
-/// Full 4-sample chunks use the block-of-4 impulse-response kernel; any trailing
-/// `0..3` samples (`n % 4`) are processed with scalar Direct Form I updating `mem`.
+/// Full 4-sample chunks use the safe `std.simd.f32x4` block-of-4 impulse-response kernel
+/// (bit-exact with scalar order); any trailing `0..3` samples (`n % 4`) use scalar Direct Form I.
 pub fn Biquad.process(b: Biquad, mut mem: [f32; 4], inp: [f32], mut out: [f32]) {
-    let v = make_vectors(b)
+    let sv = to_simd_vectors(make_vectors(b))
     let ym2 = mem[0]
     let ym1 = mem[1]
     let xm2 = mem[2]
@@ -179,23 +226,15 @@ pub fn Biquad.process(b: Biquad, mut mem: [f32; 4], inp: [f32], mut out: [f32]) 
     let n = wwise_dsp.min_u64(inp.len(), out.len())
     let i: u64 = 0
     while i + 4u64 <= n {
-        let x0 = inp[i]
-        let x1 = inp[i + 1u64]
-        let x2 = inp[i + 2u64]
-        let x3 = inp[i + 3u64]
-        let x = [x0, x1, x2, x3]
-        for l in 0u64..4u64 {
-            let acc = v.xm2[l] * xm2 + v.xm1[l] * xm1
-            acc += v.b0 * x[l]
-            acc += v.x2[l] * x2
-            acc += v.x1[l] * x1
-            acc += v.x0[l] * x0
-            acc += v.ym1[l] * ym1
-            acc += v.ym2[l] * ym2
-            out[i + l] = acc
-        }
-        ym2 = out[i + 2u64]
-        ym1 = out[i + 3u64]
+        let xv = std.simd.f32x4.load_slice(inp, i)
+        let x0 = std.simd.f32x4.lane(xv, 0u64)
+        let x1 = std.simd.f32x4.lane(xv, 1u64)
+        let x2 = std.simd.f32x4.lane(xv, 2u64)
+        let x3 = std.simd.f32x4.lane(xv, 3u64)
+        let yv = biquad_step4(sv, xv, x0, x1, x2, xm2, xm1, ym1, ym2)
+        std.simd.f32x4.store_slice(yv, mut out, i)
+        ym2 = std.simd.f32x4.lane(yv, 2u64)
+        ym1 = std.simd.f32x4.lane(yv, 3u64)
         xm2 = x2
         xm1 = x3
         i += 4u64
@@ -219,7 +258,7 @@ pub fn Biquad.process(b: Biquad, mut mem: [f32; 4], inp: [f32], mut out: [f32]) 
 /// Filter `buf` in place, bit-exact with `Biquad.process` for all lengths
 /// including trailing `0..3` samples (`n % 4`).
 pub fn Biquad.process_in_place(b: Biquad, mut mem: [f32; 4], mut buf: [f32]) {
-    let v = make_vectors(b)
+    let sv = to_simd_vectors(make_vectors(b))
     let ym2 = mem[0]
     let ym1 = mem[1]
     let xm2 = mem[2]
@@ -227,23 +266,15 @@ pub fn Biquad.process_in_place(b: Biquad, mut mem: [f32; 4], mut buf: [f32]) {
     let n = buf.len()
     let i: u64 = 0
     while i + 4u64 <= n {
-        let x0 = buf[i]
-        let x1 = buf[i + 1u64]
-        let x2 = buf[i + 2u64]
-        let x3 = buf[i + 3u64]
-        let x = [x0, x1, x2, x3]
-        for l in 0u64..4u64 {
-            let acc = v.xm2[l] * xm2 + v.xm1[l] * xm1
-            acc += v.b0 * x[l]
-            acc += v.x2[l] * x2
-            acc += v.x1[l] * x1
-            acc += v.x0[l] * x0
-            acc += v.ym1[l] * ym1
-            acc += v.ym2[l] * ym2
-            buf[i + l] = acc
-        }
-        ym2 = buf[i + 2u64]
-        ym1 = buf[i + 3u64]
+        let xv = std.simd.f32x4.load_slice(buf, i)
+        let x0 = std.simd.f32x4.lane(xv, 0u64)
+        let x1 = std.simd.f32x4.lane(xv, 1u64)
+        let x2 = std.simd.f32x4.lane(xv, 2u64)
+        let x3 = std.simd.f32x4.lane(xv, 3u64)
+        let yv = biquad_step4(sv, xv, x0, x1, x2, xm2, xm1, ym1, ym2)
+        std.simd.f32x4.store_slice(yv, mut buf, i)
+        ym2 = std.simd.f32x4.lane(yv, 2u64)
+        ym1 = std.simd.f32x4.lane(yv, 3u64)
         xm2 = x2
         xm1 = x3
         i += 4u64

@@ -142,11 +142,14 @@ priv fn resolve_aot_flags_with_default(
 /// Defaults `opt_region = true` for `--emit-static-o` (explicit `--no-aot-opt` or
 /// `PORT_AOT_OPT=0` still disables it).
 /// Resolve `PORT_AOT_CPU_FEATS=portable|host` into the ARM64 feature bitmask
-/// passed to `x86_aot_cache.RunnerAotFlags.cpu_feats`. Defaults to `0` (`portable`);
-/// `"host"` enables only the host-supported subset of Apple-Silicon baseline
-/// `CRC32|AES|PMULL|SHA1|SHA256`.
-priv fn resolve_aot_cpu_feats(raw: Option<str>, host_feats: u32) -> u32 {
-    let .Some(s) = raw else { return 0u32 }
+/// passed to `x86_aot_cache.RunnerAotFlags.cpu_feats`. Defaults to `"host"` when
+/// `default_host` is `true` (all non-`--emit-static-o` runs; `aot_load_flag_candidates`
+/// still falls back to portable `0` artifacts automatically) and to `0` (`portable`)
+/// when `default_host` is `false` or explicitly set to `"portable"`.
+priv fn resolve_aot_cpu_feats(raw: Option<str>, host_feats: u32, default_host: bool) -> u32 {
+    let .Some(s) = raw else {
+        return if default_host { host_feats & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS } else { 0u32 }
+    }
     if port_manifest.to_ascii_lower(s.trim()) == "host" {
         host_feats & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS
     } else {
@@ -158,10 +161,11 @@ priv fn resolve_aot_flags(
     cfg: port_runner_config.RunnerConfig,
     env: port_runner_config.RunnerEnv,
 ) -> x86_aot_cache.RunnerAotFlags needs { port_guest_mem.GuestMemSys } {
-    let default_lse2 = cfg.emit_static_o.is_none() && host_has_lse2_tso()
-    let default_opt = cfg.emit_static_o.is_some()
+    let is_local_aot = cfg.emit_static_o.is_none()
+    let default_lse2 = is_local_aot && host_has_lse2_tso()
+    let default_opt = !is_local_aot
     let flags = resolve_aot_flags_with_defaults(cfg, env, default_lse2, default_opt)
-    flags.cpu_feats = resolve_aot_cpu_feats(env.aot_cpu_feats, port_guest_mem.cpu_features())
+    flags.cpu_feats = resolve_aot_cpu_feats(env.aot_cpu_feats, port_guest_mem.cpu_features(), is_local_aot)
     flags.jit_opt = env.jit_opt
     flags.volatile_meta = env.jit_volatile_meta
     flags

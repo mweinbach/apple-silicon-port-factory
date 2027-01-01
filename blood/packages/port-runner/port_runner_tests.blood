@@ -2479,14 +2479,23 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
     provide { std.sys.Env.Test, port_guest_mem.GuestMemSys } {
         std.sys.Env.Test.set("PORT_AOT_OPT", "")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "")
+        std.sys.Env.Test.set("PORT_AOT_CPU_FEATS", "")
+        let want_host_cf = port_guest_mem.cpu_features() & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS
         let e_empty = runner_env_from_host()
         assert e_empty.aot_opt.is_none() && e_empty.aot_lse2.is_none() && e_empty.jit_lse2.is_none()
         assert resolve_aot_flags_with_default(cfg_def, e_empty, false) == f_none
         assert resolve_aot_flags_with_default(cfg_def, e_empty, true) == f_lse2
-        assert resolve_aot_flags(cfg_def, e_empty).lse2_tso == host_has_lse2_tso()
+        let def_res = resolve_aot_flags(cfg_def, e_empty)
+        assert def_res.lse2_tso == host_has_lse2_tso() && def_res.cpu_feats == want_host_cf
         let cfg_static = port_runner_config.RunnerConfig { emit_static_o: .Some("/tmp/out") }
-        assert !resolve_aot_flags(cfg_static, e_empty).lse2_tso
+        let st_res = resolve_aot_flags(cfg_static, e_empty)
+        assert !st_res.lse2_tso && st_res.cpu_feats == 0u32
         assert resolve_aot_flags(port_runner_config.RunnerConfig { emit_static_o: .Some("/tmp/out"), aot_lse2: .Some(true) }, e_empty).lse2_tso
+        std.sys.Env.Test.set("PORT_AOT_CPU_FEATS", "portable")
+        assert resolve_aot_flags(cfg_def, runner_env_from_host()).cpu_feats == 0u32
+        std.sys.Env.Test.set("PORT_AOT_CPU_FEATS", "host")
+        assert resolve_aot_flags(cfg_static, runner_env_from_host()).cpu_feats == want_host_cf
+        std.sys.Env.Test.set("PORT_AOT_CPU_FEATS", "")
 
         let truthy: [str; 5] = ["1", "true", "TRUE", "yes", " on "]
         for v in truthy {
@@ -2512,13 +2521,16 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         std.sys.Env.Test.set("PORT_AOT_OPT", "0")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "0")
         let e_zero = runner_env_from_host()
-        assert resolve_aot_flags(cfg_both, e_zero) == f_both
-        assert resolve_aot_flags(cfg_opt, e_zero) == f_opt
+        let f_both_h = x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true, cpu_feats: want_host_cf }
+        let f_opt_h = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true, cpu_feats: want_host_cf }
+        let f_none_h = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: false, cpu_feats: want_host_cf }
+        assert resolve_aot_flags(cfg_both, e_zero) == f_both_h
+        assert resolve_aot_flags(cfg_opt, e_zero) == f_opt_h
         // Explicit `Some(false)` overrides `PORT_AOT_OPT=1` / `PORT_AOT_LSE2=1`.
         std.sys.Env.Test.set("PORT_AOT_OPT", "1")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "1")
         let e_one = runner_env_from_host()
-        assert resolve_aot_flags(port_runner_config.RunnerConfig { aot_opt: .Some(false), aot_lse2: .Some(false) }, e_one) == f_none
+        assert resolve_aot_flags(port_runner_config.RunnerConfig { aot_opt: .Some(false), aot_lse2: .Some(false) }, e_one) == f_none_h
         assert !resolve_aot_flags(cfg_no_lse2, e_one).lse2_tso
         std.sys.Env.Test.set("PORT_AOT_OPT", "")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "")
@@ -2721,9 +2733,13 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
             port_runner_config.RunnerEnv { aot_opt: .Some(false) },
         )
         assert pre_opt.exit_code == EXIT_OK
+        let host_cf = port_guest_mem.cpu_features() & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS
         let (ret_ro_base, ret_ro_end, ret_ro_bytes) = extract_pe_rdata_ro(mapped_pe, ret_pe.view_of())
         assert ret_ro_base < ret_ro_end && !ret_ro_bytes.is_empty()
-        let opt_ro_jit = x86_aot_cache.jit_opts_with_ro_rva(opt_opts, TEST_IMAGE_BASE, ret_ro_base, ret_ro_end)?
+        let opt_opts_h = x86_aot_cache.runner_aot_jit_opts_with_flags(
+            x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true, cpu_feats: host_cf },
+        )
+        let opt_ro_jit = x86_aot_cache.jit_opts_with_ro_rva(opt_opts_h, TEST_IMAGE_BASE, ret_ro_base, ret_ro_end)?
         let opt_ro_cg128 = x86_aot_cache.compute_codegen_hash_128(opt_ro_jit, 0u64)
         let opt_ro_key = build_aot_candidate_keys_ro(
             mapped_pe, TEST_IMAGE_BASE, [(opt_ro_jit, opt_ro_cg128)], ret_ro_bytes.view_of(),
@@ -2740,13 +2756,30 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         assert run_clean.stderr.contains("cached=0")
         assert run_clean.stderr.contains("aot_hits=1")
 
+        // Portable-prewarmed `.aot` still loads automatically under default host mode via fallback.
+        let port_dir = std.path.join(tmp.path(), "aot-port")
+        let pre_port = run_args(
+            ["--pe", pe_path.clone(), "--prewarm-aot", "--no-aot-lse2", "--aot-dir", port_dir.clone()],
+            port_runner_config.RunnerEnv { aot_cpu_feats: .Some("portable") },
+        )
+        assert pre_port.exit_code == EXIT_OK
+        let run_port_fb = run_args(
+            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
+            port_runner_config.RunnerEnv { aot_fallback_dir: .Some(port_dir) },
+        )
+        assert run_port_fb.exit_code == 13u8
+        assert run_port_fb.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
+        assert run_port_fb.stderr.contains("aot_hits=1")
+
         let pre_lse = run_args(
             ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-lse2", "--aot-dir", lse_dir.clone()],
             port_runner_config.RunnerEnv {},
         )
         assert pre_lse.exit_code == EXIT_OK
         let lse_ro_jit = x86_aot_cache.jit_opts_with_ro_rva(
-            x86_aot_cache.runner_aot_jit_opts_with_flags(f_lse2),
+            x86_aot_cache.runner_aot_jit_opts_with_flags(
+                x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: false, cpu_feats: host_cf },
+            ),
             TEST_IMAGE_BASE, ret_ro_base, ret_ro_end,
         )?
         let lse_ro_cg128 = x86_aot_cache.compute_codegen_hash_128(lse_ro_jit, 0u64)

@@ -52,11 +52,13 @@ pub fn mxcsr_to_fpcr(mxcsr: u32, has_afp: bool) -> u64 {
     let rc_hi = ((mxcsr >> 14) & 1u32).to_u64()
     let ftz = ((mxcsr >> 15) & 1u32).to_u64()
     let daz = ((mxcsr >> 6) & 1u32).to_u64()
-    let flush = if ftz == daz {
+    let flush = if has_afp {
+        // Keep AH=1 across all 4 (FTZ, DAZ) modes when FEAT_AFP is active so FZ controls
+        // outputs, FIZ controls inputs independently, and FMIN/FMAX match x86-64 MIN/MAX
+        // (second operand on NaN or ±0.0, unquieted, with FIZ subnormal input flushing).
+        (ftz << 24) | FPCR_AH_BIT | daz
+    } else if ftz == daz {
         ftz << 24
-    } else if has_afp {
-        // With AH=1, FZ controls outputs only; FIZ flushes inputs independently with AH=0.
-        (ftz << 24) | (ftz << 1) | daz
     } else {
         0u64
     }

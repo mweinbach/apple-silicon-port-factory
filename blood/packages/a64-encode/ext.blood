@@ -99,3 +99,55 @@ pub fn Asm.crc32c(mut a: Asm, sw: u32, d: u32, n: u32, m: u32) {
     }
     a.emit(0x1AC0_5000u32 | sf(x) | (m << 16) | (sz << 10) | (n << 5) | d)
 }
+
+// FEAT_FlagM / FEAT_FlagM2 scalar flag manipulation.
+
+/// `cfinv` (`FEAT_FlagM`): invert `PSTATE.C`.
+@overflow(wrap)
+pub fn Asm.cfinv(mut a: Asm) {
+    a.emit(0xD500_401Fu32)
+}
+
+/// `axflag` (`FEAT_FlagM2`): convert ARM `fcmp` NZCV to alternate-flag x86 form (`N=0, Z|=V, C&=!V, V=0`).
+@overflow(wrap)
+pub fn Asm.axflag(mut a: Asm) {
+    a.emit(0xD500_405Fu32)
+}
+
+/// `setf8 wn` (`FEAT_FlagM`): set `N=wn[7]`, `Z=(wn[7:0]==0)`, `V=wn[8]^wn[7]` (preserves `C`).
+@overflow(wrap)
+pub fn Asm.setf8(mut a: Asm, rn: u32) {
+    a.emit(0x3A00_080Du32 | ((rn & 0x1Fu32) << 5))
+}
+
+/// `setf16 wn` (`FEAT_FlagM`): set `N=wn[15]`, `Z=(wn[15:0]==0)`, `V=wn[16]^wn[15]` (preserves `C`).
+@overflow(wrap)
+pub fn Asm.setf16(mut a: Asm, rn: u32) {
+    a.emit(0x3A00_480Du32 | ((rn & 0x1Fu32) << 5))
+}
+
+/// `rmif xn, #imm6, #mask` (`FEAT_FlagM`): rotate `xn` right by `imm6` and insert bits `[3:0]` into `NZCV` where `mask` is 1.
+@overflow(wrap)
+pub fn Asm.rmif(mut a: Asm, rn: u32, imm6: u32, mask: u32) {
+    a.emit(0xBA00_0400u32 | ((imm6 & 0x3Fu32) << 15) | ((rn & 0x1Fu32) << 5) | (mask & 0x0Fu32))
+}
+
+// FEAT_I8MM / FEAT_SHA3 vector helpers.
+
+/// `usdot vd.4s, vn.16b, vm.16b` (`FEAT_I8MM`): unsigned `vn` bytes × signed `vm` bytes accumulated into `i32` lanes of `vd`.
+@overflow(wrap)
+pub fn Asm.v_usdot_4s(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E80_9C00u32 | ((vm & 0x1Fu32) << 16) | ((vn & 0x1Fu32) << 5) | (vd & 0x1Fu32))
+}
+
+/// `bcax vd.16b, vn.16b, vm.16b, va.16b` (`FEAT_SHA3`): `vd = vn ^ (vm & ~va)`.
+@overflow(wrap)
+pub fn Asm.v_bcax(mut a: Asm, vd: u32, vn: u32, vm: u32, va: u32) {
+    a.emit(0xCE20_0000u32 | ((vm & 0x1Fu32) << 16) | ((va & 0x1Fu32) << 10) | ((vn & 0x1Fu32) << 5) | (vd & 0x1Fu32))
+}
+
+/// `xar vd.2d, vn.2d, vm.2d, #imm6` (`FEAT_SHA3`): `vd = ror64(vn ^ vm, imm6)`.
+@overflow(wrap)
+pub fn Asm.v_xar(mut a: Asm, vd: u32, vn: u32, vm: u32, imm6: u32) {
+    a.emit(0xCE80_0000u32 | ((vm & 0x1Fu32) << 16) | ((imm6 & 0x3Fu32) << 10) | ((vn & 0x1Fu32) << 5) | (vd & 0x1Fu32))
+}

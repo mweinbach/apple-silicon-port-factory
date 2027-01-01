@@ -657,17 +657,22 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
     let cf_in_host = (em.flags.host & F_CF) != 0u8 && em.flags.src != .IncDec
     let cf_const_zero = cf_in_host && em.flags.src == .Logic
     let cf_already_arm_c = cf_in_host && ((!is_sbb && em.flags.src == .Add) || (is_sbb && em.flags.src == .Sub))
+    let cf_inverted_arm_c = cf_in_host && ((!is_sbb && em.flags.src == .Sub) || (is_sbb && em.flags.src == .Add))
     let set_f: a64_encode.SetFlags = if live_out != 0u8 { .Yes } else { .No }
 
     // Prepare ARM64 `C` = `is_sbb ? !x86_CF : x86_CF` (unless already in `C` or known 0).
     if !cf_const_zero && !cf_already_arm_c {
-        emit_flag_to_reg(mut em, F_CF, R_T3)
-        if !is_sbb {
-            // `C = (w3 >= 1)`.
-            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T3, 1u32, .Lsl0)
+        if cf_inverted_arm_c && opts_has_flagm(em.opts) {
+            em.a.cfinv()
         } else {
-            // `C = (0 >= w3) = !w3`.
-            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_ZR, R_T3, 0u32)
+            emit_flag_to_reg(mut em, F_CF, R_T3)
+            if !is_sbb {
+                // `C = (w3 >= 1)`.
+                em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T3, 1u32, .Lsl0)
+            } else {
+                // `C = (0 >= w3) = !w3`.
+                em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_ZR, R_T3, 0u32)
+            }
         }
     }
 
@@ -719,11 +724,22 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
         emit_store_af_rr(mut em, R_T0, R_T1, R_T2, live_out)
         if (live_out & F_ZF) != 0u8 {
             // `ZF` is not exact in `NZCV` after shifted 8/16-bit `adcs`/`sbcs`.
-            flush_and_clobber_nzcv(mut em, live_out & (F_CF | F_SF | F_OF))
-            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 0u32, .Lsl0)
-            em.a.cset(R_TMP, a64_encode.EQ)
-            em.a.str(8u32, R_TMP, cpu_r, O_ZF)
-            em.flags.mem = em.flags.mem | F_ZF
+            if opts_has_flagm(em.opts) {
+                // `setf8`/`setf16` preserve `C` and set exact `N`/`Z`, but overwrite `V`.
+                flush_flags(mut em, live_out & F_OF)
+                if bits == 8u32 {
+                    em.a.setf8(R_T2)
+                } else {
+                    em.a.setf16(R_T2)
+                }
+                em.flags.host = F_CF | F_ZF | F_SF
+            } else {
+                flush_and_clobber_nzcv(mut em, live_out & (F_CF | F_SF | F_OF))
+                em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 0u32, .Lsl0)
+                em.a.cset(R_TMP, a64_encode.EQ)
+                em.a.str(8u32, R_TMP, cpu_r, O_ZF)
+                em.flags.mem = em.flags.mem | F_ZF
+            }
         }
     } else {
         let rw: a64_encode.RegWidth = if bits == 64u32 { .W64 } else { .W32 }
@@ -1386,6 +1402,7 @@ priv fn lower_cmov(mut em: Emitter, ins: x86_ir.DecodedInsn, cc: x86_ir.CondCode
     // `emit_read_int_op` preserves live `NZCV` (even under TSO).
     emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
     emit_load_gpr(mut em, op0.reg, R_T1)
+    try_convert_fcmp_axflag(mut em, cc, em.cur_live_out, false)
     let cond = eval_cond_live(mut em, cc, R_T2)
     match cond {
         .Const(true) => emit_store_gpr(mut em, op0.reg, R_T0)
@@ -1421,6 +1438,9 @@ priv fn lower_setcc(mut em: Emitter, ins: x86_ir.DecodedInsn, cc: x86_ir.CondCod
     let bits = x86_interp.op_bits(ins, 0u8)
     if bits != 8u32 {
         return .Bailout(.UnsupportedWidth { bits })
+    }
+    if ins.op(0u8).kind == .Reg {
+        try_convert_fcmp_axflag(mut em, cc, em.cur_live_out, false)
     }
     let cond = eval_cond_live(mut em, cc, R_T0)
     match cond {

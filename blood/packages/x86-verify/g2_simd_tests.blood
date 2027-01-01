@@ -645,3 +645,92 @@ test "g2 rcl rcr string ops xlatb enter and xend match interp" {
         p1e_run_suite(cases.view_of(), 0u32, false, true, true, p1e_default_ctx(true))?
     }
 }
+
+test "arm64 flagm flagm2 i8mm sha3 and afp minmax match interp" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let hf = port_guest_mem.cpu_features()
+        let fm = FlagMask.from_bits(0x0CD5u32)
+        let feats_int = hf & (port_guest_mem.CPU_FEAT_FLAGM | port_guest_mem.CPU_FEAT_FLAGM2 | port_guest_mem.CPU_FEAT_I8MM | port_guest_mem.CPU_FEAT_SHA3)
+        let icases: Vec<P1eCase> = []
+        let pairs: [(u64, u64); 5] = [
+            (0u64, 0u64),
+            (0u64, 1u64),
+            (1u64, 0u64),
+            (0x7FFF_FFFFu64, 0x8000_0000u64),
+            (0xFFFF_FFFFu64, 1u64),
+        ]
+        for (pi, (a, b)) in [(0u32, pairs[0]), (1u32, pairs[1]), (2u32, pairs[2]), (3u32, pairs[3]), (4u32, pairs[4])] {
+            let c = p1e_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = a
+            c.gpr[x86_cpu.GPR_RBX] = b
+            c.gpr[x86_cpu.GPR_RCX] = 0x10u64
+            c.gpr[x86_cpu.GPR_RDX] = 0x20u64
+            icases.push(p1e_case("cmp_adc_$pi", [0x39u8, 0xD8u8, 0x11u8, 0xD1u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("add_sbb_$pi", [0x01u8, 0xD8u8, 0x19u8, 0xD1u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("sub_cmc_adc_$pi", [0x29u8, 0xD8u8, 0xF5u8, 0x11u8, 0xD1u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("add_clc_adc_$pi", [0x01u8, 0xD8u8, 0xF8u8, 0x11u8, 0xD1u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("sub_stc_sbb_$pi", [0x29u8, 0xD8u8, 0xF9u8, 0x19u8, 0xD1u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("sub_adcx_$pi", [0x48u8, 0x29u8, 0xD8u8, 0x66u8, 0x48u8, 0x0Fu8, 0x38u8, 0xF6u8, 0xCAu8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("add_adcx_$pi", [0x48u8, 0x01u8, 0xD8u8, 0x66u8, 0x48u8, 0x0Fu8, 0x38u8, 0xF6u8, 0xCAu8, 0xC3u8], move c, fm, false, P1E_JIT))
+        }
+        // `add al, 1; test al, al; setle dl; setg dh` when prior add sets OF=1 (0x7F -> 0x80).
+        for (bi, bv) in [(0u32, 0x00u64), (1u32, 0x7Fu64), (2u32, 0x80u64), (3u32, 0xFEu64), (4u32, 0xFFu64)] {
+            let c = p1e_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = bv | 0x1234_5600u64
+            c.gpr[x86_cpu.GPR_RBX] = 0x7Fu64
+            c.gpr[x86_cpu.GPR_RCX] = 0x80u64
+            icases.push(p1e_case("of_test_al_$bi", [0x04u8, 0x01u8, 0x84u8, 0xC0u8, 0x0Fu8, 0x9Eu8, 0xC2u8, 0x0Fu8, 0x9Fu8, 0xC6u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("adc8_all_$bi", [0x00u8, 0xD8u8, 0x10u8, 0xC8u8, 0x0Fu8, 0x94u8, 0xC2u8, 0x0Fu8, 0x92u8, 0xC6u8, 0x40u8, 0x0Fu8, 0x90u8, 0xC6u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("adc8_no_of_$bi", [0x00u8, 0xD8u8, 0x10u8, 0xC8u8, 0x0Fu8, 0x94u8, 0xC2u8, 0x0Fu8, 0x92u8, 0xC6u8, 0xC3u8], clone_cpu(c), FlagMask.from_bits(0x0055u32), false, P1E_JIT))
+            icases.push(p1e_case("sbb16_all_$bi", [0x66u8, 0x29u8, 0xD8u8, 0x66u8, 0x19u8, 0xC8u8, 0x0Fu8, 0x94u8, 0xC2u8, 0x0Fu8, 0x92u8, 0xC6u8, 0x40u8, 0x0Fu8, 0x90u8, 0xC6u8, 0xC3u8], move c, fm, false, P1E_JIT))
+        }
+        // `ucomiss` + `axflag` paths across <, ==, >, unordered (NaN), and ±0.0.
+        let fvals: [u64; 4] = [0xBF80_0000u64, 0x0000_0000u64, 0x3F80_0000u64, 0x7FC0_0001u64]
+        for fi in 0u64..4u64 {
+            let c = p1e_base_cpu()
+            c.xmm_set(0u8, fvals[fi], 0u64)
+            c.xmm_set(1u8, 0x8000_0000u64, 0u64)
+            c.gpr[x86_cpu.GPR_RAX] = 10u64
+            c.gpr[x86_cpu.GPR_RBX] = 20u64
+            c.gpr[x86_cpu.GPR_RCX] = 30u64
+            c.gpr[x86_cpu.GPR_RDX] = 40u64
+            icases.push(p1e_case("uc_cmov_$fi", [0x0Fu8, 0x2Eu8, 0xC1u8, 0x0Fu8, 0x44u8, 0xC3u8, 0x0Fu8, 0x45u8, 0xCAu8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("uc_set_pf_$fi", [0x0Fu8, 0x2Eu8, 0xC1u8, 0x0Fu8, 0x94u8, 0xC0u8, 0x0Fu8, 0x95u8, 0xC4u8, 0x0Fu8, 0x9Au8, 0xC2u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("uc_setne_$fi", [0x0Fu8, 0x2Eu8, 0xC1u8, 0x0Fu8, 0x95u8, 0xC0u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            icases.push(p1e_case("uc_je_$fi", [0x0Fu8, 0x2Eu8, 0xC1u8, 0x74u8, 0x06u8, 0xB8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8], move c, fm, false, P1E_JIT))
+        }
+        // `vpdpbusd` / `vpdpbusds` (I8MM `usdot` + saturation + aliasing) and GFNI (SHA3 `bcax`).
+        let cv = p1e_base_cpu()
+        cv.xmm_set(0u8, 0x7FFF_FFE0_8000_0010u64, 0x0000_0005_FFFF_FFFAu64)
+        cv.ymm_hi_set(0u8, 0x7FFF_FF00_8000_0001u64, 0x1234_5678_9ABC_DEF0u64)
+        cv.xmm_set(1u8, 0xFFFF_FFFF_0102_0304u64, 0x80FF_7F00_A55A_FF01u64)
+        cv.ymm_hi_set(1u8, 0xFFFF_FFFF_FFFF_FFFFu64, 0x0011_2233_4455_6677u64)
+        cv.xmm_set(2u8, 0x7F7F_7F7F_8080_8080u64, 0x7F80_01FF_807F_FE02u64)
+        cv.ymm_hi_set(2u8, 0x7F7F_7F7F_8080_8080u64, 0xFFFE_0102_807F_1234u64)
+        icases.push(p1e_case("vpdpbusd_128", [0xC4u8, 0xE2u8, 0x71u8, 0x50u8, 0xC2u8, 0xC3u8], clone_cpu(cv), fm, false, P1E_JIT))
+        icases.push(p1e_case("vpdpbusd_alias1", [0xC4u8, 0xE2u8, 0x79u8, 0x50u8, 0xC1u8, 0xC3u8], clone_cpu(cv), fm, false, P1E_JIT))
+        icases.push(p1e_case("vpdpbusd_alias2", [0xC4u8, 0xE2u8, 0x71u8, 0x50u8, 0xC0u8, 0xC3u8], clone_cpu(cv), fm, false, P1E_JIT))
+        icases.push(p1e_case("vpdpbusds_128", [0xC4u8, 0xE2u8, 0x71u8, 0x51u8, 0xC2u8, 0xC3u8], clone_cpu(cv), fm, false, P1E_JIT))
+        icases.push(p1e_case("vpdpbusds_256", [0xC4u8, 0xE2u8, 0x75u8, 0x51u8, 0xC2u8, 0xC3u8], clone_cpu(cv), fm, false, P1E_JIT))
+        icases.push(p1e_case("gf2p8mulb_sha3", [0x66u8, 0x0Fu8, 0x38u8, 0xCFu8, 0xC1u8, 0xC3u8], clone_cpu(cv), fm, false, P1E_JIT))
+        icases.push(p1e_case("gf2p8affineinv_sha3", [0x66u8, 0x0Fu8, 0x3Au8, 0xCFu8, 0xC1u8, 0x63u8, 0xC3u8], move cv, fm, false, P1E_JIT))
+        p1e_run_suite(icases.view_of(), feats_int, false, true, true, p1e_default_ctx(true))?
+
+        // `FEAT_AFP` (`FPCR.AH=1`) single-instruction `min`/`max` across all 4 FTZ/DAZ modes.
+        if (hf & port_guest_mem.CPU_FEAT_AFP) != 0u32 {
+            let acases: Vec<P1eCase> = []
+            for (mi, mx) in [(0u32, 0x1F80u32), (1u32, 0x9F80u32), (2u32, 0x1FC0u32), (3u32, 0x9FC0u32)] {
+                let c = p1e_base_cpu()
+                c.jx.mxcsr = mx
+                // Lanes: +subnorm, -0.0, qNaN, +1.0 vs +1.0, +subnorm, sNaN, +0.0
+                c.xmm_set(0u8, 0x8000_0000_0000_0001u64, 0x3F80_0000_7FC0_1234u64)
+                c.xmm_set(1u8, 0x0000_0001_3F80_0000u64, 0x0000_0000_7F80_1234u64)
+                acases.push(p1e_case("afp_minps_$mi", [0x0Fu8, 0x5Du8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                acases.push(p1e_case("afp_maxps_$mi", [0x0Fu8, 0x5Fu8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                acases.push(p1e_case("afp_minss_$mi", [0xF3u8, 0x0Fu8, 0x5Du8, 0xC1u8, 0xC3u8], clone_cpu(c), fm, true, P1E_JIT))
+                acases.push(p1e_case("afp_maxpd_$mi", [0x66u8, 0x0Fu8, 0x5Fu8, 0xC1u8, 0xC3u8], move c, fm, true, P1E_JIT))
+            }
+            p1e_run_suite(acases.view_of(), port_guest_mem.CPU_FEAT_AFP | feats_int, true, true, true, p1e_default_ctx(true))?
+        }
+    }
+}

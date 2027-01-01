@@ -376,4 +376,65 @@ test "a64 asm lazy capacity shrink and new encoder helpers" {
     assert ws[11u64] == 0x4EC6_28A4u32
     assert ws[12u64] == 0xC87F_8861u32
     assert ws[13u64] == 0xC820_8861u32
+
+    // FlagM, FlagM2, I8MM, SHA3, CMGE #0, and FMIN/FMAX vectors verified against clang -march=armv8.5-a+i8mm+sha3+flagm.
+    let e = Asm.new(0u64, 32u64)
+    e.cfinv()
+    e.axflag()
+    e.setf8(0u32)
+    e.setf8(5u32)
+    e.setf8(30u32)
+    e.setf16(7u32)
+    e.setf16(30u32)
+    e.rmif(0u32, 0u32, 0u32)
+    e.rmif(9u32, 0u32, 1u32)
+    e.rmif(9u32, 63u32, 15u32)
+    e.rmif(31u32, 0u32, 2u32)
+    e.rmif(2u32, 63u32, 2u32)
+    e.v_usdot_4s(3u32, 5u32, 7u32)
+    e.v_usdot_4s(6u32, 0u32, 1u32)
+    e.v_bcax(3u32, 5u32, 7u32, 9u32)
+    e.v_bcax(2u32, 2u32, 6u32, 4u32)
+    e.v_xar(3u32, 5u32, 7u32, 0u32)
+    e.v_xar(3u32, 5u32, 7u32, 63u32)
+    e.v_xar(16u32, 17u32, 1u32, 17u32)
+    e.v_cmge0(0u32, 0u32, 16u32)
+    e.v_cmge0(1u32, 1u32, 17u32)
+    e.v_cmge0(2u32, 2u32, 18u32)
+    e.v_cmge0(3u32, 3u32, 19u32)
+    e.v_fmin(false, 0u32, 16u32, 17u32)
+    e.v_fmax(false, 0u32, 16u32, 17u32)
+    e.v_fmin(true, 0u32, 16u32, 17u32)
+    e.v_fmax(true, 0u32, 16u32, 17u32)
+    assert !e.overflow()
+    let e_want: [u32; 27] = [
+        0xD500_401Fu32,
+        0xD500_405Fu32,
+        0x3A00_080Du32,
+        0x3A00_08ADu32,
+        0x3A00_0BCDu32,
+        0x3A00_48EDu32,
+        0x3A00_4BCDu32,
+        0xBA00_0400u32,
+        0xBA00_0521u32,
+        0xBA1F_852Fu32,
+        0xBA00_07E2u32,
+        0xBA1F_8442u32,
+        0x4E87_9CA3u32,
+        0x4E81_9C06u32,
+        0xCE27_24A3u32,
+        0xCE26_1042u32,
+        0xCE87_00A3u32,
+        0xCE87_FCA3u32,
+        0xCE81_4630u32,
+        0x6E20_8A00u32,
+        0x6E60_8A21u32,
+        0x6EA0_8A42u32,
+        0x6EE0_8A63u32,
+        0x4EB1_F600u32,
+        0x4E31_F600u32,
+        0x4EF1_F600u32,
+        0x4E71_F600u32,
+    ]
+    assert_words_eq("arm64_ext_encodings", e.words(), e_want)
 }
