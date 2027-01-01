@@ -87,6 +87,7 @@ priv struct SharedMeta {
     eh_catch_plans: Map<u64, win32_crt.CxxCatchPlan>
     dxgi_waitables: Map<u64, u64>
     thread_aliases: Map<u64, u64> = Map.new()
+    pending_thread_qos: Map<u32, i32> = Map.new()
     crt_locale_lock_owner: u64 = 0u64
     crt_locale_lock_depth: u32 = 0u32
     boot_ns: u64
@@ -181,6 +182,7 @@ priv struct SharedMeta {
     cs_implicit_uav_barrier: bool
     vsync: bool
     shader_pso_opt_v2: bool
+    shader_profile: Option<str>
     input_live: bool
     hdc_to_hwnd: Map<u64, u64>
     d3d12_trace_path: Option<str>
@@ -259,6 +261,7 @@ priv struct RunnerJitSlot {
     teb_tls_registered: u64
     ft: RunnerFastThunkCfg
     fast_thunk_tls_mask_synced: u64
+    avx512_attached: bool = false
 }
 
 priv const CALL_COUNT_SHARDS: u64 = 64u64
@@ -353,26 +356,28 @@ priv fn call_count_shards_64_get(v: view CallCountShards64, idx: u64) -> view Ca
 }
 
 priv struct RunnerInner {
-    nt: std.sync.Mutex<Option<win32_ntdll.NtdllState>>
-    k32: std.sync.Mutex<Option<win32_kernel32.Kernel32State>>
-    crt: std.sync.Mutex<Option<win32_crt.CrtState>>
+    nt: std.sync.Mutex<Vec<win32_ntdll.NtdllState>>
+    k32: std.sync.Mutex<Vec<win32_kernel32.Kernel32State>>
+    crt: std.sync.Mutex<Vec<win32_crt.CrtState>>
     crt_files: std.sync.Mutex<CrtFileTable>
-    winmm: std.sync.Mutex<Option<win32_winmm.WinmmState>>
+    winmm: std.sync.Mutex<Vec<win32_winmm.WinmmState>>
     uga: std.sync.Mutex<Vec<win32_user_gdi_advapi.UserGdiAdvapiState>>
-    ws2: std.sync.Mutex<Option<win32_ws2.Ws2State>>
-    reg_state: std.sync.Mutex<Option<win32_registry.RegistryState>>
-    com: std.sync.Mutex<Option<win32_com_shell.ComShellState>>
+    ws2: std.sync.Mutex<Vec<win32_ws2.Ws2State>>
+    reg_state: std.sync.Mutex<Vec<win32_registry.RegistryState>>
+    com: std.sync.Mutex<Vec<win32_com_shell.ComShellState>>
     ext: ExtStates
     jit_engines: std.sync.Mutex<Map<u64, Vec<RunnerJitSlot>>>
     aot_table: std.sync.Mutex<x86_jit_exec.AotCodeTable>
     aot_rt: std.sync.Mutex<AotRuntime>
     mapper: std.sync.Mutex<Option<port_mapper.ImageMapper>>
-    meta: std.sync.Mutex<SharedMeta>
+    meta: std.sync.Mutex<Vec<SharedMeta>>
     call_counts: std.sync.Shared<CallCountShards64>
     next_call_shard: std.sync.Atomic<u64>
     atomics: RunnerAtomics
     cv_wakes: std.sync.Shared<port_runner_config.WakeBucket256>
     sync_wakes: std.sync.Shared<port_runner_config.WakeBucket256>
+    cv_wakes_sems: Vec<std.sync.Semaphore>
+    sync_wakes_sems: Vec<std.sync.Semaphore>
     sync_global_wake: port_runner_config.WakeBucket
     exit_wake: port_runner_config.WakeBucket
     uga_msg_wake: port_runner_config.WakeBucket
@@ -412,26 +417,28 @@ priv fn new_runner_handle(
     let atomics = new_runner_atomics(cpu_count, interp_loops, limits, meta)
     let init_code_gen = win32_ntdll.code_gen()
     let inner = RunnerInner {
-        nt: std.sync.Mutex.new(move nt)
-        k32: std.sync.Mutex.new(move k32)
-        crt: std.sync.Mutex.new(move crt)
+        nt: std.sync.Mutex.new(opt_into_boxed_vec(move nt))
+        k32: std.sync.Mutex.new(opt_into_boxed_vec(move k32))
+        crt: std.sync.Mutex.new(opt_into_boxed_vec(move crt))
         crt_files: std.sync.Mutex.new(move crt_files)
-        winmm: std.sync.Mutex.new(move winmm)
+        winmm: std.sync.Mutex.new(opt_into_boxed_vec(move winmm))
         uga: std.sync.Mutex.new(opt_into_boxed_vec(move uga))
-        ws2: std.sync.Mutex.new(move ws2)
-        reg_state: std.sync.Mutex.new(move reg_state)
-        com: std.sync.Mutex.new(move com)
+        ws2: std.sync.Mutex.new(opt_into_boxed_vec(move ws2))
+        reg_state: std.sync.Mutex.new(opt_into_boxed_vec(move reg_state))
+        com: std.sync.Mutex.new(opt_into_boxed_vec(move com))
         ext: move ext
         jit_engines: std.sync.Mutex.new(Map.new())
         aot_table: std.sync.Mutex.new(x86_jit_exec.AotCodeTable.new())
         aot_rt: std.sync.Mutex.new(move aot_rt)
         mapper: std.sync.Mutex.new(move mapper)
-        meta: std.sync.Mutex.new(move meta)
+        meta: std.sync.Mutex.new(opt_into_boxed_vec(Option<SharedMeta>.Some(move meta)))
         call_counts: new_call_count_shards()
         next_call_shard: std.sync.Atomic.new(0u64)
         atomics: move atomics
         cv_wakes: new_wake_table_256()
         sync_wakes: new_wake_table_256()
+        cv_wakes_sems: new_fast_wake_sems()
+        sync_wakes_sems: new_fast_wake_sems()
         sync_global_wake: new_wake_bucket()
         exit_wake: new_wake_bucket()
         uga_msg_wake: new_wake_bucket()
@@ -455,7 +462,7 @@ priv fn close_runner_inner(move r: RunnerInner) {
     let RunnerInner {
         nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext,
         jit_engines, aot_table, aot_rt, mapper, meta, call_counts, next_call_shard: _, atomics: _,
-        cv_wakes, sync_wakes, sync_global_wake, exit_wake, uga_msg_wake, slot_wakes,
+        cv_wakes, sync_wakes, cv_wakes_sems: _, sync_wakes_sems: _, sync_global_wake, exit_wake, uga_msg_wake, slot_wakes,
         last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, pinned_tls_mask_lo: _, terminating_threads: _, spawn_tx,
     } = r
     let _ = std.sync.Mutex.into_inner(move code_inv)
@@ -502,8 +509,12 @@ priv fn publish_hook_buf_atomic(h: RunnerHandle, va: u64, len: u64) {
     }
 }
 
-priv fn with_meta<R: ?Discard>(h: RunnerHandle, f: |mut SharedMeta| -> R from { f }) -> R {
+priv fn with_meta_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<SharedMeta>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.meta.with(f) }
+}
+
+priv fn with_meta<R: ?Discard>(h: RunnerHandle, f: |mut SharedMeta| -> R from { f }) -> R {
+    with_meta_slot(h) { mut slot => f(mut slot[0]) }
 }
 
 priv fn next_call_count_shard(h: RunnerHandle) -> u64 {
@@ -544,7 +555,7 @@ priv fn with_jit_engines<R: ?Discard>(h: RunnerHandle, f: |mut Map<u64, Vec<Runn
     std.sync.Shared.with(h.inner) { ri => ri.jit_engines.with(f) }
 }
 
-priv fn with_nt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_ntdll.NtdllState>| -> R from { f }) -> R {
+priv fn with_nt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_ntdll.NtdllState>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.nt.with(f) }
 }
 
@@ -566,7 +577,7 @@ priv fn with_nt_slot_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_NT)
         let got: Option<R> = with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) { .Some(f(nt)) } else { .None }
+            if !slot.is_empty() { .Some(f(slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -591,13 +602,7 @@ priv fn with_nt_slot_mut_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_NT)
         let got: Option<R> = with_nt_slot(h) { mut slot =>
-            if std.mem.take(mut slot) is .Some(nt) {
-                let res = f(mut nt)
-                slot = .Some(move nt)
-                .Some(move res)
-            } else {
-                .None
-            }
+            if !slot.is_empty() { .Some(f(mut slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -610,7 +615,7 @@ priv fn with_nt_slot_mut_mt<R: ?Discard>(
     }
 }
 
-priv fn with_k32_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_kernel32.Kernel32State>| -> R from { f }) -> R {
+priv fn with_k32_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_kernel32.Kernel32State>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.k32.with(f) }
 }
 
@@ -632,7 +637,7 @@ priv fn with_k32_slot_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_K32)
         let got: Option<R> = with_k32_slot(h) { mut slot =>
-            if slot is .Some(k32) { .Some(f(k32)) } else { .None }
+            if !slot.is_empty() { .Some(f(slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -657,13 +662,7 @@ priv fn with_k32_slot_mut_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_K32)
         let got: Option<R> = with_k32_slot(h) { mut slot =>
-            if std.mem.take(mut slot) is .Some(k32) {
-                let res = f(mut k32)
-                slot = .Some(move k32)
-                .Some(move res)
-            } else {
-                .None
-            }
+            if !slot.is_empty() { .Some(f(mut slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -676,7 +675,7 @@ priv fn with_k32_slot_mut_mt<R: ?Discard>(
     }
 }
 
-priv fn with_crt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_crt.CrtState>| -> R from { f }) -> R {
+priv fn with_crt_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_crt.CrtState>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.crt.with(f) }
 }
 
@@ -699,7 +698,7 @@ priv fn with_crt_slot_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_CRT)
         let got: Option<R> = with_crt_slot(h) { mut slot =>
-            if slot is .Some(crt) { .Some(f(crt)) } else { .None }
+            if !slot.is_empty() { .Some(f(slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -724,13 +723,7 @@ priv fn with_crt_slot_mut_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_CRT)
         let got: Option<R> = with_crt_slot(h) { mut slot =>
-            if std.mem.take(mut slot) is .Some(crt) {
-                let res = f(mut crt)
-                slot = .Some(move crt)
-                .Some(move res)
-            } else {
-                .None
-            }
+            if !slot.is_empty() { .Some(f(mut slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -743,7 +736,7 @@ priv fn with_crt_slot_mut_mt<R: ?Discard>(
     }
 }
 
-priv fn with_winmm_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_winmm.WinmmState>| -> R from { f }) -> R {
+priv fn with_winmm_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_winmm.WinmmState>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.winmm.with(f) }
 }
 
@@ -810,11 +803,11 @@ priv fn with_uga_slot_mut_mt<R: ?Discard>(
     }
 }
 
-priv fn with_ws2_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_ws2.Ws2State>| -> R from { f }) -> R {
+priv fn with_ws2_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_ws2.Ws2State>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.ws2.with(f) }
 }
 
-priv fn with_reg_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_registry.RegistryState>| -> R from { f }) -> R {
+priv fn with_reg_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_registry.RegistryState>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.reg_state.with(f) }
 }
 
@@ -838,7 +831,7 @@ priv fn with_reg_slot_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_REG)
         let got: Option<R> = with_reg_slot(h) { mut slot =>
-            if slot is .Some(reg) { .Some(f(reg)) } else { .None }
+            if !slot.is_empty() { .Some(f(slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -863,13 +856,7 @@ priv fn with_reg_slot_mut_mt<R: ?Discard>(
     loop {
         let gen = load_slot_gen(h, SLOT_REG)
         let got: Option<R> = with_reg_slot(h) { mut slot =>
-            if std.mem.take(mut slot) is .Some(reg) {
-                let res = f(mut reg)
-                slot = .Some(move reg)
-                .Some(move res)
-            } else {
-                .None
-            }
+            if !slot.is_empty() { .Some(f(mut slot[0])) } else { .None }
         }
         if move got is .Some(r) {
             return .Some(move r)
@@ -943,7 +930,7 @@ priv fn flush_runner_hkcu_registry(
 ) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs, OutputSink } {
     let reg_path_opt: Option<str> = if nonblocking {
         std.sync.Shared.with(h.inner) { ri =>
-            ri.meta.try_with { mut m => m.reg_persist_path.clone() } ?? .None
+            ri.meta.try_with { mut slot => if !slot.is_empty() { slot[0].reg_persist_path.clone() } else { Option<str>.None } } ?? Option<str>.None
         }
     } else {
         with_meta(h) { mut m => m.reg_persist_path.clone() }
@@ -952,7 +939,7 @@ priv fn flush_runner_hkcu_registry(
     let res_opt: Option<Result<bool, win32_registry.RegFileError>> = if nonblocking {
         let taken = std.sync.Shared.with(h.inner) { ri =>
             ri.reg_state.try_with { mut slot =>
-                std.mem.take(mut slot)
+                (try slot.pop()).ok()
             } ?? .None
         }
         if move taken is .Some(reg) {
@@ -985,7 +972,7 @@ priv fn flush_runner_hkcu_registry(
     }
 }
 
-priv fn with_com_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_com_shell.ComShellState>| -> R from { f }) -> R {
+priv fn with_com_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_com_shell.ComShellState>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.com.with(f) }
 }
 
@@ -1009,7 +996,7 @@ priv fn destroy_runner_state(
     mark_destroying(h)
     // 1. Ws2 first so async recvmsg pthreads join while Event slabs are still mapped.
     with_ws2_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(st) {
+        if (try slot.pop()) is .Ok(st) {
             st.destroy()
         }
     }
@@ -1028,12 +1015,12 @@ priv fn destroy_runner_state(
     destroy_all_host_windows(h)
     // 2. ComShell, Registry, UserGdiAdvapi, Winmm, CRT, Kernel32.
     with_com_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(st) {
+        if (try slot.pop()) is .Ok(st) {
             st.destroy()
         }
     }
     with_reg_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(st) {
+        if (try slot.pop()) is .Ok(st) {
             st.destroy()
         }
     }
@@ -1043,21 +1030,21 @@ priv fn destroy_runner_state(
         }
     }
     with_winmm_slot(h) { mut slot =>
-        let _ = std.mem.take(mut slot)
+        let _ = (try slot.pop()).ok()
     }
     with_crt_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(st) {
+        if (try slot.pop()) is .Ok(st) {
             st.destroy()
         }
     }
     with_k32_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(st) {
+        if (try slot.pop()) is .Ok(st) {
             st.destroy()
         }
     }
     // 3. Ntdll (sync pool, heaps, VM, open FDs).
     with_nt_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(st) {
+        if (try slot.pop()) is .Ok(st) {
             st.destroy()
         }
     }
@@ -1137,18 +1124,18 @@ priv fn destroy_runner_state(
 /// into the same busy subsystem outside the stateless `Ldr*`/`nt`-only fast
 /// paths) intentionally fails fast when `take_slot` returns `.None`.
 priv fn take_slot<T: std.Portable + std.Storable>(
-    cell: view std.sync.Mutex<Option<T>>,
+    cell: view std.sync.Mutex<Vec<T>>,
 ) -> Option<T> {
-    cell.with { mut slot => std.mem.take(mut slot) }
+    cell.with { mut slot => (try slot.pop()).ok() }
 }
 
 priv fn put_slot<T: std.Portable + std.Storable>(
-    cell: view std.sync.Mutex<Option<T>>,
+    cell: view std.sync.Mutex<Vec<T>>,
     move val: T,
 ) {
-    let staged = std.sync.Mutex.new(Option<T>.Some(move val))
+    let staged = std.sync.Mutex.new(opt_into_boxed_vec(Option<T>.Some(move val)))
     cell.with { mut slot =>
-        slot = staged.with { mut src => std.mem.take(mut src) }
+        slot = staged.with { mut src => std.mem.replace(mut src, []) }
     }
     let _ = std.sync.Mutex.into_inner(move staged)
 }
@@ -1367,8 +1354,15 @@ priv fn collect_call_counts(h: RunnerHandle, nonblocking: bool) -> Vec<(u64, u64
     out
 }
 
-priv fn set_runner_trace_gpu(h: RunnerHandle, enabled: bool) {
-    std.sync.Shared.with(h.inner) { ri => ri.atomics.trace_gpu.store(bool_to_u32(enabled), .Release) }
+priv fn set_runner_trace_gpu(h: RunnerHandle, enabled: bool) needs { port_guest_mem.GuestMemSys } {
+    let (pc, inhibit) = std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.trace_gpu.store(bool_to_u32(enabled), .Release)
+        let inh = enabled || ri.atomics.verbose.load(.Acquire) != 0u32 || ri.atomics.max_steps != UNLIMITED_MAX_STEPS
+        (ri.atomics.plain_ctx.load(.Acquire), if inh { 1u64 } else { 0u64 })
+    }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_INHIBIT_SYNC, inhibit, .Release)).is_ok()
+    }
     with_meta(h) { mut m => m.trace_gpu = enabled }
 }
 

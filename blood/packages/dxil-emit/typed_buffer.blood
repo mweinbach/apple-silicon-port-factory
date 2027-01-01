@@ -63,9 +63,11 @@ priv fn emit_typed_buffer_view(
     raw_slot: Option<str>,
     component: u32,
     fence: bool,
+    compat_fast: bool,
 ) fails { EmitError } {
     let t = typed_channel_msl(component)?
     let vec_ty = if t == "float" { "float4" } else { "uint4" }
+    let compat_arg = if compat_fast { "true" } else { "false" }
     let a = inst.args
     match op {
         68 => {
@@ -73,6 +75,8 @@ priv fn emit_typed_buffer_view(
             let idx = value_str(shader, a[1])?
             if raw_slot is .Some(rs) {
                 out.push_str("  v$id = as_type<$vec_ty>(pf_tb::load_status($slot, $rs, $idx, v${id}_res));\n")
+            } else if compat_fast {
+                out.push_str("  v$id = as_type<$vec_ty>(pf_tb::load($slot, $idx, true));\n")
             } else {
                 out.push_str("  v$id = as_type<$vec_ty>(pf_tb::load($slot, $idx));\n")
             }
@@ -84,7 +88,11 @@ priv fn emit_typed_buffer_view(
             let l2 = value_str(shader, a[5])?
             let l3 = value_str(shader, a[6])?
             let fence_arg = if fence { "true" } else { "false" }
-            out.push_str("  pf_tb::store($slot, $idx, as_type<${t}4>($vec_ty($l0, $l1, $l2, $l3)), $fence_arg);\n")
+            if compat_fast {
+                out.push_str("  pf_tb::store($slot, $idx, as_type<${t}4>($vec_ty($l0, $l1, $l2, $l3)), $fence_arg, $compat_arg);\n")
+            } else {
+                out.push_str("  pf_tb::store($slot, $idx, as_type<${t}4>($vec_ty($l0, $l1, $l2, $l3)), $fence_arg);\n")
+            }
         }
         72 => {
             let .Some(id) = inst.result else { fail .Invalid("typed buffer getDimensions missing result") }
@@ -118,6 +126,8 @@ priv fn emit_typed_buffer_op(
         "read"
     }
     let fence = !(op == 69u32 && hints.is_terminal_write(inst.loc))
+    let compat_fast = cfg.profile == .Compat
+        && (cfg.compatibility_flags & dxbc_core.COMPAT_BOUNDS_CHECK) == 0u32
     if r.class == .Uav
         && (r.atomic || dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat()))
     {
@@ -166,7 +176,7 @@ priv fn emit_typed_buffer_op(
             } else {
                 .None
             }
-            emit_typed_buffer_view(mut out, shader, inst, op, view, raw_opt, component, fence)?
+            emit_typed_buffer_view(mut out, shader, inst, op, view, raw_opt, component, fence, compat_fast)?
         }
         out.push_str("    }\n  }\n")
         return
@@ -179,7 +189,7 @@ priv fn emit_typed_buffer_op(
     } else {
         .None
     }
-    emit_typed_buffer_view(mut out, shader, inst, op, slot, raw_opt, component, fence)?
+    emit_typed_buffer_view(mut out, shader, inst, op, slot, raw_opt, component, fence, compat_fast)?
 }
 
 priv fn push_sw_format_entry(mut out: std.bytes.Bytes, name: str, fmt: dxbc_core.SwTypedFormat) {
@@ -197,14 +207,14 @@ priv const TYPED_BUFFER_BODY_MSL: str = r#"template<typename T, access A> struct
 };
 static_assert(sizeof(Slot<uint, access::read>) == 24, "typed buffer descriptor ABI");
 
-inline uint width_sw(ulong meta, const device uchar* data, uint f) {
+static __attribute__((noinline, cold)) uint width_sw(ulong meta, const device uchar* data, uint f) {
     uint bytes = stride(f);
     return data != nullptr && bytes != 0u ? uint(meta) / bytes : 0u;
 }
-template<typename T, access A> inline uint width(constant Slot<T, A>& v) {
+template<typename T, access A> __attribute__((always_inline)) inline uint width(constant Slot<T, A>& v) {
     if (!typed(v.meta)) return 0u;
     uint f = format(v.meta);
-    if (f != 0u) return width_sw(v.meta, v.data, f);
+    if (__builtin_expect(f != 0u, 0)) return width_sw(v.meta, v.data, f);
     if (is_null_texture(v.tex)) return 0u;
     uint n = v.tex.get_width();
     uint offset = prefix(v.meta);
@@ -292,23 +302,27 @@ template<typename T> inline vec<T, 4> swizzle(vec<T, 4> v, uint map) {
     return result;
 }
 
-template<typename T> inline vec<T, 4> load_sw(const device uchar* data, ulong meta, uint index, uint f) {
+template<typename T> static __attribute__((noinline, cold)) vec<T, 4> load_sw(const device uchar* data, ulong meta, uint index, uint f) {
     uint bytes = stride(f);
     if (!data || !bytes) return vec<T, 4>(0);
     if (index >= uint(meta) / bytes) return decode(f, nullptr, bytes, T(0));
     return swizzle(decode(f, data + ulong(index) * bytes, bytes, T(0)), mapping(meta));
 }
+template<typename T> static __attribute__((noinline, cold)) vec<T, 4> load_oob(uint storage) {
+    return decode(storage, nullptr, stride(storage), T(0));
+}
 
-template<typename T, access A> inline vec<T, 4> load(constant Slot<T, A>& v, uint index) {
-    if (!typed(v.meta)) return vec<T, 4>(0);
+template<typename T, access A> __attribute__((always_inline)) inline vec<T, 4> load(constant Slot<T, A>& v, uint index, bool compat = false) {
+    if (!compat && !typed(v.meta)) return vec<T, 4>(0);
     uint f = format(v.meta);
-    if (f == 0u) {
+    if (__builtin_expect(f == 0u, 1)) {
+        if (compat) return v.tex.read(index + prefix(v.meta));
         if (is_null_texture(v.tex)) return vec<T, 4>(0);
         uint n = v.tex.get_width();
         uint offset = prefix(v.meta);
         if (offset < n && index < n - offset) return v.tex.read(index + offset);
         uint storage = mapping(v.meta) & 63u;
-        if (storage != 0u) return decode(storage, nullptr, stride(storage), T(0));
+        if (storage != 0u) return load_oob<T>(storage);
         return v.tex.read(n);
     }
     return load_sw<T>(v.data, v.meta, index, f);
@@ -393,10 +407,21 @@ template<typename T> inline void after_store(constant Slot<T, access::read_write
     v.tex.fence();
 }
 
-template<typename T, access A> inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool fence = true) {
-    if (!typed(v.meta)) return;
+template<typename T> static __attribute__((noinline, cold)) void store_sw(device uchar* data, ulong meta, uint index, uint f, vec<T, 4> value) {
+    uint bytes = stride(f);
+    if (data && bytes && index < uint(meta) / bytes)
+        encode(f, data + ulong(index) * bytes, bytes, value);
+}
+
+template<typename T, access A> __attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool fence = true, bool compat = false) {
+    if (!compat && !typed(v.meta)) return;
     uint f = format(v.meta);
-    if (f == 0u) {
+    if (__builtin_expect(f == 0u, 1)) {
+        if (compat) {
+            v.tex.write(value, index + prefix(v.meta));
+            if (fence) after_store(v);
+            return;
+        }
         if (is_null_texture(v.tex)) return;
         uint n = v.tex.get_width();
         uint offset = prefix(v.meta);
@@ -405,9 +430,7 @@ template<typename T, access A> inline void store(constant Slot<T, A>& v, uint in
             if (fence) after_store(v);
         }
     } else {
-        uint bytes = stride(f);
-        if (v.data && bytes && index < uint(v.meta) / bytes)
-            encode(f, v.data + ulong(index) * bytes, bytes, value);
+        store_sw<T>(v.data, v.meta, index, f, value);
     }
 }
 "#
@@ -502,7 +525,7 @@ priv fn emit_typed_buffer_preamble(mut out: std.bytes.Bytes, with_residency: boo
         push_sw_format_entry(mut out, entry.0, entry.1)
     }
     out.push_str("};\n")
-    out.push_str("inline uint stride(uint f) {\nswitch (f) {\n")
+    out.push_str("__attribute__((always_inline)) inline uint stride(uint f) {\nswitch (f) {\n")
     for entry in fmts {
         push_sw_format_stride(mut out, entry.0, entry.1)
     }

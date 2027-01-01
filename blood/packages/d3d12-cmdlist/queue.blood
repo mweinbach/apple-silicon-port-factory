@@ -21,6 +21,7 @@ pub const WAIT_INFINITE_MS: u64 = d3d12_resources.WAIT_INFINITE_MS
 /// Triple-buffered ring size for `Present` allocator / command-buffer /
 /// argument-table reuse.
 pub const PRESENT_RING_SIZE: u64 = 3
+priv const MB_COPY_RING_SIZE: u64 = 6
 
 const SMALL_SUBMIT_CAP: u64 = 16
 const SMALL_HANDLE_CAP: u64 = 8
@@ -137,6 +138,16 @@ priv fn InFlightSubmission.empty(ticket: u64) -> InFlightSubmission {
     }
 }
 
+priv fn InFlightSubmission.push_cb(mut s: InFlightSubmission, cb: port_metal4.CommandBuffer) {
+    if cb.is_null() { return }
+    if s.small_cb_len < SMALL_SUBMIT_CAP {
+        s.small_cbs[s.small_cb_len] = cb
+        s.small_cb_len += 1u64
+    } else {
+        s.cmd_buffers.push(cb)
+    }
+}
+
 priv fn InFlightSubmission.push_handle(mut s: InFlightSubmission, h: port_metal4.MtlHandle) {
     if h.is_null() { return }
     if s.small_handle_len < SMALL_HANDLE_CAP {
@@ -152,6 +163,7 @@ pub struct CommandQueue {
     list_type: CommandListType
     flags: u32
     priority: i32
+    tag: u64
     mtl: port_metal4.CommandQueue
     attached_dev_residency: port_metal4.ResidencySet
     scratch_attached: bool
@@ -165,6 +177,9 @@ pub struct CommandQueue {
     present_ring_cursor: u64
     present_ring_alloc_count: u64
     present_ring_reuse_count: u64
+    present_mailbox: port_metal4.MtlHandle
+    mb_copy_ring: [PresentSlot; 6]
+    mb_copy_cursor: u64
 }
 
 /// Read-only snapshot of a `CommandQueue`'s state (40 bytes).
@@ -211,9 +226,7 @@ fn release_submission_handles(
         port_metal4.release(sub.cmd_buffers[i].handle())
     }
     for i in 0u64..sub.scratch_buffers.len() {
-        let h = sub.scratch_buffers[i].handle()
-        rt.untrack_scratch_handle(h)
-        port_metal4.release(h)
+        rt.release_scratch_buffer(sub.scratch_buffers[i])
     }
     for i in 0u64..sub.small_handle_len {
         port_metal4.release(sub.small_handles[i])
@@ -236,6 +249,7 @@ fn drain_queue_for_destroy_with_timeout(
     q: CommandQueue,
     external_timeout_ms: u64,
 ) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    q.mtl.flush()
     if q.in_flight.is_empty() { return true }
     let target = q.next_ticket
     let hw = q.progress_ev.ev.signaled_value()
@@ -262,6 +276,22 @@ fn release_queue_metal_handles(
     }
     if q.scratch_attached && !scratch_set.is_null() {
         q.mtl.remove_residency(scratch_set)
+    }
+    if !q.present_mailbox.is_null() {
+        port_metal4.present_mailbox_drain(q.present_mailbox, true)
+        port_metal4.release(q.present_mailbox)
+    }
+    for i in 0u64..MB_COPY_RING_SIZE {
+        let slot = q.mb_copy_ring[i]
+        if !slot.arg_table.is_null() {
+            port_metal4.release(slot.arg_table.handle())
+        }
+        if !slot.cb.is_null() {
+            port_metal4.release(slot.cb.handle())
+        }
+        if !slot.alloc.is_null() {
+            port_metal4.release(slot.alloc.handle())
+        }
     }
     for i in 0u64..PRESENT_RING_SIZE {
         let slot = q.present_ring[i]
@@ -332,6 +362,7 @@ pub fn CmdRuntime.create_command_queue(
         list_type
         flags: desc.flags
         priority: desc.priority
+        tag: metal_core.sync.next_queue_tag()
         mtl: q_mtl
         attached_dev_residency: dev_res
         scratch_attached: false
@@ -345,6 +376,9 @@ pub fn CmdRuntime.create_command_queue(
         present_ring_cursor: 0u64
         present_ring_alloc_count: 0u64
         present_ring_reuse_count: 0u64
+        present_mailbox: port_metal4.MtlHandle.null()
+        mb_copy_ring: [PresentSlot.empty(); 6]
+        mb_copy_cursor: 0u64
     }
     match (try rt.queues.insert(move entry)) {
         .Ok((idx, gen)) => QueueId.from_parts(idx, gen)
@@ -476,6 +510,8 @@ pub fn CmdRuntime.execute_command_lists(
 
     // 1. Pre-validate every command list atomically before retaining or committing.
     let use_small = n <= SMALL_SUBMIT_CAP
+    let has_any_split = false
+    let total_cbs: u64 = 0u64
     let seen_small: [u64; 16] = [0u64; 16]
     let seen_large: Set<u64> = Set.new()
     for i in 0u64..n {
@@ -522,11 +558,16 @@ pub fn CmdRuntime.execute_command_lists(
         if cl.committed && cl.enc.replay.omitted {
             fail .NotImplemented { message: "re-executing a committed command list without reset_command_list requires replay recording (index $i); enable via set_record_replay or set_cmdlist_replayable" }
         }
+        if !cl.committed && !cl.pre_split_cbs.is_empty() {
+            has_any_split = true
+            total_cbs += cl.pre_split_cbs.len()
+        }
+        total_cbs += 1u64
     }
 
-    // 2. Commit staged device residency and ensure it is attached to the queue.
+    // 2. Commit staged device residency additions and ensure it is attached to the queue.
     let dev_res_cur = try {
-        dev.commit_residency()?
+        dev.commit_residency_adds()?
         dev.core()?.residency
     } catch {
         e => fail CmdError.from_resource(e)
@@ -540,6 +581,9 @@ pub fn CmdRuntime.execute_command_lists(
         sub.cmd_buffers = Vec.with_capacity(n)
         sub.allocators = Vec.with_capacity(n)
     }
+    let batch_has_ml = false
+    let split_cbs: Vec<port_metal4.CommandBuffer> = if has_any_split { Vec.with_capacity(total_cbs) } else { [] }
+    let split_flags: Vec<u8> = if has_any_split { Vec.with_capacity(total_cbs) } else { [] }
     for i in 0u64..n {
         let cid = lists[i]
         let cl_i = match (try rt.cmdlists.resolve_index(cid.index(), cid.generation(), "CmdListId")) {
@@ -548,6 +592,10 @@ pub fn CmdRuntime.execute_command_lists(
                 release_submission_handles(mut rt, sub, false)
                 fail e
             }
+        }
+        let cl_has_ml = rt.cmdlists.slots[cl_i].value.enc.has_ml_work
+        if cl_has_ml {
+            batch_has_ml = true
         }
         let aid = rt.cmdlists.slots[cl_i].value.allocator ?? AllocatorId.null()
         let alloc_mtl = match (try rt.allocators.get_view(aid.index(), aid.generation(), "AllocatorId")) {
@@ -558,6 +606,15 @@ pub fn CmdRuntime.execute_command_lists(
             }
         }
         let was_committed = rt.cmdlists.slots[cl_i].value.committed
+        if !was_committed && !rt.cmdlists.slots[cl_i].value.pre_split_cbs.is_empty() {
+            let plen = rt.cmdlists.slots[cl_i].value.pre_split_cbs.len()
+            for k in 0u64..plen {
+                let pcb = rt.cmdlists.slots[cl_i].value.pre_split_cbs[k].retain()
+                sub.push_cb(pcb)
+                split_cbs.push(pcb)
+                split_flags.push(if k + 1u64 == plen { 1u8 } else { 0u8 })
+            }
+        }
         let retained_cb = if was_committed {
             match (try replay_log_into_cb(rt.scratch.mtl_dev, rt.cmdlists.slots[cl_i].value.enc.replay, rt.cmdlists.slots[cl_i].value.list_type)) {
                 .Ok(rep) => {
@@ -576,10 +633,19 @@ pub fn CmdRuntime.execute_command_lists(
         } else {
             rt.cmdlists.slots[cl_i].value.cb.retain()
         }
+        if has_any_split {
+            split_cbs.push(retained_cb)
+            split_flags.push(if cl_has_ml { 2u8 } else { 0u8 })
+        }
         let aref = RetainedAllocatorRef { id: aid, mtl: alloc_mtl.retain() }
-        if use_small {
+        if use_small && !has_any_split {
             sub.small_cbs[sub.small_cb_len] = retained_cb
             sub.small_cb_len += 1u64
+            sub.small_allocs[sub.small_alloc_len] = aref
+            sub.small_alloc_len += 1u64
+            alloc_ids_small[i] = aid
+        } else if use_small {
+            sub.push_cb(retained_cb)
             sub.small_allocs[sub.small_alloc_len] = aref
             sub.small_alloc_len += 1u64
             alloc_ids_small[i] = aid
@@ -649,25 +715,43 @@ pub fn CmdRuntime.execute_command_lists(
     }
     q.scratch_attached = rt.commit_scratch_residency(q.mtl, q.scratch_attached)
 
-    let _ = q.inflight_atomic.fetch_add(1u64)
-    let commit_res = if use_small {
-        try q.mtl.commit(sub.small_cbs[0u64..sub.small_cb_len], q.inflight_atomic, port_metal4.Semaphore.null())
+    let ticket = q.next_ticket + 1u64
+    let commit_res: Result<(), port_metal4.MetalError> = if has_any_split {
+        try {
+            let start: u64 = 0u64
+            let chunk_ml = false
+            let total = split_cbs.len()
+            for k in 0u64..total {
+                let fl = split_flags[k]
+                if (fl & 2u8) != 0u8 {
+                    chunk_ml = true
+                }
+                if k + 1u64 == total {
+                    q.mtl.commit_ex(split_cbs.view_of()[start..total], q.progress_ev.ev, ticket, chunk_ml)?
+                } else if (fl & 1u8) != 0u8 {
+                    q.mtl.commit_ex(split_cbs.view_of()[start..k + 1u64], port_metal4.SharedEvent.null(), 0u64, chunk_ml)?
+                    q.mtl.flush()
+                    start = k + 1u64
+                    chunk_ml = false
+                }
+            }
+        }
+    } else if use_small {
+        try q.mtl.commit_ex(sub.small_cbs[0u64..sub.small_cb_len], q.progress_ev.ev, ticket, batch_has_ml)
     } else {
-        try q.mtl.commit(sub.cmd_buffers.view_of(), q.inflight_atomic, port_metal4.Semaphore.null())
+        try q.mtl.commit_ex(sub.cmd_buffers.view_of(), q.progress_ev.ev, ticket, batch_has_ml)
     }
     if commit_res is .Err(me) {
-        let _ = q.inflight_atomic.fetch_sub(1u64)
         rt.queues.put_back(queue_id.index(), move q)
         release_submission_handles(mut rt, sub, false)
         dev.mark_device_removed(DXGI_ERROR_DEVICE_REMOVED)
         fail .DeviceRemoved { message: "MTL4 CommandQueue.commit failed: ${std.text.show(me)}" }
     }
 
-    // 5. Enqueue completion ticket signal and record in-flight submission.
-    let ticket = q.next_ticket + 1u64
+    // 5. Record completion ticket (signal was fused into `commit_ex`) and in-flight submission.
     q.next_ticket = ticket
     q.submit_count = wrapping_inc_u64(q.submit_count)
-    q.progress_ev.signal_gpu(q.mtl, ticket)
+    q.progress_ev.note_gpu_signal_emitted(ticket)
     sub.ticket = ticket
     q.in_flight.push(move sub)
     rt.queues.put_back(queue_id.index(), move q)
@@ -688,6 +772,57 @@ pub fn CmdRuntime.execute_command_lists(
     }
 }
 
+/// Flush any pending coalesced command buffers buffered on `queue_id`.
+pub fn CmdRuntime.flush_queue(
+    rt: CmdRuntime,
+    queue_id: QueueId,
+) needs { port_metal4.Metal4Ffi } {
+    if rt.destroyed { return }
+    if (try rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")) is .Ok(qv) {
+        qv.mtl.flush()
+    }
+}
+
+/// Block until any in-flight mailbox present job queued on `queue_id` finishes.
+pub fn CmdRuntime.drain_present_mailbox(
+    rt: CmdRuntime,
+    queue_id: QueueId,
+) needs { port_metal4.Metal4Ffi } {
+    if rt.destroyed { return }
+    if (try rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")) is .Ok(qv) {
+        port_metal4.present_mailbox_drain(qv.present_mailbox, false)
+    }
+}
+
+/// Block until any in-flight mailbox present jobs across all live queues finish.
+pub fn CmdRuntime.drain_all_present_mailboxes(
+    rt: CmdRuntime,
+) needs { port_metal4.Metal4Ffi } {
+    if rt.destroyed { return }
+    for i in 0u64..rt.queues.slots.len() {
+        if rt.queues.slots[i].value is .Some(qv) {
+            port_metal4.present_mailbox_drain(qv.present_mailbox, false)
+        }
+    }
+}
+
+/// Flush any coalesced, uncommitted Metal 4 command buffers across all live queues.
+pub fn CmdRuntime.flush_all_queues(
+    rt: CmdRuntime,
+) needs { port_metal4.Metal4Ffi } {
+    if rt.destroyed { return }
+    for i in 0u64..rt.queues.slots.len() {
+        if rt.queues.slots[i].value is .Some(qv) {
+            qv.mtl.flush()
+        }
+    }
+}
+
+/// Record a synchronous fallback present for opt-in `PORT_ENC_STATS=1` output.
+pub fn CmdRuntime.note_present_sync(mut rt: CmdRuntime) {
+    rt.enc_stats[18] += 1u64
+}
+
 /// `ID3D12CommandQueue::Signal` (GPU-side).
 pub fn CmdRuntime.queue_signal(
     rt: CmdRuntime,
@@ -697,9 +832,12 @@ pub fn CmdRuntime.queue_signal(
     value: u64,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
     rt.check_device(dev)?
-    let q_mtl = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?.mtl
+    let (q_mtl, q_tag): (port_metal4.CommandQueue, u64) = {
+        let qv = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
+        (qv.mtl, qv.tag)
+    }
     try {
-        dev.get_fence(fence_id)?.signal_gpu(q_mtl, value)?
+        dev.get_fence(fence_id)?.signal_gpu_tagged(q_mtl, q_tag, value)?
     } catch {
         e => fail CmdError.from_resource(e)
     }
@@ -718,9 +856,9 @@ pub fn CmdRuntime.queue_wait(
         fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
     }
     let res = try {
-        dev.get_fence(fence_id)?.wait_gpu(q.mtl, value)?
+        dev.get_fence(fence_id)?.wait_gpu_tagged(q.mtl, q.tag, value)?
     }
-    if res.is_ok() {
+    if res is .Ok(true) {
         q.saw_external_wait = true
     }
     rt.queues.put_back(queue_id.index(), move q)
@@ -738,10 +876,11 @@ pub fn CmdRuntime.queue_wait_idle_ms(
     timeout_ms: u64,
 ) -> port_metal4.WaitStatus needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
     let _ = rt.ensure_device(dev)?
-    let (ev, target) = {
+    let (q_mtl, ev, target) = {
         let qv = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
-        (qv.progress_ev, qv.next_ticket)
+        (qv.mtl, qv.progress_ev, qv.next_ticket)
     }
+    q_mtl.flush()
     if target == 0u64 {
         let _ = rt.reap_queue_index(queue_id.index().to_u64())
         return .Signaled
@@ -758,6 +897,7 @@ pub fn CmdRuntime.queue_wait_idle(
     queue_id: QueueId,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
     let _ = rt.queue_wait_idle_ms(dev, queue_id, WAIT_INFINITE_MS)?
+    let _ = (try dev.commit_residency()).is_ok()
 }
 
 fn CmdRuntime.destroy_command_queue_with_timeout(
@@ -846,6 +986,7 @@ pub fn CmdRuntime.prepare_present_blit(
 ) -> Option<PreparedPresent> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
     let _ = rt.ensure_device(dev)?
     let _ = rt.reap_completed()
+    rt.flush_queue(queue_id)
     let _ = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
     let (layer, src_tex, layer_res) = try {
         let sc = dev.get_swapchain(sc_id)?
@@ -1134,7 +1275,7 @@ pub fn CmdRuntime.finish_present_blit(
     }
 
     let dev_res_cur = try {
-        dev.commit_residency()?
+        dev.commit_residency_adds()?
         dev.core()?.residency
     } catch {
         e => {
@@ -1162,10 +1303,8 @@ pub fn CmdRuntime.finish_present_blit(
         q.attached_dev_residency = dev_res_cur.retain()
     }
     q.mtl.wait_drawable(ad.drawable)
-    let _ = q.inflight_atomic.fetch_add(1u64)
-    let commit_res = try q.mtl.commit(sub.small_cbs[0u64..1u64], q.inflight_atomic, port_metal4.Semaphore.null())
+    let commit_res = try q.mtl.commit(sub.small_cbs[0u64..1u64], port_metal4.AtomicSlot.null(), port_metal4.Semaphore.null())
     if commit_res is .Err(me) {
-        let _ = q.inflight_atomic.fetch_sub(1u64)
         rt.queues.put_back(queue_id.index(), move q)
         release_submission_handles(mut rt, sub, false)
         let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
@@ -1183,6 +1322,255 @@ pub fn CmdRuntime.finish_present_blit(
     sub.ticket = ticket
     q.in_flight.push(move sub)
     rt.queues.put_back(queue_id.index(), move q)
+    true
+}
+
+/// Attempt a non-blocking, staging-mailbox `Present` for `sync_interval == 0`.
+/// Copies the back buffer into a 3-slot private staging texture on `queue_id`
+/// (with no `waitForDrawable` or `signalDrawable` on the app queue) and hands
+/// drawable acquisition and blit/present to a dedicated worker thread + queue.
+/// Returns `true` if handled (including when all 3 staging slots were busy and
+/// the present was dropped by mailbox semantics), or `false` to fall back to the
+/// synchronous `prepare_present_blit` / `finish_present_blit` path.
+pub fn CmdRuntime.try_enqueue_present_mailbox(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    sc_id: d3d12_resources.SwapchainId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if !port_metal4.present_mailbox_enabled() {
+        return false
+    }
+    let mtl = rt.ensure_device(dev)?
+    let _ = rt.reap_completed()
+    let _ = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
+    let (layer, src_tex, layer_res, dst_fmt) = try {
+        let sc = dev.get_swapchain(sc_id)?
+        let .Some(l) = sc.layer() else {
+            return false
+        }
+        if sc.has_pending_drawable() || sc.display_sync() {
+            return false
+        }
+        let bb_id = sc.get_buffer(sc.current_back_buffer_index())?
+        let .Some(tex) = dev.get_resource(bb_id)?.mtl_texture() else {
+            return false
+        }
+        (l, tex, sc.residency_set(), sc.mtl_format())
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+    let src_info = match (try src_tex.info()) {
+        .Ok(si) => si
+        .Err(_) => {
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            return false
+        }
+    }
+    if src_info.width == 0u32 || src_info.height == 0u32 || dst_fmt == 0u32 {
+        if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+        return false
+    }
+    let vp = match (try { dev.get_swapchain(sc_id)?.present_viewport()? }) {
+        .Ok(v) => v
+        .Err(e) => {
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            fail CmdError.from_resource(e)
+        }
+    }
+    let mb = {
+        let .Some(q0) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+        }
+        if q0.present_mailbox.is_null() {
+            q0.present_mailbox = port_metal4.present_mailbox_new(mtl)
+        }
+        let h = q0.present_mailbox
+        rt.queues.put_back(queue_id.index(), move q0)
+        h
+    }
+    if mb.is_null() {
+        if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+        return false
+    }
+    let (acq_rc, mb_slot, st_tex, mb_res) = port_metal4.present_mailbox_acquire(
+        mb, mtl, src_info.width, src_info.height, src_info.pixel_format,
+    )
+    if acq_rc < 0 {
+        if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+        return false
+    }
+    if acq_rc == 0 {
+        if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+        rt.flush_queue(queue_id)
+        rt.enc_stats[17] += 1u64
+        return true
+    }
+    let pso = match (try rt.present_cache.pipeline_for(mtl, dst_fmt)) {
+        .Ok(p) => p
+        .Err(e) => {
+            port_metal4.release(st_tex.handle())
+            port_metal4.release(mb_res.handle())
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            fail e
+        }
+    }
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let sub = InFlightSubmission.empty(0u64)
+    sub.push_handle(port_metal4.retain(src_tex.handle()))
+    sub.push_handle(st_tex.handle())
+    sub.push_handle(mb_res.handle())
+    if layer_res is .Some(lr) {
+        sub.push_handle(lr.handle())
+    }
+
+    let slot_idx: u64 = 0u64
+    let use_pooled = true
+    let alloc = port_metal4.CommandAllocator.null()
+    let cb = port_metal4.CommandBuffer.null()
+    let need_alloc_pooled = false
+    {
+        let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
+            release_submission_handles(mut rt, sub, false)
+            fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+        }
+        slot_idx = q.mb_copy_cursor % MB_COPY_RING_SIZE
+        let s = q.mb_copy_ring[slot_idx]
+        let still_busy = s.in_flight_ticket != 0u64 && q.progress_ev.ev.signaled_value() < s.in_flight_ticket
+        if still_busy {
+            use_pooled = false
+        } else if !s.alloc.is_null() && !s.cb.is_null() {
+            s.alloc.reset()
+            s.in_flight_ticket = 0u64
+            q.mb_copy_ring[slot_idx] = s
+            q.mb_copy_cursor = (slot_idx + 1u64) % MB_COPY_RING_SIZE
+            alloc = s.alloc
+            cb = s.cb
+        } else {
+            need_alloc_pooled = true
+        }
+        rt.queues.put_back(queue_id.index(), move q)
+    }
+    if need_alloc_pooled || !use_pooled {
+        alloc = match (try port_metal4.CommandAllocator.new(mtl)) {
+            .Ok(a) => a
+            .Err(e) => {
+                release_submission_handles(mut rt, sub, false)
+                fail err_from_metal_alloc(e)
+            }
+        }
+        cb = match (try port_metal4.CommandBuffer.new(mtl)) {
+            .Ok(c) => c
+            .Err(e) => {
+                port_metal4.release(alloc.handle())
+                release_submission_handles(mut rt, sub, false)
+                fail err_from_metal_alloc(e)
+            }
+        }
+        if need_alloc_pooled {
+            if rt.queues.take(queue_id.index(), queue_id.generation()) is .Some(q2) {
+                q2.mb_copy_ring[slot_idx] = PresentSlot {
+                    alloc
+                    cb
+                    arg_table: port_metal4.ArgumentTable.null()
+                    in_flight_ticket: 0u64
+                }
+                q2.mb_copy_cursor = (slot_idx + 1u64) % MB_COPY_RING_SIZE
+                rt.queues.put_back(queue_id.index(), move q2)
+            } else {
+                use_pooled = false
+            }
+        }
+    }
+    if use_pooled {
+        sub.push_handle(port_metal4.retain(alloc.handle()))
+        sub.small_cbs[0] = cb.retain()
+        sub.small_cb_len = 1u64
+    } else {
+        sub.push_handle(alloc.handle())
+        sub.small_cbs[0] = cb
+        sub.small_cb_len = 1u64
+    }
+
+    let encode_res = try {
+        cb.begin(alloc)
+        errdefer cb.end()
+        cb.use_residency(mb_res)
+        let ce = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        port_metal4.encoder_barrier_after_queue_stages(
+            ce.handle(), STAGE_MASK_ALL, port_metal4.STAGE_BLIT, port_metal4.VISIBILITY_DEVICE,
+        )
+        let cp = try ce.copy_texture_whole(src_tex, st_tex)
+        port_metal4.encoder_barrier_after_stages(
+            ce.handle(), port_metal4.STAGE_BLIT, STAGE_MASK_ALL, port_metal4.VISIBILITY_DEVICE,
+        )
+        ce.end()
+        port_metal4.release(ce.handle())
+        if cp is .Err(e) {
+            fail err_from_metal(e)
+        }
+        cb.end()
+    }
+    if encode_res is .Err(e) {
+        release_submission_handles(mut rt, sub, false)
+        fail e
+    }
+
+    let dev_res_cur = try {
+        dev.commit_residency_adds()?
+        dev.core()?.residency
+    } catch {
+        e => {
+            release_submission_handles(mut rt, sub, false)
+            fail CmdError.from_resource(e)
+        }
+    }
+    let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
+        release_submission_handles(mut rt, sub, false)
+        fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+    }
+    if q.attached_dev_residency.handle().bits() != dev_res_cur.handle().bits() {
+        if (try dev.attach_residency(q.mtl)) is .Err(e) {
+            rt.queues.put_back(queue_id.index(), move q)
+            release_submission_handles(mut rt, sub, false)
+            fail CmdError.from_resource(e)
+        }
+        if !q.attached_dev_residency.is_null() {
+            q.mtl.remove_residency(q.attached_dev_residency)
+            port_metal4.release(q.attached_dev_residency.handle())
+        }
+        q.attached_dev_residency = dev_res_cur.retain()
+    }
+    let ticket = q.next_ticket + 1u64
+    let commit_res = try q.mtl.commit_ex(sub.small_cbs[0u64..1u64], q.progress_ev.ev, ticket, false)
+    if commit_res is .Err(me) {
+        rt.queues.put_back(queue_id.index(), move q)
+        release_submission_handles(mut rt, sub, false)
+        dev.mark_device_removed(DXGI_ERROR_DEVICE_REMOVED)
+        fail .DeviceRemoved { message: "MTL4 present mailbox copy commit failed: ${std.text.show(me)}" }
+    }
+    q.mtl.flush()
+    q.next_ticket = ticket
+    q.submit_count = wrapping_inc_u64(q.submit_count)
+    q.progress_ev.note_gpu_signal_emitted(ticket)
+    let lr_handle = match layer_res {
+        .Some(lr) => lr
+        .None => port_metal4.ResidencySet.null()
+    }
+    port_metal4.present_mailbox_submit(
+        mb, mb_slot, q.progress_ev.ev, ticket, layer, lr_handle, pso, dst_fmt,
+        vp.origin_x, vp.origin_y, vp.width, vp.height,
+    )
+    if use_pooled {
+        q.mb_copy_ring[slot_idx].in_flight_ticket = ticket
+    }
+    sub.ticket = ticket
+    q.in_flight.push(move sub)
+    rt.queues.put_back(queue_id.index(), move q)
+    rt.enc_stats[16] += 1u64
     true
 }
 

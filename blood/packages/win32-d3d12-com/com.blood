@@ -744,6 +744,7 @@ pub struct D3d12ComState {
     pub cs_implicit_uav_barrier: bool = false
     pub vsync: bool = true
     pub pso_opt_v2: bool = false
+    pub shader_compile_opts: d3d12_pipeline.ShaderCompileOptions = d3d12_pipeline.ShaderCompileOptions.defaults()
     pub next_state_object_id: u64
     pub rt_accels: d3d12_extras.RtAccelRegistry
     /// Instance-owned execution-time DXR fault-status slot pool.
@@ -776,6 +777,8 @@ pub struct D3d12ComState {
     /// paths borrow `backend[0]` in place via `with_backend_mut` without moving
     /// the ~2.8 KiB struct.
     pub backend: Vec<D3d12Backend>
+    /// Optional opaque C command-stream & shadow descriptor-heap context (`0` = disabled).
+    pub d3d_cs_ctx: u64 = 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,6 +1065,7 @@ pub fn D3d12ComState.new_at(
         cs_implicit_uav_barrier: false
         vsync: true
         pso_opt_v2: false
+        shader_compile_opts: d3d12_pipeline.ShaderCompileOptions.defaults()
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
         rt_faults: d3d12_extras.RtFaultTracker.new()
@@ -1269,6 +1273,66 @@ pub fn D3d12ComState.set_pso_opt_v2(mut st: D3d12ComState, enabled: bool) {
         return
     }
     st.pso_opt_v2 = enabled
+}
+
+/// Bind (or clear with `0`) the opaque C D3D12 command-stream context.
+pub fn D3d12ComState.set_d3d_cs_ctx(mut st: D3d12ComState, ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    if st.d3d_cs_ctx != 0u64 && st.d3d_cs_ctx != ctx {
+        port_guest_mem.GuestMemSys.d3d_set_device(st.d3d_cs_ctx, 0u64, 0u64)
+    }
+    st.d3d_cs_ctx = ctx
+    let _ = with_backend_mut(mut st.backend, { mut be => be.dev.set_d3d_cs_ctx(ctx) })
+    if ctx != 0u64 && st.device_va != 0u64 && !st.device_handle.is_null() {
+        port_guest_mem.GuestMemSys.d3d_set_device(ctx, st.device_va, st.device_handle.to_raw())
+    }
+    if ctx != 0u64 {
+        let icb_act = if st.icb_pool_stats() is .Some(ist) && ist.active_chunks > 0u64 { 1u32 } else { 0u32 }
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(ctx, 1u32, icb_act)
+        let rt_act = if !st.pending_rt_faults.is_empty() { 1u32 } else { 0u32 }
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(ctx, 2u32, rt_act)
+    }
+}
+
+fn register_fence_fast(
+    st: D3d12ComState,
+    fence_va: u64,
+    fid: d3d12_resources.FenceId,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.d3d_cs_ctx == 0u64 || fence_va == 0u64 {
+        return
+    }
+    if st.backend.get_view(0) is .Some(be) {
+        if (try be.dev.get_fence(fid)) is .Ok(f) {
+            let ek = f.ev_key()
+            if ek != 0u64 {
+                port_guest_mem.GuestMemSys.d3d_fence_upsert(st.d3d_cs_ctx, fence_va, ek)
+            }
+        }
+    }
+}
+
+/// Select the native DXBC/DXIL lowering profile (`PORT_SHADER_PROFILE`).
+pub fn D3d12ComState.set_shader_profile(mut st: D3d12ComState, profile: shader_types.Profile) {
+    if st.destroyed {
+        return
+    }
+    st.shader_compile_opts = d3d12_pipeline.ShaderCompileOptions.for_profile(profile)
+}
+
+/// Parse a `PORT_SHADER_PROFILE` string (`strict`, `compat`, `auto`, `debug-faults`).
+pub fn D3d12ComState.set_shader_profile_str(mut st: D3d12ComState, raw: str) {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    let prof: shader_types.Profile = if norm == "compat" || norm == "auto" {
+        .Compat
+    } else if norm == "debug-faults" || norm == "debug_faults" {
+        .DebugFaults
+    } else {
+        .Strict
+    }
+    st.set_shader_profile(prof)
 }
 
 /// Enable or disable recording UAV metadata inside `CreateUnorderedAccessView`.
@@ -1543,6 +1607,72 @@ priv fn com_alloc_object_res(
     if kind.is_device_child() {
         st.live_device_children += 1
     }
+    if kind == .Resource && st.d3d_cs_ctx != 0u64 {
+        let rid_opt: Option<d3d12_resources.ResourceId> = match st.slots[idx.to_u64()].entry {
+            .Some(e) => match e.payload {
+                .Resource(rd) => .Some(rd.id)
+                _ => .None
+            }
+            .None => .None
+        }
+        if rid_opt is .Some(rid) {
+            if st.backend.get_view(0) is .Some(be) {
+                if (try be.dev.get_resource(rid)) is .Ok(rv) {
+                    let gva = rv.gpu_virtual_address()
+                    let d = rv.desc()
+                    let cptr = if d.is_buffer() { rv.cpu_ptr() ?? 0u64 } else { 0u64 }
+                    let hraw = handle.to_raw()
+                    port_guest_mem.GuestMemSys.d3d_res_upsert(st.d3d_cs_ctx, hraw, guest_va, gva, cptr)
+                    let w0 = d.dimension.to_u64()
+                    let w3 = d.height.to_u64()
+                        | (d.depth_or_array_size.to_u64() << 32u64)
+                        | (d.mip_levels.to_u64() << 48u64)
+                    let w4 = d.format.to_u64() | (d.sample_count.to_u64() << 32u64)
+                    let w5 = d.sample_quality.to_u64() | (d.layout.to_u64() << 32u64)
+                    let w6 = d.flags.to_u64()
+                    port_guest_mem.GuestMemSys.d3d_res_set_desc(st.d3d_cs_ctx, hraw, w0, d.alignment, d.width, w3, w4, w5, w6)
+                }
+            }
+        }
+    } else if kind == .DescHeap && st.d3d_cs_ctx != 0u64 {
+        let dh_opt: Option<DescHeapData> = match st.slots[idx.to_u64()].entry {
+            .Some(e) => match e.payload {
+                .DescHeap(dh) => .Some(dh)
+                _ => .None
+            }
+            .None => .None
+        }
+        if dh_opt is .Some(dh) {
+            if st.backend.get_view(0) is .Some(be) {
+                if (try be.dev.get_desc_heap(dh.id)) is .Ok(hv) {
+                    let cpu_base = hv.cpu_descriptor_handle_for_heap_start().ptr
+                    let gpu_base = hv.gpu_descriptor_handle_for_heap_start().ptr
+                    port_guest_mem.GuestMemSys.d3d_dh_upsert(
+                        st.d3d_cs_ctx,
+                        handle.to_raw(),
+                        guest_va,
+                        cpu_base,
+                        gpu_base,
+                        dh.desc.heap_type,
+                        dh.desc.num_descriptors,
+                        dh.desc.flags,
+                        dh.desc.node_mask,
+                    )
+                }
+            }
+        }
+    } else if kind == .CmdList && st.d3d_cs_ctx != 0u64 {
+        let lt_opt: Option<u32> = match st.slots[idx.to_u64()].entry {
+            .Some(e) => match e.payload {
+                .CmdList(cl) => .Some(cl.list_type)
+                _ => .None
+            }
+            .None => .None
+        }
+        if lt_opt is .Some(lt) {
+            port_guest_mem.GuestMemSys.d3d_cl_upsert(st.d3d_cs_ctx, handle.to_raw(), guest_va, lt)
+        }
+    }
     .Ok((handle, guest_va))
 }
 
@@ -1639,6 +1769,13 @@ priv fn com_remove_slot_on_zero(mut st: D3d12ComState, h: ComHandle) -> Option<C
     if entry.payload is .Fence(_) {
         st.fence_poll.reset(entry.guest_va)
     }
+    if entry.payload is .Resource(_) && st.d3d_cs_ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_res_remove(st.d3d_cs_ctx, h.to_raw())
+    } else if entry.payload is .DescHeap(_) && st.d3d_cs_ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_dh_remove(st.d3d_cs_ctx, h.to_raw())
+    } else if entry.payload is .CmdList(_) && st.d3d_cs_ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_cl_remove(st.d3d_cs_ctx, h.to_raw())
+    }
     // Zero header in place and push its VA onto `free_headers` for reuse.
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va, 0)
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va + 8, 0)
@@ -1702,6 +1839,9 @@ priv fn com_finalize_payload(
             if guest_va != 0 && st.device_va == guest_va {
                 st.device_va = 0
                 st.device_handle = ComHandle.null()
+                if st.d3d_cs_ctx != 0u64 {
+                    port_guest_mem.GuestMemSys.d3d_set_device(st.d3d_cs_ctx, 0u64, 0u64)
+                }
             }
         }
         .Queue(q) => {
@@ -1753,6 +1893,9 @@ priv fn com_finalize_payload(
             })
         }
         .Fence(f) => {
+            if st.d3d_cs_ctx != 0u64 && guest_va != 0u64 {
+                port_guest_mem.GuestMemSys.d3d_fence_remove(st.d3d_cs_ctx, guest_va)
+            }
             let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_res_cleanup(try be.dev.destroy_fence(f.id))
             })
@@ -1894,6 +2037,23 @@ pub fn com_add_ref(mut st: D3d12ComState, this_va: u64) -> u32 needs { port_gues
     entry.ref_count = next
     com_put_entry(mut st, h, move entry)
     next.to_u32()
+}
+
+/// Fast non-final `IUnknown::Release` when `ref_count > 1` (or null/stale handle).
+/// Returns `.Some(new_ref_count)` without destroying resources or touching Metal;
+/// returns `.None` when `ref_count == 1` so the caller can drain async queues
+/// before invoking full `com_release`.
+pub fn com_try_release_nonfinal(mut st: D3d12ComState, this_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return .Some(0u32) }
+    let .Some(entry) = com_take_entry(mut st, h) else { return .Some(0u32) }
+    if entry.ref_count > 1u64 {
+        let next = entry.ref_count - 1u64
+        entry.ref_count = next
+        com_put_entry(mut st, h, move entry)
+        return .Some(next.to_u32())
+    }
+    com_put_entry(mut st, h, move entry)
+    .None
 }
 
 /// `IUnknown::Release` (slot 2).
@@ -2267,11 +2427,15 @@ pub fn D3d12ComState.destroy(
         return
     }
     st.destroyed = true
+    if st.d3d_cs_ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_set_device(st.d3d_cs_ctx, 0u64, 0u64)
+    }
     st.disable_trace()
     st.uav_track_enabled = false
     st.cs_implicit_uav_barrier = false
     st.vsync = true
     st.pso_opt_v2 = false
+    st.shader_compile_opts = d3d12_pipeline.ShaderCompileOptions.defaults()
     st.uav_records = Map.new()
     st.pending_pso_rs = Map.new()
     st.fence_poll.reset_all()

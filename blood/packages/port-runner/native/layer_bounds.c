@@ -38,3 +38,9 @@ void aspf_runner_set_layer_size(uint64_t layer_raw, double width_px, double heig
         ((void (*)(id, SEL, CGSize))objc_msgSend)(layer, sel_drawable, drawable);
     }
 }
+
+extern uint64_t aspf_mtl_event_signaled_value(uint64_t ev_h);
+
+uint64_t aspf_runner_event_signaled_fn_addr(void) {
+    return (uint64_t)(uintptr_t)&aspf_mtl_event_signaled_value;
+}

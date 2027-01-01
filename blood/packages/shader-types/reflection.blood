@@ -216,3 +216,41 @@ pub fn ShaderReflection.threadgroup_size(r: ShaderReflection) -> Option<[u32; 3]
         _ => .None
     }
 }
+
+/// Single statically reflected resource access slot for intra-encoder hazard tracking.
+/// `kind`: `0` = root descriptor (`top_level_offset`), `1` = static/bounded descriptor
+/// table (`top_level_offset`, `index`, `count`), `2` = descriptor table indexed by an
+/// inline root constant (`const_*`, relative to `base_reg`), `3` = static/bounded direct
+/// `ResourceDescriptorHeap` (`index`, `count`), `4` = direct heap indexed by an inline
+/// root constant (`const_*`).
+@derive(Copy, Eq, Hash, Show)
+pub struct StageAccessSlot {
+    pub kind: u8
+    pub is_tex: bool
+    pub is_read: bool
+    pub is_write: bool
+    pub is_typed_buf: bool = false
+    pub top_level_offset: u32 = 0u32
+    pub index: u32 = 0u32
+    pub base_reg: u32 = 0u32
+    pub count: u32 = 1u32
+    pub const_offset: u32 = 0u32
+    pub const_shift: u8 = 0u8
+    pub const_mask: u32 = std.u32.MAX
+    pub const_add: u32 = 0u32
+}
+
+/// Per-stage exact resource access plan derived from DXIL binding analysis.
+/// `unbounded_mask` marks classes whose accessed resource set cannot be enumerated
+/// statically or via inline root constants (`bit 0 = read tex`, `1 = write tex`,
+/// `2 = read buf`, `3 = write buf`).
+@derive(Eq, Show)
+pub struct StageAccessPlan {
+    pub valid: bool = false
+    pub slots: Vec<StageAccessSlot> = []
+    pub unbounded_mask: u8 = 0xFu8
+}
+
+pub fn StageAccessPlan.unknown() -> StageAccessPlan {
+    StageAccessPlan {}
+}

@@ -6,7 +6,7 @@
 /// - **Header (32 bytes, `PROBE_TAB_HEADER_BYTES = 0x20`):**
 ///   - `+0x00` (`PROBE_TAB_OFF_SHIFT`): `shift: u64 = 64 - log2(cap)`
 ///   - `+0x08` (`PROBE_TAB_OFF_MASK`):  `mask: u64 = cap - 1` (`cap` is a power of 2 in
-///     `[PROBE_TAB_MIN_CAP, PROBE_TAB_MAX_CAP]`, i.e. `[1024, 16_777_216]`)
+///     `[PROBE_TAB_MIN_CAP, PROBE_TAB_MAX_CAP]`, i.e. `[1024, 33_554_432]`)
 ///   - `+0x10` (`PROBE_TAB_OFF_COUNT`): `count: u64` (number of populated slots)
 ///   - `+0x18` (`PROBE_TAB_OFF_GEN`):   `gen: u64` (table generation at publication)
 /// - **Entries (`+0x20`, `cap * 16` bytes, `PROBE_TAB_ENTRIES_OFF = 0x20`):**
@@ -85,8 +85,8 @@ pub const PROBE_TAB_FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15u64
 /// Minimum slot capacity of a non-empty `ProbeTab` (power of two).
 pub const PROBE_TAB_MIN_CAP: u64 = 1024u64
 
-/// Maximum slot capacity of a `ProbeTab` (power of two; `16_777_216`).
-pub const PROBE_TAB_MAX_CAP: u64 = 16_777_216u64
+/// Maximum slot capacity of a `ProbeTab` (power of two; `33_554_432`).
+pub const PROBE_TAB_MAX_CAP: u64 = 33_554_432u64
 
 /// Bit shift of `insn_count` inside a packed 64-bit metadata word (`bits 0..15`).
 pub const PROBE_META_INSN_SHIFT: u32 = 0u32
@@ -133,7 +133,7 @@ priv const PROBE_META_ENTER_OVERFLOW: u64 = 0x3FFu64
 priv const PROBE_META_FLAG_HAS_COLD: u64 = 1u64 << 63
 
 /// Maximum linear-probe distance accepted when inserting `APFT` entries in place
-/// (stays comfortably within `x86_jit.STUB_AOT_PROBE_MAX_STEPS = 16`).
+/// (stays comfortably within `x86_jit.STUB_AOT_PROBE_MAX_STEPS = 64`).
 priv const PROBE_FT_INPLACE_MAX_DIST: u64 = 4u64
 
 @derive(Copy, Eq, Hash, Show)
@@ -177,7 +177,7 @@ pub fn probe_tab_capacity_for(count: u64) -> Option<(u64, u64)> {
     if count == 0u64 || count >= PROBE_TAB_MAX_CAP {
         return .None
     }
-    // `count < 16_777_216`, so `count * 5` cannot overflow `u64`.
+    // `count < 33_554_432`, so `count * 5` cannot overflow `u64`.
     let need_raw = (count * 5u64) / 3u64 + 1u64
     let need = if need_raw < PROBE_TAB_MIN_CAP { PROBE_TAB_MIN_CAP } else { need_raw }
     let cap = PROBE_TAB_MIN_CAP

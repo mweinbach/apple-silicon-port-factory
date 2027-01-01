@@ -426,6 +426,10 @@ pub struct WaveConfig {
     /// Whether the current basic block is proved group-uniform. Required for
     /// barrier-backed Wave64 cross-lane collectives (fail-closed default `false`).
     pub uniform_cf: bool = false
+    /// When `true` (`.Compat` profile), omit active-lane clamping around
+    /// `QuadOp` / `QuadReadLaneAt` (DXIL leaves reads from inactive quad lanes
+    /// undefined) and lower `QuadOp` to `quad_shuffle_xor` / `simd_shuffle_xor`.
+    pub unchecked_quad: bool = false
 }
 
 /// Construct a default 32-lane `WaveConfig` for `stage`.
@@ -437,6 +441,7 @@ pub fn WaveConfig.for_stage(stage: shader_types.ShaderStage) -> WaveConfig {
         threads: [0u32, 0u32, 0u32]
         sm_minor: 8u8
         uniform_cf: false
+        unchecked_quad: false
     }
 }
 
@@ -453,6 +458,7 @@ pub fn WaveConfig.for_shader(
         threads
         sm_minor
         uniform_cf: false
+        unchecked_quad: false
     }
 }
 
@@ -469,6 +475,7 @@ pub fn WaveConfig.for_wave64(
         threads
         sm_minor
         uniform_cf
+        unchecked_quad: false
     }
 }
 
@@ -1037,7 +1044,24 @@ pub fn lower_wave_op(
             if lane_const is .Some(lc) && lc > 3u32 {
                 fail .Invalid("quadReadLaneAt lane index $lc outside 0..=3")
             }
-            if native_quad {
+            if cfg.unchecked_quad {
+                if native_quad {
+                    let src = if lane_const is .Some(lc) {
+                        "ushort(${lc}u)"
+                    } else {
+                        "ushort(uint($lane) & 3u)"
+                    }
+                    (shuffle_bits_expr("quad_shuffle", value, src, ty)?, .Scalar(ty))
+                } else {
+                    local.needs_lane_index = true
+                    let src = if lane_const is .Some(lc) {
+                        "ushort(($MSL_LANE_INDEX_PARAM & ~3u) | ${lc}u)"
+                    } else {
+                        "ushort(($MSL_LANE_INDEX_PARAM & ~3u) | (uint($lane) & 3u))"
+                    }
+                    (shuffle_bits_expr("simd_shuffle", value, src, ty)?, .Scalar(ty))
+                }
+            } else if native_quad {
                 local.needs_quad_clamp_native_helper = true
                 local.needs_quad_lane_index = true
                 let clamped = "pf_quad_clamp_lane_native(uint($lane), $MSL_QUAD_LANE_PARAM)"
@@ -1053,7 +1077,10 @@ pub fn lower_wave_op(
             require_expr(value, "quadOp value")?
             reject_f64(ty, "quadOp")?
             let mask = dir.xor_mask()
-            if native_quad {
+            if cfg.unchecked_quad {
+                let builtin = if native_quad { "quad_shuffle_xor" } else { "simd_shuffle_xor" }
+                (shuffle_bits_expr(builtin, value, "ushort(${mask}u)", ty)?, .Scalar(ty))
+            } else if native_quad {
                 local.needs_quad_clamp_native_helper = true
                 local.needs_quad_lane_index = true
                 let clamped = "pf_quad_clamp_lane_native($MSL_QUAD_LANE_PARAM ^ ${mask}u, $MSL_QUAD_LANE_PARAM)"

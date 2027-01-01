@@ -150,6 +150,35 @@ int32_t    aspf_mtl4_queue_commit(
     uint64_t optional_inflight_atomic_addr,
     uint64_t optional_signal_sem
 );
+// Commit command buffers with optional selective async offload (when prefer_async
+// != 0 and PORT_ASYNC_ML_COMMIT is enabled, or PORT_ASYNC_COMMIT=1), optional
+// small-batch coalescing (PORT_CB_COALESCE, default off), and fused optional
+// progress MTLSharedEvent signal (signaled at the highest coalesced ticket).
+int32_t    aspf_mtl4_queue_commit_ex(
+    aspf_mtl_t q, const aspf_mtl_t *cbs, uint32_t count,
+    aspf_mtl_t progress_ev, uint64_t progress_val, int32_t prefer_async
+);
+// Flush any command buffers currently buffered for coalescing on `q`.
+void       aspf_mtl4_queue_flush(aspf_mtl_t q);
+// Dedicated 3-slot staging-mailbox present worker (PORT_PRESENT_MAILBOX, default on).
+int32_t    aspf_mtl4_present_mb_enabled(void);
+aspf_mtl_t aspf_mtl4_present_mb_new(aspf_mtl_t dev);
+int32_t    aspf_mtl4_present_mb_acquire(
+    aspf_mtl_t mb, aspf_mtl_t dev, uint32_t width, uint32_t height, uint32_t mtl_fmt,
+    uint32_t *out_slot, aspf_mtl_t *out_tex, aspf_mtl_t *out_res_set
+);
+void       aspf_mtl4_present_mb_submit(
+    aspf_mtl_t mb, uint32_t slot, aspf_mtl_t src_ev, uint64_t src_val,
+    aspf_mtl_t layer, aspf_mtl_t layer_res, aspf_mtl_t pso, uint32_t pso_fmt,
+    double ox, double oy, double vw, double vh
+);
+void       aspf_mtl4_present_mb_drain(aspf_mtl_t mb, int32_t destroy);
+// Opt-in encoder/queue/mailbox diagnostics (PORT_ENC_STATS / AW2_ENC_STATS).
+int32_t    aspf_mtl_enc_stats_enabled(void);
+void       aspf_mtl_enc_stats_print(const uint64_t *vals, uint32_t count);
+void       aspf_mtl_enc_stats_note_uav_break(
+    uint32_t is_trans, uint32_t before, uint32_t after, uint32_t is_buf, uint32_t ruav_bits
+);
 // Commits command buffers and blocks until MTL4CommitFeedback completes.
 // Returns 0 on success, -1 on error (writing feedback/API error to err).
 int32_t    aspf_mtl4_queue_commit_sync(

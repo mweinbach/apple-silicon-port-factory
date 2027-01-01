@@ -18,11 +18,19 @@ priv fn is_completion_port(h: RunnerHandle, port: u64) -> bool needs { port_gues
     true
 }
 
-priv fn release_completion_state(h: RunnerHandle, move k32: win32_kernel32.Kernel32State) {
+priv fn release_completion_state(h: RunnerHandle, move k32: win32_kernel32.Kernel32State) needs { port_guest_mem.GuestMemSys } {
     let armed = win32_kernel32.armed_completion_waits(k32)
+    let pc: u64 = 0u64
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h =>
         ri_h.atomics.pending_port_waits.store(armed, .Release)
+        pc = ri_h.atomics.plain_ctx.load(.Acquire)
         put_slot_staged(ri_h.k32, sg_h)
+    }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_PENDING_PORT_WAITS, armed, .SeqCst)).is_ok()
+        if armed != 0u64 {
+            plain_drain_signalers(pc)
+        }
     }
 }
 

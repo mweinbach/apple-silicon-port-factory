@@ -332,6 +332,13 @@ pub fn compute_codegen_hash_128(jit_opts: x86_jit.JitOptions, version_salt: u64)
     if jit_opts.cpu_feats != 0u32 {
         h.word(jit_opts.cpu_feats.to_u64())
     }
+    if jit_opts.jit_opt != 0u32 {
+        h.word(0x4A49_544F_5054_0001u64)
+        h.word(jit_opts.jit_opt.to_u64())
+    }
+    if jit_opts.volatile_meta {
+        h.word(0x564F_4C4D_4554_4101u64)
+    }
     h.word(version_salt)
     // Match `aot_format.finish_codegen_hash` trailing word order.
     h.word(x86_cpu.CPU_SIZE_BYTES)
@@ -368,6 +375,8 @@ pub struct RunnerAotFlags {
     pub lse2_tso: bool = false
     pub opt_region: bool = false
     pub cpu_feats: u32 = 0u32
+    pub jit_opt: u32 = 0u32
+    pub volatile_meta: bool = false
 }
 
 /// Like `runner_aot_jit_opts()`, optionally enabling `lse2_tso` (callers must only pass
@@ -384,6 +393,8 @@ pub fn runner_aot_jit_opts_with_flags(flags: RunnerAotFlags) -> x86_jit.JitOptio
     opts.lse2_tso = flags.lse2_tso
     opts.opt_region = flags.opt_region
     opts.cpu_feats = flags.cpu_feats
+    opts.jit_opt = flags.jit_opt
+    opts.volatile_meta = flags.volatile_meta
     opts
 }
 
@@ -589,6 +600,13 @@ pub fn encode_jit_knobs(
     h.word(ro_hi)
     if jit_opts.cpu_feats != 0u32 {
         h.word(jit_opts.cpu_feats.to_u64())
+    }
+    if jit_opts.jit_opt != 0u32 {
+        h.word(0x4A49_544F_5054_0001u64)
+        h.word(jit_opts.jit_opt.to_u64())
+    }
+    if jit_opts.volatile_meta {
+        h.word(0x564F_4C4D_4554_4101u64)
     }
     h.word(jit_opts.max_insns.to_u64())
     h.word(hash_mode_tag(mode))

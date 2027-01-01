@@ -96,8 +96,10 @@ void    aspf_mem_fill(uint64_t dst, uint8_t byte, uint64_t len);
 int32_t aspf_mem_cmp (uint64_t a, uint64_t b, uint64_t len);
 
 // Slice <-> raw guest pointer transfers (pair with Blood `@ptr` slices).
-void aspf_mem_read_into (uint64_t src_addr, uint8_t *dst, uint64_t len);
-void aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len);
+void     aspf_mem_read_into (uint64_t src_addr, uint8_t *dst, uint64_t len);
+void     aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len);
+uint64_t aspf_mem_slice_ptr (const uint8_t *src);
+uint64_t aspf_mem_slice_ptr_u64(const uint64_t *src);
 
 // Write raw diagnostic bytes directly to stderr and flush (survives release builds).
 void aspf_mem_write_stderr(const uint8_t *src, uint64_t len);
@@ -318,6 +320,7 @@ int32_t  aspf_thr_spawn(
 int32_t  aspf_thr_join(uint64_t handle);
 int32_t  aspf_thr_detach(uint64_t handle);
 uint64_t aspf_thr_self_id(void);
+void     aspf_thr_yield(void);
 
 // ---------------------------------------------------------------------------
 // 6. ARM64 assembly primitives (implemented in native/arm64_trampoline.S).
@@ -522,6 +525,15 @@ void    aspf_sig_with_trap_frame(
     void (*trap_thunk)(uint64_t),
     uint64_t (*jit_thunk)(uint64_t)
 );
+int32_t aspf_sig_call_jit_fast(
+    uint64_t trap_addr,
+    uint64_t sig_mask,
+    uint64_t code_addr,
+    uint64_t cpu_addr,
+    uint64_t regs_out,
+    uint64_t xmm_out,
+    uint64_t *io_out
+);
 int32_t aspf_sig_raise(int32_t sig);
 
 // ---------------------------------------------------------------------------
@@ -539,6 +551,63 @@ typedef uint64_t (*aspf_static_aot_host_xfer_fn)(uint64_t cpu, uint64_t target, 
 void     aspf_static_aot_set_host_xfer(aspf_static_aot_host_xfer_fn fn);
 uint64_t port_static_aot_host_xfer_addr(void);
 void     port_static_aot_host_xfer(void);
+
+// ---------------------------------------------------------------------------
+// 9. Lock-free 256-bucket futex wake table & D3D12 command-stream ring (d3d_cs.c).
+// ---------------------------------------------------------------------------
+uint64_t aspf_wake_table_new(void);
+void     aspf_wake_table_free(uint64_t handle);
+uint64_t aspf_wake_load_epoch(uint64_t handle, uint64_t idx);
+int32_t  aspf_wake_wait_begin(uint64_t handle, uint64_t idx, uint64_t key, uint64_t seen_epoch, uint32_t *out_seq);
+void     aspf_wake_wait_park(uint64_t handle, uint64_t idx, int32_t slot, uint32_t seq, uint64_t timeout_ns);
+void     aspf_wake_wait_end(uint64_t handle, uint64_t idx, int32_t slot);
+uint64_t aspf_wake_notify_key(uint64_t handle, uint64_t idx, uint64_t key, uint32_t count, uint32_t match_all, uint32_t *out_ovf);
+uint32_t aspf_wake_slot_waiters(uint64_t handle, uint64_t idx, int32_t slot);
+uint32_t aspf_wake_bucket_waiters(uint64_t handle, uint64_t idx);
+
+uint64_t aspf_d3d_cs_new(uint64_t copy_desc_simple_va, uint64_t cl_base, uint64_t cl_end);
+void     aspf_d3d_cs_free(uint64_t ctx);
+void     aspf_d3d_cs_set_enabled(uint64_t ctx, uint32_t enabled);
+void     aspf_d3d_cs_set_trace(uint64_t ctx, uint32_t trace_on);
+void     aspf_d3d_cs_set_extra_vas(uint64_t ctx, uint64_t q_ecl_va, uint64_t q_sig_va, uint64_t q_wait_va, uint64_t al_reset_va);
+void     aspf_d3d_cs_set_fast_vas(uint64_t ctx, uint64_t create_cbv_va, uint64_t res_map_va, uint64_t res_unmap_va, uint64_t res_gpu_va);
+void     aspf_d3d_cs_set_ro_vas(uint64_t ctx, uint64_t dev_inc_va, uint64_t res_desc_va, uint64_t dh_desc_va, uint64_t dh_cpu_va, uint64_t dh_gpu_va, uint32_t target_inc);
+void     aspf_d3d_res_upsert(uint64_t ctx, uint64_t handle_raw, uint64_t res_va, uint64_t gpu_va, uint64_t cpu_ptr);
+void     aspf_d3d_res_set_desc(uint64_t ctx, uint64_t handle_raw, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3, uint64_t w4, uint64_t w5, uint64_t w6);
+void     aspf_d3d_res_remove(uint64_t ctx, uint64_t handle_raw);
+void     aspf_d3d_dh_upsert(uint64_t ctx, uint64_t handle_raw, uint64_t dh_va, uint64_t cpu_base, uint64_t gpu_base, uint32_t type, uint32_t num_desc, uint32_t flags, uint32_t node_mask);
+void     aspf_d3d_dh_remove(uint64_t ctx, uint64_t handle_raw);
+void     aspf_d3d_cl_upsert(uint64_t ctx, uint64_t handle_raw, uint64_t cl_va, uint32_t list_type);
+void     aspf_d3d_cl_remove(uint64_t ctx, uint64_t handle_raw);
+void     aspf_d3d_cs_set_fence_get(uint64_t ctx, uint64_t fence_get_va, uint64_t fn_addr);
+void     aspf_d3d_fence_upsert(uint64_t ctx, uint64_t fence_va, uint64_t ev_raw);
+void     aspf_d3d_fence_remove(uint64_t ctx, uint64_t fence_va);
+void     aspf_d3d_fence_set_inhibit(uint64_t ctx, uint32_t bit, uint32_t set);
+int32_t  aspf_d3d_cs_has_pending_desc_copies(uint64_t ctx);
+int32_t  aspf_d3d_cs_src_conflicts_pending(uint64_t ctx, uint64_t cpu_ptr);
+void     aspf_d3d_cs_note_flush(uint64_t ctx, uint64_t va);
+void     aspf_d3d_cs_note_inplace(uint64_t ctx, uint64_t va);
+void     aspf_d3d_cs_set_has_err(uint64_t ctx);
+int32_t  aspf_d3d_cs_is_idle(uint64_t ctx);
+void     aspf_d3d_cs_shutdown(uint64_t ctx);
+void     aspf_d3d_set_device(uint64_t ctx, uint64_t dev_va, uint64_t dev_handle_raw);
+void     aspf_d3d_heap_upsert(uint64_t ctx, uint64_t cpu_base, uint64_t backing_ptr, uint64_t byte_len, uint32_t kind, uint32_t inc, uint32_t count, uint32_t shader_visible);
+void     aspf_d3d_heap_remove(uint64_t ctx, uint64_t cpu_base);
+void     aspf_d3d_heap_set_uav(uint64_t ctx, uint64_t cpu_base, uint32_t uav_count, uint32_t uav_min, uint32_t uav_max);
+void     aspf_d3d_heap_set_uav_bit(uint64_t ctx, uint64_t cpu_base, uint32_t idx, uint32_t is_uav);
+void     aspf_d3d_heap_copy_uav_bits(uint64_t ctx, uint64_t dst_base, uint32_t dst_idx, uint64_t src_base, uint32_t src_idx, uint32_t num);
+void     aspf_d3d_heap_clear(uint64_t ctx);
+int32_t  aspf_d3d_cs_enqueue_cdsv(uint64_t ctx, uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint32_t depth_bits, uint64_t stencil, uint64_t nrects, uint64_t prects);
+int32_t  aspf_d3d_cs_enqueue_custom(uint64_t ctx, uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint32_t slot, int32_t wake_now);
+uint64_t aspf_d3d_plain_dispatch(uint64_t target_va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t call_rsp, uint64_t ctx, uint64_t *ok_out);
+uint64_t aspf_d3d_plain_dispatch_addr(void);
+int32_t  aspf_d3d_cs_poll_batch(uint64_t ctx, uint64_t *out_slots, uint32_t max_batch, uint64_t *out_pay_tail);
+int32_t  aspf_d3d_cs_poll_batch_us(uint64_t ctx, uint64_t *out_slots, uint32_t max_batch, uint64_t *out_pay_tail, uint32_t spin_us);
+void     aspf_d3d_cs_commit_batch(uint64_t ctx, uint32_t n, uint64_t new_pay_tail);
+void     aspf_d3d_cs_wait_idle(uint64_t ctx);
+int32_t  aspf_d3d_cs_flush_begin(uint64_t ctx, uint64_t *out_target);
+int32_t  aspf_d3d_cs_flush_wait(uint64_t ctx, uint64_t target);
+void     aspf_d3d_cs_flush_end(uint64_t ctx);
 
 #ifdef __cplusplus
 }

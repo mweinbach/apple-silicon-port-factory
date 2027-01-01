@@ -336,3 +336,91 @@ test "w25 wave b sm6x packed dot, pack/unpack4x8, semantics, and viewID" {
     // SV_StencilRef output must suppress auto [[early_fragment_tests]].
     assert !ps_em.msl.contains("[[early_fragment_tests]]")
 }
+
+test "preamble keeps integer/bitcast helpers outside math_mode(safe) in fast_math" {
+    let f = helper_flags_none()
+    f.need_buf_rw = true
+    f.need_pos_f32 = true
+    f.need_pos_f32x4 = true
+    f.need_pack_half = true
+    f.need_unpack_half = true
+    f.need_binary64 = true
+    f.need_min_max = true
+    f.need_saturate = true
+    f.need_fract = true
+    let cfg = default_config()
+    cfg.fast_math = true
+    cfg.profile = .Compat
+    let out = std.bytes.Bytes.new()
+    emit_preamble(mut out, cfg, f, dxil_wave.StageInputFlags.none())?
+    let msl = bytes_to_str(move out)?
+    assert !msl.contains("math_mode(safe)")
+    assert msl.contains("pf_pos_f32x4")
+    assert msl.contains("pf_pack_half")
+    assert msl.contains("pf_unpack_half")
+    assert msl.contains("pf_dmul")
+
+    // With an actual FP helper (`need_ftou32`), only the FP helper enters `math_mode(safe)`.
+    f.need_ftou32 = true
+    let out2 = std.bytes.Bytes.new()
+    emit_preamble(mut out2, cfg, f, dxil_wave.StageInputFlags.none())?
+    let msl2 = bytes_to_str(move out2)?
+    let safe_pos = msl2.find("math_mode(safe)")?
+    assert msl2.find("pf_pack_half")? < safe_pos
+    assert msl2.find("pf_pos_f32x4")? < safe_pos
+    assert msl2.find("pf_ftou")? > safe_pos
+}
+
+test "emit_scoped resets loop-local cross-block SSA values without resetting header PHIs" {
+    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    let c0 = push_val(mut sh, dxil_parse.UINT, .Bits(0u64))
+    let c1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let c4 = push_val(mut sh, dxil_parse.UINT, .Bits(4u64))
+    let phi_i = push_val(mut sh, dxil_parse.UINT, .Result)
+    let tmp = push_val(mut sh, dxil_parse.UINT, .Result)
+    let next_i = push_val(mut sh, dxil_parse.UINT, .Result)
+    let cond = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let l0 = loc(0u64, 0u64)
+    // Block 0 -> Block 1 (loop header, defines phi_i and tmp) -> Block 2 (uses tmp) -> Block 1 or 3.
+    sh.blocks = [
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block {
+            code: [
+                dxil_parse.Inst { loc: l0, result: .Some(phi_i), op: .Phi([0u64, 2u64]), args: [c0, next_i] },
+                dxil_parse.Inst { loc: l0, result: .Some(tmp), op: .Binary { code: 0u32, flags: 0u32 }, args: [phi_i, c1] },
+            ]
+            exit: .Jump(2u64)
+        },
+        dxil_parse.Block {
+            code: [
+                dxil_parse.Inst { loc: l0, result: .Some(next_i), op: .Binary { code: 0u32, flags: 0u32 }, args: [tmp, c1] },
+                dxil_parse.Inst { loc: l0, result: .Some(cond), op: .Compare { predicate: 36u32, flags: 0u32 }, args: [next_i, c4] },
+            ]
+            exit: .Branch { cond, yes: 1u64, no: 3u64 }
+        },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let order = dxil_parse.cfg_order(sh.blocks)?
+    let pred = dxil_parse.cfg_predecessors(sh.blocks)?
+    let .Some(natural) = dxil_parse.cfg_natural_loops(sh.blocks, order, pred) else {
+        assert false
+        return
+    }
+    let decl: Set<u64> = Set.new()
+    let _ = decl.insert(phi_i)
+    let _ = decl.insert(tmp)
+    let _ = decl.insert(next_i)
+    let _ = decl.insert(cond)
+    let kills = compute_loop_kills(sh, natural, decl)
+    let out = std.bytes.Bytes.new()
+    emit_scoped(
+        mut out, sh, dxil_bind.OptHints.empty(),
+        ["", "", "", ""], .None, order, natural, kills, Set.new(), "return;", false,
+    )?
+    let msl = bytes_to_str(move out)?
+    // Cross-block loop-local `tmp` is reset; header PHI `phi_i` and same-block `next_i`/`cond` are not.
+    assert msl.contains("v$tmp = {};")
+    assert !msl.contains("v$next_i = {};")
+    assert !msl.contains("v$phi_i = {};")
+    assert !msl.contains("v$cond = {};")
+}

@@ -20,6 +20,7 @@ pub struct RunnerEnv {
     pub jit: Option<bool> = .None
     pub jit_lse2: Option<bool> = .None
     pub fast_thunks: Option<bool> = .None
+    pub d3d_cs: Option<bool> = .None
     pub aot: Option<bool> = .None
     pub aot_mode: Option<u8> = .None
     pub aot_only: Option<bool> = .None
@@ -34,7 +35,10 @@ pub struct RunnerEnv {
     pub aot_pcmap: bool = false
     pub aot_opt: Option<bool> = .None
     pub aot_lse2: Option<bool> = .None
+    pub aot_exception_entries: Option<bool> = .None
     pub aot_cpu_feats: Option<str> = .None
+    pub jit_opt: u32 = 0u32
+    pub jit_volatile_meta: bool = false
     pub interp_loops: bool = false
     pub interp_arm64: bool = false
     pub interp_hw_tso: bool = false
@@ -83,6 +87,7 @@ pub struct RunnerEnv {
     pub cs_implicit_uav_barrier: Option<bool> = .None
     pub vsync: Option<bool> = .None
     pub shader_pso_opt_v2: Option<bool> = .None
+    pub shader_profile: Option<str> = .None
     pub frame_breakdown: Option<str> = .None
     pub frame_breakdown_range: Option<str> = .None
     pub frame_breakdown_pc_hz: Option<u64> = .None
@@ -176,6 +181,10 @@ pub fn RunnerEnv.from_host_with_defaults(
         .Some(v) => parse_env_bool(v)
         .None => .None
     }
+    let d3d_cs: Option<bool> = match read_opt_env("PORT_D3D_CS") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
     let aot_mode: Option<u8> = match read_opt_env("PORT_AOT") {
         .Some(v) => parse_env_aot_mode(v)
         .None => .None
@@ -214,6 +223,10 @@ pub fn RunnerEnv.from_host_with_defaults(
         .None => .None
     }
     let aot_lse2: Option<bool> = match read_opt_env("PORT_AOT_LSE2") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let aot_exception_entries: Option<bool> = match read_opt_env("PORT_AOT_EXCEPTION_ENTRIES") {
         .Some(v) => parse_env_bool(v)
         .None => .None
     }
@@ -274,6 +287,7 @@ pub fn RunnerEnv.from_host_with_defaults(
         jit
         jit_lse2
         fast_thunks
+        d3d_cs
         aot
         aot_mode
         aot_only
@@ -288,7 +302,13 @@ pub fn RunnerEnv.from_host_with_defaults(
         aot_pcmap
         aot_opt
         aot_lse2
+        aot_exception_entries
         aot_cpu_feats: read_opt_env("PORT_AOT_CPU_FEATS")
+        jit_opt: read_opt_env_u32("PORT_JIT_OPT") ?? 0u32
+        jit_volatile_meta: match read_opt_env("PORT_JIT_VOLATILE_META") {
+            .Some(v) => v == "1" || v == "true" || v == "TRUE" || v == "yes" || v == "YES"
+            .None => false
+        }
         interp_loops
         interp_arm64
         base_retry_attempt: read_opt_env_u32("PORT_BASE_RETRY_ATTEMPT") ?? 0u32
@@ -375,6 +395,7 @@ pub fn RunnerEnv.from_host_with_defaults(
             .Some(v) => parse_env_bool(v)
             .None => .None
         }
+        shader_profile: read_opt_env("PORT_SHADER_PROFILE")
         frame_breakdown: read_opt_env("PORT_FRAME_BREAKDOWN")
         frame_breakdown_range: read_opt_env("PORT_FRAME_BREAKDOWN_RANGE")
         frame_breakdown_pc_hz: match read_opt_env("PORT_FRAME_BREAKDOWN_PC_HZ") {

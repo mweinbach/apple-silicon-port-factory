@@ -748,6 +748,7 @@ priv fn run_config_inner(
     let skip_stems = parse_aot_skip_stems(env.aot_skip)
     let aot_pcmap = cfg.aot_pcmap || env.aot_pcmap
     let aot_flags = resolve_aot_flags(cfg, env)
+    let aot_exception_entries = env.aot_exception_entries ?? (strict_mode == AOT_STRICT_FAIL && cfg.aot_max_blocks == .Some(0u64))
     if verbose && env.aot_verify {
         log_verbose(true, "PORT_AOT_VERIFY=1 recorded")
     }
@@ -1402,6 +1403,7 @@ priv fn run_config_inner(
             aot_flags,
             extra_sync_hook_vas.view_of(),
             verbose,
+            aot_exception_entries,
         )
         let _ = (try mapper.unload_all()).is_ok()
         return RunOutput.with_code(code, reason)
@@ -1419,6 +1421,7 @@ priv fn run_config_inner(
             eff_aot_dir,
             extra_sync_hook_vas.view_of(),
             verbose,
+            aot_exception_entries,
         )
         let _ = (try mapper.unload_all()).is_ok()
         return RunOutput.with_code(code, reason)
@@ -1776,6 +1779,115 @@ priv fn run_config_inner(
         eff_aot_fb,
         env.bundle_contents,
     )
+    let cv_wakes_fast = port_guest_mem.GuestMemSys.wake_table_new()
+    defer port_guest_mem.GuestMemSys.wake_table_free(cv_wakes_fast)
+    let sync_wakes_fast = port_guest_mem.GuestMemSys.wake_table_new()
+    defer port_guest_mem.GuestMemSys.wake_table_free(sync_wakes_fast)
+    let d3d_cs_enabled = std.tasks.Tasks.width() >= 2u64 && (env.d3d_cs ?? true)
+    let d3d_cs_ctx = if d3d_cs_enabled {
+        let cl0 = win32_d3d12_com.com_slot_va(.CmdList, 0u64)
+        let cl_end = cl0 + win32_d3d12_com.CMDLIST_VTABLE_LEN * win32_d3d12_com.DISPATCH_STRIDE
+        let c = port_guest_mem.GuestMemSys.d3d_cs_new(win32_d3d12_com.com_slot_va(.Device, 24u64), cl0, cl_end)
+        if c != 0u64 {
+            port_guest_mem.GuestMemSys.d3d_cs_set_extra_vas(
+                c,
+                win32_d3d12_com.com_slot_va(.Queue, 10u64),
+                win32_d3d12_com.com_slot_va(.Queue, 14u64),
+                win32_d3d12_com.com_slot_va(.Queue, 15u64),
+                win32_d3d12_com.com_slot_va(.Allocator, 8u64),
+            )
+            port_guest_mem.GuestMemSys.d3d_cs_set_fast_vas(
+                c,
+                win32_d3d12_com.com_slot_va(.Device, 17u64),
+                win32_d3d12_com.com_slot_va(.Resource, 8u64),
+                win32_d3d12_com.com_slot_va(.Resource, 9u64),
+                win32_d3d12_com.com_slot_va(.Resource, 11u64),
+            )
+            port_guest_mem.GuestMemSys.d3d_cs_set_ro_vas(
+                c,
+                win32_d3d12_com.com_slot_va(.Device, 15u64),
+                win32_d3d12_com.com_slot_va(.Resource, 10u64),
+                win32_d3d12_com.com_slot_va(.DescHeap, 8u64),
+                win32_d3d12_com.com_slot_va(.DescHeap, 9u64),
+                win32_d3d12_com.com_slot_va(.DescHeap, 10u64),
+                d3d12_resources.TARGET_DESCRIPTOR_SIZE,
+            )
+            port_guest_mem.GuestMemSys.d3d_cs_set_fence_get(
+                c,
+                win32_d3d12_com.com_slot_va(.Fence, 8u64),
+                RunnerSyms.event_signaled_fn_addr(),
+            )
+        }
+        c
+    } else {
+        0u64
+    }
+    defer {
+        if d3d_cs_ctx != 0u64 {
+            port_guest_mem.GuestMemSys.d3d_cs_shutdown(d3d_cs_ctx)
+            port_guest_mem.GuestMemSys.d3d_cs_free(d3d_cs_ctx)
+        }
+    }
+    let plain_dl_rem: u64 = match limits.deadline_ns {
+        .Some(dl) => {
+            let now = std.sys.Clock.now()
+            if dl > now { dl - now } else { 1u64 }
+        }
+        .None => 0u64
+    }
+    let plain_inhibit: u32 = if (env.trace_gpu ?? false) || verbose || limits.max_steps != UNLIMITED_MAX_STEPS {
+        1u32
+    } else {
+        0u32
+    }
+    let plain_ctx = RunnerSyms.plain_new(
+        win32_d3d12_com.DISPATCH_BASE,
+        win32_d3d12_com.DISPATCH_END,
+        d3d_cs_ctx,
+        sync_wakes_fast,
+        cv_wakes_fast,
+        plain_dl_rem,
+        plain_inhibit,
+    )
+    if plain_ctx != 0u64 {
+        let pk_k32: [u32; 9] = [
+            win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT,
+            win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX,
+            win32_kernel32.EXP_RELEASE_SEMAPHORE,
+            win32_kernel32.EXP_SET_EVENT,
+            win32_kernel32.EXP_RESET_EVENT,
+            win32_kernel32.EXP_WAKE_CONDITION_VARIABLE,
+            win32_kernel32.EXP_WAKE_ALL_CONDITION_VARIABLE,
+            win32_kernel32.EXP_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME,
+            win32_kernel32.EXP_SLEEP,
+        ]
+        for kid in pk_k32 {
+            let cva = BAND_KERNEL32_BASE + kid.to_u64() * BAND_STRIDE
+            RunnerSyms.plain_add_alias(plain_ctx, cva, plain_kind_for_target(cva))
+        }
+        let pk_crt: [u32; 11] = [
+            win32_crt.EXP_STRCMP,
+            win32_crt.EXP_STRNCMP,
+            win32_crt.EXP_STRNCPY,
+            win32_crt.EXP_STRNCPY_S,
+            win32_crt.EXP_WCSCPY_S,
+            win32_crt.EXP_WCSNCPY_S,
+            win32_crt.EXP_STRLEN,
+            win32_crt.EXP_MEMCPY,
+            win32_crt.EXP_MEMMOVE,
+            win32_crt.EXP_MEMSET,
+            win32_crt.EXP_MEMCMP,
+        ]
+        for cid in pk_crt {
+            let cva = BAND_CRT_BASE + cid.to_u64() * BAND_STRIDE
+            RunnerSyms.plain_add_alias(plain_ctx, cva, plain_kind_for_target(cva))
+        }
+    }
+    defer {
+        if plain_ctx != 0u64 {
+            RunnerSyms.plain_free(plain_ctx)
+        }
+    }
     let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
     let spawn_tx = spawn_ch.sink()
     let handle = new_runner_handle(
@@ -1802,6 +1914,17 @@ priv fn run_config_inner(
         move spawn_tx,
     )
     let ext_handle = new_ext_handle_with_dlss(env.dlss)
+    let plain_fn = if plain_ctx != 0u64 { RunnerSyms.plain_dispatch_addr() } else { 0u64 }
+    std.sync.Shared.with(handle.inner) { ri =>
+        ri.atomics.cv_wakes_fast.store(cv_wakes_fast, .Release)
+        ri.atomics.sync_wakes_fast.store(sync_wakes_fast, .Release)
+        ri.atomics.d3d_cs_ctx.store(d3d_cs_ctx, .Release)
+        ri.atomics.plain_fn.store(plain_fn, .Release)
+        ri.atomics.plain_ctx.store(plain_ctx, .Release)
+    }
+    if d3d_cs_ctx != 0u64 {
+        std.sync.Shared.with(ext_handle.inner) { ex => ex.d3d_cs_ctx.store(d3d_cs_ctx, .Release) }
+    }
     set_ext_ngx_paths(ext_handle, exe_dir, game_dir, env.game_dir ?? "")
     defer {
         emit_gpu_and_call_summary(handle, ext_handle)
@@ -1904,6 +2027,8 @@ priv fn run_config_inner(
         pin_ymm_hi: pin_ymm_hi_active
         aot_cpu_feats: aot_flags.cpu_feats
         host_cpu_feats: port_guest_mem.cpu_features()
+        jit_opt: aot_flags.jit_opt
+        volatile_meta: aot_flags.volatile_meta
     }
     with_meta(handle) { mut m => m.jit_lse2 = use_lse2 }
     with_aot_rt(handle) { mut rt => rt.load_policy = load_policy }
@@ -1982,6 +2107,13 @@ priv fn run_config_inner(
                 let esh = spawner_shards_mu.with { inner => share_shard_table(inner) }
                 run_ext_server(move eh, move eext, move ech, move esh, ext_ch)
             }
+            let d3d_cs_task = fork {
+                if d3d_cs_ctx != 0u64 {
+                    let ch = spawner_h_mu.with { inner => share_runner_handle(inner) }
+                    let cext = spawner_ext_mu.with { inner => share_ext_handle(inner) }
+                    run_d3d_cs_worker(move ch, move cext)
+                }
+            }
             let spawner_task = fork {
                 let sh = spawner_h_mu.with { inner => share_runner_handle(inner) }
                 let sext = spawner_ext_mu.with { inner => share_ext_handle(inner) }
@@ -2045,6 +2177,9 @@ priv fn run_config_inner(
             }
             mark_process_exiting(handle)
             wake_fence_watcher(handle)
+            if d3d_cs_ctx != 0u64 {
+                port_guest_mem.GuestMemSys.d3d_cs_shutdown(d3d_cs_ctx)
+            }
             std.sync.Shared.with(handle.inner) { ri => std.sync.Sink.close(ri.spawn_tx) }
             if env.allow_fast_timeout_exit && cfg.timeout_secs.is_some() {
                 let is_timeout = main_res.0 == EXIT_TIMEOUT && main_res.1.starts_with("timeout")
@@ -2052,7 +2187,7 @@ priv fn run_config_inner(
                 if !wait_spawner_done_bounded(handle, grace_ns) {
                     if eff_exit_file is .Some(ef) {
                         let code_u32 = std.sync.Shared.with(handle.inner) { ri =>
-                            ri.meta.try_with { mut m => m.child_exit_code_u32 } ?? .None
+                            ri.meta.try_with { mut mv => mv[0].child_exit_code_u32 } ?? .None
                         } ?? main_res.0.to_u32()
                         let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_PUBLISH_EXIT, code_u32.to_u64(), 0u64)
                         write_child_exit_code_file(ef, code_u32)
@@ -2068,6 +2203,7 @@ priv fn run_config_inner(
                 }
             }
             std.tasks.Task.join_ok(move spawner_task)
+            std.tasks.Task.join_ok(move d3d_cs_task)
             std.sync.Sink.close(ext_tx)
             if env.allow_fast_timeout_exit && cfg.timeout_secs.is_some() {
                 let ext_deadline = std.u64.saturating_add(std.sys.Clock.now(), TIMEOUT_JOIN_GRACE_NS)
@@ -2079,7 +2215,7 @@ priv fn run_config_inner(
                 if !ext_finished {
                     if eff_exit_file is .Some(ef) {
                         let code_u32 = std.sync.Shared.with(handle.inner) { ri =>
-                            ri.meta.try_with { mut m => m.child_exit_code_u32 } ?? .None
+                            ri.meta.try_with { mut mv => mv[0].child_exit_code_u32 } ?? .None
                         } ?? main_res.0.to_u32()
                         let _ = port_guest_mem.GuestMemSys.local_handle(port_guest_mem.IPC_PUBLISH_EXIT, code_u32.to_u64(), 0u64)
                         write_child_exit_code_file(ef, code_u32)

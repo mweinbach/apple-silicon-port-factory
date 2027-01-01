@@ -9,15 +9,15 @@
 ///   the pluggable `Kb2vDecodeHook` (default `.Unavailable`, with a
 ///   VideoToolbox layer in `bink2_vt`), and legacy `BIK*` (Bink 1) streams are
 ///   validated and rejected honestly with descriptive `BinkGetError` messages.
-/// - Strictly VFS-only file loading: when opening a file path or `.srt` subtitle
-///   file, paths are resolved exclusively via `win32_rt_base.Vfs.resolve_case_insensitive`,
+/// - Ordinary path opens and subtitles resolve files only through the VFS.
+///   Paths are resolved via `win32_rt_base.Vfs.resolve_case_insensitive`,
 ///   checked with `std.sys.Fs.lstat` (must be `.File`), and read with
 ///   `std.sys.Fs.read_regular_bounded_nofollow` under a strict byte cap. Raw host
 ///   paths bypassing the attached `Vfs` are never read.
-/// - Non-reentrant guest boundary: guest callback pointers (`BinkSetMemory`,
-///   `BinkSetIO`, `BinkSetOSFileCallbacks`) are stored, never invoked directly.
-///   Opens requiring guest I/O callbacks fail honestly; `BinkUtilMalloc` /
-///   `BinkUtilFree` are backed by the state's lazy `GuestHeap`.
+/// - Games can supply their own archive reader via `BinkSetOSFileCallbacks`.
+///   `OsFileHook` forwards Win64 calls through the guest execution engine. A
+///   registered reader never falls back to host path lookup. `BinkSetIO` and
+///   custom guest allocators remain unsupported.
 /// - Bink Audio track headers (`max_size`, `type`, `id`) are parsed and exposed
 ///   via `BinkGetTrack*` and `BinkOpenTrack`/`BinkCloseTrack` (with `PROT_RW`
 ///   40-byte `BINKTRACK` headers). `BinkGetTrackData` decodes the current
@@ -615,13 +615,21 @@ priv fn read_backing_range(
     backing: StreamBacking,
     offset: u64,
     mut dst: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, OsFileHook } {
     let n = dst.len()
     if n == 0u64 {
         return true
     }
     let .Ok(end) = (try port_bytes.checked_add_u64(offset, n)) else { return false }
     match backing {
+        .GuestFile { file, len } => {
+            if end > len { return false }
+            let .Ok(pos) = (try port_bytes.checked_add_u64(file.base, offset)) else { return false }
+            if pos != 0u64 && OsFileHook.call(file.seek_fn, file.slot, pos, 0u64).is_none() {
+                return false
+            }
+            read_os_exact(file.read_fn, file.slot, mut dst)
+        }
         .Memory { base_va, len } => {
             if end > len {
                 return false
@@ -670,7 +678,7 @@ priv fn open_from_backing_inner(
     file_offset: u64,
     boo_opt: Option<OpenOptionsParsed>,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, OsFileHook } {
     let backing_len = stream_backing_len(backing)
     if backing_len < 0x2Cu64 {
         set_error(mut state, "Truncated Bink header (fewer than 44 bytes).")
@@ -714,11 +722,20 @@ priv fn open_from_backing_inner(
         set_error(mut state, "Bink file size overflows.")
         return 0u64
     }
-    if total_size < 0x2Cu64 || total_size > MAX_BINK_MEMORY_BYTES {
+    // The limit bounds contiguous buffers. Guest streams allocate only their
+    // metadata and the current packet; both are independently size-checked.
+    if total_size < 0x2Cu64 || (total_size > MAX_BINK_MEMORY_BYTES && !(backing is .GuestFile { .. })) {
         set_error(mut state, "Bink file size is out of bounds.")
         return 0u64
     }
     let eff_backing = match backing {
+        .GuestFile { file, len: _ } => {
+            if file.base > std.u64.MAX - total_size {
+                set_error(mut state, "Bink stream range overflows file offsets.")
+                return 0u64
+            }
+            StreamBacking.GuestFile { file, len: total_size }
+        }
         .Memory { base_va, len: _ } => {
             if !checked_va_span(base_va, total_size) {
                 set_error(mut state, "Bink in-memory buffer span overflows address space.")
@@ -1276,13 +1293,71 @@ priv fn open_from_backing_inner(
     insert_bink_slot(mut state, hbink_va, move inst)
 }
 
+// OS file callbacks own the name (it can be an archive key, not a VFS path).
+// Fetch only the requested header, table or frame. Never allocate the declared
+// movie length, and never pass a native pointer to an untrusted caller.
+priv const OS_FILE_CHUNK: u64 = 256u64 * 1024u64
+
+priv fn read_os_exact(
+    read_fn: u64,
+    slot: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, OsFileHook } {
+    let done = 0u64
+    while done < dst.len() {
+        let want = std.num.min(dst.len() - done, OS_FILE_CHUNK)
+        let .Some(n) = OsFileHook.call(read_fn, slot, slot + 16u64, want) else { return false }
+        let got = low_u32(n).to_u64()
+        if got == 0u64 || got > want { return false }
+        if !guest_read_exact(slot + 16u64, mut dst[done..done + got]) { return false }
+        done += got
+    }
+    true
+}
+
+priv fn open_os_stream(
+    state: Bink2State,
+    name_va: u64,
+    file_offset: u64,
+) -> Option<OsStream> needs { port_guest_mem.GuestMemSys, OsFileHook } {
+    if state.os_open_fn == 0u64 || state.os_read_fn == 0u64
+        || state.os_close_fn == 0u64 || state.os_seek_fn == 0u64
+    {
+        return .None
+    }
+    let .Some((slot, mapped)) = alloc_rw_page(16u64 + OS_FILE_CHUNK) else { return .None }
+    if guest_wr_u64(slot, 0u64) && OsFileHook.call(state.os_open_fn, slot, name_va, 0u64)
+        is .Some(ok) && low_u32(ok) != 0u32
+    {
+        return .Some(OsStream {
+            slot
+            mapping: mapped
+            read_fn: state.os_read_fn
+            seek_fn: state.os_seek_fn
+            close_fn: state.os_close_fn
+            base: file_offset
+        })
+    }
+    let _ = (try port_guest_mem.vm_free(slot, mapped)).is_ok()
+    .None
+}
+
+priv fn close_os_stream(file: OsStream) needs { port_guest_mem.GuestMemSys, OsFileHook } {
+    let _ = OsFileHook.call(file.close_fn, file.slot, 0u64, 0u64)
+    let _ = (try port_guest_mem.vm_free(file.slot, file.mapping)).is_ok()
+}
+
+priv fn close_guest_file(backing: StreamBacking) needs { port_guest_mem.GuestMemSys, OsFileHook } {
+    if backing is .GuestFile { file, len: _ } { close_os_stream(file) }
+}
+
 /// Hook-aware `BinkOpenWithOptions(name_va, boo_va, flags)`.
 pub fn bink_open_with_options_with_hooks(
     mut state: Bink2State,
     name_va: u64,
     boo_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs, Kb2vDecodeHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs, Kb2vDecodeHook, OsFileHook } {
     if state.destroyed {
         return 0u64
     }
@@ -1326,9 +1401,22 @@ pub fn bink_open_with_options_with_hooks(
         set_error(mut state, "Guest user I/O callbacks are not supported.")
         return 0u64
     }
-    if state.os_open_fn != 0u64 || state.os_read_fn != 0u64 {
-        set_error(mut state, "Guest OS file callbacks are not supported.")
-        return 0u64
+    if state.os_open_fn != 0u64 || state.os_read_fn != 0u64
+        || state.os_seek_fn != 0u64 || state.os_close_fn != 0u64
+    {
+        let .Some(file) = open_os_stream(state, name_va, file_offset) else {
+            set_error(mut state, "Failed to open Bink stream via guest OS file callbacks.")
+            return 0u64
+        }
+        let hbink = open_from_backing_inner(
+            mut state,
+            StreamBacking.GuestFile { file, len: 0x2Cu64 },
+            file_offset,
+            boo_opt,
+            flags,
+        )
+        if hbink == 0u64 { close_os_stream(file) }
+        return hbink
     }
     let .Some(path_str) = guest_read_str_a(name_va) else {
         set_error(mut state, "Invalid Bink file path string.")
@@ -1362,15 +1450,15 @@ pub fn bink_open_with_options_with_hooks(
     )
 }
 
-/// `BinkOpenWithOptions(name_va, boo_va, flags)` — open from guest memory
-/// (`BINKFROMMEMORY`) or strictly via `state`'s attached `Vfs`.
+/// Standalone open from memory or the attached VFS. Guest file callbacks
+/// require the hook-aware entry point and an execution engine.
 pub fn bink_open_with_options(
     mut state: Bink2State,
     name_va: u64,
     boo_va: u64,
     flags: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    provide { Kb2vDecodeHook.Unavailable } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable } {
         bink_open_with_options_with_hooks(mut state, name_va, boo_va, flags)
     }
 }
@@ -1380,7 +1468,7 @@ pub fn bink_open_with_hooks(
     mut state: Bink2State,
     name_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs, Kb2vDecodeHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs, Kb2vDecodeHook, OsFileHook } {
     bink_open_with_options_with_hooks(mut state, name_va, 0u64, flags)
 }
 
@@ -1398,7 +1486,7 @@ pub fn bink_open_memory_with_hooks(
     mut state: Bink2State,
     buf_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, OsFileHook } {
     if state.destroyed {
         return 0u64
     }
@@ -1421,7 +1509,7 @@ pub fn bink_open_memory(
     buf_va: u64,
     flags: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable } {
         bink_open_memory_with_hooks(mut state, buf_va, flags)
     }
 }
@@ -1437,9 +1525,10 @@ priv fn free_subtitles(mut state: Bink2State, mut subs: Vec<SubtitleEntry>) need
 pub fn bink_close_with_hooks(
     mut state: Bink2State,
     hbink: u64,
-) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook } {
+) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, OsFileHook } {
     let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
     let va = inst.va
+    close_guest_file(inst.backing)
     if inst.kb2v_dec_handle != 0u64 {
         Kb2vDecodeHook.close_decoder(inst.kb2v_dec_handle)
     }
@@ -1456,7 +1545,7 @@ pub fn bink_close_with_hooks(
 /// `BinkClose(hbink)` — close a live `HBINK`, freeing owned heap blocks and
 /// retiring its `PROT_RW` header VA into the FIFO quarantine.
 pub fn bink_close(mut state: Bink2State, hbink: u64) needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable } {
         bink_close_with_hooks(mut state, hbink)
     }
 }
@@ -1672,7 +1761,7 @@ priv fn bink2_error_message(e: bink2_codec.Bink2Error) -> str {
 priv fn ensure_packet_loaded(
     mut inst: BinkInstance,
     cur_frame: u32,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, OsFileHook } {
     if inst.cached_packet_frame == cur_frame && inst.cached_packet_len > 0u64 {
         return true
     }
@@ -1784,7 +1873,7 @@ priv fn decode_frame_inner(
     mut state: Bink2State,
     mut inst: BinkInstance,
     t_now_us: u64,
-) -> (bool, str, u64) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink } {
+) -> (bool, str, u64) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let cur_frame = std.num.max(inst.frame_num, 1u32)
     if inst.last_decoded_frame == cur_frame {
         return (true, "", 0u64)
@@ -2090,7 +2179,7 @@ priv fn decode_frame_inner(
 priv fn decode_frame_with_timing(
     mut state: Bink2State,
     mut inst: BinkInstance,
-) -> (bool, str) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink } {
+) -> (bool, str) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let t0 = now_elapsed_us(mut state)
     let (ok, err_msg, audio_us) = decode_frame_inner(mut state, mut inst, t0)
     let t1 = now_elapsed_us(mut state)
@@ -2114,7 +2203,7 @@ priv fn decode_frame_with_timing(
 pub fn bink_do_frame_with_hooks(
     mut state: Bink2State,
     hbink: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let .Some((idx, inst)) = take_bink(mut state, hbink) else {
         set_error(mut state, "Invalid Bink handle.")
         return 1i32
@@ -2133,7 +2222,7 @@ pub fn bink_do_frame_with_hooks(
 
 /// `BinkDoFrame(hbink)` — returns `0` on success, `1` on error/skipped.
 pub fn bink_do_frame(mut state: Bink2State, hbink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable, BinkAudioSink.Discard } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard } {
         bink_do_frame_with_hooks(mut state, hbink)
     }
 }
@@ -2143,7 +2232,7 @@ pub fn bink_do_frame_plane_with_hooks(
     mut state: Bink2State,
     hbink: u64,
     which_planes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     if !state.is_live_bink(hbink) {
         set_error(mut state, "Invalid Bink handle.")
         return 1i32
@@ -2160,7 +2249,7 @@ pub fn bink_do_frame_plane(
     hbink: u64,
     which_planes: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable, BinkAudioSink.Discard } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard } {
         bink_do_frame_plane_with_hooks(mut state, hbink, which_planes)
     }
 }
@@ -2173,7 +2262,7 @@ pub fn bink_do_frame_async_with_hooks(
     hbink: u64,
     thread_one: u32,
     thread_two: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook, OsFileHook } {
     let .Some((idx, inst)) = take_bink(mut state, hbink) else {
         set_error(mut state, "Invalid Bink handle.")
         return 0i32
@@ -2204,7 +2293,7 @@ pub fn bink_do_frame_async(
     thread_one: u32,
     thread_two: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
         bink_do_frame_async_with_hooks(mut state, hbink, thread_one, thread_two)
     }
 }
@@ -2215,7 +2304,7 @@ pub fn bink_do_frame_async_multi_with_hooks(
     hbink: u64,
     threads_va: u64,
     thread_count: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, AsyncDecodeHook, OsFileHook } {
     if thread_count < 0i32 || (threads_va == 0u64 && thread_count > 0i32) {
         set_error(mut state, "Invalid thread array in BinkDoFrameAsyncMulti.")
         return 0i32
@@ -2243,7 +2332,7 @@ pub fn bink_do_frame_async_multi(
     threads_va: u64,
     thread_count: i32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
         bink_do_frame_async_multi_with_hooks(mut state, hbink, threads_va, thread_count)
     }
 }
@@ -2545,7 +2634,7 @@ pub fn bink_goto_with_hooks(
     hbink: u64,
     frame: u32,
     flags: i32,
-) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink } {
+) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, BinkAudioSink, OsFileHook } {
     let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
     inst.async_pending = false
     if inst.is_kb2v && inst.kb2v_dec_handle != 0u64 {
@@ -2610,7 +2699,7 @@ pub fn bink_goto(
     frame: u32,
     flags: i32,
 ) needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable, BinkAudioSink.Discard } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable, BinkAudioSink.Discard } {
         bink_goto_with_hooks(mut state, hbink, frame, flags)
     }
 }
@@ -2963,6 +3052,17 @@ pub fn bink_get_track_data(
     htrack: u64,
     dest_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
+    provide { OsFileHook.Unavailable } {
+        bink_get_track_data_with_hooks(mut state, htrack, dest_va)
+    }
+}
+
+/// Track reads may fetch a packet through the movie's guest file callbacks.
+pub fn bink_get_track_data_with_hooks(
+    mut state: Bink2State,
+    htrack: u64,
+    dest_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, OsFileHook } {
     let .Some(idx) = resolve_track_slot(state, htrack) else {
         set_error(mut state, "Invalid Bink track handle.")
         return 0u32

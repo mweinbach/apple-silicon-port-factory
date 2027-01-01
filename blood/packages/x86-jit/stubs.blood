@@ -88,7 +88,7 @@ pub const STUB_JIT_SET_BYTES: u64 = STUB_JIT_WAYS * STUB_IC_ENTRY_BYTES
 pub const STUB_FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15u64
 
 /// Maximum linear-probe steps performed inline against `ProbeTab` before falling back to Blood.
-pub const STUB_AOT_PROBE_MAX_STEPS: u32 = 16u32
+pub const STUB_AOT_PROBE_MAX_STEPS: u32 = 64u32
 
 /// `StubCtx` byte offsets (all 64-bit `u64`, 8-byte aligned; pointer stored in `cpu.jx.table`).
 pub const STUB_CTX_OFF_IC_TABLE: u64 = 0x00u64
@@ -107,6 +107,9 @@ pub const STUB_CTX_OFF_STUB_RAS_PUSH: u64 = 0x60u64
 pub const STUB_CTX_OFF_STUB_PROBE_ONLY: u64 = 0x68u64
 pub const STUB_CTX_OFF_AOT_PROBE_HITS: u64 = 0x70u64
 pub const STUB_CTX_OFF_RESERVED: u64 = 0x78u64
+/// Active cursor pointer inside the 64 KiB-aligned shadow RAS ring for pinned stubs
+/// (synced with `cpu.jx.ras` across `stub_enter`/`stub_exit`; `0` when RAS is disabled).
+pub const STUB_CTX_OFF_RAS_CUR: u64 = STUB_CTX_OFF_RESERVED
 /// Extended pinned-ABI indirect stub entry VAs (still within the first 4 KiB page of `StubRuntime`).
 pub const STUB_CTX_OFF_STUB_EXIT: u64 = 0x80u64
 pub const STUB_CTX_OFF_STUB_RELOAD_XMM: u64 = 0x88u64
@@ -151,6 +154,11 @@ pub const STUB_CTX_EXT_BYTES: u64 = 0x150u64
 /// fast thunks (`ptr ^ cookie`, matching `win32_kernel32.{encode,decode}_pointer`).
 /// `0` means unset and cleanly bails to host (since `Kernel32State.pointer_cookie` is always non-zero).
 pub const STUB_CTX_OFF_FAST_PTR_COOKIE: u64 = 0x150u64
+/// Direct C integer-only host dispatcher invoked by `FastThunkKind.PlainHostInt`
+/// (`0` disables inline dispatch and bails cleanly to the host handler).
+pub const STUB_CTX_OFF_PLAIN_DISPATCH_FN: u64 = 0x158u64
+/// Opaque context pointer passed as `x6` to `STUB_CTX_OFF_PLAIN_DISPATCH_FN`.
+pub const STUB_CTX_OFF_PLAIN_DISPATCH_CTX: u64 = 0x160u64
 
 /// `ProbeTab` packed-metadata flag bit marking a register-pinned AOT block (must match `x86_jit_exec.PROBE_META_FLAG_PINNED`).
 priv const STUB_PROBE_META_PINNED_BIT: u32 = 51u32
@@ -600,22 +608,31 @@ pub fn StubRuntime.new(
     }
     let ic_bytes: u64 = if enable_ic { STUB_IC_BYTES } else { 0u64 }
     let ras_bytes: u64 = if enable_ras { STUB_RAS_BYTES } else { 0u64 }
-    let clear_len = ic_bytes + ras_bytes + jit_bytes
-    let raw_len = STUB_RT_DATA_OFF + clear_len
+    let ras_pad: u64 = if enable_ras { STUB_RAS_BYTES } else { 0u64 }
+    let raw_len = STUB_RT_DATA_OFF + ic_bytes + ras_pad + ras_bytes + jit_bytes
     let .Some(total_len) = stub_round_up_page(raw_len, port_guest_mem.page_size()) else {
         fail .InvalidOptions
     }
+    let clear_len = if total_len > STUB_RT_DATA_OFF { total_len - STUB_RT_DATA_OFF } else { 0u64 }
     let base = try {
         port_guest_mem.vm_alloc(0u64, total_len, port_guest_mem.PROT_RW, false)?
     } catch {
         e => fail map_mem_err(e)
     }
-    // `vm_alloc` maps anonymous zero-filled pages; write `StubCtx` header fields.
+    // `vm_alloc` maps anonymous zero-filled pages; align `ras_base` to `64 KiB`
+    // (`STUB_RAS_BYTES`) so pinned RAS stubs can wrap with a single `bfxil #0, #16`.
     let ic_base: u64 = if enable_ic { base + STUB_RT_DATA_OFF } else { 0u64 }
-    let ras_off = STUB_RT_DATA_OFF + ic_bytes
-    let ras_base: u64 = if enable_ras { base + ras_off } else { 0u64 }
-    let jit_off = ras_off + ras_bytes
-    let jit_base: u64 = if jit_bytes != 0u64 { base + jit_off } else { 0u64 }
+    let ras_raw = base + STUB_RT_DATA_OFF + ic_bytes
+    let ras_base: u64 = if enable_ras {
+        (ras_raw + (STUB_RAS_BYTES - 1u64)) & (std.u64.MAX ^ (STUB_RAS_BYTES - 1u64))
+    } else {
+        0u64
+    }
+    let jit_base: u64 = if jit_bytes != 0u64 {
+        if enable_ras { ras_base + ras_bytes } else { ras_raw }
+    } else {
+        0u64
+    }
 
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_IC_TABLE, ic_base)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_JIT_TABLE, jit_base)
@@ -624,6 +641,7 @@ pub fn StubRuntime.new(
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_PROBE_CELL, 0u64)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_RAS_BASE, ras_base)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_RAS_IDX, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_RAS_CUR, ras_base)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FIB_MULT, STUB_FIB_MULT)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_AOT_PROBE_HITS, 0u64)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_PID, 0u64)
@@ -658,6 +676,21 @@ pub fn StubRuntime.bind_bank(rt: StubRuntime, bank: StubBank) needs { port_guest
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_PROBE_ONLY, bank.probe_only)
 }
 
+/// Populate every empty (`rip == 0`) slot in the shadow RAS ring with
+/// `(0, host_addr)` so an inline depth-1 `ret` with `cbz x3` elided safely
+/// transfers `ret 0` to `stub_ret_ras` (which exits cleanly with `rip = 0`).
+priv fn fill_ras_empty_slots(ras_base: u64, host_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ras_base == 0u64 || host_addr == 0u64 {
+        return
+    }
+    for i in 0u64..STUB_RAS_ENTRIES {
+        let off = ras_base + i * STUB_RAS_ENTRY_BYTES
+        if port_guest_mem.GuestMemSys.rd_u64(off) == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(off + 8u64, host_addr)
+        }
+    }
+}
+
 /// Write all 12 stub entry VAs of a `PinnedStubBank` into `StubCtx` for indirect fallback.
 pub fn StubRuntime.bind_pinned_bank(rt: StubRuntime, bank: PinnedStubBank) needs { port_guest_mem.GuestMemSys } {
     if !rt.is_allocated() {
@@ -675,6 +708,7 @@ pub fn StubRuntime.bind_pinned_bank(rt: StubRuntime, bank: PinnedStubBank) needs
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_CLEAR_YMM_HI, bank.clear_ymm_hi())
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_BUDGET_EXIT, bank.budget_exit())
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_STUB_ENTER, bank.enter())
+    fill_ras_empty_slots(rt.ras_base, bank.ret_ras())
 }
 
 /// Set the `ProbeTab` atomic pointer-cell VA (`0` disables inline `AOT_PROBE`).
@@ -725,6 +759,16 @@ pub fn StubRuntime.set_fast_pointer_cookie(rt: StubRuntime, cookie: u64) needs {
         return
     }
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_PTR_COOKIE, cookie)
+}
+
+/// Set the direct C integer-only dispatcher and opaque context for `FastThunkKind.PlainHostInt`
+/// (`fn_ptr == 0` disables inline dispatch and bails cleanly to the host handler).
+pub fn StubRuntime.set_fast_plain_dispatch(rt: StubRuntime, fn_ptr: u64, ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_PLAIN_DISPATCH_CTX, ctx)
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_PLAIN_DISPATCH_FN, fn_ptr)
 }
 
 /// Record whether the host runtime supports ARMv8.7 `FEAT_AFP` (`FPCR.AH`/`FIZ`)
@@ -787,10 +831,20 @@ pub fn StubRuntime.invalidate_all(rt: StubRuntime) -> bool needs { port_guest_me
         return true
     }
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_RAS_IDX, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_RAS_CUR, rt.ras_base)
     if rt.clear_len == 0u64 {
         return true
     }
-    (try port_guest_mem.zero(rt.base + STUB_RT_DATA_OFF, rt.clear_len)).is_ok()
+    let ok = (try port_guest_mem.zero(rt.base + STUB_RT_DATA_OFF, rt.clear_len)).is_ok()
+    if ok && rt.ras_base != 0u64 && port_guest_mem.GuestMemSys.rd_u64(rt.base + STUB_CTX_OFF_STUB_ENTER) != 0u64 {
+        let rr = port_guest_mem.GuestMemSys.rd_u64(rt.base + STUB_CTX_OFF_STUB_RET_RAS)
+        if rr != 0u64 {
+            for i in 0u64..STUB_RAS_ENTRIES {
+                port_guest_mem.GuestMemSys.wr_u64(rt.ras_base + i * STUB_RAS_ENTRY_BYTES + 8u64, rr)
+            }
+        }
+    }
+    ok
 }
 
 /// Return cumulative inline `AOT_PROBE` hits recorded in `StubCtx`.
@@ -1224,20 +1278,27 @@ priv fn emit_pinned_exit_body(mut a: a64_encode.Asm) -> u64 {
     emit_pinned_exit_body_after_rip(mut a)
 }
 
-/// Emit the 9-instruction pinned shadow RAS ring push of `(reg_rip, reg_host)`.
-/// Clobbers only `x5`, `x7`, `x17`; preserves all other GPRs, `v0..v31`, and `NZCV`.
-priv fn emit_pinned_inline_ras_push(mut a: a64_encode.Asm, reg_rip: u32, reg_host: u32) {
-    a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
-    let no_ctx = a.cbz(true, 7u32)
-    a.ldp_x(5u32, 17u32, 7u32, STUB_CTX_OFF_RAS_BASE.to_i32())
-    let no_ras = a.cbz(true, 5u32)
-    a.addsub_ri(.W64, .Add, .No, 17u32, 17u32, 1u32, .Lsl0)
-    stub_and_imm64(mut a, 17u32, 17u32, STUB_RAS_MASK)
-    a.str(64u32, 17u32, 7u32, STUB_CTX_OFF_RAS_IDX.to_u32())
-    a.addsub_rr(.W64, .Add, .No, 5u32, 5u32, 17u32, 4u32)
+/// Emit the pinned shadow RAS ring push of `(reg_rip, reg_host)` using the
+/// 64 KiB-aligned cursor pinned in `x5` (`PINNED_RAS_REG`). When `omit_null` is
+/// `true`, the caller guarantees `x5 != 0`.
+/// Clobbers only `x5` (updated cursor) and `x17`; preserves all other GPRs,
+/// `v0..v31`, and `NZCV`.
+fn emit_pinned_inline_ras_push(
+    mut a: a64_encode.Asm,
+    reg_rip: u32,
+    reg_host: u32,
+    omit_null: bool = false,
+) {
+    let no_ras: u64 = 0u64
+    if !omit_null {
+        no_ras = a.cbz(true, 5u32)
+    }
+    a.addsub_ri(.W64, .Add, .No, 17u32, 5u32, 16u32, .Lsl0)
+    a.bfxil0(5u32, 17u32, 16u32)
     a.stp_x(reg_rip, reg_host, 5u32, 0i32)
-    a.bind(no_ctx)
-    a.bind(no_ras)
+    if !omit_null {
+        a.bind(no_ras)
+    }
 }
 
 /// Emit the full register-pinned shared ARM64 stub bank into `a` and return word offsets
@@ -1258,6 +1319,11 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.mov_rr(true, PINNED_CPU_REG, 0u32)
     a.ldr(64u32, 16u32, PINNED_CPU_REG, O_TARGET)
     let enter_null = a.cbz(true, 16u32)
+    a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
+    a.movz(true, 5u32, 0u32, 0u32)
+    let ras_init_skip = a.cbz(true, 7u32)
+    a.ldr(64u32, 5u32, 7u32, STUB_CTX_OFF_RAS_CUR.to_u32())
+    a.bind(ras_init_skip)
     for i in 0u64..8u64 {
         let r0 = PINNED_GPR_MAP[i * 2u64]
         let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
@@ -1292,6 +1358,10 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.bind(exit_dec_j)
     a.str(64u32, 0u32, PINNED_CPU_REG, O_RIP)
     a.bind(exit_bail_j)
+    a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
+    let ras_save_skip = a.cbz(true, 7u32)
+    a.str(64u32, 5u32, 7u32, STUB_CTX_OFF_RAS_CUR.to_u32())
+    a.bind(ras_save_skip)
     let restore_pos = emit_pinned_exit_body_after_rip(mut a)
 
     a.bind(enter_null)
@@ -1314,15 +1384,9 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.br(16u32)
 
     // 5. `stub_probe_only` (zero spills on IC/JIT hits; cold-spills to `StubCtx + 0xB0..0xD8` on `AOT_PROBE`).
-    //    External `probe_only` ABI: `x0 = target_rip`, `w1 = ic_site_off`, `x16 = ret_pc`
-    //    (wraps `probe_bl` with `bl` + `br x16` so `probe_bl` returns via RSB-predicted `ret`).
+    //    `bl`/`ret` ABI: `x0 = target_rip`, `w1 = ic_site_off`, `x30 = ret_pc` (hardware RSB).
     //    Out: `x3 = chain_code` (0 on miss). Preserves `x0, x1, x6, x16` and all pinned regs / `v0..v31`.
     let probe_pos = a.pos()
-    let ext_call_probe = a.bl()
-    a.br(16u32)
-
-    let probe_bl = a.pos()
-    a.patch(ext_call_probe, probe_bl)
     let miss_rip0 = a.cbz(true, 0u32)
     a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
     let miss_ctx0 = a.cbz(true, 7u32)
@@ -1339,13 +1403,14 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.ldp_x(2u32, 3u32, 17u32, 0i32)
     a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 0u32, 0u32)
     let ic_hit0 = a.bcond(a64_encode.EQ)
+    a.str(64u32, 5u32, PINNED_CPU_REG, O_RAS)
     a.ldp_x(4u32, 5u32, 17u32, 16i32)
     a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 4u32, 0u32, 0u32)
     let ic_miss = a.bcond(a64_encode.NE)
     a.stp_x(4u32, 5u32, 17u32, 0i32)
     a.stp_x(2u32, 3u32, 17u32, 16i32)
     a.mov_rr(true, 3u32, 5u32)
-    a.ret()
+    let ic_hit1 = a.b()
 
     // Post-IC-check `bl`/`ret` entry (`x0 != 0`, `x7 = StubCtx != 0`, `w1` ignored).
     let probe_no_ic_ctx = a.pos()
@@ -1356,6 +1421,7 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     // Preserves `x4 = x0 * FIB_MULT` on miss for `AOT_PROBE` and `x5 = &jit_table[idx]` (or `0`).
     a.bind(no_ic0)
     a.bind(no_ic1)
+    a.str(64u32, 5u32, PINNED_CPU_REG, O_RAS)
     a.bind(ic_miss)
     a.ldr(64u32, 2u32, 7u32, STUB_CTX_OFF_JIT_TABLE.to_u32())
     let no_jit = a.cbz(true, 2u32)
@@ -1437,6 +1503,8 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.stp_x(0u32, 3u32, 17u32, 0i32)
 
     a.bind(skip_ic_fill)
+    a.bind(ic_hit1)
+    a.ldr(64u32, 5u32, PINNED_CPU_REG, O_RAS)
     a.bind(ic_hit0)
     a.ret()
 
@@ -1447,17 +1515,18 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.ldp_x(1u32, 6u32, 7u32, STUB_CTX_OFF_SPILL_X1_X6.to_i32())
     a.ldp_x(16u32, 17u32, 7u32, STUB_CTX_OFF_SPILL_X16_X17.to_i32())
 
-    a.bind(miss_rip0)
-    a.bind(miss_ctx0)
     a.bind(miss_cell)
     a.bind(miss_tab)
+    a.ldr(64u32, 5u32, PINNED_CPU_REG, O_RAS)
+    a.bind(miss_rip0)
+    a.bind(miss_ctx0)
     a.movz(true, 3u32, 0u32, 0u32)
     a.ret()
 
-    // 6. `stub_ras_push` (in: x2 = ret_rip, x3 = ret_host_code, x16 = ret_pc).
+    // 6. `stub_ras_push` (`bl`/`ret` ABI: x2 = ret_rip, x3 = ret_host_code, x30 = ret_pc).
     let ras_push_pos = a.pos()
     emit_pinned_inline_ras_push(mut a, 2u32, 3u32)
-    a.br(16u32)
+    a.ret()
 
     // 7. `stub_lookup_rip`
     let lookup_rip_pos = a.pos()
@@ -1486,6 +1555,7 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     //    set when false, where `probe_have_ctx` skips `IC_TABLE` load via `tbnz w1, #31`).
     let lookup_call_pos = a.pos()
     emit_pinned_inline_ras_push(mut a, 2u32, 3u32)
+    a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
     a.movz(false, 6u32, BlockExitReason.Call.to_u64().to_u32(), 0u32)
 
     let lookup_tail = a.pos()
@@ -1512,7 +1582,9 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.patch(exit_miss, exit_pos)
     a.br(3u32)
 
-    // 10. `stub_ret_ras` (depth 1..3 RAS lookup, falling through to `lookup_tail` on miss).
+    // 10. `stub_ret_ras` (depth 1..3 RAS lookup via pinned `x5`, exiting via `ret x3`
+    //     to pair with the hardware RSB pushed by `BL`/`BLR` call sites; falls back to
+    //     `lookup_tail_debit` on miss without moving the cursor).
     let ret_ras_pos = a.pos()
     a.movz(false, 6u32, BlockExitReason.Ret.to_u64().to_u32(), 0u32)
     a.addsub_ri(.W64, .Sub, .Yes, R_ZR, PINNED_BUDGET_REG, 7u32, .Lsl0)
@@ -1520,40 +1592,46 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.patch(ras_exit_bud, exit_pos)
     let ras_exit_rip0 = a.cbz(true, 0u32)
     a.patch(ras_exit_rip0, exit_pos)
-    a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
-    let ras_exit_ctx0 = a.cbz(true, 7u32)
-    a.patch(ras_exit_ctx0, exit_pos)
-    a.ldp_x(4u32, 5u32, 7u32, STUB_CTX_OFF_RAS_BASE.to_i32())
-    let ras_no_ring = a.cbz(true, 4u32)
-    a.patch(ras_no_ring, lookup_tail_debit)
+    let ras_no_ring_j = a.cbz(true, 5u32)
 
-    // Depth 1..3 (`x5`, `(x5 - 1) & 4095`, `(x5 - 2) & 4095`).
-    a.movz(false, 16u32, 3u32, 0u32)
-    let ras_lp = a.pos()
-    a.addsub_rr(.W64, .Add, .No, 17u32, 4u32, 5u32, 4u32)
-    a.ldp_x(2u32, 3u32, 17u32, 0i32)
+    // Depth 1 fast path straight-line fallthrough (`x5` points at the top `(rip, host)` pair).
+    a.ldp_x(2u32, 3u32, 5u32, 0i32)
+    a.addsub_ri(.W64, .Sub, .No, 17u32, 5u32, 16u32, .Lsl0)
     a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 0u32, 0u32)
-    let ras_ne = a.bcond(a64_encode.NE)
-    let ras_hit0 = a.cbnz(true, 3u32)
-    a.bind(ras_ne)
-    a.addsub_ri(.W32, .Sub, .Yes, 16u32, 16u32, 1u32, .Lsl0)
-    let ras_miss_j = a.bcond(a64_encode.EQ)
-    a.patch(ras_miss_j, lookup_tail_debit)
-    a.addsub_ri(.W64, .Sub, .No, 5u32, 5u32, 1u32, .Lsl0)
-    stub_and_imm64(mut a, 5u32, 5u32, STUB_RAS_MASK)
-    let ras_back = a.b()
-    a.patch(ras_back, ras_lp)
+    let ras_miss0a = a.bcond(a64_encode.NE)
+    let ras_miss0b = a.cbz(true, 3u32)
 
-    a.bind(ras_hit0)
-    a.addsub_ri(.W64, .Sub, .No, 5u32, 5u32, 1u32, .Lsl0)
-    stub_and_imm64(mut a, 5u32, 5u32, STUB_RAS_MASK)
-    a.str(64u32, 5u32, 7u32, STUB_CTX_OFF_RAS_IDX.to_u32())
+    let ras_hit_pos = a.pos()
+    a.bfxil0(5u32, 17u32, 16u32)
     // Debit 1 instruction when `budget_no_fwd_dec` set `(w1[0] ^ w1[31]) == 1`.
     a.logic_rr(false, 2u32, 17u32, 1u32, 1u32, 1u32, 31u32)
     let skip_ras_dec = a.tbz(17u32, 0u32)
     a.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, 8u32, .Lsl0)
     a.bind(skip_ras_dec)
-    a.br(3u32)
+    a.ret_r(3u32)
+
+    // Cold depths 2..3 (wrapping backward within the 64 KiB ring).
+    a.bind(ras_miss0a)
+    a.bind(ras_miss0b)
+    a.str(64u32, 5u32, PINNED_CPU_REG, O_RAS)
+    a.movz(false, 16u32, 2u32, 0u32)
+    let ras_lp = a.pos()
+    a.bfxil0(5u32, 17u32, 16u32)
+    a.ldp_x(2u32, 3u32, 5u32, 0i32)
+    a.addsub_ri(.W64, .Sub, .No, 17u32, 5u32, 16u32, .Lsl0)
+    a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 0u32, 0u32)
+    let ras_ne = a.bcond(a64_encode.NE)
+    let ras_hit1 = a.cbnz(true, 3u32)
+    a.patch(ras_hit1, ras_hit_pos)
+    a.bind(ras_ne)
+    a.addsub_ri(.W32, .Sub, .Yes, 16u32, 16u32, 1u32, .Lsl0)
+    let ras_back = a.bcond(a64_encode.NE)
+    a.patch(ras_back, ras_lp)
+    a.ldr(64u32, 5u32, PINNED_CPU_REG, O_RAS)
+    a.bind(ras_no_ring_j)
+    a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
+    let ras_to_lookup = a.b()
+    a.patch(ras_to_lookup, lookup_tail_debit)
 
     let total = a.pos() - start
     StubBankOffsets {
@@ -1896,13 +1974,14 @@ pub fn emit_ext_pinned_stub_bank_into(mut a: a64_encode.Asm) -> ExtStubBankOffse
     a.ldr(64u32, 16u32, PINNED_CPU_REG, O_SYS_HELPERS)
 
     // `host_xfer`: `x16 = host_fn(cpu: x0, x1, x2, x3) -> u64`, entered via `blr`.
-    // Stack frame: 48 B (`[0..16]=x29,x30`, `[16..32]=x8,x15`, `[32..40]=target`, `[40..48]=fpcr`).
+    // Stack frame: 64 B (`[0..16]=x29,x30`, `[16..32]=x8,x15`, `[32..48]=target,x5`, `[48..56]=fpcr`).
+    // Preserves `x5` on the stack so callers with `xras_spilled` keep `[x15, #O_RAS]` intact.
     let host_xfer_pos = a.pos()
     a.patch(to_hx_avx, host_xfer_pos)
     let hx_null = a.cbz(true, 16u32)
-    a.stp_pre(29u32, 30u32, R_SP, -48i32)
+    a.stp_pre(29u32, 30u32, R_SP, -64i32)
     a.stp_x(8u32, 15u32, R_SP, 16i32)
-    a.str(64u32, 16u32, R_SP, 32u32)
+    a.stp_x(16u32, 5u32, R_SP, 32i32)
     for i in 0u64..8u64 {
         let r0 = PINNED_GPR_MAP[i * 2u64]
         let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
@@ -1914,8 +1993,9 @@ pub fn emit_ext_pinned_stub_bank_into(mut a: a64_encode.Asm) -> ExtStubBankOffse
     a.patch_adr(hx_adr_s, a.pos())
     a.mov_rr(true, 0u32, PINNED_CPU_REG)
     a.ldr(64u32, 16u32, R_SP, 32u32)
-    a.call_with_host_fpcr(40u32, O_HOST_FPCR)
+    a.call_with_host_fpcr(48u32, O_HOST_FPCR)
     a.ldp_x(8u32, 15u32, R_SP, 16i32)
+    a.ldr(64u32, 5u32, R_SP, 40u32)
     for i in 0u64..8u64 {
         let r0 = PINNED_GPR_MAP[i * 2u64]
         let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
@@ -1928,7 +2008,7 @@ pub fn emit_ext_pinned_stub_bank_into(mut a: a64_encode.Asm) -> ExtStubBankOffse
     a.patch_adr(hx_adr_r, a.pos())
     a.bind(hx_skip_r)
     emit_pinned_sync_xbud_ymm(mut a)
-    a.ldp_post(29u32, 30u32, R_SP, 48i32)
+    a.ldp_post(29u32, 30u32, R_SP, 64i32)
     a.ret()
 
     a.bind(plain_null)

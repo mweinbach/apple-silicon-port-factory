@@ -722,8 +722,18 @@ priv fn dispatch_kernel32_call_body(
             }
         }
     }
+    if id == win32_kernel32.EXP_INIT_ONCE_INITIALIZE {
+        win32_kernel32.init_once_initialize(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
     if id == win32_kernel32.EXP_INIT_ONCE_EXECUTE_ONCE {
         return .Continue { rax: win32_kernel32.init_once_execute_once(args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_INIT_ONCE_BEGIN_INITIALIZE {
+        return .Continue { rax: win32_kernel32.init_once_begin_initialize(args.arg(0u64), args.u32(1u64), args.arg(2u64), args.arg(3u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_INIT_ONCE_COMPLETE {
+        return .Continue { rax: win32_kernel32.init_once_complete(args.arg(0u64), args.u32(1u64), args.arg(2u64)).to_u64() }
     }
     if id == win32_kernel32.EXP_QUEUE_USER_WORK_ITEM {
         let fn_va = args.arg(0u64)
@@ -797,6 +807,7 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: win32_kernel32.get_tick_count64() }
     }
     if id == win32_kernel32.EXP_SWITCH_TO_THREAD {
+        maybe_flush_pending_thread_qos(h)
         return .Continue { rax: win32_kernel32.switch_to_thread().to_u64() }
     }
     if id == win32_kernel32.EXP_DISABLE_THREAD_LIBRARY_CALLS {
@@ -896,6 +907,7 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_SLEEP_CONDITION_VARIABLE_SRW {
+        maybe_flush_pending_thread_qos(h)
         return match sleep_cv_srw_unlocked(h, args.arg(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64)) {
             .Done(rc) => .Continue { rax: rc.to_u64() }
             .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in SleepConditionVariableSRW" })
@@ -903,20 +915,25 @@ priv fn dispatch_kernel32_call_body(
         }
     }
     if id == win32_kernel32.EXP_SLEEP_CONDITION_VARIABLE_CS {
+        maybe_flush_pending_thread_qos(h)
         return match sleep_cv_cs_unlocked(h, args.arg(0u64), args.arg(1u64), args.u32(2u64)) {
             .Done(rc) => .Continue { rax: rc.to_u64() }
             .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in SleepConditionVariableCS" })
             .Exiting => .Stop(.ThreadExit { code: 0u32 })
         }
     }
+    if id == win32_kernel32.EXP_WAKE_BY_ADDRESS_SINGLE {
+        let addr = args.arg(0u64)
+        let _ = with_k32_slot_mt(h) { k32 => win32_kernel32.wake_by_address_single(k32, addr) }
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_WAKE_BY_ADDRESS_ALL {
+        let addr = args.arg(0u64)
+        let _ = with_k32_slot_mt(h) { k32 => win32_kernel32.wake_by_address_all(k32, addr) }
+        return .Continue { rax: 0u64 }
+    }
     if id == win32_kernel32.EXP_WAIT_ON_ADDRESS {
-        let tbl: u64 = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
-            let v = k32.ensure_wait_addr_table()
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            v
-        } else {
-            0u64
-        }
+        let tbl: u64 = with_k32_slot_mut_mt(h) { mut k32 => k32.ensure_wait_addr_table() } ?? 0u64
         return match wait_on_address_unlocked(h, tbl, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.u32(3u64)) {
             .Done(rc) => .Continue { rax: rc.to_u64() }
             .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in WaitOnAddress" })
@@ -929,6 +946,7 @@ priv fn dispatch_kernel32_call_body(
     if id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT
         || id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX
     {
+        maybe_flush_pending_thread_qos(h)
         let alertable = if id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX { args.u32(2u64) } else { 0u32 }
         if t4_wait_special_single(h, args.arg(0u64), args.u32(1u64), alertable) is .Some(wr) {
             return match wr {
@@ -987,6 +1005,7 @@ priv fn dispatch_kernel32_call_body(
         }
     }
     if id == win32_kernel32.EXP_SLEEP || id == win32_kernel32.EXP_SLEEP_EX {
+        maybe_flush_pending_thread_qos(h)
         let alertable = if id == win32_kernel32.EXP_SLEEP_EX { args.u32(1u64) } else { 0u32 }
         return match sleep_unlocked(h, args.u32(0u64), alertable) {
             .Done(rc) => {
@@ -1092,6 +1111,29 @@ priv fn dispatch_kernel32_call_body(
     }
     if id == win32_kernel32.EXP_SET_THREAD_DESCRIPTION {
         return .Continue { rax: runner_set_thread_description(h, args.arg(0u64), args.arg(1u64)) }
+    }
+    if id == win32_kernel32.EXP_SET_THREAD_PRIORITY {
+        let th = args.arg(0u64)
+        let prio = args.i32(1u64)
+        let ok: u32 = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let r = win32_kernel32.set_thread_priority(mut k32, th, prio)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            r
+        } else {
+            0u32
+        }
+        if ok == 1u32 {
+            if th == win32_kernel32.CURRENT_THREAD_HANDLE || is_current_guest_thread_handle(h, th) {
+                let is_initial = match RunnerThreadLocal.get_frame() {
+                    .Some(f) => !f.is_worker
+                    .None => false
+                }
+                apply_win_thread_qos(prio, is_initial)
+            } else if is_thread_handle(th) {
+                queue_pending_thread_qos(h, th, prio)
+            }
+        }
+        return .Continue { rax: ok.to_u64() }
     }
     if id == win32_kernel32.EXP_GET_HANDLE_INFORMATION {
         if is_thread_handle(args.arg(0u64)) {

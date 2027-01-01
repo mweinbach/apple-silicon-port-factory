@@ -328,7 +328,7 @@ priv fn dispatch_w2_crt_residual(
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     // Acquire `SLOT_CRT` before `w2_crt` (and release in reverse) to prevent
     // AB-BA deadlocks with callers that already hold `SLOT_CRT`.
-    let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+    let .Some(crt_box) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         let lbl = dispatch_target_label(target)
         return reentrant_busy_action_va(h, "$lbl while CrtState busy", va)
     }
@@ -337,18 +337,18 @@ priv fn dispatch_w2_crt_residual(
         .Init => {
             let .Ok(s) = try win32_crt_residual_ext.CrtResidualState.new() else {
                 std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w2_crt) }
-                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                put_boxed_slot_with(h, SLOT_CRT, move crt_box) { ri_h, sg_h => put_boxed_slot_staged(ri_h.crt, sg_h) }
                 return w2_init_fail("win32-crt-residual-ext")
             }
             move s
         }
         .Busy => {
-            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            put_boxed_slot_with(h, SLOT_CRT, move crt_box) { ri_h, sg_h => put_boxed_slot_staged(ri_h.crt, sg_h) }
             let lbl = dispatch_target_label(target)
             return w2_busy_va(h, lbl, va)
         }
     }
-    crt_reent_sync_before_w1(h, mut crt)
+    crt_reent_sync_before_w1(h, mut crt_box[0])
     let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_crt.Win64XmmArgs.new(x0, x1, x2, x3)
     let res = provide {
@@ -356,14 +356,14 @@ priv fn dispatch_w2_crt_residual(
         RunnerCrtResidualHostLive(share_runner_handle(h)),
     } {
         win32_crt_residual_ext.dispatch_va_with_crt_and_host(
-            mut st, mut crt,
+            mut st, mut crt_box[0],
             win32_crt_residual_ext.DISPATCH_BASE, win32_crt_residual_ext.DISPATCH_STRIDE,
             va, args, xmm,
         )
     }
-    crt_reent_sync_after_dispatch(h, mut crt, true)
+    crt_reent_sync_after_dispatch(h, mut crt_box[0], true)
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w2_crt, sg_h) }
-    put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    put_boxed_slot_with(h, SLOT_CRT, move crt_box) { ri_h, sg_h => put_boxed_slot_staged(ri_h.crt, sg_h) }
     match res {
         .Some(r) => {
             if r.returns_xmm0 {

@@ -1360,11 +1360,14 @@ test "multi-slice rtv and dsv clear deferral folds into draws and batches standa
         rt.clear_render_target_view(dev, cmd, r_f32, [0.5f32, 0.0f32, 0.0f32, 1.0f32], [])?
         assert rt.cmdlist_info(cmd)?.render_pass_count == 0u64
 
-        // Transition flushes in 1 (arr8) + 1 (vol4) + 2 (f32_arr) = 4 passes (down from 16).
+        // Transitioning each resource flushes only its own pending clears:
+        // 1 (arr8) + 1 (vol4) + 2 (f32_arr) = 4 passes (down from 16).
         rt.transition_all_to(mut dev, cmd, arr8, d3d12_resources.STATE_COPY_SOURCE)?
-        assert rt.cmdlist_info(cmd)?.render_pass_count == 4u64
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 1u64
         rt.transition_all_to(mut dev, cmd, vol4, d3d12_resources.STATE_COPY_SOURCE)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 2u64
         rt.transition_all_to(mut dev, cmd, f32_arr, d3d12_resources.STATE_COPY_SOURCE)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 4u64
 
         // Verify all 8 array slices and 4 volume planes hold the cleared color.
         let (rb7, p7, n7) = g1_stage_sub_readback(mut rt, mut dev, cmd, arr8, arr8_desc, 7u32)?
@@ -1405,8 +1408,9 @@ fragment FOut ps_c() { return { float4(1, 0, 0, 1), float4(1, 1, 0, 1) }; }
         // Scissor only [0..4, 0..8) so [4..8, 0..8) proves LoadAction.Clear landed on slices 0 & 1.
         rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 4, bottom: 8 }])?
         rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
-        assert rt.cmdlist_info(cmd)?.render_pass_count == before_draw + 3u64
+        assert rt.cmdlist_info(cmd)?.render_pass_count == before_draw + 1u64
         rt.transition_all_to(mut dev, cmd, arr8, d3d12_resources.STATE_COPY_SOURCE)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == before_draw + 2u64
         let (rb0, p0, n0) = g1_stage_sub_readback(mut rt, mut dev, cmd, arr8, arr8_desc, 0u32)?
         let (rb1, p1, n1) = g1_stage_sub_readback(mut rt, mut dev, cmd, arr8, arr8_desc, 1u32)?
         g1_exec_wait(mut rt, mut dev, q, cmd)?

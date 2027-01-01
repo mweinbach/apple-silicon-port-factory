@@ -128,7 +128,14 @@ pub shareable extern service RunnerSyms {
     @c_symbol("aspf_runner_sys_helper") fn sys_helper() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
     @c_symbol("aspf_runner_avx512_helper") fn avx512_helper() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
     fn set_layer_size(layer_raw: u64, width_px: f64, height_px: f64) = "aspf_runner_set_layer_size"
+    fn event_signaled_fn_addr() -> u64 = "aspf_runner_event_signaled_fn_addr"
     fn winusb_clear_scope(owner_scope: u64) = "aspf_runner_winusb_clear_scope"
+    fn plain_new(d3d_lo: u64, d3d_hi: u64, d3d_ctx: u64, sync_tbl: u64, cv_tbl: u64, deadline_rem_ns: u64, inhibit_sync: u32) -> u64 = "aspf_runner_plain_new"
+    fn plain_add_alias(ctx: u64, va: u64, kind: u64) = "aspf_runner_plain_add_alias"
+    fn plain_dispatch(target_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, call_rsp: u64, ctx: u64, mut ok_out: u64) -> u64 = "aspf_runner_plain_dispatch"
+    fn plain_dispatch_addr() -> u64 = "aspf_runner_plain_dispatch_addr"
+    fn plain_note_prio_epoch(ctx: u64, ep: u64) = "aspf_runner_plain_note_prio_epoch"
+    fn plain_free(ctx: u64) = "aspf_runner_plain_free"
 }
 
 /// Acyclic base host services required throughout `port-runner` execution.
@@ -167,8 +174,10 @@ pub bundle RunnerHostServices = {
 priv service RunnerJitObs default RunnerJitObsNone {
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault>
     fn finish_aot_fault(fault: x86_jit_exec.JitHwFault, resumed: bool)
+    fn share_state() -> Option<x86_jit_exec.JitExecState>
     fn set_fast_thunk_pid(pid: u32)
     fn set_fast_thunk_pointer_cookie(cookie: u64)
+    fn set_fast_thunk_plain_dispatch(fn_ptr: u64, ctx: u64)
     fn set_fast_thunk_qpc_freq(freq: u64)
     fn set_fast_thunk_tls_mask(mask: u64)
     fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind)
@@ -178,8 +187,10 @@ priv service RunnerJitObs default RunnerJitObsNone {
 priv layer RunnerJitObsNone: RunnerJitObs {
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
     fn finish_aot_fault(_fault: x86_jit_exec.JitHwFault, _resumed: bool) {}
+    fn share_state() -> Option<x86_jit_exec.JitExecState> { .None }
     fn set_fast_thunk_pid(_pid: u32) {}
     fn set_fast_thunk_pointer_cookie(_cookie: u64) {}
+    fn set_fast_thunk_plain_dispatch(_fn_ptr: u64, _ctx: u64) {}
     fn set_fast_thunk_qpc_freq(_freq: u64) {}
     fn set_fast_thunk_tls_mask(_mask: u64) {}
     fn register_fast_thunk(_guest_va: u64, _kind: x86_jit.FastThunkKind) {}
@@ -201,12 +212,20 @@ priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState, aot_only: bool):
         st.finish_aot_fault(fault, resumed)
     }
 
+    fn share_state() -> Option<x86_jit_exec.JitExecState> {
+        .Some(st.share())
+    }
+
     fn set_fast_thunk_pid(pid: u32) {
         st.set_fast_thunk_pid(pid)
     }
 
     fn set_fast_thunk_pointer_cookie(cookie: u64) {
         st.set_fast_thunk_pointer_cookie(cookie)
+    }
+
+    fn set_fast_thunk_plain_dispatch(fn_ptr: u64, ctx: u64) {
+        st.set_fast_thunk_plain_dispatch(fn_ptr, ctx)
     }
 
     fn set_fast_thunk_qpc_freq(freq: u64) {
@@ -252,6 +271,7 @@ priv struct ThreadLocalState {
     crt_errno_va: std.sync.Atomic<u64>
     com_apt_syncing: std.sync.Atomic<u32>
     gdi_fb_active: std.sync.Atomic<u32>
+    seen_prio_epoch: std.sync.Atomic<u64>
     jit_slot: std.sync.Mutex<Vec<RunnerJitSlot>>
     thunk_cache: std.sync.Mutex<Map<u64, u64>>
     pending_raise: std.sync.Mutex<Option<PendingWaveRaise>>
@@ -284,6 +304,7 @@ priv fn new_thread_local_state(
         crt_errno_va: std.sync.Atomic.new(0u64)
         com_apt_syncing: std.sync.Atomic.new(0u32)
         gdi_fb_active: std.sync.Atomic.new(0u32)
+        seen_prio_epoch: std.sync.Atomic.new(0u64)
         jit_slot: std.sync.Mutex.new([])
         thunk_cache: std.sync.Mutex.new(Map.new())
         pending_raise: std.sync.Mutex.new(.None)
@@ -296,7 +317,7 @@ priv fn close_thread_local_state(move st: ThreadLocalState) {
         teb_va: _, stack_limit: _, stack_base: _, is_worker: _, call_shard: _,
         active_rsp: _, has_jit: _, teb_tls_reg: _, thunk_gen: _, wave_ctx: _,
         last_race_retry_rip: _, last_race_retry_addr: _, crt_errno_va: _, com_apt_syncing: _,
-        gdi_fb_active: _,
+        gdi_fb_active: _, seen_prio_epoch: _,
         jit_slot, thunk_cache, pending_raise,
     } = st
     let _ = std.sync.Mutex.into_inner(move pending_raise)
@@ -416,6 +437,7 @@ priv service RunnerThreadLocal default RunnerThreadLocalNone {
     fn set_com_apt_syncing(v: bool)
     fn is_gdi_fb_active() -> bool
     fn set_gdi_fb_active(v: bool)
+    fn sync_prio_epoch(ep: u64) -> bool
 }
 
 priv layer RunnerThreadLocalNone: RunnerThreadLocal {
@@ -440,6 +462,7 @@ priv layer RunnerThreadLocalNone: RunnerThreadLocal {
     fn set_com_apt_syncing(_v: bool) {}
     fn is_gdi_fb_active() -> bool { false }
     fn set_gdi_fb_active(_v: bool) {}
+    fn sync_prio_epoch(_ep: u64) -> bool { false }
 }
 
 priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal {
@@ -550,6 +573,17 @@ priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal 
 
     fn set_gdi_fb_active(v: bool) {
         std.sync.Shared.with(st.inner) { s => s.gdi_fb_active.store(if v { 1u32 } else { 0u32 }, .Release) }
+    }
+
+    fn sync_prio_epoch(ep: u64) -> bool {
+        std.sync.Shared.with(st.inner) { s =>
+            if s.seen_prio_epoch.load(.Relaxed) == ep {
+                false
+            } else {
+                s.seen_prio_epoch.store(ep, .Relaxed)
+                true
+            }
+        }
     }
 }
 

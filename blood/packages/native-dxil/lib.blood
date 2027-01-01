@@ -209,6 +209,264 @@ pub struct Translation {
     pub refined_phi_count: u64
     pub warnings: Vec<str>
     pub producer: shader_types.ShaderProducer
+    pub uses_uav: bool = true
+    pub reads_srv_tex: bool = true
+    pub reads_srv_buf: bool = true
+    pub reads_cbv_buf: bool = true
+    pub writes_uav_tex: bool = true
+    pub writes_uav_buf: bool = true
+    pub reads_uav_tex: bool = true
+    pub reads_uav_buf: bool = true
+    pub access_plan: shader_types.StageAccessPlan = shader_types.StageAccessPlan.unknown()
+}
+
+priv fn access_uses_uav(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        if access[i].class == .Uav {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resource_kind_is_texture(k: dxil_parse.ResourceKind) -> bool {
+    k is .Texture1d { .. }
+        | .Texture1dArray { .. }
+        | .Texture2d { .. }
+        | .Texture2dArray { .. }
+        | .Texture2dMs { .. }
+        | .Texture2dMsArray { .. }
+        | .Texture3d { .. }
+        | .TextureCube { .. }
+        | .TextureCubeArray { .. }
+}
+
+priv fn access_reads_srv_tex(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        if access[i].class == .Srv && resource_kind_is_texture(access[i].kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn access_reads_srv_buf(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        if access[i].class == .Srv && !resource_kind_is_texture(access[i].kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn access_reads_cbv_buf(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        if access[i].class == .Cbv && !(access[i].binding is .Constants { .. }) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn access_writes_uav_tex(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        let a = access[i]
+        if a.class == .Uav && resource_kind_is_texture(a.kind) && (a.write || a.atomic || a.counter) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn access_writes_uav_buf(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        let a = access[i]
+        if a.class == .Uav && !resource_kind_is_texture(a.kind) && (a.write || a.atomic || a.counter) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn access_reads_uav_tex(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        let a = access[i]
+        if a.class == .Uav && resource_kind_is_texture(a.kind) && (a.read || a.texel_load || a.atomic || a.counter) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn access_reads_uav_buf(access: [dxil_bind.ResourceAccess]) -> bool {
+    for i in 0u64..access.len() {
+        let a = access[i]
+        if a.class == .Uav && !resource_kind_is_texture(a.kind) && (a.read || a.texel_load || a.atomic || a.counter) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stage_access_bits(is_tex: bool, is_read: bool, is_write: bool) -> u8 {
+    let bits: u8 = 0u8
+    if is_tex {
+        if is_read { bits |= 1u8 }
+        if is_write { bits |= 2u8 }
+    } else {
+        if is_read { bits |= 4u8 }
+        if is_write { bits |= 8u8 }
+    }
+    bits
+}
+
+priv fn build_stage_access_plan(access: [dxil_bind.ResourceAccess]) -> shader_types.StageAccessPlan {
+    let slots: Vec<shader_types.StageAccessSlot> = []
+    let unbounded_mask: u8 = 0u8
+    for i in 0u64..access.len() {
+        let a = access[i]
+        if a.class == .Sampler || a.binding is .Constants { .. } | .StaticSampler { .. } {
+            continue
+        }
+        let (is_read, is_write) = match a.class {
+            .Cbv | .Srv => (true, false)
+            .Uav => (
+                a.read || a.texel_load || a.atomic || a.counter,
+                a.write || a.atomic || a.counter,
+            )
+            _ => (false, false)
+        }
+        if a.class == .Uav && a.counter {
+            // Hidden UAV counter buffers live outside the primary resource entry.
+            unbounded_mask |= 12u8
+        }
+        if !is_read && !is_write {
+            continue
+        }
+        let is_tex = resource_kind_is_texture(a.kind)
+        let is_typed_buf = a.kind is .TypedBuffer { .. }
+        let bits = stage_access_bits(is_tex, is_read, is_write)
+        if slots.len() >= 64u64 {
+            unbounded_mask |= bits
+            continue
+        }
+        match a.binding {
+            .Root { offset } => {
+                if is_tex {
+                    unbounded_mask |= bits
+                } else {
+                    slots.push(shader_types.StageAccessSlot {
+                        kind: 0u8
+                        is_tex: false
+                        is_read
+                        is_write
+                        is_typed_buf
+                        top_level_offset: offset
+                        index: 0u32
+                        base_reg: a.register
+                        count: 1u32
+                    })
+                }
+            }
+            .Table { offset, index } => {
+                if a.index_value.is_none() {
+                    slots.push(shader_types.StageAccessSlot {
+                        kind: 1u8
+                        is_tex
+                        is_read
+                        is_write
+                        is_typed_buf
+                        top_level_offset: offset
+                        index
+                        base_reg: a.register
+                        count: 1u32
+                    })
+                } else if a.root_index is .Some(ri) && ri.valid() {
+                    let cnt = match a.count { .Some(c) => c, .None => 0u32 }
+                    slots.push(shader_types.StageAccessSlot {
+                        kind: 2u8
+                        is_tex
+                        is_read
+                        is_write
+                        is_typed_buf
+                        top_level_offset: offset
+                        index
+                        base_reg: a.register
+                        count: cnt
+                        const_offset: ri.offset
+                        const_shift: ri.shift
+                        const_mask: ri.mask
+                        const_add: ri.add
+                    })
+                } else if a.count is .Some(c) && c > 0u32 && c <= 16u32 {
+                    slots.push(shader_types.StageAccessSlot {
+                        kind: 1u8
+                        is_tex
+                        is_read
+                        is_write
+                        is_typed_buf
+                        top_level_offset: offset
+                        index
+                        base_reg: a.register
+                        count: c
+                    })
+                } else {
+                    unbounded_mask |= bits
+                }
+            }
+            .Heap { index } => {
+                if a.index_value.is_none() {
+                    slots.push(shader_types.StageAccessSlot {
+                        kind: 3u8
+                        is_tex
+                        is_read
+                        is_write
+                        is_typed_buf
+                        index
+                        base_reg: index
+                        count: 1u32
+                    })
+                } else if a.root_index is .Some(ri) && ri.valid() {
+                    let cnt = match a.count { .Some(c) => c, .None => 0u32 }
+                    slots.push(shader_types.StageAccessSlot {
+                        kind: 4u8
+                        is_tex
+                        is_read
+                        is_write
+                        is_typed_buf
+                        index
+                        base_reg: index
+                        count: cnt
+                        const_offset: ri.offset
+                        const_shift: ri.shift
+                        const_mask: ri.mask
+                        const_add: ri.add
+                    })
+                } else if a.count is .Some(c) && c > 0u32 && c <= 16u32 {
+                    slots.push(shader_types.StageAccessSlot {
+                        kind: 3u8
+                        is_tex
+                        is_read
+                        is_write
+                        is_typed_buf
+                        index
+                        base_reg: index
+                        count: c
+                    })
+                } else {
+                    unbounded_mask |= bits
+                }
+            }
+            _ => {
+                unbounded_mask |= bits
+            }
+        }
+    }
+    shader_types.StageAccessPlan {
+        valid: true
+        slots
+        unbounded_mask
+    }
 }
 
 /// Output of translating a DXR 1.0/1.1 `lib_6_*` library container.
@@ -562,6 +820,14 @@ priv fn translate_hull_pair(
     reflection.json = if req.profile == .Compat { COMPAT_REFLECTION_JSON } else { "" }
     let total_stats = cp_opt.stats
     total_stats.add(pc_opt.stats)
+    let uses_uav = access_uses_uav(cp_opt.plan.access.view_of()) || access_uses_uav(pc_opt.plan.access.view_of())
+    let reads_srv_tex = access_reads_srv_tex(cp_opt.plan.access.view_of()) || access_reads_srv_tex(pc_opt.plan.access.view_of())
+    let reads_srv_buf = access_reads_srv_buf(cp_opt.plan.access.view_of()) || access_reads_srv_buf(pc_opt.plan.access.view_of())
+    let reads_cbv_buf = access_reads_cbv_buf(cp_opt.plan.access.view_of()) || access_reads_cbv_buf(pc_opt.plan.access.view_of())
+    let writes_uav_tex = access_writes_uav_tex(cp_opt.plan.access.view_of()) || access_writes_uav_tex(pc_opt.plan.access.view_of())
+    let writes_uav_buf = access_writes_uav_buf(cp_opt.plan.access.view_of()) || access_writes_uav_buf(pc_opt.plan.access.view_of())
+    let reads_uav_tex = access_reads_uav_tex(cp_opt.plan.access.view_of()) || access_reads_uav_tex(pc_opt.plan.access.view_of())
+    let reads_uav_buf = access_reads_uav_buf(cp_opt.plan.access.view_of()) || access_reads_uav_buf(pc_opt.plan.access.view_of())
     Translation {
         msl: emitted.msl
         entry_name: emitted.entry_name
@@ -573,6 +839,14 @@ priv fn translate_hull_pair(
         refined_phi_count: cp_opt.hints.refined_edges.len() + pc_opt.hints.refined_edges.len()
         warnings: emitted.warnings
         producer: .NativeDxil
+        uses_uav
+        reads_srv_tex
+        reads_srv_buf
+        reads_cbv_buf
+        writes_uav_tex
+        writes_uav_buf
+        reads_uav_tex
+        reads_uav_buf
     }
 }
 
@@ -623,6 +897,19 @@ priv fn translate_once(req: CompileRequest) -> Translation fails { Error } {
     }
     let reflection = emitted.reflection.clone()
     reflection.json = if req.profile == .Compat { COMPAT_REFLECTION_JSON } else { "" }
+    let uses_uav = access_uses_uav(opt_res.plan.access.view_of())
+    let reads_srv_tex = access_reads_srv_tex(opt_res.plan.access.view_of())
+    let reads_srv_buf = access_reads_srv_buf(opt_res.plan.access.view_of())
+    let reads_cbv_buf = access_reads_cbv_buf(opt_res.plan.access.view_of())
+    let writes_uav_tex = access_writes_uav_tex(opt_res.plan.access.view_of())
+    let writes_uav_buf = access_writes_uav_buf(opt_res.plan.access.view_of())
+    let reads_uav_tex = access_reads_uav_tex(opt_res.plan.access.view_of())
+    let reads_uav_buf = access_reads_uav_buf(opt_res.plan.access.view_of())
+    let access_plan = if emitted.stage == .Compute {
+        build_stage_access_plan(opt_res.plan.access.view_of())
+    } else {
+        shader_types.StageAccessPlan.unknown()
+    }
     Translation {
         msl: emitted.msl
         entry_name: emitted.entry_name
@@ -634,6 +921,15 @@ priv fn translate_once(req: CompileRequest) -> Translation fails { Error } {
         refined_phi_count
         warnings: emitted.warnings
         producer: .NativeDxil
+        uses_uav
+        reads_srv_tex
+        reads_srv_buf
+        reads_cbv_buf
+        writes_uav_tex
+        writes_uav_buf
+        reads_uav_tex
+        reads_uav_buf
+        access_plan
     }
 }
 

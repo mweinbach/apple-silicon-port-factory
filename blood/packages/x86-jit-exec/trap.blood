@@ -73,7 +73,7 @@ pub fn JitHwFault.to_fault_info(f: JitHwFault) -> port_signals.FaultInfo {
 priv const TRAP_BUF_OFF_REGS: u64 = 0x000u64
 priv const TRAP_BUF_OFF_XMM: u64 = 0x110u64
 priv const TRAP_BUF_OFF_GUARD: u64 = 0x210u64
-priv const TRAP_BUF_OFF_PKT: u64 = 0x370u64
+priv const TRAP_BUF_OFF_PKT: u64 = 0x380u64
 priv const TRAP_BUF_MIN_BYTES: u64 = 0x500u64
 
 // Flat `StepPkt` offsets relative to `trap_buf_va + TRAP_BUF_OFF_PKT`.
@@ -153,6 +153,13 @@ pub service ExecTrap default ExecTrap.Off {
         regs_out: u64,
         xmm_out: u64,
     ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError }
+    fn call_jit_in_buf(
+        guard_va: u64,
+        code_addr: u64,
+        cpu_addr: u64,
+        regs_out: u64,
+        xmm_out: u64,
+    ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError }
     fn run_step_trap(
         guard_va: u64,
         pkt_va: u64,
@@ -165,6 +172,16 @@ pub layer ExecTrap.Off: ExecTrap {
     }
 
     fn call_jit(
+        _code_addr: u64,
+        _cpu_addr: u64,
+        _regs_out: u64,
+        _xmm_out: u64,
+    ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError } {
+        fail .NotInstalled
+    }
+
+    fn call_jit_in_buf(
+        _guard_va: u64,
         _code_addr: u64,
         _cpu_addr: u64,
         _regs_out: u64,
@@ -199,6 +216,16 @@ pub layer ExecTrap.On: ExecTrap needs {
         port_signals.call_jit_trapped_with_state(code_addr, cpu_addr, regs_out, xmm_out)?
     }
 
+    fn call_jit_in_buf(
+        guard_va: u64,
+        code_addr: u64,
+        cpu_addr: u64,
+        regs_out: u64,
+        xmm_out: u64,
+    ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError } {
+        port_signals.call_jit_trapped_in_buf(guard_va, code_addr, cpu_addr, regs_out, xmm_out)?
+    }
+
     fn run_step_trap(
         guard_va: u64,
         pkt_va: u64,
@@ -210,6 +237,78 @@ pub layer ExecTrap.On: ExecTrap needs {
             pkt_va,
         )?
     }
+}
+
+/// Result codes returned by `FastHostCall.try_call`.
+pub const FAST_HOST_UNHANDLED: u32 = 0u32
+pub const FAST_HOST_HANDLED: u32 = 1u32
+pub const FAST_HOST_NEED_FPCR: u32 = 2u32
+
+/// Maximum fast in-burst host calls serviced before returning `.StepLimit` so
+/// callers can refresh `KUSER_SHARED_DATA`, check deadlines, and flush step totals.
+priv const MAX_FAST_HOST_CALLS_PER_BURST: u64 = 4096u64
+
+/// Optional in-burst fast host-call hook avoiding full `Cpu` flush/reload,
+/// `JitExecState` mutex bounce, and `AotCodeTable` reader epoch churn.
+///
+/// Invoked strictly outside `port_signals` traps while `cpu_buf_addr` holds the
+/// live guest `Cpu` state (`call_rsp` already points at the base of the 32-byte
+/// Win64 shadow space). Implementations must not re-enter `JitRunner` or
+/// `JitExecState`.
+pub service FastHostCall default FastHostCall.Off {
+    fn is_enabled() -> bool
+    fn try_call(target_va: u64, return_rip: u64, cpu_buf_addr: u64, call_rsp: u64, fpcr_is_host: bool) -> u32
+    fn on_calls_done(count: u64)
+}
+
+pub layer FastHostCall.Off: FastHostCall {
+    fn is_enabled() -> bool {
+        false
+    }
+
+    fn try_call(
+        _target_va: u64,
+        _return_rip: u64,
+        _cpu_buf_addr: u64,
+        _call_rsp: u64,
+        _fpcr_is_host: bool,
+    ) -> u32 {
+        FAST_HOST_UNHANDLED
+    }
+
+    fn on_calls_done(_count: u64) {}
+}
+
+priv fn try_fast_host_call_in_buf(
+    mut slot: JitExecInner,
+    cpu_buf_addr: u64,
+    target_va: u64,
+    return_rip: u64,
+    cur_rsp: u64,
+    call_rsp: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, FastHostCall } {
+    if !slot.fh_enabled {
+        return false
+    }
+    let fpcr_ok = slot.fh_fpcr_is_host || !slot.fh_hw_fpcr
+    let rc = FastHostCall.try_call(target_va, return_rip, cpu_buf_addr, call_rsp, fpcr_ok)
+    if rc == FAST_HOST_NEED_FPCR {
+        if slot.fh_hw_fpcr && slot.fh_host_fpcr_loaded && !slot.fh_fpcr_is_host {
+            set_fpcr_cached(mut slot, slot.fh_host_fpcr)
+            slot.fh_fpcr_is_host = true
+        }
+        rc = FastHostCall.try_call(target_va, return_rip, cpu_buf_addr, call_rsp, true)
+    }
+    if rc != FAST_HOST_HANDLED {
+        return false
+    }
+    if call_rsp != cur_rsp {
+        port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RSP * 8u64, call_rsp)
+        port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_LAST_BITS + x86_cpu.GPR_RSP, 64u8)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_RIP, return_rip)
+    slot.fh_calls += 1u64
+    true
 }
 
 priv const GUEST_SUBPAGE_SIZE: u64 = 0x1000u64
@@ -793,6 +892,15 @@ priv fn read_u64_maybe_trapped(
             .Err(me) => .Err(me)
         }
     }
+    if addr <= std.u64.MAX - 7u64 {
+        let probed: u64 = 0u64
+        if port_guest_mem.GuestMemSys.probe_ld64(addr, mut probed) == 0i32 {
+            if tso && (addr & 7u64) != 0u64 {
+                port_guest_mem.fence(.Acquire)
+            }
+            return .Ok(probed)
+        }
+    }
     let pkt = trap_buf + TRAP_BUF_OFF_PKT
     port_guest_mem.GuestMemSys.wr_u64(pkt + SP_MODE, STEP_MODE_READ64)
     port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG0, addr)
@@ -1304,7 +1412,7 @@ priv fn try_step_call_or_jmp_in_buf(
     ctx: x86_interp.InterpCtx,
     hooks: x86_exec.HookRegistry,
     mut stats: x86_exec.JitBurstStats,
-) -> CallJmpStep needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> CallJmpStep needs { port_guest_mem.GuestMemSys, ExecTrap, FastHostCall } {
     if (ins.mnemonic != .Call && ins.mnemonic != .Jmp) || ins.op_count != 1u8 {
         return .NotHandled
     }
@@ -1355,6 +1463,44 @@ priv fn try_step_call_or_jmp_in_buf(
 
     if ins.mnemonic == .Call {
         if hooks.is_host_target(target) {
+            if cpu_in_buf && slot.fh_enabled {
+                if ins.addr_size_bits == 64u8 {
+                    match op0.kind {
+                        .Mem => {
+                            let m = op0.mem
+                            if m.seg == .None && m.index == .None {
+                                if m.base == .RIP {
+                                    record_fast_call_site(mut slot, cur_rip, next_ip, m.disp.cast_unsigned(), 2u8, 0u8, true)
+                                } else if m.base.is_gpr() && m.base.bit_width() == 64u16 {
+                                    if m.base.gpr_index() is .Some(ridx) && ridx < 16u8 {
+                                        record_fast_call_site(mut slot, cur_rip, next_ip, m.disp.cast_unsigned(), 1u8, ridx * 8u8, true)
+                                    }
+                                }
+                            }
+                        }
+                        .Reg => {
+                            if op0.reg.gpr_index() is .Some(ridx) && ridx < 16u8 {
+                                record_fast_call_site(mut slot, cur_rip, next_ip, 0u64, 3u8, ridx * 8u8, true)
+                            }
+                        }
+                        .NearBranch | .Imm => {
+                            record_fast_call_site(mut slot, cur_rip, next_ip, op0.imm, 4u8, 0u8, true)
+                        }
+                        _ => {}
+                    }
+                }
+                let cur_rsp = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RSP * 8u64)
+                if try_fast_host_call_in_buf(mut slot, cpu_buf_addr, target, next_ip, cur_rsp, cur_rsp) {
+                    if slot.aot_only && !slot.static_fast_thunk_vas.is_empty() && target >= slot.static_fast_thunk_min_va && target <= slot.static_fast_thunk_max_va {
+                        maybe_reinsert_static_fast_thunk_locked(mut slot, target)
+                    }
+                    cpu.rip = next_ip
+                    stats.steps += 1u64
+                    stats.interp_insns += 1u64
+                    stats.host_call_steps += 1u64
+                    return .Continue
+                }
+            }
             if cpu_in_buf {
                 if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
                     return .Done(.Error { err: e, stats })
@@ -1430,6 +1576,17 @@ priv fn try_step_call_or_jmp_in_buf(
                 cpu.rip = cur_rip
                 slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, false, false))
                 return .Done(.MemFault { rip: cur_rip, err: .Fault, stats })
+            }
+        }
+        if cpu_in_buf && slot.fh_enabled {
+            let new_rsp = std.u64.wrapping_add(rsp, 8u64)
+            if try_fast_host_call_in_buf(mut slot, cpu_buf_addr, target, ret_addr, rsp, new_rsp) {
+                maybe_reinsert_static_fast_thunk_locked(mut slot, target)
+                cpu.rip = ret_addr
+                stats.steps += 1u64
+                stats.interp_insns += 1u64
+                stats.host_call_steps += 1u64
+                return .Continue
             }
         }
         if cpu_in_buf {
@@ -1585,7 +1742,7 @@ priv fn step_interp_trapped(
     mut decode_cache: x86_exec.DecodeCache,
     hooks: x86_exec.HookRegistry,
     mut stats: x86_exec.JitBurstStats,
-) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch, FastHostCall } {
     let cur_rip = cpu.rip
     if cur_rip == 0u64 {
         if cpu_in_buf {
@@ -1662,7 +1819,7 @@ priv fn step_interp_trapped_insn(
     ctx: x86_interp.InterpCtx,
     hooks: x86_exec.HookRegistry,
     mut stats: x86_exec.JitBurstStats,
-) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, FastHostCall } {
     match try_step_call_or_jmp_in_buf(
         mut slot, trap_buf, cpu_buf_addr, mut cpu, mut cpu_in_buf,
         saved_ic, saved_ctx, saved_table, cur_rip, ins, ctx, hooks, mut stats,
@@ -1863,7 +2020,7 @@ priv fn call_block_pinned_maybe_trapped(
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
     let regs_va = trap_buf + TRAP_BUF_OFF_REGS
     let xmm_va = trap_buf + TRAP_BUF_OFF_XMM
-    match (try ExecTrap.call_jit(enter_stub, cpu_buf_addr, regs_va, xmm_va)) {
+    match (try ExecTrap.call_jit_in_buf(trap_buf + TRAP_BUF_OFF_GUARD, enter_stub, cpu_buf_addr, regs_va, xmm_va)) {
         .Ok(.Returned { value }) => {
             let (r, m) = decode_jit_return_buf(cpu_buf_addr, clamped, value, mut frame)
             .Ok(r, m)
@@ -1907,7 +2064,7 @@ priv fn call_block_unpinned_maybe_trapped(
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_IC_TABLE, ic_table)
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
     let regs_va = trap_buf + TRAP_BUF_OFF_REGS
-    match (try ExecTrap.call_jit(host_addr, cpu_buf_addr, regs_va, 0u64)) {
+    match (try ExecTrap.call_jit_in_buf(trap_buf + TRAP_BUF_OFF_GUARD, host_addr, cpu_buf_addr, regs_va, 0u64)) {
         .Ok(.Returned { value }) => {
             let (r, m) = decode_jit_return_buf(cpu_buf_addr, clamped, value, mut frame)
             .Ok(r, m)
@@ -2446,8 +2603,11 @@ priv fn a64_word_compatible(emitted: u32, live: u32) -> bool {
     if emitted == x86_jit.A64_NOP && (live & 0xFC00_0000u32) == 0x1400_0000u32 {
         return true
     }
-    // Retargeted unconditional branch (`B imm26`).
+    // Retargeted unconditional branch or call (`B`/`BL imm26`).
     if (emitted & 0xFC00_0000u32) == 0x1400_0000u32 && (live & 0xFC00_0000u32) == 0x1400_0000u32 {
+        return true
+    }
+    if (emitted & 0xFC00_0000u32) == 0x9400_0000u32 && (live & 0xFC00_0000u32) == 0x9400_0000u32 {
         return true
     }
     // Retargeted conditional branch (`B.cond imm19`).
@@ -3080,6 +3240,14 @@ priv fn trace_matched_block_pc(
             for bi in 0u64..n_base {
                 let ob = base_list[bi]
                 push_unique_opts(mut base_list, ob.with_budget_no_fwd_dec(!ob.budget_no_fwd_dec))
+                if ob.jit_opt != 0u32 {
+                    push_unique_opts(mut base_list, ob.with_jit_opt(0u32))
+                }
+                if ob.tso && is_aot {
+                    let o_nt = ob
+                    o_nt.tso = false
+                    push_unique_opts(mut base_list, o_nt)
+                }
             }
         }
     } else {
@@ -3337,6 +3505,17 @@ priv fn recover_jit_hw_fault_ex(
                 port_signals.JIT_XMM_SNAP_BYTES,
             )
         }
+        // Re-derive conservative `ymm_dirty` bits from `cpu.ymm_hi` so batched
+        // YMM-256 dirty-bit updates remain accurate across faulting unwinds.
+        let ymask = port_guest_mem.GuestMemSys.rd_u16(cpu_buf_addr + x86_cpu.OFF_YMM_DIRTY)
+        for yi in 0u64..16u64 {
+            let ylo = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_YMM_HI + yi * 16u64)
+            let yhi = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_YMM_HI + yi * 16u64 + 8u64)
+            if (ylo | yhi) != 0u64 {
+                ymask = ymask | (1u16 << yi.to_u16())
+            }
+        }
+        port_guest_mem.GuestMemSys.wr_u16(cpu_buf_addr + x86_cpu.OFF_YMM_DIRTY, ymask)
     }
 
     // Reverse-locate the faulting block (supports multi-block direct/indirect chaining).

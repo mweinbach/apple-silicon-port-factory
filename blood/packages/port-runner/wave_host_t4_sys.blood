@@ -181,26 +181,52 @@ priv fn t4_wake_idx(key: u64) -> u64 {
     t4_hash_u64(key) & 0xFFu64
 }
 
-priv fn t4_wake_epoch(h: RunnerHandle, key: u64) -> u64 {
-    let idx = t4_wake_idx(key)
-    std.sync.Shared.with(h.inner) { ri => wake_table_load_epoch(ri.cv_wakes, idx) }
-}
-
-priv fn t4_wake_wait(h: RunnerHandle, key: u64, seen_epoch: u64, timeout_ns: u64) {
+priv fn t4_wake_epoch(h: RunnerHandle, key: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     let idx = t4_wake_idx(key)
     std.sync.Shared.with(h.inner) { ri =>
-        wake_table_wait_key(ri.cv_wakes, idx, key, seen_epoch, timeout_ns)
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            port_guest_mem.GuestMemSys.wake_load_epoch(tbl, idx)
+        } else {
+            wake_table_load_epoch(ri.cv_wakes, idx)
+        }
     }
 }
 
-priv fn t4_wake_notify_one(h: RunnerHandle, key: u64) {
+priv fn t4_wake_wait(h: RunnerHandle, key: u64, seen_epoch: u64, timeout_ns: u64) needs { port_guest_mem.GuestMemSys } {
     let idx = t4_wake_idx(key)
-    std.sync.Shared.with(h.inner) { ri => wake_table_notify_one_key(ri.cv_wakes, idx, key) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_wait_key(tbl, ri.cv_wakes_sems.view_of(), idx, key, seen_epoch, timeout_ns)
+        } else {
+            wake_table_wait_key(ri.cv_wakes, idx, key, seen_epoch, timeout_ns)
+        }
+    }
 }
 
-priv fn t4_wake_notify_all(h: RunnerHandle, key: u64) {
+priv fn t4_wake_notify_one(h: RunnerHandle, key: u64) needs { port_guest_mem.GuestMemSys } {
     let idx = t4_wake_idx(key)
-    std.sync.Shared.with(h.inner) { ri => wake_table_notify_all_key(ri.cv_wakes, idx, key) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.cv_wakes_sems.view_of(), idx, key, 1u32, false)
+        } else {
+            wake_table_notify_one_key(ri.cv_wakes, idx, key)
+        }
+    }
+}
+
+priv fn t4_wake_notify_all(h: RunnerHandle, key: u64) needs { port_guest_mem.GuestMemSys } {
+    let idx = t4_wake_idx(key)
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.cv_wakes_sems.view_of(), idx, key, std.u32.MAX, false)
+        } else {
+            wake_table_notify_all_key(ri.cv_wakes, idx, key)
+        }
+    }
 }
 
 priv fn t4_cur_tid(h: RunnerHandle) -> u32 needs { port_guest_mem.GuestMemSys } {

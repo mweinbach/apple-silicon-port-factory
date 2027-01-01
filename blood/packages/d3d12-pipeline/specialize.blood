@@ -551,10 +551,24 @@ priv fn mesh_opts_from_pipeline(
     opts.req_mesh_tg_x = p.mesh_threads[0]
     opts.req_mesh_tg_y = p.mesh_threads[1]
     opts.req_mesh_tg_z = p.mesh_threads[2]
+    let mesh_tg_total = p.mesh_threads[0].to_u64() * p.mesh_threads[1].to_u64() * p.mesh_threads[2].to_u64()
+    if mesh_tg_total > 0u64 && mesh_tg_total <= 1024u64 {
+        opts.max_total_threads_per_mesh_tg = mesh_tg_total.to_u32()
+        if (mesh_tg_total % 32u64) == 0u64 {
+            opts.flags |= port_metal4.MESH_PSO_FLAG_MESH_TG_MULT_EXEC_WIDTH
+        }
+    }
     if p.has_amplification {
         opts.req_object_tg_x = p.object_threads[0]
         opts.req_object_tg_y = p.object_threads[1]
         opts.req_object_tg_z = p.object_threads[2]
+        let obj_tg_total = p.object_threads[0].to_u64() * p.object_threads[1].to_u64() * p.object_threads[2].to_u64()
+        if obj_tg_total > 0u64 && obj_tg_total <= 1024u64 {
+            opts.max_total_threads_per_object_tg = obj_tg_total.to_u32()
+            if (obj_tg_total % 32u64) == 0u64 {
+                opts.flags |= port_metal4.MESH_PSO_FLAG_OBJECT_TG_MULT_EXEC_WIDTH
+            }
+        }
     }
     let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(p.rtv_formats.len())
     for i in 0u64..p.rtv_formats.len() {

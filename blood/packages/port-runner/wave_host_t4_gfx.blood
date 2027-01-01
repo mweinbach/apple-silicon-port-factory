@@ -123,19 +123,40 @@ priv fn t4g_wake_idx(key: u64) -> u64 {
     key & 0xFFu64
 }
 
-priv fn t4g_load_epoch(h: RunnerHandle, key: u64) -> u64 {
+priv fn t4g_load_epoch(h: RunnerHandle, key: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     let idx = t4g_wake_idx(key)
-    std.sync.Shared.with(h.inner) { ri => wake_table_load_epoch(ri.sync_wakes, idx) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            port_guest_mem.GuestMemSys.wake_load_epoch(tbl, idx)
+        } else {
+            wake_table_load_epoch(ri.sync_wakes, idx)
+        }
+    }
 }
 
-priv fn t4g_wait_key(h: RunnerHandle, key: u64, seen_epoch: u64, timeout_ns: u64) {
+priv fn t4g_wait_key(h: RunnerHandle, key: u64, seen_epoch: u64, timeout_ns: u64) needs { port_guest_mem.GuestMemSys } {
     let idx = t4g_wake_idx(key)
-    std.sync.Shared.with(h.inner) { ri => wake_table_wait_key(ri.sync_wakes, idx, key, seen_epoch, timeout_ns) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_wait_key(tbl, ri.sync_wakes_sems.view_of(), idx, key, seen_epoch, timeout_ns)
+        } else {
+            wake_table_wait_key(ri.sync_wakes, idx, key, seen_epoch, timeout_ns)
+        }
+    }
 }
 
-priv fn t4g_notify_all(h: RunnerHandle, key: u64) {
+priv fn t4g_notify_all(h: RunnerHandle, key: u64) needs { port_guest_mem.GuestMemSys } {
     let idx = t4g_wake_idx(key)
-    std.sync.Shared.with(h.inner) { ri => wake_table_notify_all_key(ri.sync_wakes, idx, key) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.sync_wakes_sems.view_of(), idx, key, std.u32.MAX, false)
+        } else {
+            wake_table_notify_all_key(ri.sync_wakes, idx, key)
+        }
+    }
 }
 
 @overflow(wrap)

@@ -5,54 +5,41 @@
 /// `dispatch_semaphore_t`) so libdispatch listener threads never re-enter Blood.
 namespace metal_core.sync
 
-priv fn global_epoch_slot_if_init() -> port_metal4.AtomicSlot needs { port_guest_mem.GuestMemSys } {
-    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_EVENT_EPOCH_ADDR)
-    let .Some(cell) = metal_core.clone_shared_box<port_metal4.AtomicSlot>(raw) else {
-        return port_metal4.AtomicSlot.null()
-    }
-    let out = Shared.with(cell) { s => s }
-    Shared.release(move cell)
-    out
+priv fn global_epoch_addr_if_init() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_EVENT_EPOCH_ADDR)
 }
 
-priv fn global_epoch_slot() -> port_metal4.AtomicSlot needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let existing = global_epoch_slot_if_init()
-    if !existing.is_null() {
+priv fn global_epoch_addr() -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let existing = global_epoch_addr_if_init()
+    if existing != 0u64 {
         return existing
     }
     let created = match (try port_metal4.AtomicSlot.new(1)) {
         .Ok(s) => s
-        .Err(_) => return port_metal4.AtomicSlot.null()
+        .Err(_) => return 0u64
     }
-    let raw = match std.hot.try_box_new_shared<Shared<port_metal4.AtomicSlot>>(Shared.new(created)) {
-        .Ok(h) => h
-        .Err(unconsumed) => {
-            Shared.release(move unconsumed)
-            created.free()
-            return port_metal4.AtomicSlot.null()
-        }
+    let raw = created.addr()
+    if raw == 0u64 {
+        return 0u64
     }
-    let exp: u64 = 0
+    let exp: u64 = 0u64
     if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_EVENT_EPOCH_ADDR, mut exp, raw) != 0 {
-        return created
-    }
-    if std.hot.try_box_into_inner<Shared<port_metal4.AtomicSlot>>(raw) is .Some(loser) {
-        Shared.release(move loser)
+        return raw
     }
     created.free()
-    global_epoch_slot_if_init()
+    global_epoch_addr_if_init()
 }
 
 priv fn bump_epoch() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let slot = global_epoch_slot()
-    if !slot.is_null() {
-        let _ = slot.fetch_add(1)
+    let addr = global_epoch_addr()
+    if addr != 0u64 {
+        let _ = port_metal4.Metal4Ffi.atomic_fetch_add(addr, 1u64)
     }
 }
 
 priv fn load_epoch() -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let slot = global_epoch_slot()
-    if slot.is_null() { 1 } else { slot.load() }
+    let addr = global_epoch_addr()
+    if addr == 0u64 { 1u64 } else { port_metal4.Metal4Ffi.atomic_load(addr) }
 }
 
 /// Read the process-wide monotonic completion epoch counter.
@@ -79,6 +66,36 @@ pub fn CompletionState.armed(s: CompletionState) -> u64 needs { port_metal4.Meta
 
 pub fn CompletionState.emitted(s: CompletionState) -> u64 needs { port_metal4.Metal4Ffi } {
     s.emitted_slot.load()
+}
+
+/// Allocate a process-wide unique non-zero command-queue tag (`>= 2`) for
+/// race-free same-queue `SharedEvent.wait_gpu_tagged` elision. Returns `1`
+/// (multi-queue / untagged sentinel) if atomic-slot allocation fails.
+pub fn next_queue_tag() -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let existing = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_SYNC_RETIRED)
+    let addr = if existing != 0u64 {
+        existing
+    } else {
+        let created = match (try port_metal4.AtomicSlot.new(2u64)) {
+            .Ok(s) => s
+            .Err(_) => return 1u64
+        }
+        let raw = created.addr()
+        if raw == 0u64 {
+            return 1u64
+        }
+        let exp: u64 = 0u64
+        if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_SYNC_RETIRED, mut exp, raw) != 0 {
+            raw
+        } else {
+            created.free()
+            port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_SYNC_RETIRED)
+        }
+    }
+    if addr == 0u64 {
+        return 1u64
+    }
+    port_metal4.Metal4Ffi.atomic_fetch_add(addr, 1u64)
 }
 
 /// Compatibility no-op: `port_metal4.AtomicSlot` is now backed by an ARC-managed
@@ -156,6 +173,12 @@ pub struct SharedEvent {
     priv refs_slot: port_metal4.AtomicSlot
     priv observed_slot: port_metal4.AtomicSlot
     priv on_observe_slot: port_metal4.AtomicSlot
+    /// Sticky single-writer queue tag (`0` = none, `1` = multi-queue/untagged,
+    /// `>= 2` = sole GPU queue that has ever signaled this event).
+    priv sig_queue_slot: port_metal4.AtomicSlot
+    /// Highest value whose `signalEvent:` was already submitted by `sig_queue_slot`
+    /// while it was the sole writer (`>= 2`). Never raised by any other queue.
+    priv same_q_emitted_slot: port_metal4.AtomicSlot
 }
 
 /// Waitable handle returned by `SharedEvent.arm_waiter` when a target value has
@@ -209,6 +232,10 @@ pub fn SharedEvent.new_on(
     let refs_slot = alloc_slot(1)?
     errdefer refs_slot.free()
     let observed_slot = alloc_slot(initial)?
+    errdefer observed_slot.free()
+    let sig_queue_slot = alloc_slot(0)?
+    errdefer sig_queue_slot.free()
+    let same_q_emitted_slot = alloc_slot(initial)?
     SharedEvent {
         ev: ev
         completed_slot: completed_slot
@@ -218,6 +245,8 @@ pub fn SharedEvent.new_on(
         refs_slot: refs_slot
         observed_slot: observed_slot
         on_observe_slot: on_observe_slot
+        sig_queue_slot: sig_queue_slot
+        same_q_emitted_slot: same_q_emitted_slot
     }
 }
 
@@ -241,6 +270,8 @@ pub fn SharedEvent.close(move e: SharedEvent) needs { port_metal4.Metal4Ffi } {
         e.observed_slot.free()
         e.completed_slot.free()
         e.armed_slot.free()
+        e.sig_queue_slot.free()
+        e.same_q_emitted_slot.free()
     }
 }
 
@@ -257,15 +288,67 @@ pub fn SharedEvent.note_gpu_signal_emitted(e: SharedEvent, v: u64) needs { port_
     let _ = metal_core.slot_fetch_max(e.emitted_slot, v)
 }
 
-/// Record `v` as emitted and enqueue `signalEvent:value:` on `queue`.
+/// Record `v` as emitted and enqueue `signalEvent:value:` on `queue` (untagged;
+/// disables same-queue wait elision for this event).
 pub fn SharedEvent.signal_gpu(e: SharedEvent, queue: port_metal4.CommandQueue, v: u64) needs { port_metal4.Metal4Ffi } {
-    e.note_gpu_signal_emitted(v)
-    queue.signal_event(e.ev, v)
+    e.signal_gpu_tagged(queue, 1u64, v)
 }
 
-/// Enqueue `waitForEvent:value:` on `queue`.
+/// Record `v` as emitted and enqueue `signalEvent:value:` on `queue`, tagging
+/// `queue` with `q_tag` (`>= 2` from `next_queue_tag()`) so a subsequent
+/// `wait_gpu_tagged` on the exact same queue for `<= v` can be elided.
+pub fn SharedEvent.signal_gpu_tagged(
+    e: SharedEvent,
+    queue: port_metal4.CommandQueue,
+    q_tag: u64,
+    v: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if q_tag >= 2u64 {
+        let prev_q = e.sig_queue_slot.load()
+        if prev_q == 0u64 {
+            if !e.sig_queue_slot.compare_exchange(0u64, q_tag) {
+                if e.sig_queue_slot.load() != q_tag {
+                    e.sig_queue_slot.store(1u64)
+                }
+            }
+        } else if prev_q != q_tag && prev_q != 1u64 {
+            e.sig_queue_slot.store(1u64)
+        }
+    } else {
+        e.sig_queue_slot.store(1u64)
+    }
+    e.note_gpu_signal_emitted(v)
+    queue.signal_event(e.ev, v)
+    if q_tag >= 2u64 && e.sig_queue_slot.load() == q_tag {
+        let _ = metal_core.slot_fetch_max(e.same_q_emitted_slot, v)
+    }
+}
+
+/// Enqueue `waitForEvent:value:` on `queue` unless `v` is already completed.
 pub fn SharedEvent.wait_gpu(e: SharedEvent, queue: port_metal4.CommandQueue, v: u64) needs { port_metal4.Metal4Ffi } {
+    let _ = e.wait_gpu_tagged(queue, 0u64, v)
+}
+
+/// Enqueue `waitForEvent:value:` on `queue`, returning `false` when the wait is
+/// elided because `v` is already completed or was already signaled on the same
+/// sole-writer queue `q_tag` (`>= 2`).
+pub fn SharedEvent.wait_gpu_tagged(
+    e: SharedEvent,
+    queue: port_metal4.CommandQueue,
+    q_tag: u64,
+    v: u64,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    if e.completed_slot.load() >= v {
+        return false
+    }
+    if q_tag >= 2u64 {
+        let em = e.same_q_emitted_slot.load()
+        if em >= v && e.sig_queue_slot.load() == q_tag {
+            return false
+        }
+    }
     queue.wait_event(e.ev, v)
+    true
 }
 
 pub fn SharedEvent.note_cpu_signal_applied(e: SharedEvent, v: u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
@@ -322,14 +405,14 @@ priv fn poll_and_arm(e: SharedEvent, emitted_hint: u64) -> u64 needs { port_meta
         if metal_core.slot_cas(e.armed_slot, 0, next) {
             match (try shared_listener()) {
                 .Ok(listener) => {
-                    let epoch_slot = global_epoch_slot()
-                    e.ev.notify_atomic(
-                        listener,
+                    let epoch_addr = global_epoch_addr()
+                    port_metal4.Metal4Ffi.event_notify_atomic(
+                        e.ev.handle().bits(),
+                        listener.handle().bits(),
                         next,
-                        e.completed_slot,
-                        epoch_slot,
-                        e.armed_slot,
-                        port_metal4.Semaphore.null(),
+                        e.completed_slot.addr(),
+                        epoch_addr,
+                        e.armed_slot.addr(),
                     )
                 }
                 .Err(_) => {
@@ -387,8 +470,18 @@ pub fn SharedEvent.notify_atomic_with_listener(
     armed: port_metal4.AtomicSlot,
     signal_sem: port_metal4.Semaphore,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let epoch_slot = global_epoch_slot()
-    e.ev.notify_atomic(listener, target, e.completed_slot, epoch_slot, armed, signal_sem)
+    let epoch_addr = global_epoch_addr()
+    if signal_sem.is_null() {
+        port_metal4.Metal4Ffi.event_notify_atomic(
+            e.ev.handle().bits(), listener.handle().bits(), target,
+            e.completed_slot.addr(), epoch_addr, armed.addr(),
+        )
+    } else {
+        port_metal4.Metal4Ffi.event_notify_atomic_sem(
+            e.ev.handle().bits(), listener.handle().bits(), target,
+            e.completed_slot.addr(), epoch_addr, armed.addr(), signal_sem.bits(),
+        )
+    }
 }
 
 /// Register a pure-C atomic listener notification on `shared_listener()`.

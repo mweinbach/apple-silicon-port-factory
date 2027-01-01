@@ -274,6 +274,9 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         assert t_strict.msl.contains("#include <metal_stdlib>")
         assert t_strict.msl.contains("#pragma METAL fp math_mode(safe)")
         assert t_strict.refined_phi_count == 0u64
+        assert t_strict.access_plan.valid
+        assert !t_strict.access_plan.slots.is_empty()
+        assert t_strict.access_plan.unbounded_mask == 0u8
 
         assert t_unopt.producer == .NativeDxil
         assert t_unopt.opt_stats.rounds == 0u64
@@ -332,6 +335,9 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         let lin_info = inspect(lin)?
         assert lin_info.has_embedded_root_signature
         assert lin_info.supported
+        let lin_t = translate_strict(lin)?
+        assert lin_t.access_plan.valid
+        assert !lin_t.access_plan.slots.is_empty()
         let lin_no_rts = CompileRequest.default_for(lin)
         lin_no_rts.options.ignore_embedded_root_signature = true
         lin_no_rts.synthesize_root_signature = false
@@ -360,6 +366,8 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         assert ps_out.stage == .Fragment
         assert ps_out.entry_name == "custom_ps"
         assert ps_out.msl.contains("[[host_name(\"custom_ps\")]]")
+        assert !ps_out.access_plan.valid
+        assert ps_out.access_plan.unbounded_mask == 0xFu8
 
         // Undef-PHI refinements: `guard_open` refines 1 edge and emits MSL;
         // `guard_masked` is proved unobserved (0 refinements).

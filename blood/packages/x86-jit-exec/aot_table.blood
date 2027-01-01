@@ -306,13 +306,54 @@ priv struct AotTableInner {
 /// entries live in `overrides` and revivably killed entries live in `killed`.
 /// Call `release(move table)` when `GuestMemSys` is in scope, or `clear()` /
 /// `dispose_probe_tab()` before `destroy(move table)`.
+priv struct AotReaderSlot {
+    count: std.sync.Atomic<u64>
+    _pad: [u64; 15]
+}
+
+priv struct AotReaderShards {
+    slots: [[AotReaderSlot; 8]; 8]
+}
+
+priv fn new_aot_reader_slot() -> AotReaderSlot {
+    AotReaderSlot { count: std.sync.Atomic.new(0u64), _pad: [0u64; 15] }
+}
+
+priv fn new_aot_reader_row() -> [AotReaderSlot; 8] {
+    [
+        new_aot_reader_slot(), new_aot_reader_slot(), new_aot_reader_slot(), new_aot_reader_slot(),
+        new_aot_reader_slot(), new_aot_reader_slot(), new_aot_reader_slot(), new_aot_reader_slot(),
+    ]
+}
+
+priv fn new_aot_reader_shards() -> AotReaderShards {
+    AotReaderShards {
+        slots: [
+            new_aot_reader_row(), new_aot_reader_row(), new_aot_reader_row(), new_aot_reader_row(),
+            new_aot_reader_row(), new_aot_reader_row(), new_aot_reader_row(), new_aot_reader_row(),
+        ]
+    }
+}
+
+priv fn aot_active_readers(readers: std.sync.Shared<AotReaderShards>) -> u64 {
+    std.sync.Shared.with(readers) { sh =>
+        let total: u64 = 0u64
+        for r in 0u64..8u64 {
+            for c in 0u64..8u64 {
+                total = std.u64.wrapping_add(total, sh.slots[r][c].count.load(.SeqCst))
+            }
+        }
+        total
+    }
+}
+
 pub linear struct AotCodeTable {
     priv inner: std.sync.Shared<std.sync.Mutex<AotTableInner>>
     priv gen: std.sync.Shared<std.sync.Atomic<u64>>
     priv count: std.sync.Shared<std.sync.Atomic<u64>>
     priv probe_ptr: std.sync.Shared<std.sync.Atomic<u64>>
     priv ptr_cell: std.sync.Shared<std.sync.Atomic<u64>>
-    priv readers: std.sync.Shared<std.sync.Atomic<u64>>
+    priv readers: std.sync.Shared<AotReaderShards>
     priv pinned: std.sync.Shared<std.sync.Atomic<u64>>
     priv enter_addr: std.sync.Shared<std.sync.Atomic<u64>>
     priv ft_count: std.sync.Shared<std.sync.Atomic<u64>>
@@ -546,12 +587,12 @@ priv fn aot_current_tab(st: AotTableInner) -> ProbeTabBuf {
 
 priv fn aot_reclaim_retired_locked(
     mut st: AotTableInner,
-    readers: std.sync.Shared<std.sync.Atomic<u64>>,
+    readers: std.sync.Shared<AotReaderShards>,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if st.retired.is_empty() {
         return 0u64
     }
-    let active_readers = std.sync.Shared.with(readers) { r => r.load(.SeqCst) }
+    let active_readers = aot_active_readers(readers)
     if active_readers != 0u64 {
         return 0u64
     }
@@ -680,7 +721,7 @@ priv fn aot_publish_probe_locked(
     let new_cold_extra: Map<u64, (u64, u32)> = Map.new()
 
     // 1. Insert pinned static `APFT` fast thunks FIRST so they sit at probe distance 0
-    //    (never hitting `STUB_AOT_PROBE_MAX_STEPS = 16`). If a real AOT block happens to
+    //    (never hitting `STUB_AOT_PROBE_MAX_STEPS = 64`). If a real AOT block happens to
     //    share the same VA, the AOT pass overwrites the slot below.
     let ft_meta = PROBE_META_FLAG_PINNED | PROBE_META_FLAG_FAST_THUNK
     for fva in st.fast_thunk_vas {

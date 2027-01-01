@@ -34,7 +34,7 @@ priv fn emit_maskmov_8bytes(mut em: Emitter, advance_on_skip: bool) {
     em.a.movz(false, R_T3, 8u32, 0u32)
     let lp = em.a.pos()
     let skip_b = em.a.tbz(R_T2, 7u32)
-    emit_store_mem_tso(mut em, R_T5, 8u32, R_T1, em.opts.tso)
+    emit_store_mem_tso(mut em, R_T5, 8u32, R_T1, em_needs_plain_tso(em))
     em.a.bind(skip_b)
     em.a.lsr_i(true, R_T1, R_T1, 8u32)
     em.a.lsr_i(true, R_T2, R_T2, 8u32)
@@ -68,14 +68,17 @@ priv fn lower_maskmovdqu(mut em: Emitter, ins: x86_ir.DecodedInsn, is_vex: bool)
     let .Some(mi) = x86_interp.xmm16_index(ins.op(mask_idx).reg) else {
         return .Bailout(.UnsupportedOperand)
     }
+    let xras_saved = false
     if has_mem0 {
         let mem = ins.op(0u8).mem
         if validate_mem(ins, mem, false) is .Some(r) {
             return .Bailout(r)
         }
+        xras_saved = emit_xras_save(mut em)
         emit_eff_addr(mut em, mem, ins.addr_size_bits, ins.next_ip(), R_T5)
     } else {
         let is_a32 = !is_vex && ins.addr_size_bits == 32u8
+        xras_saved = emit_xras_save(mut em)
         emit_load_gpr64_idx(mut em, x86_cpu.GPR_RDI.to_u8(), R_T5)
         if is_a32 {
             em.a.mov_rr(false, R_T5, R_T5)
@@ -91,6 +94,7 @@ priv fn lower_maskmovdqu(mut em: Emitter, ins: x86_ir.DecodedInsn, is_vex: bool)
     em.a.v_umov_d(R_T1, V_T0, 1u32)
     em.a.v_umov_d(R_T2, V_T1, 1u32)
     emit_maskmov_8bytes(mut em, false)
+    emit_xras_restore(mut em, xras_saved)
     .Continue
 }
 
@@ -118,6 +122,7 @@ priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32)
             return .Bailout(r)
         }
         let use_tso = em_needs_load_tso(em, op2.mem, ins.addr_size_bits, ins.next_ip(), (lanes * elem_bytes).to_u64())
+        let xras_saved = emit_xras_save(mut em)
         emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_T5)
         let vm_lo = emit_read_xmm128_reg(mut em, m, V_T2)
         em.a.v_mov(V_T2, vm_lo)
@@ -143,6 +148,7 @@ priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32)
             em.a.v_ins_elem(elem_lg, V_T4 + half, lane, R_T0)
             em.a.bind(skip)
         }
+        emit_xras_restore(mut em, xras_saved)
         emit_store_xmm128(mut em, d, V_T4)
         if is_256 {
             emit_store_ymm_hi_sync(mut em, d, V_T5)
@@ -160,6 +166,7 @@ priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32)
             return .Bailout(r)
         }
         let use_tso = em_needs_store_tso(em, op0.mem)
+        let xras_saved = emit_xras_save(mut em)
         emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_T5)
         let vm_lo = emit_read_xmm128_reg(mut em, m, V_T2)
         em.a.v_mov(V_T2, vm_lo)
@@ -184,6 +191,7 @@ priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32)
             emit_store_mem_tso(mut em, R_ADDR, elem_bits, R_T0, use_tso)
             em.a.bind(skip)
         }
+        emit_xras_restore(mut em, xras_saved)
         return .Continue
     }
 
@@ -289,6 +297,7 @@ priv fn lower_vgather(
     }
 
     // Precompute `base + disp` in `R_T5` (32-bit wrapped when `is_a32`).
+    let xras_saved = emit_xras_save(mut em)
     if !mem.base.is_none() {
         emit_load_gpr(mut em, mem.base, R_T5)
         if mem.disp != 0i64 {
@@ -323,7 +332,8 @@ priv fn lower_vgather(
         em.a.v_ins_elem(elem_lg, V_T4 + half, lane, R_T0)
         em.a.bind(skip)
     }
-    if em.opts.tso {
+    emit_xras_restore(mut em, xras_saved)
+    if em_needs_plain_tso(em) {
         em.a.dmb_ishld()
     }
 

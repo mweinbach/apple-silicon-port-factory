@@ -123,8 +123,8 @@ priv fn p2_compile_pinned(bytes: [u8], opts: JitOptions, live_out: u8) -> Compil
 
 test "p2 ldapur stlur imm9 folding boundaries indexed gs page4k and lrcpc2 byte" {
     let pb = emit_pinned_stub_bank_words(0x1_0000_0000u64)?
-    assert pb.words.len() == 251u64
-    assert FAST_THUNK_COUNT == 39u64
+    assert pb.words.len() == 253u64
+    assert FAST_THUNK_COUNT == 40u64
 
     let pin = JitOptions.new_pinned()
     let lse2 = pin
@@ -174,9 +174,12 @@ test "p2 ldapur stlur imm9 folding boundaries indexed gs page4k and lrcpc2 byte"
     let ld_idx_big = p2_compile_pinned([0x48u8, 0x8Bu8, 0x84u8, 0xD1u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8], lse2, 0u8)?
     assert ld_idx.block.aot_words.len() + 1u64 == ld_idx_big.block.aot_words.len()
 
-    // `mov rax, gs:[0x58]` -> `ldr x6, [x15, #O_TEB]` + `ldapur x19, [x6, #0x58]`.
+    // `mov rax, gs:[0x58]` (immutable/thread-private TEB header) -> `ldr x6, [x15, #O_TEB]` + plain `ldr x19, [x6, #0x58]`.
     let ld_gs = p2_compile_pinned([0x65u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x58u8, 0x00u8, 0x00u8, 0x00u8], lse2, 0u8)?
-    assert ld_gs.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 64u32, hg(0u8), R_ADDR, 0x58i32) }
+    assert ld_gs.block.aot_words[1u64] == a64_single_word() { mut a => a.ldst_ui(true, 64u32, hg(0u8), R_ADDR, 0x58u32) }
+    // Non-header `mov rax, gs:[0x68]` keeps `ldapur x19, [x6, #0x68]` under `lse2_tso`.
+    let ld_gs_mut = p2_compile_pinned([0x65u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x68u8, 0x00u8, 0x00u8, 0x00u8], lse2, 0u8)?
+    assert ld_gs_mut.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 64u32, hg(0u8), R_ADDR, 0x68i32) }
 
     // 8-bit `mov al, [rcx + 5]` / `mov [rcx + 5], al` folds with `CPU_FEAT_LRCPC2` even when `lse2_tso = false`,
     // and stays on `ldaprb` when `cpu_feats == 0 && !lse2_tso`.

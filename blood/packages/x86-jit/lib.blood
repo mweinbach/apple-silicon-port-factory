@@ -281,6 +281,10 @@ pub struct JitOptions {
     /// (`JIT_OPT_ATOMIC = 1`, `JIT_OPT_PLAIN = 2`, `JIT_OPT_SHUFFLE = 4`,
     /// `JIT_OPT_IC = 8`). Defaults to `0` so existing codegen stays unchanged.
     pub jit_opt: u32 = 0u32
+    /// Opt-in PE `IMAGE_LOAD_CONFIG_DIRECTORY64.VolatileMetadataPointer` TSO elision
+    /// (mirrors `PORT_JIT_VOLATILE_META`; defaults to `false` so existing codegen and
+    /// AOT cache keys stay unchanged unless opted in).
+    pub volatile_meta: bool = false
 }
 
 pub fn JitOptions.with_jit_opt(opts: JitOptions, mask: u32) -> JitOptions {
@@ -945,6 +949,20 @@ priv fn compile_block_outcome_impl_ro(
     stub_opts: StubCompileOptions,
     ro_bytes: [u8],
 ) -> CompileStubOutcome fails { JitError } {
+    compile_block_outcome_impl_ro_vol(insns, opts, exit_live_flags, stub_opts, ro_bytes, 0u64, 0u64, [], [])?
+}
+
+priv fn compile_block_outcome_impl_ro_vol(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> CompileStubOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
@@ -952,7 +970,7 @@ priv fn compile_block_outcome_impl_ro(
         fail .EmptyBlock
     }
     if opts.opt_region {
-        return compile_single_block_opt_entry_ro(insns, opts, exit_live_flags, stub_opts, ro_bytes)?
+        return compile_single_block_opt_entry_ro_vol(insns, opts, exit_live_flags, stub_opts, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)?
     }
 
     let ro_folds = collect_ro_folds_insns(insns, opts, ro_bytes)
@@ -975,6 +993,7 @@ priv fn compile_block_outcome_impl_ro(
         )
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = stub_opts
+        em_init_vol_tso(mut em, cur_slice, vol_base, vol_end, vol_ranges, vol_access)
         if !ro_folds.is_empty() {
             em.ro_folds = ro_folds.clone()
         }
@@ -1049,6 +1068,7 @@ priv fn compile_block_outcome_impl_ro(
                     std.u32.MAX - guest_bytes,
                     rsp_alias_mask,
                     !opts.tso,
+                    true,
                 ) is .Some((p_cnt, p_bytes, p_nxt)) {
                     let pk: u64 = 0u64
                     while pk < p_cnt.to_u64() {
@@ -1223,11 +1243,12 @@ pub fn emit_block_with_stubs(
                     return
                 }
                 let target = bank.addr_for(site.kind)
+                let is_bl = patched[off] == A64_BL_SELF
                 let .Some(bword) = encode_chain_branch(base + off * 4u64, target) else {
                     patch_err = .Some(.BranchOutOfRange)
                     return
                 }
-                patched[off] = bword
+                patched[off] = if is_bl { bword | 0x8000_0000u32 } else { bword }
             }
             for w in patched {
                 asm.emit(w)
@@ -1285,11 +1306,12 @@ pub fn emit_block_with_pinned_stubs(
                     return
                 }
                 let target = bank.addr_for(site.kind)
+                let is_bl = patched[off] == A64_BL_SELF
                 let .Some(bword) = encode_chain_branch(base + off * 4u64, target) else {
                     patch_err = .Some(.BranchOutOfRange)
                     return
                 }
-                patched[off] = bword
+                patched[off] = if is_bl { bword | 0x8000_0000u32 } else { bword }
             }
             for w in patched {
                 asm.emit(w)
@@ -1447,6 +1469,7 @@ priv fn lower_one_insn(
     if done_count > 0u32 && ins.ip != expected_rip {
         return .Bailout(.NonContiguousInsn { expected: expected_rip, actual: ins.ip })
     }
+    em_set_vol_tso_for_ip(mut em, ins.ip)
     if ins.is_valid()
         && ins.len != 0u8
         && (ins.flags & x86_ir.InsnFlags.VEX) != 0u32

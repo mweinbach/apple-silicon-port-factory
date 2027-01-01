@@ -286,14 +286,14 @@ priv fn lookup_k32_child_info_nonblock(
         return (true, .None)
     }
     with_k32_slot(h) { mut slot =>
-        let .Some(k32) = slot else { return (false, .None) }
+        if slot.is_empty() { return (false, .None) }
         if allow_proc {
-            if k32.child_process_info(raw_h) is .Some(ci) {
+            if slot[0].child_process_info(raw_h) is .Some(ci) {
                 return (true, .Some(ci))
             }
         }
         if allow_thr {
-            if k32.child_thread_info(raw_h) is .Some(ci) {
+            if slot[0].child_thread_info(raw_h) is .Some(ci) {
                 return (true, .Some(ci))
             }
         }
@@ -343,7 +343,7 @@ priv fn poll_child_host_id(
     h: RunnerHandle,
     host_handle_id: u64,
     wake_h: u64,
-) -> (bool, u32) needs { port_wave_abi.WaveHostSys, std.sys.Fs } {
+) -> (bool, u32) needs { port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
     let (already_exited, cur_code, os_pid, exit_file, suspended): (bool, u32, i32, str, bool) = with_meta(h) { mut m =>
         match m.child_procs.get_view(host_handle_id) {
             .Some(ent) => (ent.exited, ent.exit_code, ent.os_pid, ent.exit_file.clone(), ent.suspended)
@@ -392,7 +392,7 @@ priv fn poll_child_host_id(
 priv fn probe_child_wait(
     h: RunnerHandle,
     raw_h: u64,
-) -> ChildWaitProbe needs { port_wave_abi.WaveHostSys, std.sys.Fs } {
+) -> ChildWaitProbe needs { port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
     let (ok, info_opt) = lookup_k32_child_info_nonblock(h, raw_h, true, true)
     if !ok { return .SlotBusy }
     let .Some(ci) = info_opt else { return .NotChild }

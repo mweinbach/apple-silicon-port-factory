@@ -102,7 +102,7 @@ priv fn apply_emulated_render_state(
         dev, cl.state.dsv, "graphics-emulated", snap.pso_raw, snap.cache_key,
         snap.dsv_format, snap.ds_desc, snap.sample_count,
     )?
-    let re = ensure_render_encoder(dev, mut cl, snap.sample_count)?
+    let re = ensure_render_encoder(dev, mut cl, snap.sample_count, 3u8)?
     let pass_w = cl.enc.pass_width
     let pass_h = cl.enc.pass_height
     let dirty = cl.state.dirty
@@ -212,6 +212,8 @@ priv fn apply_emulated_render_state(
     cl.enc.dirty_vb_mask |= 1u32
     cl.enc.gfx_arg_table_bound = false
     cl.enc.mesh_arg_table_bound = true
+    sync_render_uav_if_needed(re, mut cl.enc, snap.uses_uav, snap.writes_uav_tex, snap.writes_uav_buf)
+    sync_render_pre_raster_if_needed(re, mut cl.enc, true, true, true)
     .Some(re)
 }
 
@@ -340,6 +342,7 @@ priv fn draw_geometry_emulated(
     let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, first_info_va, vbs_va, prepass_read_va)? else {
         return
     }
+    sync_render_uav_if_needed(re, mut cl.enc, true, true, true)
     let one = port_metal4.Size3 { x: 1u32, y: 1u32, z: 1u32 }
     if prepare_va.is_some() {
         let prep_tg = port_metal4.Size3 { x: d3d12_pipeline.GS_ASSEMBLY_THREADS, y: 1u32, z: 1u32 }
@@ -427,6 +430,7 @@ priv fn draw_tessellation_emulated(
     let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, info_va, vbs_va, 0u64)? else {
         return
     }
+    sync_render_uav_if_needed(re, mut cl.enc, true, true, true)
     let grid = if emu.has_gs {
         let batches = div_ceil_u32(TESS_MAX_PRIMITIVES * std.num.max(emu.gs_instance_count, 1u32), TESS_GROUPS_PER_OBJECT)
         port_metal4.Size3 { x: batches, y: obj_tg_count_x, z: instances }
@@ -617,8 +621,7 @@ priv fn run_gs_vs_prepass(
     let tg = d3d12_pipeline.GS_PREPASS_THREADS
     let gx = div_ceil_u32(vert_count, tg)
     ce.dispatch_threadgroups(gx, instances, 1u32, tg, 1u32, 1u32)
-    cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
-    cl.enc.unbarriered_dispatch = true
+    note_compute_written(mut cl.enc, port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT)
     cl.enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
     cl.enc.cs_arg_table_bound = false
     cl.enc.has_unreplayable_ext = true

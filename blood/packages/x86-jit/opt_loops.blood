@@ -538,6 +538,7 @@ priv fn emit_loop_body_copy_with_trace(
             pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, i.to_u32(), fs_before)
         }
     }
+    emit_flush_ymm_dirty(mut em)
     true
 }
 
@@ -564,6 +565,22 @@ priv fn compile_counted_loop_with_trace_ro(
     mut trace: PcTraceLog,
     ro_bytes: [u8],
 ) -> Option<CompiledRegion> {
+    compile_counted_loop_with_trace_ro_vol(insns, plan, opts, exit_live_flags, stub_opts, mut trace, ro_bytes, 0u64, 0u64, [], [])
+}
+
+priv fn compile_counted_loop_with_trace_ro_vol(
+    insns: [x86_ir.DecodedInsn],
+    plan: CountedLoopPlan,
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> Option<CompiledRegion> {
     let n = plan.insn_count.to_u64()
     if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() || n > opts.max_insns.to_u64() {
         return .None
@@ -589,6 +606,7 @@ priv fn compile_counted_loop_with_trace_ro(
     let em = emitter_new(entry_rip, opts)
     em.stub_opts = stub_opts
     em.ro_folds = collect_ro_folds_insns(insns[0u64..n], opts, ro_bytes)
+    em_init_vol_tso(mut em, insns[0u64..n], vol_base, vol_end, vol_ranges, vol_access)
     let is_pinned = opts.pin_regs
     if is_pinned {
         let (uses_xmm, _) = prescan_pinned_block(insns[0u64..n], n32)
@@ -968,6 +986,7 @@ priv fn compile_atomic_batch_loop_with_trace(
     emit_align_guard(mut em, R_ADDR, (mbits / 8u32).to_u64(), entry_rip, 0u32, .UnalignedAtomic)
     // Preserve `addr` in `R_T4` across batch loop (none of the instructions below clobber `R_T4`).
     em.a.mov_rr(true, R_T4, R_ADDR)
+    let xras_saved = emit_xras_save(mut em)
 
     let lp = em.a.pos()
     em.flags = flag_state_mem_all()
@@ -1027,11 +1046,15 @@ priv fn compile_atomic_batch_loop_with_trace(
     }
     em.flags = snap
     flush_and_clobber_nzcv(mut em, F_ALL)
+    if xras_saved {
+        em.a.ldr(64u32, PINNED_RAS_REG, PINNED_CPU_REG, O_RAS)
+    }
     emit_static_exit(mut em, entry_rip, .CondBranch, .CondTaken)
 
     em.a.bind(fall_br)
     em.flags = snap
     flush_and_clobber_nzcv(mut em, exit_mask)
+    emit_xras_restore(mut em, xras_saved)
     emit_static_exit(mut em, fall_rip, .Fallthrough, .CondFallthrough)
 
     emit_epilogue_and_patch(mut em, n32)
@@ -1225,6 +1248,7 @@ priv fn compile_arith_series_loop_with_trace(
     if trace.enabled {
         pc_trace_reset(mut trace, entry_rip, em.a.pos(), em.budget_debited_at_entry, PC_TRACE_KIND_LOOP)
     }
+    let xras_saved = emit_xras_save(mut em)
 
     let lp = em.a.pos()
     em.flags = flag_state_mem_all()
@@ -1313,11 +1337,15 @@ priv fn compile_arith_series_loop_with_trace(
     }
     em.flags = snap
     flush_and_clobber_nzcv(mut em, F_ALL)
+    if xras_saved {
+        em.a.ldr(64u32, PINNED_RAS_REG, PINNED_CPU_REG, O_RAS)
+    }
     emit_static_exit(mut em, entry_rip, .CondBranch, .CondTaken)
 
     em.a.bind(fall_br)
     em.flags = snap
     flush_and_clobber_nzcv(mut em, exit_mask)
+    emit_xras_restore(mut em, xras_saved)
     emit_static_exit(mut em, fall_rip, .Fallthrough, .CondFallthrough)
     if trace.enabled {
         pc_trace_push(mut trace, lp, em.a.pos(), entry_rip, 0u32, flag_state_mem_all())

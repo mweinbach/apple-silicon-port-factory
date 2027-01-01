@@ -13,11 +13,11 @@
 namespace x86_jit_exec
 
 priv fn p2_read_cookie_ctx(st: JitExecState) -> u64 needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(st.inner) { slot =>
-        if !slot.stub_rt.is_allocated() {
+    std.sync.Shared.with_mutex(st.inner) { _jv =>
+        if !_jv[0].stub_rt.is_allocated() {
             0u64
         } else {
-            port_guest_mem.GuestMemSys.rd_u64(slot.stub_rt.ctx_addr() + x86_jit.STUB_CTX_OFF_FAST_PTR_COOKIE)
+            port_guest_mem.GuestMemSys.rd_u64(_jv[0].stub_rt.ctx_addr() + x86_jit.STUB_CTX_OFF_FAST_PTR_COOKIE)
         }
     }
 }
@@ -234,29 +234,29 @@ test "p2 jit exec set_fast_thunk_pointer_cookie dynamic and rw stub runtime" {
         st_rw.set_aot_only(true)
         st_rw.set_fast_thunk_pointer_cookie(cookie1)
         let obs_rw = st_rw.share()
-        std.sync.Shared.with_mutex(st_rw.inner) { mut slot =>
-            assert ensure_stub_rt_rw_locked(mut slot, enter_va).is_ok()
+        std.sync.Shared.with_mutex(st_rw.inner) { mut _jv =>
+            assert ensure_stub_rt_rw_locked(mut _jv[0], enter_va).is_ok()
         }
         assert p2_read_cookie_ctx(obs_rw) == cookie1
         st_rw.set_fast_thunk_pointer_cookie(cookie2)
-        std.sync.Shared.with_mutex(st_rw.inner) { mut slot =>
-            assert ensure_stub_rt_rw_locked(mut slot, enter_va).is_ok()
+        std.sync.Shared.with_mutex(st_rw.inner) { mut _jv =>
+            assert ensure_stub_rt_rw_locked(mut _jv[0], enter_va).is_ok()
         }
         assert p2_read_cookie_ctx(obs_rw) == cookie2
-        std.sync.Shared.with_mutex(st_rw.inner) { mut slot =>
-            destroy_stub_rt_locked(mut slot)
+        std.sync.Shared.with_mutex(st_rw.inner) { mut _jv =>
+            destroy_stub_rt_locked(mut _jv[0])
         }
         obs_rw.destroy()
         st_rw.destroy()
 
         let st_zero = JitExecState.new_tuned(0u32, 0u32)
         st_zero.set_aot_only(true)
-        std.sync.Shared.with_mutex(st_zero.inner) { mut slot =>
-            assert ensure_stub_rt_rw_locked(mut slot, enter_va).is_ok()
+        std.sync.Shared.with_mutex(st_zero.inner) { mut _jv =>
+            assert ensure_stub_rt_rw_locked(mut _jv[0], enter_va).is_ok()
         }
         assert p2_read_cookie_ctx(st_zero) == 0u64
-        std.sync.Shared.with_mutex(st_zero.inner) { mut slot =>
-            destroy_stub_rt_locked(mut slot)
+        std.sync.Shared.with_mutex(st_zero.inner) { mut _jv =>
+            destroy_stub_rt_locked(mut _jv[0])
         }
         st_zero.destroy()
     }

@@ -128,13 +128,18 @@ struct PendingStagedTimestamp {
 /// slice into their destination backing buffers via coalesced
 /// `CommandBuffer.resolve_counter_heap` calls.
 fn flush_staged_timestamps_in_place(
+    mut scratch: ScratchState,
+    mut cache: ClearPipelineCache,
     dev: d3d12_resources.D3d12Device,
     mut cl: GraphicsCommandList,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
     if cl.enc.pending_staged_ts.is_empty() { return }
-    flush_all_pending_clears(dev, mut cl)?
+    flush_all_pending_clears_cs(mut scratch, mut cache, dev, mut cl)?
     match cl.state.active_encoder {
-        .Render(_) => { cl.enc.enc_written_stages |= STAGE_MASK_RENDER }
+        .Render(_) => {
+            cl.enc.enc_written_stages |= STAGE_MASK_RENDER
+            cl.enc.stat_rp_break_ts += 1u64
+        }
         .Compute(_) => { cl.enc.enc_written_stages |= STAGE_MASK_COMPUTE }
         .None => {}
     }
@@ -200,12 +205,14 @@ pub fn CmdRuntime.flush_staged_timestamps(
     let res = try {
         require_open(rt.cmdlists.slots[idx].value)?
         match dev_res { .Ok(_) => {}, .Err(e) => fail e }
-        flush_staged_timestamps_in_place(dev, mut rt.cmdlists.slots[idx].value)?
+        flush_staged_timestamps_in_place(mut rt.scratch, mut rt.clear_cache, dev, mut rt.cmdlists.slots[idx].value)?
     }
     finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 priv fn alloc_staged_timestamp_slot(
+    mut scratch: ScratchState,
+    mut cache: ClearPipelineCache,
     dev: d3d12_resources.D3d12Device,
     mtl: port_metal4.Device,
     mut pool: TimestampScratchPool,
@@ -216,7 +223,7 @@ priv fn alloc_staged_timestamp_slot(
         .Some(_) => cl.enc.ts_scratch_cursor >= d3d12_resources.TS_SCRATCH_SLICE_LEN
     }
     if need_slice {
-        flush_staged_timestamps_in_place(dev, mut cl)?
+        flush_staged_timestamps_in_place(mut scratch, mut cache, dev, mut cl)?
         match pool.acquire_slice(mtl)? {
             .Some(sl) => {
                 cl.enc.ts_scratch_slices.push(sl.packed_id)
@@ -278,13 +285,13 @@ pub fn CmdRuntime.write_staged_timestamp(
             fail .InvalidArg { message: "staged timestamp backing buffer has null GPU address" }
         }
         let dst_gpu_va = checked_add_u64(base_va, dst_off, "staged timestamp GPU VA")?
-        let (heap, slot) = alloc_staged_timestamp_slot(dev, mtl, mut rt.ts_scratch, mut rt.cmdlists.slots[idx].value)?
+        let (heap, slot) = alloc_staged_timestamp_slot(mut rt.scratch, mut rt.clear_cache, dev, mtl, mut rt.ts_scratch, mut rt.cmdlists.slots[idx].value)?
         retain_aux_once(mut rt.cmdlists.slots[idx].value, backing_buf.handle())
         match rt.cmdlists.slots[idx].value.state.active_encoder {
             .Render(re) => {
                 try {
                     re.write_timestamp(
-                        port_metal4.TIMESTAMP_GRANULARITY_PRECISE,
+                        port_metal4.TIMESTAMP_GRANULARITY_RELAXED,
                         port_metal4.RENDER_STAGE_FRAGMENT,
                         heap,
                         slot,
@@ -295,7 +302,7 @@ pub fn CmdRuntime.write_staged_timestamp(
             }
             .Compute(ce) => {
                 try {
-                    ce.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, heap, slot)?
+                    ce.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_RELAXED, heap, slot)?
                 } catch { e => fail err_from_metal(e) }
                 rt.cmdlists.slots[idx].value.enc.enc_written_stages |= STAGE_MASK_COMPUTE
                 rt.cmdlists.slots[idx].value.enc.replay.push(.WriteTimestamp { target: 1u32, heap, index: slot })

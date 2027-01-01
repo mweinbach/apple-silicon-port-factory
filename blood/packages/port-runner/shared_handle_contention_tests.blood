@@ -1278,7 +1278,7 @@ test "shared_handle_contention_nt_slot_wait_and_notify_dir" {
                         }
                     }
                     assert (try ch_held.recv()).ok() == .Some(1u8)
-                    assert with_nt_slot(h) { mut s => s.is_none() }
+                    assert with_nt_slot(h) { mut s => s.is_empty() }
                     match step {
                         0u64 => {
                             assert with_nt_slot_mt(h) { nt => nt.handles.kind_of(hdir) } == .Some(.Some(.File))
@@ -1316,7 +1316,7 @@ test "shared_handle_contention_nt_slot_wait_and_notify_dir" {
             w26_dir_watch_on_close(h, hdir)
             while spawn_ch.try_recv().is_ok() {}
             mark_destroying(h)
-            let .Some(nt_end) = with_nt_slot(h) { mut s => std.mem.take(mut s) } else { assert false; return }
+            let .Some(nt_end) = with_nt_slot(h) { mut s => (try s.pop()).ok() } else { assert false; return }
             let t_d = std.sys.Clock.now()
             assert with_nt_slot_mt(h) { nt => nt.handles.handle_count() }.is_none()
             assert with_nt_slot_mut_mt(h) { mut nt => nt.handles.handle_count() }.is_none()
@@ -1467,7 +1467,7 @@ test "shared_handle_contention_k32_slot_wait" {
                         }
                     }
                     assert (try ch_held.recv()).ok() == .Some(1u8)
-                    assert with_k32_slot(h) { mut s => s.is_none() }
+                    assert with_k32_slot(h) { mut s => s.is_empty() }
                     match step {
                         0u64 => {
                             assert with_k32_slot_mt(h) { k => k.pinned_modules.contains(mod_base) } == .Some(true)
@@ -1495,7 +1495,7 @@ test "shared_handle_contention_k32_slot_wait" {
 
             // 4. Teardown (`mark_destroying`) returns `.None` immediately instead of blocking.
             mark_destroying(h)
-            let .Some(k32_end) = with_k32_slot(h) { mut s => std.mem.take(mut s) } else { assert false; return }
+            let .Some(k32_end) = with_k32_slot(h) { mut s => (try s.pop()).ok() } else { assert false; return }
             let t_d = std.sys.Clock.now()
             assert with_k32_slot_mt(h) { k => k.config.pid }.is_none()
             assert with_k32_slot_mut_mt(h) { mut k => k.pinned_modules.remove(mod_base) }.is_none()
@@ -1676,11 +1676,11 @@ test "shared_handle_contention_reg_slot_wait" {
                     port_guest_mem.GuestMemSys.wr_u64(hk_out_va, 0xDEADu64)
                     assert win32_crypt32_c.Crypt32CHost.reg_open_current_user(0x0002_0019u32, hk_out_va) == RUNNER_ERROR_BUSY
                     assert port_guest_mem.GuestMemSys.rd_u64(hk_out_va) == 0u64
-                    assert with_reg_slot(h) { mut s => s.is_none() }
+                    assert with_reg_slot(h) { mut s => s.is_empty() }
                     let rep_r = port_wave_abi.WaveHostRep.zero()
                     assert t4_sys_cert_op(t4_ctx, h, req_open_raw, mut rep_r) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                     assert t4_sys_cert_op(t4_ctx, h, req_override, mut rep_r) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
-                    assert with_reg_slot(h) { mut s => s.is_none() }
+                    assert with_reg_slot(h) { mut s => s.is_empty() }
                     assert std.u64.saturating_sub(std.sys.Clock.now(), t0) < 1_000_000_000u64
                     put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
                 } else {
@@ -1723,7 +1723,7 @@ test "shared_handle_contention_reg_slot_wait" {
                             }
                         }
                         assert (try ch_held.recv()).ok() == .Some(1u8)
-                        assert with_reg_slot(h) { mut s => s.is_none() }
+                        assert with_reg_slot(h) { mut s => s.is_empty() }
                         match step {
                             0u64 => {
                                 assert with_reg_slot_mt(h) { r =>
@@ -1795,7 +1795,7 @@ test "shared_handle_contention_reg_slot_wait" {
 
                 // 4. Teardown (`mark_destroying`) returns immediately without blocking or synthesizing state.
                 mark_destroying(h)
-                let .Some(reg_end) = with_reg_slot(h) { mut s => std.mem.take(mut s) } else { assert false; return }
+                let .Some(reg_end) = with_reg_slot(h) { mut s => (try s.pop()).ok() } else { assert false; return }
                 let t_d = std.sys.Clock.now()
                 assert with_reg_slot_mt(h) { r => shc_reg_read_dword(r, hk_seed, val_a_va, scratch_va) }.is_none()
                 assert with_reg_slot_mut_mt(h) { mut r => win32_registry.reg_close_key(mut r, hk_seed) }.is_none()
@@ -1805,7 +1805,7 @@ test "shared_handle_contention_reg_slot_wait" {
                 let rep_d = port_wave_abi.WaveHostRep.zero()
                 assert t4_sys_cert_op(t4_ctx, h, req_open_raw, mut rep_d) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                 assert t4_sys_cert_op(t4_ctx, h, req_override, mut rep_d) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
-                assert with_reg_slot(h) { mut s => s.is_none() }
+                assert with_reg_slot(h) { mut s => s.is_empty() }
                 put_slot_with(h, SLOT_REG, move reg_end) { ri, sg => put_slot_staged(ri.reg_state, sg) }
                 assert std.u64.saturating_sub(std.sys.Clock.now(), t_d) < 1_000_000_000u64
             }
@@ -1934,7 +1934,7 @@ test "shared_handle_contention_crt_slot_wait" {
                     }
                 }
                 assert (try ch_held.recv()).ok() == .Some(1u8)
-                assert with_crt_slot(h) { mut s => s.is_none() }
+                assert with_crt_slot(h) { mut s => s.is_empty() }
                 match step {
                     0u64 => {
                         assert with_crt_slot_mt(h) { c => win32_crt.crt_resolve_module_base(c, mod_a + 0x10u64) } == .Some(mod_a)
@@ -1958,7 +1958,7 @@ test "shared_handle_contention_crt_slot_wait" {
 
         // 4. Teardown (`mark_destroying`) returns `.None` immediately instead of blocking.
         mark_destroying(h)
-        let .Some(crt_end) = with_crt_slot(h) { mut s => std.mem.take(mut s) } else { assert false; return }
+        let .Some(crt_end) = with_crt_slot(h) { mut s => (try s.pop()).ok() } else { assert false; return }
         let t_d = std.sys.Clock.now()
         assert with_crt_slot_mt(h) { c => win32_crt.crt_resolve_module_base(c, mod_a + 0x10u64) }.is_none()
         assert with_crt_slot_mut_mt(h) { mut c =>

@@ -123,11 +123,69 @@ priv fn emit_mesh_group_params_and_ids(
     (total_threads, entry_ids)
 }
 
+priv fn is_mesh_local_index_val(
+    shader: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    vid: u64,
+    depth: u32,
+) -> bool {
+    if depth == 0u32 || vid >= defs.len() {
+        return false
+    }
+    let .Some((bi, ii)) = defs[vid] else { return false }
+    let inst = shader.blocks[bi].code[ii]
+    match inst.op {
+        .Dx { opcode: 96u32, .. } => true
+        .Dx { opcode: 95u32, .. } if !inst.args.is_empty()
+            && shader.threads[1] == 1u32
+            && shader.threads[2] == 1u32 =>
+        {
+            (try shader.uint(inst.args[0])) == .Ok(0u32)
+        }
+        .Memory(.Bitcast) if !inst.args.is_empty() => {
+            is_mesh_local_index_val(shader, defs, inst.args[0], depth - 1u32)
+        }
+        _ => false
+    }
+}
+
+priv fn mesh_output_can_be_direct(
+    shader: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    fields: [dxil_parse.MeshOutputField],
+    is_vert: bool,
+) -> bool {
+    let want_op = if is_vert { 171u32 } else { 172u32 }
+    for blk in shader.blocks {
+        for inst in blk.code {
+            let .Dx { opcode, .. } = inst.op else { continue }
+            if opcode != want_op { continue }
+            if inst.args.len() < 5u64 { return false }
+            let .Ok(row) = try shader.uint(inst.args[1]) else { return false }
+            let .Ok(elem_id) = try shader.uint(inst.args[0]) else { return false }
+            let .Ok((fidx, count)) = try dxil_parse.mesh_element(fields, elem_id) else { return false }
+            if row >= count { return false }
+            let ridx = fidx + row.to_u64()
+            if ridx >= fields.len() { return false }
+            let base_f = fields[fidx]
+            let row_f = fields[ridx]
+            if row_f.row.id != elem_id || row_f.row.width != base_f.row.width { return false }
+            if row_f.offset != base_f.offset + row * base_f.row.width { return false }
+            let .Ok(col) = try shader.uint(inst.args[2]) else { return false }
+            let w = if row_f.row.width <= 1u32 { 1u32 } else { row_f.row.width }
+            if col >= w { return false }
+            if !is_mesh_local_index_val(shader, defs, inst.args[4], 4u32) { return false }
+        }
+    }
+    true
+}
+
 priv fn emit_mesh_intrinsic(
     mut out: std.bytes.Bytes,
     shader: dxil_parse.Shader,
     inst: dxil_parse.Inst,
     op: u32,
+    mut st: EmitState,
 ) fails { EmitError } {
     let .Some(m) = shader.mesh else {
         fail .Invalid("mesh intrinsic outside amplification/mesh stage")
@@ -155,7 +213,12 @@ priv fn emit_mesh_intrinsic(
             if a.len() < 2u64 { fail .Invalid("setMeshOutputCounts expects 2 operands") }
             let vc = value_str(shader, a[0])?
             let pc = value_str(shader, a[1])?
-            out.push_str("  if (local_index == 0u) pf_counts = uint2($vc, $pc);\n")
+            if st.mesh_direct_counts {
+                out.push_str("  pf_counts = uint2($vc, $pc);\n")
+                out.push_str("  if (local_index == 0u) pf_out.set_primitive_count(pf_counts.y);\n")
+            } else {
+                out.push_str("  if (local_index == 0u) pf_counts = uint2($vc, $pc);\n")
+            }
         }
         169 => {
             let n = m.topology + 1u32
@@ -183,10 +246,40 @@ priv fn emit_mesh_intrinsic(
             let f = fields[fidx]
             let col = shader_uint(shader, a[2])?
             let offset = f.offset + col
-            let row_expr = value_str(shader, a[1])?
             let val_expr = value_str(shader, a[3])?
-            let idx_expr = value_str(shader, a[4])?
-            out.push_str("  $data[$idx_expr * ${words}u + $row_expr * ${f.row.width}u + ${offset}u] = as_type<uint>($val_expr);\n")
+            let is_direct = if is_vert { st.mesh_direct_vertex } else { st.mesh_direct_primitive }
+            if is_direct {
+                let row = shader_uint(shader, a[1])?
+                let rf = fields[fidx + row.to_u64()]
+                let target = if is_vert { "pf_lv" } else { "pf_lp" }
+                let dirty = if is_vert { "pf_lv_dirty" } else { "pf_lp_dirty" }
+                let ty_name = if is_vert { "PFVertex" } else { "PFPrimitive" }
+                let lane = if rf.row.width <= 1u32 { "" } else { "[$col]" }
+                let vty = shader_ty(shader, a[3])?
+                let val: str = if is_vert && rf.semantic == .Position {
+                    st.flags.need_pos_f32 = true
+                    if vty == dxil_parse.MIN_FLOAT && st.native_half {
+                        "pf_pos_f32(float($val_expr))"
+                    } else {
+                        "pf_pos_f32(as_type<float>($val_expr))"
+                    }
+                } else {
+                    let sc = mesh_field_scalar(rf)
+                    if sc == "bool" {
+                        if vty == dxil_parse.BOOL { val_expr } else { "(as_type<uint>($val_expr) != 0u)" }
+                    } else if vty == dxil_parse.MIN_FLOAT && st.native_half {
+                        "as_type<$sc>(float($val_expr))"
+                    } else {
+                        "as_type<$sc>($val_expr)"
+                    }
+                }
+                out.push_str("  $target.${ty_name}_${rf.offset}$lane = $val;\n")
+                out.push_str("  $dirty = true;\n")
+            } else {
+                let row_expr = value_str(shader, a[1])?
+                let idx_expr = value_str(shader, a[4])?
+                out.push_str("  $data[$idx_expr * ${words}u + $row_expr * ${f.row.width}u + ${offset}u] = as_type<uint>($val_expr);\n")
+            }
         }
         _ => fail .Invalid("unexpected mesh intrinsic $op")
     }
@@ -319,9 +412,22 @@ priv fn emit_mesh_stage(
     }
     let vertex_words = m.vertex_words.to_u64() * m.max_vertices.to_u64()
     let primitive_words = m.primitive_words.to_u64() * m.max_primitives.to_u64()
-    if (plan.memory.shared_words + vertex_words + primitive_words) * 4u64 + 8u64 > 32768u64 {
+    let allow_direct = cfg.profile == .Compat && !shader.disable_optimizations
+    let defs: Vec<Option<(u64, u64)>> = if allow_direct { build_def_sites(shader) } else { [] }
+    let direct_v = allow_direct && vertex_words != 0u64 && mesh_output_can_be_direct(shader, defs.view_of(), m.vertices, true)
+    let direct_p = allow_direct && primitive_words != 0u64 && mesh_output_can_be_direct(shader, defs.view_of(), m.primitives, false)
+    let need_tg_v = vertex_words != 0u64 && !direct_v
+    let need_tg_p = primitive_words != 0u64 && !direct_p
+    let direct_counts = allow_direct && !need_tg_v && !need_tg_p
+    let tg_v_words = if need_tg_v { vertex_words } else { 0u64 }
+    let tg_p_words = if need_tg_p { primitive_words } else { 0u64 }
+    let tg_cnt_bytes = if direct_counts { 0u64 } else { 8u64 }
+    if (plan.memory.shared_words + tg_v_words + tg_p_words) * 4u64 + tg_cnt_bytes > 32768u64 {
         fail .Unsupported("mesh output staging exceeds Metal threadgroup memory")
     }
+    st.mesh_direct_vertex = direct_v
+    st.mesh_direct_primitive = direct_p
+    st.mesh_direct_counts = direct_counts
     emit_mesh_outputs_decl(mut out, m.vertices, "PFVertex")
     let prim_ty: str = if m.primitives.is_empty() {
         "void"
@@ -361,24 +467,49 @@ priv fn emit_mesh_stage(
     if plan.memory.payload is .Some((pid, _)) {
         out.push_str("  const object_data uint* pf_mem$pid = pf_payload.words;\n")
     }
-    out.push_str("  threadgroup uint2 pf_counts;\n")
-    out.push_str("  if (local_index == 0u) pf_counts = uint2(0u);\n")
-    if vertex_words != 0u64 {
+    if direct_counts {
+        out.push_str("  uint2 pf_counts = uint2(0u);\n")
+    } else {
+        out.push_str("  threadgroup uint2 pf_counts;\n")
+        out.push_str("  if (local_index == 0u) pf_counts = uint2(0u);\n")
+    }
+    if direct_v {
+        out.push_str("  PFVertex pf_lv = {};\n")
+        out.push_str("  bool pf_lv_dirty = false;\n")
+    } else if vertex_words != 0u64 {
         out.push_str("  threadgroup uint pf_v[$vertex_words];\n")
         out.push_str("  for (uint j = local_index; j < ${vertex_words}u; j += ${stride}u) pf_v[j] = 0u;\n")
     }
-    if primitive_words != 0u64 {
+    if direct_p {
+        out.push_str("  PFPrimitive pf_lp = {};\n")
+        out.push_str("  bool pf_lp_dirty = false;\n")
+    } else if primitive_words != 0u64 {
         out.push_str("  threadgroup uint pf_p[$primitive_words];\n")
         out.push_str("  for (uint j = local_index; j < ${primitive_words}u; j += ${stride}u) pf_p[j] = 0u;\n")
     }
-    out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    if !direct_counts {
+        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    }
     out.push_str("  [&]() __attribute__((always_inline)) {\n")
     out.push_bytes(body_buf.view_of())
     out.push_str("  }();\n")
-    out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
-    emit_mesh_outputs_export(mut out, m.vertices, m.vertex_words, true, stride, mut st)
-    emit_mesh_outputs_export(mut out, m.primitives, m.primitive_words, false, stride, mut st)
-    out.push_str("  if (local_index == 0u) pf_out.set_primitive_count(pf_counts.y);\n}\n")
+    if !direct_counts {
+        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    }
+    if direct_v {
+        out.push_str("  if (pf_lv_dirty && local_index < pf_counts.x && local_index < ${m.max_vertices}u) pf_out.set_vertex(local_index, pf_lv);\n")
+    } else {
+        emit_mesh_outputs_export(mut out, m.vertices, m.vertex_words, true, stride, mut st)
+    }
+    if direct_p {
+        out.push_str("  if (pf_lp_dirty && local_index < pf_counts.y && local_index < ${m.max_primitives}u) pf_out.set_primitive(local_index, pf_lp);\n")
+    } else {
+        emit_mesh_outputs_export(mut out, m.primitives, m.primitive_words, false, stride, mut st)
+    }
+    if !direct_counts {
+        out.push_str("  if (local_index == 0u) pf_out.set_primitive_count(pf_counts.y);\n")
+    }
+    out.push_str("}\n")
     shader_types.StageInfo.Mesh {
         max_vertex_output_count: m.max_vertices
         max_primitive_output_count: m.max_primitives
@@ -458,6 +589,8 @@ priv fn mark_plan_and_double_flags(
 
 priv fn merge_helper_flags(mut dst: HelperFlags, src: HelperFlags) {
     dst.need_buf_rw = dst.need_buf_rw || src.need_buf_rw
+    dst.need_buf_rw_vec = dst.need_buf_rw_vec || src.need_buf_rw_vec
+    dst.need_buf_rw_raw = dst.need_buf_rw_raw || src.need_buf_rw_raw
     dst.need_buf_rw_a2 = dst.need_buf_rw_a2 || src.need_buf_rw_a2
     dst.need_residency = dst.need_residency || src.need_residency
     dst.need_pos_f32 = dst.need_pos_f32 || src.need_pos_f32

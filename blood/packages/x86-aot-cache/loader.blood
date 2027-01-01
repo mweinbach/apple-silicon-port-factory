@@ -16,7 +16,19 @@ priv const ARM64_BR_X16: u32 = 0xD61F_0200u32
 priv const ARM64_DMB_ISHLD: u32 = 0xD503_39BFu32
 priv const ARM64_DMB_ISHST: u32 = 0xD503_3ABFu32
 priv const FAR_ISLAND_BYTES: u64 = 16u64
+/// Larger per-bank far-branch island slab (`4 MiB` = `262,144` unique 16-byte
+/// `ldr x16, .+8; br x16; .quad` targets) used for multi-bank images `>= 16 MiB`
+/// so large binaries (`> 8,192` unique `> ±128 MiB` cross-bank targets per bank)
+/// stay in AOT instead of falling back to `stub_exit` on every call.
+priv const AOT_FAR_SLAB_MULTI: u64 = 4u64 << 20
+priv const AOT_FAR_SLAB_MULTI_MIN_WORDS: u64 = 4u64 << 20
 priv const AOT_LSE2_TAIL_BYTES: u64 = 65_536u64
+/// Larger per-bank LSE2 unaligned-trap patch slab (`2 MiB` = `131,072` 16-byte
+/// exact-TSO islands) for images `>= 4 MiB` (`1 Mi` words) so dense banks packed
+/// up to `AOT_BANK_SPAN` (`112 MiB`) never exhaust the `64 KiB` (`4,096`-island)
+/// default and fall into repeated `SIGBUS` emulation.
+priv const AOT_LSE2_TAIL_LARGE: u64 = 2u64 << 20
+priv const AOT_LSE2_TAIL_LARGE_MIN_WORDS: u64 = 1u64 << 20
 priv const CODE_COPY_CHUNK_WORDS: u64 = 65_536u64
 priv const GUEST_HASH_DOMAIN: u64 = 0x4755_4553_5442_4C4Bu64 // "GUESTBLK"
 
@@ -973,7 +985,20 @@ priv fn load_image_impl(
 
     let bank_count = img.bank_count()
     let want_far_slabs = is_pinned || bank_count > 1u64 || opts.force_far_links
+    let total_code_words = std.num.max(img.code.len(), img.code_words_len)
+    let far_slab_cap: u64 = if bank_count > 1u64 && total_code_words >= AOT_FAR_SLAB_MULTI_MIN_WORDS {
+        AOT_FAR_SLAB_MULTI
+    } else {
+        aot_format.AOT_FAR_SLAB
+    }
     let want_lse2_slabs = aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_LSE2_TRAP)
+    let lse2_slab_cap: u64 = if !want_lse2_slabs {
+        0u64
+    } else if total_code_words >= AOT_LSE2_TAIL_LARGE_MIN_WORDS {
+        AOT_LSE2_TAIL_LARGE
+    } else {
+        AOT_LSE2_TAIL_BYTES
+    }
     let bank_flat_offs: Vec<u32> = Vec.with_capacity(bank_count)
     let bank_ends: Vec<u64> = Vec.with_capacity(bank_count)
     let bank_rt_offs: Vec<u64> = Vec.with_capacity(bank_count)
@@ -996,28 +1021,46 @@ priv fn load_image_impl(
         bank_shifts.push(shift)
         let after_bank = checked_add_u64_err(rt_off, bank_len)?
         let far_lo = try { port_bytes.align_up_u64(after_bank, 16u64)? } catch { _ => fail .AddressOverflow }
-        let far_hi = checked_add_u64_err(far_lo, aot_format.AOT_FAR_SLAB)?
-        let far_len: u64 = if want_far_slabs
-            && far_hi > rt_off
-            && far_hi - rt_off <= aot_format.AOT_BANK_MAX_REACH
-        {
+        let used_in_bank = far_lo - rt_off
+        let reach_for_far: u64 = if aot_format.AOT_BANK_MAX_REACH > used_in_bank + lse2_slab_cap {
+            aot_format.AOT_BANK_MAX_REACH - used_in_bank - lse2_slab_cap
+        } else if aot_format.AOT_BANK_MAX_REACH > used_in_bank + AOT_LSE2_TAIL_BYTES {
+            aot_format.AOT_BANK_MAX_REACH - used_in_bank - AOT_LSE2_TAIL_BYTES
+        } else {
+            0u64
+        }
+        let reach_aligned = reach_for_far - (reach_for_far % FAR_ISLAND_BYTES)
+        let far_want = std.num.min(far_slab_cap, reach_aligned)
+        let far_len: u64 = if !want_far_slabs || far_lo <= rt_off {
+            0u64
+        } else if far_want > 0u64 {
+            far_want
+        } else if aot_format.AOT_BANK_MAX_REACH >= used_in_bank + aot_format.AOT_FAR_SLAB {
             aot_format.AOT_FAR_SLAB
         } else {
             0u64
         }
+        let far_hi = checked_add_u64_err(far_lo, far_len)?
         far_plans.push(FarSlabPlan { lo_off: far_lo, len: far_len, used: 0u64, islands: Map.new() })
         let after_far = if far_len > 0u64 { far_hi } else { after_bank }
         let lse2_lo = try { port_bytes.align_up_u64(after_far, 16u64)? } catch { _ => fail .AddressOverflow }
-        let lse2_hi = checked_add_u64_err(lse2_lo, AOT_LSE2_TAIL_BYTES)?
-        let lse2_len: u64 = if want_lse2_slabs
+        let lse2_avail: u64 = if want_lse2_slabs
             && bank_len > aot_format.AOT_STUBS_BYTES
-            && lse2_hi > rt_off
-            && lse2_hi - rt_off <= aot_format.AOT_BANK_MAX_REACH
+            && lse2_lo > rt_off
+            && aot_format.AOT_BANK_MAX_REACH > lse2_lo - rt_off
         {
-            AOT_LSE2_TAIL_BYTES
+            aot_format.AOT_BANK_MAX_REACH - (lse2_lo - rt_off)
         } else {
             0u64
         }
+        let lse2_len: u64 = if lse2_avail >= lse2_slab_cap {
+            lse2_slab_cap
+        } else if lse2_avail >= AOT_LSE2_TAIL_BYTES {
+            lse2_avail - (lse2_avail % FAR_ISLAND_BYTES)
+        } else {
+            0u64
+        }
+        let lse2_hi = checked_add_u64_err(lse2_lo, lse2_len)?
         lse2_lo_offs.push(lse2_lo)
         lse2_lens.push(lse2_len)
         cursor = if lse2_len > 0u64 { lse2_hi } else { after_far }
@@ -2001,6 +2044,25 @@ pub fn LoadedAot.destroy(
     }
 }
 
+priv fn loaded_aot_temp_ras_rt(
+    loaded: LoadedAot,
+    cpu_table: u64,
+) -> x86_jit.StubRuntime needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if !loaded.is_pinned_val || cpu_table != 0u64 {
+        return x86_jit.StubRuntime.empty()
+    }
+    let rt = try {
+        x86_jit.StubRuntime.new(x86_jit.StubRuntimeConfig { enable_ic: false, enable_ras: true, jit_sets: 0u64 })?
+    } catch {
+        e => fail .Jit(e)
+    }
+    let pb = loaded.pinned_stub_bank(0u64)
+    if pb.base != 0u64 {
+        rt.bind_pinned_bank(pb)
+    }
+    rt
+}
+
 /// Execute the single loaded block at `guest_rip` (following any patched direct-branch
 /// chains up to `budget`) using a caller-supplied 16-byte-aligned RW `cpu_buf_addr`.
 pub fn LoadedAot.exec_block_with_buf(
@@ -2015,6 +2077,15 @@ pub fn LoadedAot.exec_block_with_buf(
     }
     let .Some(host_addr) = loaded.lookup(guest_rip) else {
         fail .BlockNotFound { rip: guest_rip }
+    }
+    let tmp_rt = loaded_aot_temp_ras_rt(loaded, cpu.jx.table)?
+    let saved_table = cpu.jx.table
+    if tmp_rt.is_allocated() {
+        cpu.jx.table = tmp_rt.ctx_addr()
+    }
+    defer {
+        cpu.jx.table = saved_table
+        tmp_rt.destroy()
     }
     try {
         if loaded.is_pinned_val {
@@ -2090,6 +2161,15 @@ pub fn LoadedAot.run(
     defer {
         let _ = try port_guest_mem.vm_free(cpu_buf, len)
     }
+    let tmp_rt = loaded_aot_temp_ras_rt(loaded, cpu.jx.table)?
+    let saved_table = cpu.jx.table
+    if tmp_rt.is_allocated() {
+        cpu.jx.table = tmp_rt.ctx_addr()
+    }
+    defer {
+        cpu.jx.table = saved_table
+        tmp_rt.destroy()
+    }
     let out = AotRunResult {}
     loop {
         if cpu.rip == return_sentinel {
@@ -2155,6 +2235,15 @@ pub fn LoadedAot.run_with_interp(
     }
     defer {
         let _ = try port_guest_mem.vm_free(cpu_buf, len)
+    }
+    let tmp_rt = loaded_aot_temp_ras_rt(loaded, cpu.jx.table)?
+    let saved_table = cpu.jx.table
+    if tmp_rt.is_allocated() {
+        cpu.jx.table = tmp_rt.ctx_addr()
+    }
+    defer {
+        cpu.jx.table = saved_table
+        tmp_rt.destroy()
     }
     let out = AotRunResult {}
     loop {

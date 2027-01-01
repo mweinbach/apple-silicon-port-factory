@@ -89,9 +89,25 @@ pub fn CmdRuntime.reset_command_allocator(
         fail .InvalidCall { message: "cannot reset command allocator while an open command list is recording into it" }
     }
     if alloc.in_flight_count > 0u64 {
-        let fval = alloc.in_flight_fence_val
-        rt.allocators.put_back(id.index(), move alloc)
-        fail .InvalidCall { message: "cannot reset command allocator while GPU work (fence $fval) is still in flight" }
+        let qid_opt = alloc.in_flight_queue
+        if qid_opt is .Some(qid) {
+            rt.allocators.put_back(id.index(), move alloc)
+            rt.flush_queue(qid)
+            let _ = rt.reap_completed()
+            let .Some(alloc2) = rt.allocators.take(id.index(), id.generation()) else {
+                fail .StaleHandle { kind: "AllocatorId", raw: id.to_raw() }
+            }
+            alloc = move alloc2
+            if alloc.open_cmdlist.is_some() {
+                rt.allocators.put_back(id.index(), move alloc)
+                fail .InvalidCall { message: "cannot reset command allocator while an open command list is recording into it" }
+            }
+        }
+        if alloc.in_flight_count > 0u64 {
+            let fval = alloc.in_flight_fence_val
+            rt.allocators.put_back(id.index(), move alloc)
+            fail .InvalidCall { message: "cannot reset command allocator while GPU work (fence $fval) is still in flight" }
+        }
     }
     alloc.mtl.reset()
     alloc.in_flight_queue = .None

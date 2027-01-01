@@ -14,6 +14,11 @@ namespace win32_d3d12_com
 // ---------------------------------------------------------------------------
 
 priv fn resolve_device(st: D3d12ComState, this_va: u64) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
+    if !st.destroyed && this_va != 0 && this_va == st.device_va && !st.device_handle.is_null()
+        && port_guest_mem.GuestMemSys.rd_u64(this_va + 8) == st.device_handle.to_raw()
+    {
+        return .Some(st.device_handle)
+    }
     let .Some(h) = st.resolve_handle(this_va) else { return .None }
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => if e.payload is .Device(_) { .Some(h) } else { .None }
@@ -228,8 +233,8 @@ priv fn lookup_root_sig_desc_opt(
     lookup_root_sig_desc_by_id(psos, rs_id_opt)
 }
 
-fn pso_support_icb(dev: d3d12_resources.D3d12Device) -> bool {
-    !((try dev.shader_validation()).ok() ?? true)
+fn pso_support_icb(_dev: d3d12_resources.D3d12Device) -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +604,7 @@ pub fn device_prepare_graphics_pso(
         sample_count
         support_icb
         pso_opt_v2: st.pso_opt_v2
+        compile_opts: st.shader_compile_opts
     }
     let key = pso_desc.cache_key()
     let .Some(hit_res) = with_backend_mut(mut st.backend, { mut be =>
@@ -754,6 +760,7 @@ pub fn device_prepare_compute_pso(
         shader: move cs
         root_signature: move rs_desc
         support_icb
+        compile_opts: st.shader_compile_opts
     }
     let key = pso_desc.cache_key()
     let .Some(hit_res) = with_backend_mut(mut st.backend, { mut be =>
@@ -1114,6 +1121,9 @@ pub fn device_create_cbv(
     }
     let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
         let res = try be.dev.create_cbv(desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        if res.is_ok() {
+            be.dev.sync_d3d_cs_uav_at(dest_ptr)
+        }
         res
     }) else { return }
     if st.trace_enabled {
@@ -1150,6 +1160,9 @@ pub fn device_create_srv(
     }
     let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
         let res = try be.dev.create_srv(res_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        if res.is_ok() {
+            be.dev.sync_d3d_cs_uav_at(dest_ptr)
+        }
         res
     }) else { return }
     if st.trace_enabled { trace_emit_srv(mut st, res_va, desc_va, dest_ptr) }
@@ -1209,6 +1222,9 @@ pub fn device_create_uav(
     }
     let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
         let res = try be.dev.create_uav(res_opt, ctr_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        if res.is_ok() {
+            be.dev.sync_d3d_cs_uav_at(dest_ptr)
+        }
         res
     }) else { return }
     if st.uav_track_enabled && res.is_ok() {
@@ -1819,6 +1835,12 @@ pub fn device_create_fence(
         .None => return DXGI_ERROR_DEVICE_REMOVED
     }
     let hr = com_finish_create(mut st, this_va, dh, .Fence(FenceData { id: fid, flags }), riid_va, pp_va)
+    if hr == S_OK && st.d3d_cs_ctx != 0u64 {
+        let obj = trace_created_va(hr, pp_va)
+        if obj != 0u64 {
+            register_fence_fast(st, obj, fid)
+        }
+    }
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
         if obj != 0u64 {

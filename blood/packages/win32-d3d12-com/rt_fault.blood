@@ -123,6 +123,9 @@ priv fn retire_all_pending_for_queue(
         }
     }
     st.pending_rt_faults = move keep
+    if st.d3d_cs_ctx != 0u64 && st.pending_rt_faults.is_empty() {
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(st.d3d_cs_ctx, 2u32, 0u32)
+    }
     if !done.is_empty() {
         retire_rt_fault_slots(mut st, done.view_of())
     }
@@ -157,6 +160,9 @@ priv fn on_execute_command_lists_ok(
     }) ?? .None
     if ticket_opt is .Some(ticket) {
         st.pending_rt_faults.push(PendingRtFault { queue_id, ticket, slots: move batch_slots })
+        if st.d3d_cs_ctx != 0u64 {
+            port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(st.d3d_cs_ctx, 2u32, 1u32)
+        }
     }
 }
 
@@ -188,6 +194,9 @@ priv fn poll_pending_rt_faults(
         }
     }
     st.pending_rt_faults = move keep
+    if st.d3d_cs_ctx != 0u64 && st.pending_rt_faults.is_empty() {
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(st.d3d_cs_ctx, 2u32, 0u32)
+    }
     if !done.is_empty() {
         retire_rt_fault_slots(mut st, done.view_of())
     }
@@ -281,6 +290,9 @@ priv fn finalize_queue_rt_faults(
         }
     }
     st.pending_rt_faults = move keep_p
+    if st.d3d_cs_ctx != 0u64 && st.pending_rt_faults.is_empty() {
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(st.d3d_cs_ctx, 2u32, 0u32)
+    }
     if !done.is_empty() {
         retire_rt_fault_slots(mut st, done.view_of())
     }

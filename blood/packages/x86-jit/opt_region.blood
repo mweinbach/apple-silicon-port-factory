@@ -2274,6 +2274,7 @@ priv fn opt_emit_non_term(
     if done_count > 0u32 && ins.ip != expected_rip {
         return .Bailout(.NonContiguousInsn { expected: expected_rip, actual: ins.ip })
     }
+    em_set_vol_tso_for_ip(mut em, ins.ip)
     em.rsp_alias_mask = if em.opts.opt_region && !em.opts.stack_tso { facts.rsp_alias_mask } else { 0u16 }
     em.cur_live_out = cur_live
     if try_opt_emit_non_term(mut em, ins, cur_live, skip_cmp_for_folded_jcc, mut facts, mut stats) {
@@ -2508,6 +2509,7 @@ priv fn emit_region_goto(
 ) {
     if dst_blk is .Some(db) {
         emit_x87_flush_top(mut em)
+        emit_flush_ymm_dirty(mut em)
         flush_and_clobber_nzcv(mut em, flush_mask)
         emit_budget_adjust(mut em, budget_delta)
         if next_emit_blk != .Some(db) {
@@ -2552,6 +2554,21 @@ priv fn compile_single_block_opt_with_trace_ro(
     mut trace: PcTraceLog,
     ro_bytes: [u8],
 ) -> CompileRegionOutcome fails { JitError } {
+    compile_single_block_opt_with_trace_ro_vol(insns, opts, exit_live_flags, stub_opts, mut trace, ro_bytes, 0u64, 0u64, [], [])?
+}
+
+priv fn compile_single_block_opt_with_trace_ro_vol(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> CompileRegionOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
@@ -2567,6 +2584,7 @@ priv fn compile_single_block_opt_with_trace_ro(
         let live = compute_block_liveness(cur_slice, opts, exit_mask)
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = stub_opts
+        em_init_vol_tso(mut em, cur_slice, vol_base, vol_end, vol_ranges, vol_access)
         if !ro_folds.is_empty() {
             em.ro_folds = ro_folds.clone()
         }
@@ -2850,6 +2868,21 @@ priv fn compile_single_block_opt_entry_with_trace_ro(
     mut trace: PcTraceLog,
     ro_bytes: [u8],
 ) -> CompileStubOutcome fails { JitError } {
+    compile_single_block_opt_entry_with_trace_ro_vol(insns, opts, exit_live_flags, stub_opts, mut trace, ro_bytes, 0u64, 0u64, [], [])?
+}
+
+priv fn compile_single_block_opt_entry_with_trace_ro_vol(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> CompileStubOutcome fails { JitError } {
     let single_len = find_single_block_len(insns, opts.max_insns)
     if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
         let single_slice = insns[0u64..single_len]
@@ -2864,12 +2897,12 @@ priv fn compile_single_block_opt_entry_with_trace_ro(
             }
         }
         if detect_counted_loop(single_slice, opts) is .Some(plan) {
-            if move compile_counted_loop_with_trace_ro(single_slice, plan, opts, exit_live_flags, stub_opts, mut trace, ro_bytes) is .Some(cr) {
+            if move compile_counted_loop_with_trace_ro_vol(single_slice, plan, opts, exit_live_flags, stub_opts, mut trace, ro_bytes, vol_base, vol_end, vol_ranges, vol_access) is .Some(cr) {
                 return .Compiled(move cr.stub_block)
             }
         }
     }
-    match move compile_single_block_opt_with_trace_ro(insns, opts, exit_live_flags, stub_opts, mut trace, ro_bytes)? {
+    match move compile_single_block_opt_with_trace_ro_vol(insns, opts, exit_live_flags, stub_opts, mut trace, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)? {
         .Compiled(cr) => .Compiled(move cr.stub_block)
         .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
     }
@@ -2885,6 +2918,21 @@ priv fn compile_single_block_opt_entry_ro(
 ) -> CompileStubOutcome fails { JitError } {
     let no_trace = pc_trace_log_disabled()
     compile_single_block_opt_entry_with_trace_ro(insns, opts, exit_live_flags, stub_opts, mut no_trace, ro_bytes)?
+}
+
+priv fn compile_single_block_opt_entry_ro_vol(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> CompileStubOutcome fails { JitError } {
+    let no_trace = pc_trace_log_disabled()
+    compile_single_block_opt_entry_with_trace_ro_vol(insns, opts, exit_live_flags, stub_opts, mut no_trace, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)?
 }
 
 priv fn find_next_live_block(
@@ -2921,6 +2969,20 @@ priv fn try_compile_multi_block_region_with_trace_ro(
     stub_opts: StubCompileOptions,
     mut trace: PcTraceLog,
     ro_bytes: [u8],
+) -> Option<CompiledRegion> {
+    try_compile_multi_block_region_with_trace_ro_vol(reg, opts, stub_opts, mut trace, ro_bytes, 0u64, 0u64, [], [])
+}
+
+priv fn try_compile_multi_block_region_with_trace_ro_vol(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
 ) -> Option<CompiledRegion> {
     let nb = reg.blocks.len()
     if nb == 0u64 || nb > OPT_REGION_MAX_BLOCKS {
@@ -3098,6 +3160,7 @@ priv fn try_compile_multi_block_region_with_trace_ro(
     let em = emitter_new(entry_rip, opts)
     em.stub_opts = stub_opts
     em.ro_folds = collect_ro_folds_region(reg, opts, ro_bytes)
+    em_init_vol_tso_region(mut em, reg, vol_base, vol_end, vol_ranges, vol_access)
     if opts.pin_regs {
         let uses_xmm = region_uses_xmm(reg)
         let has_backedge = region_has_backedge(reg)
@@ -3442,6 +3505,7 @@ priv fn try_compile_multi_block_region_with_trace_ro(
                     emit_budget_adjust(mut em, common_bud)
                     let rem_df = delta_f - common_bud
                     let rem_dt = delta_t - common_bud
+                    emit_flush_ymm_dirty(mut em)
                     let taken_br = em.a.bcond(a64_cc2)
                     let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
                     emit_region_goto(mut em, fall2, df_opt, if dt_opt.is_none() || rem_dt != 0i64 { .None } else { next_emit }, 0u8, rem_df, .Fallthrough, .CondFallthrough, mut pending)
@@ -3595,6 +3659,7 @@ priv fn try_compile_multi_block_region_with_trace_ro(
                         emit_budget_adjust(mut em, common)
                         let rem_df = df_bud - common
                         let rem_dt = dt_bud - common
+                        emit_flush_ymm_dirty(mut em)
                         let taken_br = em.a.bcond(a64_cc)
                         let taken_needs_stub = !(dt_opt is .Some(_) && rem_dt == 0i64)
                         emit_region_goto(mut em, fall_rip, df_opt, if taken_needs_stub { .None } else { next_emit }, 0u8, rem_df, .Fallthrough, .CondFallthrough, mut pending)
@@ -3614,6 +3679,7 @@ priv fn try_compile_multi_block_region_with_trace_ro(
                         emit_budget_adjust(mut em, common)
                         let rem_df = df_bud - common
                         let rem_dt = dt_bud - common
+                        emit_flush_ymm_dirty(mut em)
                         let taken_br = if inv { em.a.cbz(false, cond_reg) } else { em.a.cbnz(false, cond_reg) }
                         let taken_needs_stub = !(dt_opt is .Some(_) && rem_dt == 0i64)
                         emit_region_goto(mut em, fall_rip, df_opt, if taken_needs_stub { .None } else { next_emit }, 0u8, rem_df, .Fallthrough, .CondFallthrough, mut pending)
@@ -3833,6 +3899,20 @@ priv fn compile_region_outcome_with_trace_ro(
     mut trace: PcTraceLog,
     ro_bytes: [u8],
 ) -> CompileRegionOutcome fails { JitError } {
+    compile_region_outcome_with_trace_ro_vol(reg, opts, stub_opts, mut trace, ro_bytes, 0u64, 0u64, [], [])?
+}
+
+priv fn compile_region_outcome_with_trace_ro_vol(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> CompileRegionOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
@@ -3842,7 +3922,7 @@ priv fn compile_region_outcome_with_trace_ro(
     let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
     if !opts.opt_region {
         let entry = reg.blocks[0u64].insns.view_of()
-        return match move compile_block_outcome_impl_ro(entry, opts, reg.exit_live_flags, eff_stub, ro_bytes)? {
+        return match move compile_block_outcome_impl_ro_vol(entry, opts, reg.exit_live_flags, eff_stub, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)? {
             .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
             .Compiled(sb) => {
                 let ec = sb.block.insn_count
@@ -3865,24 +3945,28 @@ priv fn compile_region_outcome_with_trace_ro(
             }
         }
         if detect_counted_loop(single_slice, opts) is .Some(plan) {
-            if move compile_counted_loop_with_trace_ro(single_slice, plan, opts, reg.exit_live_flags, eff_stub, mut trace, ro_bytes) is .Some(cr) {
+            if move compile_counted_loop_with_trace_ro_vol(single_slice, plan, opts, reg.exit_live_flags, eff_stub, mut trace, ro_bytes, vol_base, vol_end, vol_ranges, vol_access) is .Some(cr) {
                 return .Compiled(move cr)
             }
         }
     }
     if reg.blocks.len() == 1u64 && reg.leaf_callees.is_empty() {
-        return compile_single_block_opt_with_trace_ro(entry, opts, reg.exit_live_flags, eff_stub, mut trace, ro_bytes)?
+        return compile_single_block_opt_with_trace_ro_vol(entry, opts, reg.exit_live_flags, eff_stub, mut trace, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)?
     }
-    if move try_compile_multi_block_region_with_trace_ro(reg, opts, eff_stub, mut trace, ro_bytes) is .Some(cr) {
+    if move try_compile_multi_block_region_with_trace_ro_vol(reg, opts, eff_stub, mut trace, ro_bytes, vol_base, vol_end, vol_ranges, vol_access) is .Some(cr) {
         return .Compiled(move cr)
     }
-    compile_single_block_opt_with_trace_ro(
+    compile_single_block_opt_with_trace_ro_vol(
         reg.blocks[0u64].insns.view_of(),
         opts,
         reg.exit_live_flags,
         eff_stub,
         mut trace,
         ro_bytes,
+        vol_base,
+        vol_end,
+        vol_ranges,
+        vol_access,
     )?
 }
 

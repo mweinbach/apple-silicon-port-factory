@@ -342,16 +342,60 @@ priv fn cmdlist_execute_indirect(
     }
     let res_opt: Option<Result<(), d3d12_extras.ExtrasError>> = with_backend_mut(mut st.backend, { mut be =>
         match sig_entry.payload {
-            .CommandSignature(sig) => match (try d3d12_extras.execute_indirect_cmd_with_icb(
-                mut pool, mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
-            )) {
-                .Ok(_) => Result.Ok(())
-                .Err(e) => Result.Err(e)
+            .CommandSignature(sig) => {
+                let first = try d3d12_extras.execute_indirect_cmd_with_icb(
+                    mut pool, mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
+                )
+                match first {
+                    .Ok(_) => Result.Ok(())
+                    .Err(.UnsupportedBridge(msg))
+                        if msg == d3d12_extras.BRIDGE_PSO_SUPPORT_ICB =>
+                    {
+                        let sv = (try be.dev.shader_validation()).ok() ?? true
+                        let upgraded = if sv {
+                            false
+                        } else {
+                            let (gid, cid, mid) = be.cmd.active_indirect_pso_ids(cl.id)
+                            match sig.terminal {
+                                .Dispatch => if cid is .Some(id) {
+                                    (try be.psos.ensure_compute_pso_icb(id)).ok() ?? false
+                                } else {
+                                    false
+                                }
+                                .DispatchMesh => if mid is .Some(id) {
+                                    (try be.psos.ensure_mesh_pso_icb(id)).ok() ?? false
+                                } else {
+                                    false
+                                }
+                                _ => if gid is .Some(id) {
+                                    (try be.psos.ensure_graphics_pso_icb(id)).ok() ?? false
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                        if upgraded {
+                            match (try d3d12_extras.execute_indirect_cmd_with_icb(
+                                mut pool, mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
+                            )) {
+                                .Ok(_) => Result.Ok(())
+                                .Err(e) => Result.Err(e)
+                            }
+                        } else {
+                            Result.Err(.UnsupportedBridge(msg))
+                        }
+                    }
+                    .Err(e) => Result.Err(e)
+                }
             }
             _ => Result.Err(d3d12_extras.ExtrasError.InvalidArg { message: "object is not an ID3D12CommandSignature" })
         }
     })
+    let icb_act = if pool.stats().active_chunks > 0u64 { 1u32 } else { 0u32 }
     st.icb_pool = .Some(move pool)
+    if st.d3d_cs_ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(st.d3d_cs_ctx, 1u32, icb_act)
+    }
     let .Some(res) = res_opt else {
         com_put_entry(mut st, sig_h, move sig_entry)
         return 0

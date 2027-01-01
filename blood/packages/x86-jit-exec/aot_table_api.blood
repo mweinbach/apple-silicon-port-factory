@@ -41,7 +41,7 @@ pub fn AotCodeTable.new() -> AotCodeTable {
         count: std.sync.Shared.new_atomic(0u64)
         probe_ptr: std.sync.Shared.new_atomic(0u64)
         ptr_cell: std.sync.Shared.new_atomic(0u64)
-        readers: std.sync.Shared.new_atomic(0u64)
+        readers: std.sync.Shared.new(new_aot_reader_shards())
         pinned: std.sync.Shared.new_atomic(0u64)
         enter_addr: std.sync.Shared.new_atomic(0u64)
         ft_count: std.sync.Shared.new_atomic(0u64)
@@ -452,7 +452,7 @@ pub fn AotCodeTable.dispose_probe_tab(table: AotCodeTable) -> bool needs { port_
         } else if st.active_tab.va != 0u64 || st.backing_tab.va != 0u64 || !st.retired.is_empty() {
             aot_publish_probe_locked(table, mut st)
         }
-        let active_readers = std.sync.Shared.with(table.readers) { r => r.load(.SeqCst) }
+        let active_readers = aot_active_readers(table.readers)
         if active_readers == 0u64 && st.ptr_cell_va != 0u64 {
             std.sync.Shared.with(table.ptr_cell) { c => c.store(0u64, .SeqCst) }
             port_guest_mem.GuestMemSys.atomic_store_u64(
@@ -570,24 +570,40 @@ pub fn AotCodeTable.retired_count(table: AotCodeTable) -> u64 {
 /// Pin a reader against concurrent reclamation of `ProbeTab` buffers loaded after
 /// this call (`SeqCst`). Every call must be paired with `reader_exit`.
 pub fn AotCodeTable.reader_enter(table: AotCodeTable) {
-    std.sync.Shared.with(table.readers) { r =>
-        let _ = r.fetch_add(1u64, .SeqCst)
-    }
+    aot_reader_enter_shard(table, 0u64)
 }
 
 /// Release a reader pin acquired with `reader_enter` (`Release`).
 pub fn AotCodeTable.reader_exit(table: AotCodeTable) {
-    std.sync.Shared.with(table.readers) { r =>
+    std.sync.Shared.with(table.readers) { sh =>
         loop {
-            let cur = r.load(.Acquire)
+            let cur = sh.slots[0][0].count.load(.Acquire)
             if cur == 0u64 {
                 return
             }
-            let (_, ok) = r.compare_exchange(cur, cur - 1u64, .Release, .Relaxed)
+            let (_, ok) = sh.slots[0][0].count.compare_exchange(cur, cur - 1u64, .Release, .Relaxed)
             if ok {
                 return
             }
         }
+    }
+}
+
+priv fn aot_reader_enter_shard(table: AotCodeTable, shard: u64) {
+    let s = shard & 63u64
+    let r = s >> 3u32
+    let c = s & 7u64
+    std.sync.Shared.with(table.readers) { sh =>
+        let _ = sh.slots[r][c].count.fetch_add(1u64, .SeqCst)
+    }
+}
+
+priv fn aot_reader_exit_shard(table: AotCodeTable, shard: u64) {
+    let s = shard & 63u64
+    let r = s >> 3u32
+    let c = s & 7u64
+    std.sync.Shared.with(table.readers) { sh =>
+        let _ = sh.slots[r][c].count.fetch_sub(1u64, .Release)
     }
 }
 
@@ -971,7 +987,7 @@ priv fn aot_sync_static_fast_thunks(
         // Try zero-allocation in-place insert when no reader is pinned (`SeqCst`).
         let cur_va = st.active_tab.va
         aot_store_published_va(table, st, 0u64)
-        let active_readers = std.sync.Shared.with(table.readers) { r => r.load(.SeqCst) }
+        let active_readers = aot_active_readers(table.readers)
         if active_readers == 0u64 {
             if probe_tab_try_insert_ft_inplace(st.active_tab, changed.view_of()) is .Some(new_max) {
                 st.active_tab.max_probe_dist = new_max
@@ -1008,7 +1024,7 @@ pub fn AotCodeTable.release(move table: AotCodeTable) needs { port_guest_mem.Gue
     std.sync.Shared.release_atomic(move count)
     std.sync.Shared.release_atomic(move probe_ptr)
     std.sync.Shared.release_atomic(move ptr_cell)
-    std.sync.Shared.release_atomic(move readers)
+    std.sync.Shared.release(move readers)
     std.sync.Shared.release_atomic(move pinned)
     std.sync.Shared.release_atomic(move enter_addr)
     std.sync.Shared.release_atomic(move ft_count)
@@ -1030,7 +1046,7 @@ pub fn AotCodeTable.destroy(move table: AotCodeTable) {
     std.sync.Shared.release_atomic(move count)
     std.sync.Shared.release_atomic(move probe_ptr)
     std.sync.Shared.release_atomic(move ptr_cell)
-    std.sync.Shared.release_atomic(move readers)
+    std.sync.Shared.release(move readers)
     std.sync.Shared.release_atomic(move pinned)
     std.sync.Shared.release_atomic(move enter_addr)
     std.sync.Shared.release_atomic(move ft_count)
@@ -1182,20 +1198,24 @@ priv fn aot_table_lookup(
     table: AotCodeTable,
     rip: u64,
 ) -> Option<AotBlockEntry> needs { port_guest_mem.GuestMemSys } {
+    aot_table_lookup_shard(table, rip, 0u64)
+}
+
+priv fn aot_table_lookup_shard(
+    table: AotCodeTable,
+    rip: u64,
+    shard: u64,
+) -> Option<AotBlockEntry> needs { port_guest_mem.GuestMemSys } {
     if rip == 0u64 {
         return .None
     }
     // `SeqCst` pin before `SeqCst` load of `probe_ptr` pairs with the writer's
     // `SeqCst` store of `probe_ptr` before `SeqCst` load of `readers`.
-    std.sync.Shared.with(table.readers) { r =>
-        let _ = r.fetch_add(1u64, .SeqCst)
-    }
+    aot_reader_enter_shard(table, shard)
     let base = std.sync.Shared.with(table.probe_ptr) { p => p.load(.SeqCst) }
     if base != 0u64 {
         let res = probe_tab_lookup_raw(base, rip)
-        std.sync.Shared.with(table.readers) { r =>
-            let _ = r.fetch_sub(1u64, .Release)
-        }
+        aot_reader_exit_shard(table, shard)
         match res {
             .Hit(ent) => {
                 let out_ent = ent
@@ -1208,9 +1228,7 @@ priv fn aot_table_lookup(
             .Fallback => {}
         }
     } else {
-        std.sync.Shared.with(table.readers) { r =>
-            let _ = r.fetch_sub(1u64, .Release)
-        }
+        aot_reader_exit_shard(table, shard)
         if table.len() == 0u64 {
             return .None
         }

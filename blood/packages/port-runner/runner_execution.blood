@@ -2,6 +2,363 @@
 /// JIT and interpreter guest execution loops.
 namespace port_runner
 
+@derive(Copy, Default)
+priv struct FastD3dAddrs {
+    base: u64 = 0u64
+    end: u64 = 0u64
+    cl_base: u64 = 0u64
+    cl_end: u64 = 0u64
+    q_base: u64 = 0u64
+    q_end: u64 = 0u64
+    res_base: u64 = 0u64
+    res_end: u64 = 0u64
+    dh_base: u64 = 0u64
+    dh_end: u64 = 0u64
+    dev_base: u64 = 0u64
+    dev_end: u64 = 0u64
+    cl_cdsv: u64 = 0u64
+    al_reset: u64 = 0u64
+    res_gpu_va: u64 = 0u64
+    fence_get: u64 = 0u64
+    fence_ev: u64 = 0u64
+    fence_sig: u64 = 0u64
+    pso_gfx: u64 = 0u64
+    pso_cs: u64 = 0u64
+    pso_stm: u64 = 0u64
+    lay_lo: u64 = 0u64
+    lay_hi: u64 = 0u64
+    icb_cl59: u64 = 0u64
+    icb_cl10: u64 = 0u64
+    icb_cl2: u64 = 0u64
+    icb_al8: u64 = 0u64
+    icb_q10: u64 = 0u64
+    icb_q14: u64 = 0u64
+}
+
+priv fn make_fast_d3d_addrs() -> FastD3dAddrs {
+    let stride = win32_d3d12_com.DISPATCH_STRIDE
+    let cl0 = win32_d3d12_com.com_slot_va(.CmdList, 0u64)
+    let q0 = win32_d3d12_com.com_slot_va(.Queue, 0u64)
+    let r0 = win32_d3d12_com.com_slot_va(.Resource, 0u64)
+    let dh0 = win32_d3d12_com.com_slot_va(.DescHeap, 0u64)
+    let d0 = win32_d3d12_com.com_slot_va(.Device, 0u64)
+    let al8 = win32_d3d12_com.com_slot_va(.Allocator, 8u64)
+    FastD3dAddrs {
+        base: win32_d3d12_com.DISPATCH_BASE
+        end: win32_d3d12_com.DISPATCH_END
+        cl_base: cl0
+        cl_end: cl0 + win32_d3d12_com.CMDLIST_VTABLE_LEN * stride
+        q_base: q0
+        q_end: q0 + win32_d3d12_com.QUEUE_VTABLE_LEN * stride
+        res_base: r0
+        res_end: r0 + win32_d3d12_com.RESOURCE_VTABLE_LEN * stride
+        dh_base: dh0
+        dh_end: dh0 + win32_d3d12_com.DESC_HEAP_VTABLE_LEN * stride
+        dev_base: d0
+        dev_end: d0 + win32_d3d12_com.DEVICE_VTABLE_LEN * stride
+        cl_cdsv: cl0 + 47u64 * stride
+        al_reset: al8
+        res_gpu_va: win32_d3d12_com.com_slot_va(.Resource, 11u64)
+        fence_get: win32_d3d12_com.com_slot_va(.Fence, 8u64)
+        fence_ev: win32_d3d12_com.com_slot_va(.Fence, 9u64)
+        fence_sig: win32_d3d12_com.com_slot_va(.Fence, 10u64)
+        pso_gfx: win32_d3d12_com.com_slot_va(.Device, 10u64)
+        pso_cs: win32_d3d12_com.com_slot_va(.Device, 11u64)
+        pso_stm: win32_d3d12_com.com_slot_va(.Device, 47u64)
+        lay_lo: win32_d3d12_com.DISPATCH_BASE + 8u64 * stride
+        lay_hi: win32_d3d12_com.DISPATCH_BASE + 10u64 * stride
+        icb_cl59: cl0 + 59u64 * stride
+        icb_cl10: cl0 + 10u64 * stride
+        icb_cl2: cl0 + 2u64 * stride
+        icb_al8: al8
+        icb_q10: win32_d3d12_com.com_slot_va(.Queue, 10u64)
+        icb_q14: win32_d3d12_com.com_slot_va(.Queue, 14u64)
+    }
+}
+
+priv fn is_pure_int_d3d12_va(d3d: FastD3dAddrs, va: u64) -> bool {
+    if va >= d3d.cl_base && va < d3d.cl_end {
+        let slot = (va - d3d.cl_base) >> 4u32
+        return slot == 0u64
+            || slot == 1u64
+            || slot == 2u64
+            || slot == 6u64
+            || (slot >= 8u64 && slot <= 20u64)
+            || slot == 22u64
+            || (slot >= 24u64 && slot <= 46u64)
+            || slot == 48u64
+            || slot == 49u64
+            || (slot >= 51u64 && slot <= 59u64)
+            || (slot >= 72u64 && slot <= 79u64)
+            || slot == 81u64
+    }
+    if va >= d3d.q_base && va < d3d.q_end {
+        let slot = (va - d3d.q_base) >> 4u32
+        return slot == 0u64 || slot == 1u64 || slot == 2u64 || slot == 6u64 || (slot >= 10u64 && slot <= 18u64)
+    }
+    if va >= d3d.res_base && va < d3d.res_end {
+        let slot = (va - d3d.res_base) >> 4u32
+        return slot == 0u64 || slot == 1u64 || slot == 2u64 || slot == 6u64 || (slot >= 8u64 && slot <= 14u64) || slot == 16u64
+    }
+    if va >= d3d.dh_base && va < d3d.dh_end {
+        let slot = (va - d3d.dh_base) >> 4u32
+        return slot == 0u64 || slot == 1u64 || slot == 2u64 || slot == 6u64 || (slot >= 8u64 && slot <= 10u64)
+    }
+    if va >= d3d.dev_base && va < d3d.dev_end {
+        let slot = (va - d3d.dev_base) >> 4u32
+        return slot == 0u64
+            || slot == 1u64
+            || slot == 2u64
+            || slot == 6u64
+            || slot == 7u64
+            || slot == 15u64
+            || (slot >= 17u64 && slot <= 29u64)
+            || slot == 37u64
+            || slot == 38u64
+    }
+    va == d3d.al_reset || va == d3d.res_gpu_va || va == d3d.fence_get || va == d3d.fence_ev || va == d3d.fence_sig
+}
+
+priv fn is_icb_tracked_d3d12_va(d3d: FastD3dAddrs, va: u64) -> bool {
+    va == d3d.icb_cl59
+        || va == d3d.icb_cl10
+        || va == d3d.icb_cl2
+        || va == d3d.icb_al8
+        || va == d3d.icb_q10
+        || va == d3d.icb_q14
+}
+
+priv struct FastHostMaps {
+    k32: Map<u64, u32>
+    crt: Map<u64, u32>
+}
+
+priv struct FastHostLoopState {
+    active: std.sync.Atomic<u32>
+    teb_registered: std.sync.Atomic<u32>
+    d3d_trace_on: std.sync.Atomic<u32>
+    has_k32_alias: std.sync.Atomic<u32>
+    has_crt_alias: std.sync.Atomic<u32>
+    maps: std.sync.Mutex<FastHostMaps>
+}
+
+priv fn close_fast_host_state(move s: std.sync.Shared<FastHostLoopState>) {
+    std.sync.Shared.release_with(move s) { move v =>
+        let FastHostLoopState { active: _, teb_registered: _, d3d_trace_on: _, has_k32_alias: _, has_crt_alias: _, maps } = v
+        let _ = std.sync.Mutex.into_inner(move maps)
+    }
+}
+
+priv fn close_ext_handle_opt(move e: Option<ExtHandle>) {
+    if move e is .Some(eh) {
+        close_ext_handle(move eh)
+    }
+}
+
+priv layer RunnerFastHostCall(
+    move h: RunnerHandle,
+    move ext_opt: Option<ExtHandle>,
+    move fh_state: std.sync.Shared<FastHostLoopState>,
+    d3d: FastD3dAddrs,
+    call_shard: u64,
+): x86_jit_exec.FastHostCall needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_fast_host_state(move fh_state)
+    defer close_ext_handle_opt(move ext_opt)
+    defer close_runner_handle(move h)
+
+    fn is_enabled() -> bool {
+        std.sync.Shared.with(fh_state) { s => s.active.load(.Relaxed) != 0u32 }
+    }
+
+    fn try_call(
+        target_va: u64,
+        _return_rip: u64,
+        cpu_buf_addr: u64,
+        call_rsp: u64,
+        fpcr_is_host: bool,
+    ) -> u32 {
+        if target_va >= d3d.base && target_va < d3d.end && (target_va & 15u64) == 0u64 {
+            if std.sync.Shared.with(fh_state, { s => s.d3d_trace_on.load(.Relaxed) != 0u32 }) {
+                return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+            let .Some(ext_h) = ext_opt else {
+                return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+            if target_va == d3d.fence_get {
+                let rcx = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64)
+                let prep_opt = std.sync.Shared.with(ext_h.inner) { ex_h =>
+                    try_prepare_fence_poll_once(ex_h.d3d12, rcx)
+                }
+                if prep_opt is .Some((0u8, val, 0u64, has_icb)) {
+                    if has_icb {
+                        try_reclaim_d3d12_icb_pool(h, ext_h, rcx, val)
+                    }
+                    if has_ext_dlss_cubin_retired(ext_h) {
+                        try_reclaim_dlss_cubin_retired_if_idle(ext_h)
+                    }
+                    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64, val)
+                    port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_LAST_BITS + x86_cpu.GPR_RAX, 64u8)
+                    return x86_jit_exec.FAST_HOST_HANDLED
+                }
+                return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+            if target_va == d3d.cl_cdsv && call_rsp >= 0x10000u64 {
+                let cs_ctx = std.sync.Shared.with(ext_h.inner) { ex_h => ex_h.d3d_cs_ctx.load(.Acquire) }
+                if cs_ctx != 0u64 {
+                    let rcx = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64)
+                    let rdx = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RDX * 8u64)
+                    let r8 = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_R8 * 8u64)
+                    let depth_bits = port_guest_mem.GuestMemSys.rd_u32(cpu_buf_addr + x86_cpu.OFF_XMM + 48u64)
+                    let stencil = port_guest_mem.GuestMemSys.rd_u64(call_rsp + 0x20u64)
+                    let nrects = port_guest_mem.GuestMemSys.rd_u64(call_rsp + 0x28u64)
+                    let prects = port_guest_mem.GuestMemSys.rd_u64(call_rsp + 0x30u64)
+                    if port_guest_mem.GuestMemSys.d3d_cs_enqueue_cdsv(cs_ctx, target_va, rcx, rdx, r8, depth_bits, stencil, nrects, prects) != 0i32 {
+                        port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64, 0u64)
+                        port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_LAST_BITS + x86_cpu.GPR_RAX, 64u8)
+                        return x86_jit_exec.FAST_HOST_HANDLED
+                    }
+                }
+            }
+            if target_va == d3d.fence_ev
+                || target_va == d3d.pso_gfx
+                || target_va == d3d.pso_cs
+                || target_va == d3d.pso_stm
+                || (target_va >= d3d.lay_lo && target_va <= d3d.lay_hi)
+            {
+                return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+            let pure_int = is_pure_int_d3d12_va(d3d, target_va)
+            if !fpcr_is_host && !pure_int {
+                return x86_jit_exec.FAST_HOST_NEED_FPCR
+            }
+            let rcx = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64)
+            let rdx = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RDX * 8u64)
+            let r8 = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_R8 * 8u64)
+            let r9 = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_R9 * 8u64)
+            let d3d_args = if pure_int {
+                win32_d3d12_com.Win64Args { rcx, rdx, r8, r9, rsp: call_rsp, xmm0: 0u32, xmm1: 0u32, xmm2: 0u32, xmm3: 0u32 }
+            } else {
+                let x0 = port_guest_mem.GuestMemSys.rd_u32(cpu_buf_addr + x86_cpu.OFF_XMM)
+                let x1 = port_guest_mem.GuestMemSys.rd_u32(cpu_buf_addr + x86_cpu.OFF_XMM + 16u64)
+                let x2 = port_guest_mem.GuestMemSys.rd_u32(cpu_buf_addr + x86_cpu.OFF_XMM + 32u64)
+                let x3 = port_guest_mem.GuestMemSys.rd_u32(cpu_buf_addr + x86_cpu.OFF_XMM + 48u64)
+                win32_d3d12_com.Win64Args { rcx, rdx, r8, r9, rsp: call_rsp, xmm0: x0, xmm1: x1, xmm2: x2, xmm3: x3 }
+            }
+            match dispatch_d3d12_va_inplace(h, ext_h, target_va, d3d_args, false) {
+                .Some((.Some(rv), _, has_icb)) => {
+                    if has_icb && is_icb_tracked_d3d12_va(d3d, target_va) {
+                        note_d3d12_icb_call(h, ext_h, target_va, rcx, rdx, r8, .Some(rv))
+                    }
+                    if target_va == d3d.fence_sig {
+                        wake_fence_watcher(h)
+                    }
+                    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64, rv)
+                    port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_LAST_BITS + x86_cpu.GPR_RAX, 64u8)
+                    return x86_jit_exec.FAST_HOST_HANDLED
+                }
+                _ => return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+        }
+        let kid_opt: Option<u32> = if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+            let k32 = kid.to_u32()
+            if is_fast_leaf_k32_id(k32) {
+                .Some(k32)
+            } else {
+                return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+        } else {
+            .None
+        }
+        let cid_opt: Option<u32> = if kid_opt.is_none() && band_slot(target_va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+            let c32 = cid.to_u32()
+            if is_fast_leaf_crt_id(c32) {
+                .Some(c32)
+            } else {
+                return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+        } else {
+            .None
+        }
+        if kid_opt.is_none() && cid_opt.is_none() {
+            let (hk, hc) = std.sync.Shared.with(fh_state) { s =>
+                (s.has_k32_alias.load(.Relaxed) != 0u32, s.has_crt_alias.load(.Relaxed) != 0u32)
+            }
+            if !hk && !hc {
+                return x86_jit_exec.FAST_HOST_UNHANDLED
+            }
+            if hk {
+                kid_opt = std.sync.Shared.with(fh_state) { s => s.maps.with { m => m.k32.lookup(target_va) } }
+            }
+            if kid_opt.is_none() && hc {
+                cid_opt = std.sync.Shared.with(fh_state) { s => s.maps.with { m => m.crt.lookup(target_va) } }
+            }
+        }
+        if kid_opt is .Some(kid32) {
+            let is_tls = kid32 == win32_kernel32.EXP_TLS_GET_VALUE || kid32 == win32_kernel32.EXP_TLS_SET_VALUE
+            let tls_mask = if is_tls {
+                std.sync.Shared.with(h.inner) { ri => ri.tls_alloc_mask_lo.load(.Acquire) }
+            } else {
+                0u64
+            }
+            let teb_registered = std.sync.Shared.with(fh_state) { s => s.teb_registered.load(.Relaxed) != 0u32 }
+            let rcx = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64)
+            let rdx = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RDX * 8u64)
+            if try_fast_leaf_k32(kid32, rcx, rdx, tls_mask, teb_registered) is .Some(rax) {
+                if kid32 == win32_kernel32.EXP_LEAVE_CRITSEC {
+                    notify_lock_one(h, rcx)
+                } else if kid32 == win32_kernel32.EXP_RELEASE_SRW_EXCL || kid32 == win32_kernel32.EXP_RELEASE_SRW_SHARED {
+                    notify_lock_all(h, rcx)
+                }
+                port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64, rax)
+                port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_LAST_BITS + x86_cpu.GPR_RAX, 64u8)
+                record_fast_leaf_k32_shard(h, call_shard, kid32)
+                return x86_jit_exec.FAST_HOST_HANDLED
+            }
+            return x86_jit_exec.FAST_HOST_UNHANDLED
+        }
+        if cid_opt is .Some(cid32) {
+            if !fpcr_is_host && is_fast_leaf_crt_float(cid32) {
+                return x86_jit_exec.FAST_HOST_NEED_FPCR
+            }
+            if try_fast_leaf_crt_in_buf(cid32, cpu_buf_addr) {
+                record_fast_leaf_crt_shard(h, call_shard, cid32)
+                return x86_jit_exec.FAST_HOST_HANDLED
+            }
+        }
+        x86_jit_exec.FAST_HOST_UNHANDLED
+    }
+
+    fn on_calls_done(count: u64) {
+        add_host_calls_shard(h, call_shard, count)
+    }
+}
+
+priv fn run_eng_burst_host(
+    jst: x86_jit_exec.JitExecState,
+    mut cpu: x86_cpu.Cpu,
+    ictx: x86_interp.InterpCtx,
+    burst_cap: u64,
+    cpu_addr: u64,
+    mut eng: x86_exec.ExecEngine,
+) -> x86_exec.JitBurstOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    x86_jit_exec.JitExecSyms,
+    x86_jit_exec.SubpageCodeFetch,
+    x86_jit_exec.FastHostCall,
+} {
+    x86_jit_exec.JitExecState.run_burst_trapped_with_subpage_host(
+        jst,
+        mut cpu,
+        ictx,
+        burst_cap,
+        cpu_addr,
+        mut eng.cache,
+        mut eng.jit,
+        eng.hooks,
+    )
+}
+
 priv fn run_guest_call_jit(
     h: RunnerHandle,
     ext_v: Vec<ExtHandle>,
@@ -41,12 +398,48 @@ priv fn run_guest_call_jit(
     let last_fault_rip: u64 = 0u64
     let consec_faults: u32 = 0u32
     let held_slot: Vec<RunnerJitSlot> = []
+    let fh_k32_gen: u64 = std.u64.MAX
+    let fh_crt_gen: u64 = std.u64.MAX
+    let jst_cache: Vec<x86_jit_exec.JitExecState> = Vec.new_linear()
+    if !verbose_mode {
+        if move RunnerJitObs.share_state() is .Some(j) {
+            jst_cache.push_linear(move j)
+        }
+    }
+    let fh_d3d = make_fast_d3d_addrs()
+    let fh_state: std.sync.Shared<FastHostLoopState> = std.sync.Shared.new(FastHostLoopState {
+        active: std.sync.Atomic.new(0u32)
+        teb_registered: std.sync.Atomic.new(0u32)
+        d3d_trace_on: std.sync.Atomic.new(0u32)
+        has_k32_alias: std.sync.Atomic.new(0u32)
+        has_crt_alias: std.sync.Atomic.new(0u32)
+        maps: std.sync.Mutex.new(FastHostMaps { k32: Map.new(), crt: Map.new() })
+    })
+    let loop_fh_ext: Option<ExtHandle> = if !ext_v.is_empty() {
+        .Some(share_ext_handle(ext_v[0]))
+    } else {
+        .None
+    }
+    let burst_iter: u64 = 0u64
+    let cached_now_ns: u64 = 0u64
     defer {
+        close_fast_host_state(move fh_state)
+        jst_cache.drain_with { move j => destroy_jit_obs(move j) }
         if pending_steps > 0u64 { record_runner_steps(h, pending_steps) }
         if pending_calls > 0u64 { add_host_calls_shard(h, call_shard, pending_calls) }
         release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
     }
 
+    provide {
+        RunnerSubpageCodeFetch(share_runner_handle(h)),
+        RunnerFastHostCall(
+            share_runner_handle(h),
+            move loop_fh_ext,
+            std.sync.Shared.share(fh_state),
+            fh_d3d,
+            call_shard,
+        ),
+    } {
     loop {
         if is_worker {
             if is_process_exiting(h) {
@@ -63,7 +456,11 @@ priv fn run_guest_call_jit(
         let (has_dl, dl_ns, max_steps, kuser_va) = std.sync.Shared.with(h.inner) { ri =>
             (ri.atomics.has_deadline, ri.atomics.deadline_ns, ri.atomics.max_steps, ri.atomics.kuser_va)
         }
-        let now_ns = if has_dl || kuser_va != 0u64 { std.sys.Clock.now() } else { 0u64 }
+        if (has_dl || kuser_va != 0u64) && (burst_iter == 0u64 || (burst_iter & 15u64) == 0u64) {
+            cached_now_ns = std.sys.Clock.now()
+        }
+        let now_ns = if has_dl || kuser_va != 0u64 { cached_now_ns } else { 0u64 }
+        burst_iter += 1u64
         set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
         let (steps_now, hooks_total, k32_total, crt_total, d3d_total, ft_total, active_sft_base) = std.sync.Shared.with(h.inner) { ri =>
             let sft_base = if ri.atomics.fast_thunks_enabled.load(.Acquire) != 0u32 {
@@ -250,6 +647,13 @@ priv fn run_guest_call_jit(
                 }
                 .Ok(.Unimplemented { rip, mnemonic, steps }) => {
                     record_runner_steps(h, steps)
+                    if cpu.jx.avx512_state == 0u64 && !held_slot.is_empty() && !held_slot[0].avx512_attached {
+                        if (try held_slot[0].eng.cache.decode_guest_view(rip)) is .Ok(.Some(iv)) && x86_avx512.is_avx512_or_xop(iv) {
+                            held_slot[0].avx512_attached = true
+                            cpu.rip = rip
+                            continue
+                        }
+                    }
                     if is_fastfail_at_rip(rip, mnemonic) {
                         release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
                         let ff_args: [u64; 15] = [0u64; 15]
@@ -383,35 +787,80 @@ priv fn run_guest_call_jit(
                 cpu.jx.x87_state = x87_addr
             }
         }
-        if cpu.jx.avx512_state == 0u64 {
+        if cpu.jx.avx512_state == 0u64 && (held_slot[0].avx512_attached || cpu.jx.zmm_hi_dirty != 0u8) {
             let avx_copy = held_slot[0].eng.avx512_state()
             if (try x86_avx512.write_avx512_raw(avx_addr, avx_copy)).is_ok() {
                 cpu.jx.avx512_state = avx_addr
+                held_slot[0].avx512_attached = true
             }
         }
-        let burst = x86_exec.JitRunner.run_burst(
-            mut cpu,
-            ictx,
-            burst_cap,
-            cpu_addr,
-            mut held_slot[0].eng.cache,
-            mut held_slot[0].eng.jit,
-            held_slot[0].eng.hooks,
-        )
+        let burst = if !verbose_mode && jst_cache.len_linear() > 0u64 {
+            let need_k32 = fh_k32_gen != held_slot[0].leaf_synced
+            let need_crt = fh_crt_gen != held_slot[0].leaf_crt_synced
+            if need_k32 || need_crt {
+                std.sync.Shared.with(fh_state) { s =>
+                    s.maps.with { mut m =>
+                        if need_k32 {
+                            m.k32 = held_slot[0].leaf_k32.clone()
+                        }
+                        if need_crt {
+                            m.crt = held_slot[0].leaf_crt.clone()
+                        }
+                    }
+                    if need_k32 {
+                        s.has_k32_alias.store(if held_slot[0].leaf_k32.is_empty() { 0u32 } else { 1u32 }, .Release)
+                    }
+                    if need_crt {
+                        s.has_crt_alias.store(if held_slot[0].leaf_crt.is_empty() { 0u32 } else { 1u32 }, .Release)
+                    }
+                }
+                if need_k32 { fh_k32_gen = held_slot[0].leaf_synced }
+                if need_crt { fh_crt_gen = held_slot[0].leaf_crt_synced }
+            }
+            let fh_teb: u32 = if held_slot[0].teb_tls_registered == teb { 1u32 } else { 0u32 }
+            let fh_trace: u32 = if meta_trace_gpu(h) { 1u32 } else { 0u32 }
+            std.sync.Shared.with(fh_state) { s =>
+                s.teb_registered.store(fh_teb, .Relaxed)
+                s.d3d_trace_on.store(fh_trace, .Relaxed)
+                s.active.store(1u32, .Relaxed)
+            }
+            let b_out = run_eng_burst_host(
+                jst_cache.view_linear()[0],
+                mut cpu,
+                ictx,
+                burst_cap,
+                cpu_addr,
+                mut held_slot[0].eng,
+            )
+            std.sync.Shared.with(fh_state) { s =>
+                s.active.store(0u32, .Relaxed)
+            }
+            b_out
+        } else {
+            x86_exec.JitRunner.run_burst(
+                mut cpu,
+                ictx,
+                burst_cap,
+                cpu_addr,
+                mut held_slot[0].eng.cache,
+                mut held_slot[0].eng.jit,
+                held_slot[0].eng.hooks,
+            )
+        }
         // Fast-path uncontended, lock-free kernel32 leaf calls (both direct band
         // VAs and mapped IAT thunk VAs) without leaving the burst or touching
         // `h.meta` / `h.jit_engines` / `x87` / `avx512`.
         if !verbose_mode {
             let rem = burst_cap
             let d3d_trace_on = meta_trace_gpu(h)
-            let d3d_fence_get = win32_d3d12_com.com_slot_va(.Fence, 8u64)
-            let d3d_fence_ev = win32_d3d12_com.com_slot_va(.Fence, 9u64)
-            let d3d_fence_sig = win32_d3d12_com.com_slot_va(.Fence, 10u64)
-            let d3d_pso_gfx = win32_d3d12_com.com_slot_va(.Device, 10u64)
-            let d3d_pso_cs = win32_d3d12_com.com_slot_va(.Device, 11u64)
-            let d3d_pso_stm = win32_d3d12_com.com_slot_va(.Device, 47u64)
-            let d3d_lay_lo = win32_d3d12_com.DISPATCH_BASE + 8u64 * win32_d3d12_com.DISPATCH_STRIDE
-            let d3d_lay_hi = win32_d3d12_com.DISPATCH_BASE + 10u64 * win32_d3d12_com.DISPATCH_STRIDE
+            let d3d_fence_get = fh_d3d.fence_get
+            let d3d_fence_ev = fh_d3d.fence_ev
+            let d3d_fence_sig = fh_d3d.fence_sig
+            let d3d_pso_gfx = fh_d3d.pso_gfx
+            let d3d_pso_cs = fh_d3d.pso_cs
+            let d3d_pso_stm = fh_d3d.pso_stm
+            let d3d_lay_lo = fh_d3d.lay_lo
+            let d3d_lay_hi = fh_d3d.lay_hi
             loop {
                 match burst {
                     .Stopped { stop: .HostCall { target_va, return_rip }, stats, .. } => {
@@ -645,6 +1094,13 @@ priv fn run_guest_call_jit(
                         continue
                     }
                     .Unimplemented { rip, mnemonic } => {
+                        if cpu.jx.avx512_state == 0u64 && !held_slot.is_empty() && !held_slot[0].avx512_attached {
+                            if (try held_slot[0].eng.cache.decode_guest_view(rip)) is .Ok(.Some(iv)) && x86_avx512.is_avx512_or_xop(iv) {
+                                held_slot[0].avx512_attached = true
+                                cpu.rip = rip
+                                continue
+                            }
+                        }
                         if is_fastfail_at_rip(rip, mnemonic) {
                             release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
                             let ff_args: [u64; 15] = [0u64; 15]
@@ -734,6 +1190,7 @@ priv fn run_guest_call_jit(
                 }
             }
         }
+    }
     }
 }
 

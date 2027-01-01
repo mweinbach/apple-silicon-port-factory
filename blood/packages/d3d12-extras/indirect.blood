@@ -947,7 +947,7 @@ pub fn execute_indirect(
         }
         return match sig.terminal {
             .Dispatch => {
-                let prep_opt = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+                let prep_opt = try { rt.begin_ext_compute_dispatch_with_bufs(dev, psos, cmd_id, [argument_buffer.to_raw()])? } catch { e => fail err_from_cmd(e) }
                 let .Some(pd) = prep_opt else {
                     return IndirectExecutionReport {
                         commands_requested: effective_count
@@ -960,7 +960,7 @@ pub fn execute_indirect(
                 let rep = execute_dispatch_indirect_on_compute_encoder(
                     dev, pd.encoder, sig, effective_count, argument_buffer, argument_buffer_offset, pd.threadgroup_size,
                 )?
-                try { rt.finish_ext_compute_encoder(cmd_id, [arg_handle])? } catch { e => fail err_from_cmd(e) }
+                try { rt.finish_ext_compute_dispatch_encoder(cmd_id, [arg_handle], 0u64)? } catch { e => fail err_from_cmd(e) }
                 rep
             }
             .Draw => {
@@ -1119,7 +1119,7 @@ pub fn execute_indirect_with_count_buffer(
     } catch { e => fail err_from_cmd(e) }
     match sig.terminal {
         .Dispatch => {
-            let prep_opt = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+            let prep_opt = try { rt.begin_ext_compute_dispatch_with_bufs(dev, psos, cmd_id, [])? } catch { e => fail err_from_cmd(e) }
             let .Some(pd) = prep_opt else {
                 return IndirectExecutionReport {
                     commands_requested: max_command_count
@@ -1133,7 +1133,7 @@ pub fn execute_indirect_with_count_buffer(
                 let va = checked_add_u64(clamped_va, i.to_u64() * copy_bytes, "clamped dispatch VA")?
                 dispatch_threadgroups_indirect(pd.encoder, va, pd.threadgroup_size[0], pd.threadgroup_size[1], pd.threadgroup_size[2])?
             }
-            try { rt.finish_ext_compute_encoder(cmd_id, [arg_handle, cnt_handle])? } catch { e => fail err_from_cmd(e) }
+            try { rt.finish_ext_compute_dispatch_encoder(cmd_id, [arg_handle, cnt_handle], 0u64)? } catch { e => fail err_from_cmd(e) }
         }
         .Draw => {
             let prep_opt = try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }

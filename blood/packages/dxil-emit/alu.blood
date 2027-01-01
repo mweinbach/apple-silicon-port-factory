@@ -398,6 +398,7 @@ priv fn emit_compare(
     pred: u32,
     flags: u32,
     fast: bool,
+    compat: bool,
     native_half: bool,
 ) fails { EmitError } {
     if inst.args.len() != 2u64 {
@@ -413,8 +414,10 @@ priv fn emit_compare(
         if op_ty != dxil_parse.FLOAT && op_ty != dxil_parse.MIN_FLOAT {
             fail .Invalid("fcmp on non-float type ${std.text.show(op_ty)}")
         }
-        // Only drop explicit NaN guards when `fast` (bit 0) or `nnan` (bit 1) is set.
-        let drop_nan = fast && (flags & 3u32) != 0u32
+        // Drop explicit NaN guards on relational/equality `fcmp` in compat fast-math
+        // mode (matching MSC 4.0.1) or when `fast` (bit 0) / `nnan` (bit 1) is set.
+        // Keep explicit `ORD` (7) and `UNO` (8) NaN predicates intact.
+        let drop_nan = fast && (compat || (flags & 3u32) != 0u32)
         let uno = "(isnan($x) || isnan($y))"
         let expr: str = match pred {
             0 => "false"
@@ -424,7 +427,10 @@ priv fn emit_compare(
             7 => "!$uno"
             8 => uno
             9 => if drop_nan { "($x == $y)" } else { "($uno || $x == $y)" }
-            10 | 11 | 12 | 13 => "($uno || $x ${cmp_rel_symbol(pred)?} $y)"
+            10 | 11 | 12 | 13 => {
+                let sym = cmp_rel_symbol(pred)?
+                if drop_nan { "($x $sym $y)" } else { "($uno || $x $sym $y)" }
+            }
             14 => "($x != $y)"
             15 => "true"
             _ => fail .Unsupported("fcmp predicate $pred")

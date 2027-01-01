@@ -480,11 +480,13 @@ priv fn append_proc_rel_record(
     mut out: std.bytes.Bytes,
     relationship: u32,
     mask: u64,
+    eff_class: u8,
 ) {
     let rec: [u8; 48] = [0u8; 48]
     std.bytes.store_u32_le_slice(mut rec, 0, relationship)
     std.bytes.store_u32_le_slice(mut rec, 4, LOGICAL_PROC_CORE_RECORD_SIZE.to_u32())
-    // `PROCESSOR_RELATIONSHIP`: Flags(+8)=0, EfficiencyClass(+9)=0, Reserved[20](+10)=0, GroupCount(+30)=1.
+    // `PROCESSOR_RELATIONSHIP`: Flags(+8)=0, EfficiencyClass(+9), Reserved[20](+10)=0, GroupCount(+30)=1.
+    rec[9] = eff_class
     std.bytes.store_u16_le_slice(mut rec, 30, 1u16)
     // `GROUP_AFFINITY`: Mask(+32), Group(+40)=0, Reserved[3](+42)=0.
     std.bytes.store_u64_le_slice(mut rec, 32, mask)
@@ -562,8 +564,10 @@ pub fn get_logical_processor_information_ex(
     let mask = active_proc_mask(ncpu)
     let out = std.bytes.Bytes.new()
     if relationship == RELATION_PROCESSOR_CORE || relationship == RELATION_ALL {
+        let pcores = port_guest_mem.perf_core_count()
         for i in 0u32..ncpu {
-            append_proc_rel_record(mut out, RELATION_PROCESSOR_CORE, 1u64 << i)
+            let eff: u8 = if pcores > 0u32 && i < pcores { 1u8 } else { 0u8 }
+            append_proc_rel_record(mut out, RELATION_PROCESSOR_CORE, 1u64 << i, eff)
         }
     }
     if relationship == RELATION_CACHE || relationship == RELATION_ALL {
@@ -588,7 +592,7 @@ pub fn get_logical_processor_information_ex(
         )
     }
     if relationship == RELATION_PROCESSOR_PACKAGE || relationship == RELATION_ALL {
-        append_proc_rel_record(mut out, RELATION_PROCESSOR_PACKAGE, mask)
+        append_proc_rel_record(mut out, RELATION_PROCESSOR_PACKAGE, mask, 0u8)
     }
     if relationship == RELATION_GROUP || relationship == RELATION_ALL {
         append_group_rel_record(mut out, ncpu, mask)

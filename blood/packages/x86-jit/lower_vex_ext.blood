@@ -382,7 +382,9 @@ priv fn lower_vpacked_fp_arith(
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
     let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T4)
+    let xras_saved = false
     if is_256 && is_mem {
+        xras_saved = emit_xras_save(mut em)
         emit_save_v128_to_gpr(mut em, V_T4, R_T4, R_T5)
     }
     let va = emit_read_xmm128_reg(mut em, s1, V_T0)
@@ -397,6 +399,7 @@ priv fn lower_vpacked_fp_arith(
         emit_read_ymm_hi(mut em, s1, V_T0)
         if is_mem {
             emit_restore_v128_from_gpr(mut em, V_T1, R_T4, R_T5)
+            emit_xras_restore(mut em, xras_saved)
         } else {
             emit_read_ymm_hi(mut em, s2, V_T1)
         }
@@ -421,7 +424,9 @@ priv fn lower_vpacked_fp_sqrt(
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
     let vb = emit_load_vex_rm(mut em, ins, 1u8, is_256, is_mem, s, V_T1, V_T4)
+    let xras_saved = false
     if is_256 && is_mem {
+        xras_saved = emit_xras_save(mut em)
         emit_save_v128_to_gpr(mut em, V_T4, R_T4, R_T5)
     }
     if em.opts.pin_regs && !em.opts.exact_nan {
@@ -434,6 +439,7 @@ priv fn lower_vpacked_fp_sqrt(
     if is_256 {
         if is_mem {
             emit_restore_v128_from_gpr(mut em, V_T1, R_T4, R_T5)
+            emit_xras_restore(mut em, xras_saved)
         } else {
             emit_read_ymm_hi(mut em, s, V_T1)
         }
@@ -793,6 +799,7 @@ priv fn lower_vpermd(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     let ilo = emit_read_xmm128_reg(mut em, idx_r, V_T5)
     em.a.v_mov(V_T5, ilo)
     emit_read_ymm_hi(mut em, idx_r, V_T6)
+    let xras_saved = emit_xras_save(mut em)
     emit_save_v128_to_gpr(mut em, V_T6, R_T4, R_T5)
     em.a.movz(false, R_TMP, 7u32, 0u32)
     em.a.v_dup(2u32, V_T2, R_TMP)
@@ -801,6 +808,7 @@ priv fn lower_vpermd(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     emit_permd_half(mut em, V_T6, V_T5, V_T2, V_T3)
     emit_store_xmm128(mut em, d, V_T6)
     emit_restore_v128_from_gpr(mut em, V_T5, R_T4, R_T5)
+    emit_xras_restore(mut em, xras_saved)
     emit_permd_half(mut em, V_T6, V_T5, V_T2, V_T3)
     emit_store_ymm_hi_sync(mut em, d, V_T6)
     .Continue
@@ -1521,7 +1529,9 @@ priv fn lower_vfma_packed(
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
     let v3 = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s3, V_T3, V_T4)
+    let xras_saved = false
     if is_256 && is_mem {
+        xras_saved = emit_xras_save(mut em)
         emit_save_v128_to_gpr(mut em, V_T4, R_T4, R_T5)
     }
     let v1 = emit_read_xmm128_reg(mut em, d, V_T0)
@@ -1533,6 +1543,7 @@ priv fn lower_vfma_packed(
         emit_read_ymm_hi(mut em, s2, V_T1)
         if is_mem {
             emit_restore_v128_from_gpr(mut em, V_T3, R_T4, R_T5)
+            emit_xras_restore(mut em, xras_saved)
         } else {
             emit_read_ymm_hi(mut em, s3, V_T3)
         }
@@ -1698,10 +1709,10 @@ priv fn lower_bmi_bextr(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     em.a.shiftv(is_64, 9u32, R_T2, R_T0, R_T3) // shifted = src >> start
     em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T4, bits, .Lsl0)
     let full_len = em.a.bcond(a64_encode.HS)
-    em.a.movz(is_64, R_T5, 1u32, 0u32)
-    em.a.shiftv(is_64, 8u32, R_T5, R_T5, R_T4)
-    em.a.addsub_ri(rw, .Sub, .No, R_T5, R_T5, 1u32, .Lsl0)
-    em.a.logic_rr(is_64, 0u32, R_T2, R_T2, R_T5, 0u32, 0u32)
+    em.a.movz(is_64, R_T3, 1u32, 0u32)
+    em.a.shiftv(is_64, 8u32, R_T3, R_T3, R_T4)
+    em.a.addsub_ri(rw, .Sub, .No, R_T3, R_T3, 1u32, .Lsl0)
+    em.a.logic_rr(is_64, 0u32, R_T2, R_T2, R_T3, 0u32, 0u32)
     em.a.bind(full_len)
     em.a.bind(is_zero1)
     em.a.bind(is_zero2)
@@ -1896,8 +1907,8 @@ priv fn lower_bmi_bit_permute(mut em: Emitter, ins: x86_ir.DecodedInsn, is_extra
         em.a.logic_rr(true, 0u32, R_T4, R_T1, R_T4, 0u32, 0u32) // low = m & -m
         em.a.logic_rr(true, 2u32, R_T1, R_T1, R_T4, 0u32, 0u32) // m ^= low
         if is_extract {
-            em.a.logic_rr(true, 0u32, R_T5, R_T0, R_T4, 0u32, 0u32)
-            let skip = em.a.cbz(true, R_T5)
+            em.a.logic_rr(true, 0u32, R_T4, R_T0, R_T4, 0u32, 0u32)
+            let skip = em.a.cbz(true, R_T4)
             em.a.logic_rr(true, 1u32, R_T2, R_T2, R_T3, 0u32, 0u32)
             em.a.bind(skip)
             em.a.lsl_i(true, R_T3, R_T3, 1u32)

@@ -993,6 +993,20 @@ priv fn dispatch_ext_pspc(
     finish_opt_u64(h, target, res)
 }
 
+// The middleware slot is checked out, with no state mutex held. Reuse this
+// dispatch context so nested file/heap requests do not queue behind our caller.
+priv layer RunnerBinkOsFile(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+): win32_bink2.OsFileHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_ext_handle(move ext)
+    defer close_runner_handle(move h)
+
+    fn call(fn_va: u64, slot_va: u64, arg1: u64, arg2: u64) -> Option<u64> {
+        invoke_guest_callback_args_ext(h, ext, fn_va, [slot_va, arg1, arg2]).ok()
+    }
+}
+
 priv fn dispatch_ext_bink2(
     h: RunnerHandle,
     ext: ExtHandle,
@@ -1024,6 +1038,7 @@ priv fn dispatch_ext_bink2(
         win32_bink2.Kb2vDecodeHook.VideoToolbox,
         win32_bink2.BinkAudioSink.Discard,
         win32_bink2.AsyncDecodeHook.Inline,
+        RunnerBinkOsFile(share_runner_handle(h), share_ext_handle(ext)),
     } {
         win32_bink2.dispatch_va_with_hooks(mut st, va, args)
     }
@@ -1038,7 +1053,7 @@ priv fn dispatch_ext_bink2(
 priv fn destroy_bink2_with_hooks(
     mut st: win32_bink2.Bink2State,
 ) needs { port_guest_mem.GuestMemSys, bink2_vt.VideoToolbox } {
-    provide { win32_bink2.Kb2vDecodeHook.VideoToolbox } {
+    provide { win32_bink2.Kb2vDecodeHook.VideoToolbox, win32_bink2.OsFileHook.Unavailable } {
         st.destroy_with_hooks()
     }
 }

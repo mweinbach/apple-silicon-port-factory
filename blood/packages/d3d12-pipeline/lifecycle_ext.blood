@@ -316,6 +316,279 @@ pub fn PipelineStore.specialize_mesh_pso(
     compiled
 }
 
+priv fn pre_icb_cache_key(base_key: shader_types.Hash128) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/pre-icb/v1")
+    k.hash128(base_key)
+    k.finish()
+}
+
+/// Lazily recompile compute PSO `id` with `support_icb = true`, retaining the
+/// previous Metal pipeline handle inside `id`'s slot cache so already-encoded
+/// `MTL4CommandBuffer`s remain valid until `id` is released.
+pub fn PipelineStore.ensure_compute_pso_icb(
+    mut s: PipelineStore,
+    id: ComputePsoId,
+) -> bool needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    if !s.contains_compute_pso(id) {
+        return false
+    }
+    let idx = id.index.to_u64()
+    let base_key = s.compute_psos[idx].key
+    let base_spec = s.compute_psos[idx].spec
+    let (already, lib, entry, refl, opts): (
+        bool,
+        port_metal4.Library,
+        str,
+        Option<shader_types.ShaderReflection>,
+        port_metal4.ComputePipelineOpts,
+    ) = match s.compute_psos[idx].value {
+        .Some(p) => (
+            p.support_icb,
+            p.library,
+            p.entry.clone(),
+            p.reflection.clone(),
+            s.compute_psos[idx].opts ?? compute_opts_from_pipeline(p),
+        )
+        .None => return false
+    }
+    if already {
+        return true
+    }
+    if lib.is_null() {
+        return false
+    }
+    opts.support_icb = port_metal4.ICB_SUPPORT_ENABLED
+    let fd = specialize_function_descriptor(
+        lib, entry, refl, base_spec, port_metal4.FunctionConstants.null(), "",
+    )?
+    defer port_metal4.release(fd.handle())
+    let compiled = try {
+        port_metal4.ComputePipeline.new_v4(
+            s.compiler, [], port_metal4.PipelineSerializer.null(),
+            fd, port_metal4.StaticLinkingDescriptor.null(), opts, "d3d12-cs-icb",
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    let none_p: Option<ComputePipeline> = .None
+    if std.mem.replace(mut s.compute_psos[idx].value, move none_p) is .Some(p) {
+        let old = p.pso
+        p.pso = compiled
+        p.support_icb = true
+        s.compute_psos[idx].value = .Some(move p)
+        s.compute_psos[idx].opts = .Some(opts)
+        let rkey = pre_icb_cache_key(base_key)
+        if s.compute_psos[idx].spec_cache.lookup(rkey) is .None {
+            s.compute_psos[idx].spec_cache.insert(rkey, old)
+        } else {
+            port_metal4.release(old.handle())
+        }
+        true
+    } else {
+        port_metal4.release(compiled.handle())
+        false
+    }
+}
+
+/// Lazily recompile graphics PSO `id` with `support_icb = true`, keeping the
+/// prior pipeline handle alive in `id`'s slot cache until release.
+pub fn PipelineStore.ensure_graphics_pso_icb(
+    mut s: PipelineStore,
+    id: GraphicsPsoId,
+) -> bool needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    if !s.contains_graphics_pso(id) {
+        return false
+    }
+    let idx = id.index.to_u64()
+    let base_key = s.graphics_psos[idx].key
+    let base_vs = s.graphics_psos[idx].vs_spec
+    let base_ps = s.graphics_psos[idx].ps_spec
+    let (already, vs_lib, vs_entry, vs_refl, ps_lib_opt, ps_entry_opt, ps_refl, il, opts, colors): (
+        bool,
+        port_metal4.Library,
+        str,
+        Option<shader_types.ShaderReflection>,
+        Option<port_metal4.Library>,
+        Option<str>,
+        Option<shader_types.ShaderReflection>,
+        InputLayout,
+        port_metal4.RenderPipelineOpts,
+        Vec<port_metal4.ColorAttachmentDesc>,
+    ) = match s.graphics_psos[idx].value {
+        .Some(p) => {
+            let (fb_opts, fb_colors) = render_opts_from_pipeline(p)
+            let eff_opts = s.graphics_psos[idx].opts ?? fb_opts
+            let eff_colors = match s.graphics_psos[idx].colors {
+                .Some(cs) => cs.clone()
+                .None => move fb_colors
+            }
+            (
+                p.support_icb, p.vs_library, p.vs_entry.clone(), p.vs_reflection.clone(),
+                p.ps_library, p.ps_entry.clone(), p.ps_reflection.clone(),
+                p.input_layout.clone(), eff_opts, eff_colors,
+            )
+        }
+        .None => return false
+    }
+    if already {
+        return true
+    }
+    if vs_lib.is_null() {
+        return false
+    }
+    opts.support_icb = port_metal4.ICB_SUPPORT_ENABLED
+    let vs_fd = specialize_function_descriptor(
+        vs_lib, vs_entry, vs_refl, base_vs, port_metal4.FunctionConstants.null(), "",
+    )?
+    defer port_metal4.release(vs_fd.handle())
+    let fs_fd = port_metal4.FunctionDescriptor.null()
+    if ps_lib_opt is .Some(pl) && ps_entry_opt is .Some(pe) {
+        fs_fd = specialize_function_descriptor(
+            pl, pe, ps_refl, base_ps, port_metal4.FunctionConstants.null(), "",
+        )?
+    }
+    defer {
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let layouts_v3 = convert_input_layouts_v3(il)
+    let compiled = try {
+        port_metal4.RenderPipeline.new_v4(
+            s.compiler, [], port_metal4.PipelineSerializer.null(),
+            vs_fd, fs_fd, port_metal4.StageLinkingV4.none(),
+            il.attributes.view_of(), layouts_v3.view_of(), colors.view_of(),
+            opts, "d3d12-gfx-icb",
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    let none_p: Option<GraphicsPipeline> = .None
+    if std.mem.replace(mut s.graphics_psos[idx].value, move none_p) is .Some(p) {
+        let old = p.pso
+        p.pso = compiled
+        p.support_icb = true
+        s.graphics_psos[idx].value = .Some(move p)
+        s.graphics_psos[idx].opts = .Some(opts)
+        let rkey = pre_icb_cache_key(base_key)
+        if s.graphics_psos[idx].spec_cache.lookup(rkey) is .None {
+            s.graphics_psos[idx].spec_cache.insert(rkey, old)
+        } else {
+            port_metal4.release(old.handle())
+        }
+        true
+    } else {
+        port_metal4.release(compiled.handle())
+        false
+    }
+}
+
+/// Lazily recompile mesh PSO `id` with `support_icb = true`, keeping the prior
+/// pipeline handle alive in `id`'s slot cache until release.
+pub fn PipelineStore.ensure_mesh_pso_icb(
+    mut s: PipelineStore,
+    id: MeshPsoId,
+) -> bool needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    if !s.contains_mesh_pso(id) {
+        return false
+    }
+    let idx = id.index.to_u64()
+    let base_key = s.mesh_psos[idx].key
+    let base_as = s.mesh_psos[idx].as_spec
+    let base_ms = s.mesh_psos[idx].ms_spec
+    let base_ps = s.mesh_psos[idx].ps_spec
+    let (already, obj_lib, obj_entry, as_refl, mesh_lib, mesh_entry, ms_refl, ps_lib, ps_entry, ps_refl, opts, colors): (
+        bool,
+        Option<port_metal4.Library>,
+        Option<str>,
+        Option<shader_types.ShaderReflection>,
+        port_metal4.Library,
+        str,
+        Option<shader_types.ShaderReflection>,
+        Option<port_metal4.Library>,
+        Option<str>,
+        Option<shader_types.ShaderReflection>,
+        port_metal4.MeshRenderPipelineOpts,
+        Vec<port_metal4.ColorAttachmentDesc>,
+    ) = match s.mesh_psos[idx].value {
+        .Some(p) => {
+            let (fb_opts, fb_colors) = mesh_opts_from_pipeline(p)
+            let eff_opts = match s.mesh_psos[idx].opts {
+                .Some(o) => o.clone()
+                .None => move fb_opts
+            }
+            let eff_colors = match s.mesh_psos[idx].colors {
+                .Some(cs) => cs.clone()
+                .None => move fb_colors
+            }
+            (
+                p.support_icb, p.object_library, p.object_entry.clone(), p.as_reflection.clone(),
+                p.mesh_library, p.mesh_entry.clone(), p.ms_reflection.clone(),
+                p.ps_library, p.ps_entry.clone(), p.ps_reflection.clone(),
+                eff_opts, eff_colors,
+            )
+        }
+        .None => return false
+    }
+    if already {
+        return true
+    }
+    if mesh_lib.is_null() {
+        return false
+    }
+    opts.support_icb = port_metal4.ICB_SUPPORT_ENABLED
+    let mesh_fd = specialize_function_descriptor(
+        mesh_lib, mesh_entry, ms_refl, base_ms, port_metal4.FunctionConstants.null(), "",
+    )?
+    defer port_metal4.release(mesh_fd.handle())
+    let obj_fd = port_metal4.FunctionDescriptor.null()
+    if obj_lib is .Some(ol) && obj_entry is .Some(oe) {
+        obj_fd = specialize_function_descriptor(
+            ol, oe, as_refl, base_as, port_metal4.FunctionConstants.null(), "",
+        )?
+    }
+    defer {
+        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
+    }
+    let fs_fd = port_metal4.FunctionDescriptor.null()
+    if ps_lib is .Some(pl) && ps_entry is .Some(pe) {
+        fs_fd = specialize_function_descriptor(
+            pl, pe, ps_refl, base_ps, port_metal4.FunctionConstants.null(), "",
+        )?
+    }
+    defer {
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let compiled = try {
+        port_metal4.MeshRenderPipeline.new_v4(
+            s.compiler, [], port_metal4.PipelineSerializer.null(),
+            obj_fd, mesh_fd, fs_fd, port_metal4.MeshLinkingV4.none(),
+            colors.view_of(), opts, "d3d12-mesh-icb",
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    let none_p: Option<MeshPipeline> = .None
+    if std.mem.replace(mut s.mesh_psos[idx].value, move none_p) is .Some(p) {
+        let old = p.pso
+        p.pso = compiled
+        p.support_icb = true
+        s.mesh_psos[idx].value = .Some(move p)
+        s.mesh_psos[idx].opts = .Some(opts)
+        let rkey = pre_icb_cache_key(base_key)
+        if s.mesh_psos[idx].spec_cache.lookup(rkey) is .None {
+            s.mesh_psos[idx].spec_cache.insert(rkey, old)
+        } else {
+            port_metal4.release(old.handle())
+        }
+        true
+    } else {
+        port_metal4.release(compiled.handle())
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-store `RecipeWriter` attachment, pending queue & recording entrypoints
 // ---------------------------------------------------------------------------

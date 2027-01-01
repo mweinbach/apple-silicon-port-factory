@@ -120,7 +120,7 @@ priv fn ft_all_kinds() -> Vec<x86_jit.FastThunkKind> {
         .Fminf, .Roundf,
         .RtlQueryPerformanceCounter, .ThrdYield, .ThrdId, .TimeGetTime,
         .GetCurrentProcess, .GetCurrentProcessorNumber,
-        .EncodePointer, .DecodePointer, .Tolower,
+        .EncodePointer, .DecodePointer, .Tolower, .PlainHostInt,
     ]
 }
 
@@ -556,16 +556,17 @@ test "fast thunks cover all 23 kinds on direct and indirect fast paths plus cach
             }
             assert host_calls == 0u64
 
-            // --- 18: SwitchToThread (calls 1..63 return 1 inline) ---
+            // --- 18: SwitchToThread (calls 1..63 return FALSE = 0 inline) ---
             cpu.reset()
             cpu.write_gpr(.RSP, rsp_top)
             cpu.jx.switch_yield_ctr = 0u32
             for k in 0u64..63u64 {
                 cpu.write_gpr(.RSP, rsp_top)
+                cpu.write_gpr(.RAX, 1u64)
                 assert eng.call_guest_jit(mut cpu, callers[18u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
                     host_calls += 1u64
-                    .Return { rax: 0u64 }
-                }? is .Returned { rax: 1u64, .. }
+                    .Return { rax: 1u64 }
+                }? is .Returned { rax: 0u64, .. }
                 assert cpu.jx.switch_yield_ctr == (k + 1u64).to_u32()
             }
             assert host_calls == 0u64
@@ -1277,8 +1278,8 @@ test "static PIC fast thunks execute all 23 kinds and aliased bailouts in aot_on
                         assert false
                         return
                     }
-                    if i == 36u64 || i == 37u64 {
-                        // `STUB_CTX_OFF_FAST_PTR_COOKIE` is unset (0) on `JitExecState`, so bail cleanly.
+                    if i == 36u64 || i == 37u64 || i == 39u64 {
+                        // `STUB_CTX_OFF_FAST_PTR_COOKIE` (36/37) and `STUB_CTX_OFF_PLAIN_DISPATCH_FN` (39) are unset (0), so bail cleanly.
                         assert host_calls == 1u64
                         host_calls = 0u64
                         continue
@@ -1331,7 +1332,7 @@ test "static PIC fast thunks execute all 23 kinds and aliased bailouts in aot_on
                     } else if i == 17u64 {
                         assert port_guest_mem.rd_u64(srw_va)? == 0u64
                     } else if i == 18u64 || i == 31u64 {
-                        assert rax == 1u64 && cpu.jx.switch_yield_ctr == 1u32
+                        assert rax == 0u64 && cpu.jx.switch_yield_ctr == 1u32
                     } else if i == 19u64 {
                         assert rax == 0u64
                         assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == my_tid

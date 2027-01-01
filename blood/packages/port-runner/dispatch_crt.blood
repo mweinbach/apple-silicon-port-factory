@@ -663,7 +663,64 @@ priv fn dispatch_crt_call_body(
         return apply_crt_outcome(h, mut cpu, id, oc)
     }
 
-    let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+    let tls_errno_va = RunnerThreadLocal.get_crt_errno_va()
+    if id == win32_crt.EXP_ERRNO && tls_errno_va != 0u64 {
+        return .Continue { rax: tls_errno_va }
+    }
+    if id == win32_crt.EXP_NEARBYINT || id == win32_crt.EXP_NEARBYINTF || id == win32_crt.EXP_LRINT || id == win32_crt.EXP_CLEARFP {
+        let old_mx = cpu.mxcsr()
+        let cur_mx = old_mx
+        if id == win32_crt.EXP_CLEARFP {
+            let st = runner_crt_status_from_mxcsr(old_mx)
+            cpu.set_mxcsr(old_mx & (0x3Fu32 ^ std.u32.MAX))
+            return .Continue { rax: st.to_u64() }
+        }
+        let x0_bits = cpu.xmm_get(0u8).0
+        if id == win32_crt.EXP_NEARBYINT {
+            let out_bits = runner_crt_integral_bits(mut cur_mx, x0_bits, 52u32, 11u32, false)
+            if cur_mx != old_mx { cpu.set_mxcsr(cur_mx) }
+            cpu.xmm_set(0u8, out_bits, 0u64)
+            return .Continue { rax: 0u64 }
+        }
+        if id == win32_crt.EXP_NEARBYINTF {
+            let out_bits = runner_crt_integral_bits(mut cur_mx, x0_bits & 0xFFFF_FFFFu64, 23u32, 8u32, false)
+            if cur_mx != old_mx { cpu.set_mxcsr(cur_mx) }
+            cpu.xmm_set(0u8, out_bits & 0xFFFF_FFFFu64, 0u64)
+            return .Continue { rax: 0u64 }
+        }
+        let rounded_bits = runner_crt_integral_bits(mut cur_mx, x0_bits, 52u32, 11u32, true)
+        let rf = std.f64.from_bits(rounded_bits)
+        let rv: i32 = if !std.f64.is_finite(rf) || rf < -2147483648.0 || rf > 2147483647.0 {
+            cur_mx = (old_mx & (0x20u32 ^ std.u32.MAX)) | 0x01u32
+            0i32
+        } else {
+            rf.to_i32_sat()
+        }
+        if cur_mx != old_mx { cpu.set_mxcsr(cur_mx) }
+        return .Continue { rax: rv.to_i64().cast_unsigned() }
+    }
+    if tls_errno_va != 0u64 {
+        if id == win32_crt.EXP_STRTOD || id == win32_crt.EXP_STRTOF || id == win32_crt.EXP_ATOF {
+            let ep = if id == win32_crt.EXP_ATOF { 0u64 } else { args.rdx }
+            return dispatch_crt_strtod_reentrant(mut cpu, args.rcx, ep, id == win32_crt.EXP_STRTOF)
+        }
+        if win32_crt.crt_parse_int_stateless(id, args.rcx, args.rdx, args.i32(2u64)) is .Some((rax_val, err_code, bad)) {
+            if err_code != 0i32 {
+                set_reent_crt_errno(err_code)
+            }
+            if bad {
+                invoke_runner_invalid_param_noinfo(h)
+                let ps = meta_get_pending(h)
+                if !(ps is .None) {
+                    meta_clear_pending(h)
+                    return .Stop(move ps)
+                }
+            }
+            return .Continue { rax: rax_val }
+        }
+    }
+
+    let .Some(crt_box) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         if id == win32_crt.EXP_ERRNO {
             let ev = RunnerThreadLocal.get_crt_errno_va()
             if ev != 0u64 {
@@ -697,8 +754,9 @@ priv fn dispatch_crt_call_body(
         if id == win32_crt.EXP_SET_ERROR_MODE {
             return crt_reent_handle_busy_error_mode(h, args.i32(0u64))
         }
-        if id == win32_crt.EXP_STRTOD || id == win32_crt.EXP_STRTOF {
-            return dispatch_crt_strtod_reentrant(mut cpu, args.rcx, args.rdx, id == win32_crt.EXP_STRTOF)
+        if id == win32_crt.EXP_STRTOD || id == win32_crt.EXP_STRTOF || id == win32_crt.EXP_ATOF {
+            let ep = if id == win32_crt.EXP_ATOF { 0u64 } else { args.rdx }
+            return dispatch_crt_strtod_reentrant(mut cpu, args.rcx, ep, id == win32_crt.EXP_STRTOF)
         }
         if win32_crt.crt_parse_int_stateless(id, args.rcx, args.rdx, args.i32(2u64)) is .Some((rax_val, err_code, bad)) {
             if err_code != 0i32 {
@@ -717,8 +775,8 @@ priv fn dispatch_crt_call_body(
         let name = win32_crt.export_name_by_id(id) ?? "#$id"
         return reentrant_busy_action(h, "crt!$name")
     }
-    if RunnerThreadLocal.get_crt_errno_va() == 0u64 {
-        let ev = win32_crt.crt_errno(mut crt)
+    if tls_errno_va == 0u64 {
+        let ev = win32_crt.crt_errno(mut crt_box[0])
         if ev != 0u64 {
             RunnerThreadLocal.set_crt_errno_va(ev)
         }
@@ -729,65 +787,33 @@ priv fn dispatch_crt_call_body(
         cpu.xmm_get(2u8).0,
         cpu.xmm_get(3u8).0,
     )
-    if id == win32_crt.EXP_NEARBYINT || id == win32_crt.EXP_NEARBYINTF || id == win32_crt.EXP_LRINT || id == win32_crt.EXP_CLEARFP {
-        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
-        let old_mx = cpu.mxcsr()
-        let cur_mx = old_mx
-        if id == win32_crt.EXP_CLEARFP {
-            let st = runner_crt_status_from_mxcsr(old_mx)
-            cpu.set_mxcsr(old_mx & (0x3Fu32 ^ std.u32.MAX))
-            return .Continue { rax: st.to_u64() }
-        }
-        if id == win32_crt.EXP_NEARBYINT {
-            let out_bits = runner_crt_integral_bits(mut cur_mx, xmm.f64(0).to_bits(), 52u32, 11u32, false)
-            if cur_mx != old_mx { cpu.set_mxcsr(cur_mx) }
-            cpu.xmm_set(0u8, out_bits, 0u64)
-            return .Continue { rax: 0u64 }
-        }
-        if id == win32_crt.EXP_NEARBYINTF {
-            let out_bits = runner_crt_integral_bits(mut cur_mx, xmm.f32(0).to_bits().to_u64(), 23u32, 8u32, false)
-            if cur_mx != old_mx { cpu.set_mxcsr(cur_mx) }
-            cpu.xmm_set(0u8, out_bits & 0xFFFF_FFFFu64, 0u64)
-            return .Continue { rax: 0u64 }
-        }
-        let rounded_bits = runner_crt_integral_bits(mut cur_mx, xmm.f64(0).to_bits(), 52u32, 11u32, true)
-        let rf = std.f64.from_bits(rounded_bits)
-        let rv: i32 = if !std.f64.is_finite(rf) || rf < -2147483648.0 || rf > 2147483647.0 {
-            cur_mx = (old_mx & (0x20u32 ^ std.u32.MAX)) | 0x01u32
-            0i32
-        } else {
-            rf.to_i32_sat()
-        }
-        if cur_mx != old_mx { cpu.set_mxcsr(cur_mx) }
-        return .Continue { rax: rv.to_i64().cast_unsigned() }
-    }
     let sync_mxcsr = id == win32_crt.EXP_CONTROL87 || id == win32_crt.EXP_CONTROLFP_S
     let old_mx = if sync_mxcsr { cpu.mxcsr() } else { 0u32 }
     let cw_in = if sync_mxcsr {
         let cw = runner_crt_mxcsr_to_cw(old_mx)
-        let _ = win32_crt.crt_control87(mut crt, cw, 0x0308_031Fu32)
-        crt.fp_control_word()
+        let _ = win32_crt.crt_control87(mut crt_box[0], cw, 0x0308_031Fu32)
+        crt_box[0].fp_control_word()
     } else {
         0u32
     }
     let res = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
-        win32_crt.dispatch_crt_by_id_xmm_with_io(mut crt, id, args, xmm)
+        win32_crt.dispatch_crt_by_id_xmm_with_io(mut crt_box[0], id, args, xmm)
     }
     if sync_mxcsr {
-        let cw_out = crt.fp_control_word()
+        let cw_out = crt_box[0].fp_control_word()
         if cw_out != cw_in {
             cpu.set_mxcsr(runner_crt_cw_to_mxcsr(cw_out) | (old_mx & 0x3Fu32))
         }
     }
     crt_reent_sync_after_dispatch(
-        h, mut crt,
+        h, mut crt_box[0],
         id == win32_crt.EXP_SETUSERMATHERR
             || id == win32_crt.EXP_CONFIGTHREADLOCALE
             || id == win32_crt.EXP_SET_ERROR_MODE
             || id == win32_crt.EXP_SET_INVPARAM
             || id == win32_crt.EXP_SET_TLS_INVPARAM,
     )
-    put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    put_boxed_slot_with(h, SLOT_CRT, move crt_box) { ri_h, sg_h => put_boxed_slot_staged(ri_h.crt, sg_h) }
     if res.returns_xmm0 {
         cpu.xmm_set(0u8, res.xmm0, 0u64)
         return .Continue { rax: 0u64 }

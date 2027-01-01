@@ -312,13 +312,15 @@ pub fn allocator_reset(
         poll_pending_rt_faults(mut st)
     }
     let .Some(aid) = resolve_allocator_id(st, this_va) else { return E_INVALIDARG }
-    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
-        let hr = match (try be.cmd.reset_command_allocator(be.dev, aid)) {
-            .Ok(_) => S_OK
-            .Err(e) => e.to_hresult()
+    let .Some((hr, err_msg)): Option<(u32, str)> = with_backend_mut(mut st.backend, { mut be =>
+        match (try be.cmd.reset_command_allocator(be.dev, aid)) {
+            .Ok(_) => (S_OK, "")
+            .Err(e) => (e.to_hresult(), e.message())
         }
-        hr
     }) else { return DXGI_ERROR_DEVICE_REMOVED }
+    if hr != S_OK && st.last_error_msg.is_empty() && !err_msg.is_empty() {
+        st.last_error_msg = move err_msg
+    }
     hr
 }
 

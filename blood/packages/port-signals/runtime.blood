@@ -1092,6 +1092,49 @@ pub fn call_jit_trapped_with_state(
     call_jit_trapped_impl(code_addr, cpu_addr, regs_out_va, xmm_out_va, true)?
 }
 
+/// Invoke an AAPCS64-clean JIT/AOT block (`code_addr(cpu_addr) -> u64`) reusing a
+/// caller-supplied, 16-byte-aligned `0x170`-byte trap scratch buffer at `trap_addr`
+/// (avoiding per-entry stack zeroing, `AnchorNode` TLS chaining, and extra C/Blood
+/// thunk hops while keeping exact `GuardTrap` + `SIG_MASK_ALL` + `ss_regs`/`cpsr`/
+/// `v16..v31` fault-capture semantics).
+pub fn call_jit_trapped_in_buf(
+    trap_addr: u64,
+    code_addr: u64,
+    cpu_addr: u64,
+    regs_out_va: u64,
+    xmm_out_va: u64,
+) -> JitTrapOutcome needs { port_guest_mem.GuestMemSys } fails { SignalError } {
+    let io: [u64; 5] = [0u64; 5]
+    let rc = port_guest_mem.GuestMemSys.sig_call_jit_fast(
+        trap_addr,
+        SIG_MASK_ALL,
+        code_addr,
+        cpu_addr,
+        regs_out_va,
+        xmm_out_va,
+        mut io,
+    )
+    if rc == 1i32 {
+        return .Returned { value: io[0] }
+    }
+    if rc == 2i32 {
+        let sig = (io[0] & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let fault_addr = io[1]
+        let esr = (io[2] & 0xFFFF_FFFFu64).to_u32()
+        let pc = io[3]
+        let kind = AccessKind.from_raw(io[4]) ?? .Read
+        return .Faulted {
+            sig
+            fault_addr
+            esr
+            pc
+            is_write: kind == .Write
+            is_lse2_align: sig == SIGBUS && esr_is_alignment_fault(esr)
+        }
+    }
+    fail decode_jit_io_err(io[0], io[1])
+}
+
 /// Invoke an AAPCS64-clean JIT/AOT block (`code_addr(cpu_addr) -> u64`) under a
 /// zero-heap `GuardTrap` without capturing the full `ss_regs[0..33]` snapshot.
 pub fn call_jit_trapped(

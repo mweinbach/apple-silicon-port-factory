@@ -417,8 +417,14 @@ test "live gpu com device queries feature support and qi lifecycle" {
         assert iid_id3d12_device10().write_guest(iid_va)
         assert call_vtbl(mut st, dev, 0, iid_va, out2, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, dev, 1, 0, 0, 0, rsp) == 3
-        assert call_vtbl(mut st, dev, 2, 0, 0, 0, rsp) == 2
-        assert call_vtbl(mut st, dev, 2, 0, 0, 0, rsp) == 1
+        let nf2: Option<u32> = com_try_release_nonfinal(mut st, dev)
+        assert nf2 is .Some(2u32)
+        let nf1: Option<u32> = com_try_release_nonfinal(mut st, dev)
+        assert nf1 is .Some(1u32)
+        let nf_final: Option<u32> = com_try_release_nonfinal(mut st, dev)
+        assert nf_final is .None && st.ref_count(dev) == 1
+        let nf_null: Option<u32> = com_try_release_nonfinal(mut st, 0u64)
+        assert nf_null is .Some(0u32)
 
         assert iid_id3d12_resource().write_guest(iid_va)
         let _ = write_guest_u64(out2, 0xCAFE)

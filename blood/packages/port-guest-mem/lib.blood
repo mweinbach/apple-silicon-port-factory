@@ -299,6 +299,8 @@ pub shareable extern service GuestMemSys {
 
     fn read_into(src_addr: u64, @ptr mut dst: [u8], len: u64) = "aspf_mem_read_into"
     fn write_from(dst_addr: u64, @ptr src: [u8], len: u64) = "aspf_mem_write_from"
+    fn slice_ptr(@ptr src: [u8]) -> u64 = "aspf_mem_slice_ptr"
+    fn slice_ptr_u64(@ptr src: [u64]) -> u64 = "aspf_mem_slice_ptr_u64"
     fn write_stderr(@ptr src: [u8], len: u64) = "aspf_mem_write_stderr"
     fn last_errno() -> i32 = "aspf_mem_last_errno"
     fn random_u64() -> u64 = "aspf_mem_random_u64"
@@ -414,6 +416,7 @@ pub shareable extern service GuestMemSys {
     fn thr_join(handle: u64) -> i32 = "aspf_thr_join"
     fn thr_detach(handle: u64) -> i32 = "aspf_thr_detach"
     fn thr_self_id() -> u64 = "aspf_thr_self_id"
+    fn thr_yield() = "aspf_thr_yield"
 
     // 6. ARM64 assembly primitives
     fn cntvct() -> u64 = "aspf_asm_cntvct"
@@ -480,6 +483,15 @@ pub shareable extern service GuestMemSys {
         trap_thunk: std.ffi.CFn<fn(u64) -> ()>,
         jit_thunk: std.ffi.CFn<fn(u64) -> u64>,
     ) = "aspf_sig_with_trap_frame"
+    fn sig_call_jit_fast(
+        trap_addr: u64,
+        sig_mask: u64,
+        code_addr: u64,
+        cpu_addr: u64,
+        regs_out: u64,
+        xmm_out: u64,
+        @ptr mut io_out: [u64],
+    ) -> i32 = "aspf_sig_call_jit_fast"
     fn sig_raise(sig: i32) -> i32 = "aspf_sig_raise"
 
     // 8. Static AOT descriptor registry
@@ -489,6 +501,60 @@ pub shareable extern service GuestMemSys {
     fn static_aot_exe_path(@ptr mut out_buf: [u8], cap: u64) -> u64 = "aspf_static_aot_exe_path"
     fn static_aot_set_host_xfer(fn_ptr: Option<std.ffi.CFn<fn(u64, u64, u64) -> u64>>) = "aspf_static_aot_set_host_xfer"
     fn static_aot_host_xfer_addr() -> u64 = "port_static_aot_host_xfer_addr"
+
+    // 9. Lock-free futex wake table & D3D12 command-stream ring
+    fn wake_table_new() -> u64 = "aspf_wake_table_new"
+    fn wake_table_free(handle: u64) = "aspf_wake_table_free"
+    fn wake_load_epoch(handle: u64, idx: u64) -> u64 = "aspf_wake_load_epoch"
+    fn wake_wait_begin(handle: u64, idx: u64, key: u64, seen_epoch: u64, mut out_seq: u32) -> i32 = "aspf_wake_wait_begin"
+    fn wake_wait_park(handle: u64, idx: u64, slot: i32, seq: u32, timeout_ns: u64) = "aspf_wake_wait_park"
+    fn wake_wait_end(handle: u64, idx: u64, slot: i32) = "aspf_wake_wait_end"
+    fn wake_notify_key(handle: u64, idx: u64, key: u64, count: u32, match_all: u32, mut out_ovf: u32) -> u64 = "aspf_wake_notify_key"
+    fn wake_slot_waiters(handle: u64, idx: u64, slot: i32) -> u32 = "aspf_wake_slot_waiters"
+    fn wake_bucket_waiters(handle: u64, idx: u64) -> u32 = "aspf_wake_bucket_waiters"
+
+    fn d3d_cs_new(copy_desc_simple_va: u64, cl_base: u64, cl_end: u64) -> u64 = "aspf_d3d_cs_new"
+    fn d3d_cs_free(ctx: u64) = "aspf_d3d_cs_free"
+    fn d3d_cs_set_enabled(ctx: u64, enabled: u32) = "aspf_d3d_cs_set_enabled"
+    fn d3d_cs_set_trace(ctx: u64, trace_on: u32) = "aspf_d3d_cs_set_trace"
+    fn d3d_cs_set_extra_vas(ctx: u64, q_ecl_va: u64, q_sig_va: u64, q_wait_va: u64, al_reset_va: u64) = "aspf_d3d_cs_set_extra_vas"
+    fn d3d_cs_set_fast_vas(ctx: u64, create_cbv_va: u64, res_map_va: u64, res_unmap_va: u64, res_gpu_va: u64) = "aspf_d3d_cs_set_fast_vas"
+    fn d3d_cs_set_ro_vas(ctx: u64, dev_inc_va: u64, res_desc_va: u64, dh_desc_va: u64, dh_cpu_va: u64, dh_gpu_va: u64, target_inc: u32) = "aspf_d3d_cs_set_ro_vas"
+    fn d3d_res_upsert(ctx: u64, handle_raw: u64, res_va: u64, gpu_va: u64, cpu_ptr: u64) = "aspf_d3d_res_upsert"
+    fn d3d_res_set_desc(ctx: u64, handle_raw: u64, w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64, w6: u64) = "aspf_d3d_res_set_desc"
+    fn d3d_res_remove(ctx: u64, handle_raw: u64) = "aspf_d3d_res_remove"
+    fn d3d_dh_upsert(ctx: u64, handle_raw: u64, dh_va: u64, cpu_base: u64, gpu_base: u64, heap_type: u32, num_desc: u32, flags: u32, node_mask: u32) = "aspf_d3d_dh_upsert"
+    fn d3d_dh_remove(ctx: u64, handle_raw: u64) = "aspf_d3d_dh_remove"
+    fn d3d_cl_upsert(ctx: u64, handle_raw: u64, cl_va: u64, list_type: u32) = "aspf_d3d_cl_upsert"
+    fn d3d_cl_remove(ctx: u64, handle_raw: u64) = "aspf_d3d_cl_remove"
+    fn d3d_cs_set_fence_get(ctx: u64, fence_get_va: u64, fn_addr: u64) = "aspf_d3d_cs_set_fence_get"
+    fn d3d_fence_upsert(ctx: u64, fence_va: u64, ev_raw: u64) = "aspf_d3d_fence_upsert"
+    fn d3d_fence_remove(ctx: u64, fence_va: u64) = "aspf_d3d_fence_remove"
+    fn d3d_fence_set_inhibit(ctx: u64, bit: u32, set: u32) = "aspf_d3d_fence_set_inhibit"
+    fn d3d_cs_has_pending_desc_copies(ctx: u64) -> i32 = "aspf_d3d_cs_has_pending_desc_copies"
+    fn d3d_cs_src_conflicts_pending(ctx: u64, cpu_ptr: u64) -> i32 = "aspf_d3d_cs_src_conflicts_pending"
+    fn d3d_cs_note_flush(ctx: u64, va: u64) = "aspf_d3d_cs_note_flush"
+    fn d3d_cs_note_inplace(ctx: u64, va: u64) = "aspf_d3d_cs_note_inplace"
+    fn d3d_cs_set_has_err(ctx: u64) = "aspf_d3d_cs_set_has_err"
+    fn d3d_cs_is_idle(ctx: u64) -> i32 = "aspf_d3d_cs_is_idle"
+    fn d3d_cs_shutdown(ctx: u64) = "aspf_d3d_cs_shutdown"
+    fn d3d_set_device(ctx: u64, dev_va: u64, dev_handle_raw: u64) = "aspf_d3d_set_device"
+    fn d3d_heap_upsert(ctx: u64, cpu_base: u64, backing_ptr: u64, byte_len: u64, kind: u32, inc: u32, count: u32, shader_visible: u32) = "aspf_d3d_heap_upsert"
+    fn d3d_heap_remove(ctx: u64, cpu_base: u64) = "aspf_d3d_heap_remove"
+    fn d3d_heap_set_uav(ctx: u64, cpu_base: u64, uav_count: u32, uav_min: u32, uav_max: u32) = "aspf_d3d_heap_set_uav"
+    fn d3d_heap_set_uav_bit(ctx: u64, cpu_base: u64, idx: u32, is_uav: u32) = "aspf_d3d_heap_set_uav_bit"
+    fn d3d_heap_copy_uav_bits(ctx: u64, dst_base: u64, dst_idx: u32, src_base: u64, src_idx: u32, num: u32) = "aspf_d3d_heap_copy_uav_bits"
+    fn d3d_heap_clear(ctx: u64) = "aspf_d3d_heap_clear"
+    fn d3d_cs_enqueue_cdsv(ctx: u64, va: u64, rcx: u64, rdx: u64, r8: u64, depth_bits: u32, stencil: u64, nrects: u64, prects: u64) -> i32 = "aspf_d3d_cs_enqueue_cdsv"
+    fn d3d_cs_enqueue_custom(ctx: u64, va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, slot: u32, wake_now: i32) -> i32 = "aspf_d3d_cs_enqueue_custom"
+    fn d3d_plain_dispatch_addr() -> u64 = "aspf_d3d_plain_dispatch_addr"
+    fn d3d_cs_poll_batch(ctx: u64, @ptr mut out_slots: [u64], max_batch: u32, mut out_pay_tail: u64) -> i32 = "aspf_d3d_cs_poll_batch"
+    fn d3d_cs_poll_batch_us(ctx: u64, @ptr mut out_slots: [u64], max_batch: u32, mut out_pay_tail: u64, spin_us: u32) -> i32 = "aspf_d3d_cs_poll_batch_us"
+    fn d3d_cs_commit_batch(ctx: u64, n: u32, new_pay_tail: u64) = "aspf_d3d_cs_commit_batch"
+    fn d3d_cs_wait_idle(ctx: u64) = "aspf_d3d_cs_wait_idle"
+    fn d3d_cs_flush_begin(ctx: u64, mut out_target: u64) -> i32 = "aspf_d3d_cs_flush_begin"
+    fn d3d_cs_flush_wait(ctx: u64, target: u64) -> i32 = "aspf_d3d_cs_flush_wait"
+    fn d3d_cs_flush_end(ctx: u64) = "aspf_d3d_cs_flush_end"
 }
 
 /// Indirect raw function-pointer calls.

@@ -41,7 +41,7 @@ namespace x86_jit
 pub const FAST_THUNK_MAX_WORDS: u64 = 64u64
 
 /// Total number of `FastThunkKind` variants in the static PIC fast-thunk table.
-pub const FAST_THUNK_COUNT: u32 = 39u32
+pub const FAST_THUNK_COUNT: u32 = 40u32
 
 /// Byte offset inside bank 0 (`4096` B) where the static PIC fast-thunk table begins
 /// (past `PinnedStubBank`, bounded to `<= 256` words = `1024` B).
@@ -137,6 +137,8 @@ pub enum FastThunkKind {
     /// `kernel32!DecodePointer` (aliases `EncodePointer` codegen: symmetric `ptr ^ cookie`).
     DecodePointer
     Tolower
+    /// Direct C integer-only host dispatcher (`STUB_CTX_OFF_PLAIN_DISPATCH_FN`).
+    PlainHostInt
 }
 
 /// Return the dense table index (`0..FAST_THUNK_COUNT`) for `k` in the static PIC fast-thunk table.
@@ -181,6 +183,7 @@ pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
         .EncodePointer => 36u32
         .DecodePointer => 37u32
         .Tolower => 38u32
+        .PlainHostInt => 39u32
     }
 }
 
@@ -226,6 +229,7 @@ pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
         36u32 => .Some(.EncodePointer)
         37u32 => .Some(.DecodePointer)
         38u32 => .Some(.Tolower)
+        39u32 => .Some(.PlainHostInt)
         _ => .None
     }
 }
@@ -270,6 +274,14 @@ priv fn ft_emit_return(mut a: a64_encode.Asm, ret_ras_va: u64) {
     ft_jump_stub(mut a, ret_ras_va, STUB_CTX_OFF_STUB_RET_RAS)
 }
 
+priv fn ft_emit_ret(mut a: a64_encode.Asm, ret_ras_va: u64, pic: bool, mut shared_rets: Vec<u64>) {
+    if pic {
+        shared_rets.push(a.b())
+    } else {
+        ft_emit_return(mut a, ret_ras_va)
+    }
+}
+
 priv fn ft_emit_bail_tail(mut a: a64_encode.Asm, guest_va: u64, exit_va: u64) {
     a.mov_imm(true, 0u32, guest_va)
     a.movz(false, 6u32, BlockExitReason.Call.to_u64().to_u32(), 0u32)
@@ -284,8 +296,12 @@ priv fn ft_emit_pic_bail_tail(mut a: a64_encode.Asm, exit_va: u64) {
 
 priv fn ft_emit_cntvct_ordered(mut a: a64_encode.Asm, dst: u32, cpu_feats: u32) {
     if (cpu_feats & port_guest_mem.CPU_FEAT_ECV) != 0u32 {
-        a.dsb_ishld()
-        a.mrs_cntvctss(dst)
+        // Read `CNTVCT_EL0` directly without `isb`/`dsb` or self-synchronizing
+        // `CNTVCTSS_EL0` (which stalls on prior `ldapr`/`stlr` under full TSO),
+        // matching Windows x86-64 `QPC` (`rdtsc`) and legacy-Rust `stubs.rs:837`,
+        // while preserving the 2-word APFT layout.
+        a.mrs_cntvct(dst)
+        a.emit(A64_NOP)
     } else {
         a.isb()
         a.mrs_cntvct(dst)
@@ -320,6 +336,7 @@ priv fn emit_fast_thunk_impl(
     cpu_feats: u32,
     pic: bool,
     mut shared_bails: Vec<u64>,
+    mut shared_rets: Vec<u64>,
 ) -> u32 {
     let start = a.pos()
     let ret_ras = bank.ret_ras()
@@ -353,7 +370,7 @@ priv fn emit_fast_thunk_impl(
             a.lsr_i(true, 2u32, 1u32, 32u32)
             a.bind(use_lo)
             a.mov_rr(false, FT_RAX, 2u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .GetCurrentProcessId => {
             a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
@@ -367,13 +384,13 @@ priv fn emit_fast_thunk_impl(
             bails.push(a.cbz(false, 1u32))
             a.bind(have_pid)
             a.mov_rr(false, FT_RAX, 1u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .GetLastError => {
             a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
             bails.push(a.cbz(true, 0u32))
             a.ldr(32u32, FT_RAX, 0u32, TEB_OFF_LAST_ERROR)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .SetLastError => {
             a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
@@ -382,7 +399,7 @@ priv fn emit_fast_thunk_impl(
             bails.push(a.cbz(true, 1u32))
             a.str(32u32, FT_RCX, 0u32, TEB_OFF_LAST_ERROR)
             ft_mark_last_err_dirty(mut a, 1u32, 2u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .TlsGetValue => {
             a.mov_rr(false, 2u32, FT_RCX)
@@ -400,7 +417,7 @@ priv fn emit_fast_thunk_impl(
             ft_mark_last_err_dirty(mut a, 1u32, 4u32)
             a.addsub_rr(.W64, .Add, .No, 0u32, 0u32, 2u32, 3u32)
             a.ldr(64u32, FT_RAX, 0u32, TEB_OFF_TLS_SLOTS)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .TlsSetValue => {
             a.mov_rr(false, 2u32, FT_RCX)
@@ -416,14 +433,14 @@ priv fn emit_fast_thunk_impl(
             a.addsub_rr(.W64, .Add, .No, 0u32, 0u32, 2u32, 3u32)
             a.str(64u32, FT_RDX, 0u32, TEB_OFF_TLS_SLOTS)
             a.movz(false, FT_RAX, 1u32, 0u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .QueryPerformanceCounter | .RtlQueryPerformanceCounter => {
             bails.push(a.cbz(true, FT_RCX))
             ft_emit_cntvct_ordered(mut a, 1u32, cpu_feats)
             a.str(64u32, 1u32, FT_RCX, 0u32)
             a.movz(false, FT_RAX, 1u32, 0u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .QueryPerformanceFrequency => {
             bails.push(a.cbz(true, FT_RCX))
@@ -439,7 +456,7 @@ priv fn emit_fast_thunk_impl(
             a.bind(have_freq)
             a.str(64u32, 1u32, FT_RCX, 0u32)
             a.movz(false, FT_RAX, 1u32, 0u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .GetTickCount64 | .GetTickCount | .TimeGetTime => {
             a.mrs_cntfrq(1u32)
@@ -454,7 +471,7 @@ priv fn emit_fast_thunk_impl(
             } else {
                 a.lsr_i(true, FT_RAX, 1u32, APPLE_TICK_DIV_24K_SHIFT)
             }
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .EnterCriticalSection | .TryEnterCriticalSection | .RtlEnterCriticalSection => {
             let is_try = kind == .TryEnterCriticalSection
@@ -472,8 +489,8 @@ priv fn emit_fast_thunk_impl(
             let not_owner = a.bcond(a64_encode.NE)
             a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_REC_COUNT, .Lsl0)
             a.ldar(32u32, 3u32, 4u32)
-            a.mov_imm(false, 5u32, 0x7FFF_FFFFu64)
-            a.addsub_rr(.W32, .Sub, .Yes, R_ZR, 3u32, 5u32, 0u32)
+            a.mov_imm(false, 2u32, 0x7FFF_FFFFu64)
+            a.addsub_rr(.W32, .Sub, .Yes, R_ZR, 3u32, 2u32, 0u32)
             bails.push(a.bcond(a64_encode.HS))
             a.addsub_ri(.W32, .Add, .No, 3u32, 3u32, 1u32, .Lsl0)
             a.stlr(32u32, 3u32, 4u32)
@@ -482,7 +499,7 @@ priv fn emit_fast_thunk_impl(
             } else if is_rtl {
                 a.movz(false, FT_RAX, 0u32, 0u32)
             }
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
 
             // Uncontended acquisition: `casal w2 (= -1), wzr, [rcx + 8]`.
             a.bind(not_owner)
@@ -493,7 +510,7 @@ priv fn emit_fast_thunk_impl(
             if is_try {
                 let won = a.bcond(a64_encode.EQ)
                 a.movz(false, FT_RAX, 0u32, 0u32)
-                ft_emit_return(mut a, ret_ras)
+                ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
                 a.bind(won)
             } else {
                 bails.push(a.bcond(a64_encode.NE))
@@ -507,7 +524,7 @@ priv fn emit_fast_thunk_impl(
             } else if is_rtl {
                 a.movz(false, FT_RAX, 0u32, 0u32)
             }
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .LeaveCriticalSection | .RtlLeaveCriticalSection => {
             let is_rtl = kind == .RtlLeaveCriticalSection
@@ -522,16 +539,16 @@ priv fn emit_fast_thunk_impl(
             a.ldar(64u32, 2u32, 4u32)
             a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 1u32, 0u32)
             bails.push(a.bcond(a64_encode.NE))
-            a.addsub_ri(.W64, .Add, .No, 5u32, FT_RCX, CS_OFF_REC_COUNT, .Lsl0)
-            a.ldar(32u32, 3u32, 5u32)
+            a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_REC_COUNT, .Lsl0)
+            a.ldar(32u32, 3u32, 4u32)
             a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 3u32, 1u32, .Lsl0)
             let unlock = a.bcond(a64_encode.LE)
             a.addsub_ri(.W32, .Sub, .No, 3u32, 3u32, 1u32, .Lsl0)
-            a.stlr(32u32, 3u32, 5u32)
+            a.stlr(32u32, 3u32, 4u32)
             if is_rtl {
                 a.movz(false, FT_RAX, 0u32, 0u32)
             }
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
 
             a.bind(unlock)
             a.str(32u32, R_ZR, FT_RCX, CS_OFF_REC_COUNT)
@@ -542,7 +559,7 @@ priv fn emit_fast_thunk_impl(
             if is_rtl {
                 a.movz(false, FT_RAX, 0u32, 0u32)
             }
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .AcquireSRWLockExclusive | .TryAcquireSRWLockExclusive => {
             let is_try = kind == .TryAcquireSRWLockExclusive
@@ -555,13 +572,13 @@ priv fn emit_fast_thunk_impl(
             if is_try {
                 let won = a.cbz(true, 1u32)
                 a.movz(false, FT_RAX, 0u32, 0u32)
-                ft_emit_return(mut a, ret_ras)
+                ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
                 a.bind(won)
                 a.movz(false, FT_RAX, 1u32, 0u32)
-                ft_emit_return(mut a, ret_ras)
+                ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
             } else {
                 bails.push(a.cbnz(true, 1u32))
-                ft_emit_return(mut a, ret_ras)
+                ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
             }
         }
         .ReleaseSRWLockExclusive => {
@@ -575,7 +592,7 @@ priv fn emit_fast_thunk_impl(
             a.casal(64u32, 1u32, R_ZR, FT_RCX)
             a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 1u32, 2u32, 0u32)
             bails.push(a.bcond(a64_encode.NE))
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .AcquireSRWLockShared | .TryAcquireSRWLockShared => {
             let is_try = kind == .TryAcquireSRWLockShared
@@ -598,12 +615,12 @@ priv fn emit_fast_thunk_impl(
             if is_try {
                 a.movz(false, FT_RAX, 1u32, 0u32)
             }
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
 
             if is_try {
                 a.bind(contended)
                 a.movz(false, FT_RAX, 0u32, 0u32)
-                ft_emit_return(mut a, ret_ras)
+                ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
             } else {
                 bails.push(contended)
             }
@@ -623,47 +640,51 @@ priv fn emit_fast_thunk_impl(
             a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 3u32, 1u32, 0u32)
             let back = a.bcond(a64_encode.NE)
             a.patch(back, retry)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .SwitchToThread | .NtYieldExecution | .ThrdYield => {
+            let _ = kind
             a.ldr(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
             a.addsub_ri(.W32, .Add, .No, 1u32, 1u32, 1u32, .Lsl0)
             a.str(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
             stub_and_imm64(mut a, 2u32, 1u32, SWITCH_YIELD_BAIL_MASK)
             bails.push(a.cbz(false, 2u32))
-            a.dmb_ish()
-            a.yield_hint()
-            a.movz(false, FT_RAX, if kind == .NtYieldExecution { 0u32 } else { 1u32 }, 0u32)
-            ft_emit_return(mut a, ret_ras)
+            // 63 inline `isb` pauses returning `FALSE` (`0`, or `STATUS_SUCCESS` for
+            // `NtYieldExecution`); every 64th call bails to host `sched_yield()`.
+            // Trailing `nop` preserves the exact APFT word length of the prior `dmb; yield`.
+            a.isb()
+            a.emit(A64_NOP)
+            a.movz(false, FT_RAX, 0u32, 0u32)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Ceil => {
             a.s_frint(true, 2u8, PINNED_XMM_BASE, PINNED_XMM_BASE) // frintp d16, d16
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Ceilf => {
             a.s_frint(false, 2u8, PINNED_XMM_BASE, PINNED_XMM_BASE) // frintp s16, s16
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Isnan => {
             a.fcmp(true, PINNED_XMM_BASE, PINNED_XMM_BASE)
             a.cset(FT_RAX, a64_encode.VS)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Floorf => {
             a.s_frint(false, 1u8, PINNED_XMM_BASE, PINNED_XMM_BASE) // frintm s16, s16
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Fmaxf => {
             // `fmaxnm v16.4s, v16.4s, v17.4s`, then zero bits 127:32 of `XMM0`.
             a.neon_3same(false, 0u32, 24u32, PINNED_XMM_BASE, PINNED_XMM_BASE, PINNED_XMM_BASE + 1u32)
             a.fmov_s(false, PINNED_XMM_BASE, PINNED_XMM_BASE)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Fminf => {
             // `fminnm v16.4s, v16.4s, v17.4s`, then zero bits 127:32 of `XMM0`.
             a.neon_3same(false, 2u32, 24u32, PINNED_XMM_BASE, PINNED_XMM_BASE, PINNED_XMM_BASE + 1u32)
             a.fmov_s(false, PINNED_XMM_BASE, PINNED_XMM_BASE)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Roundf => {
             // Exact C11/UCRT `roundf` (ties away from zero, independent of `FPCR.RMode`):
@@ -681,12 +702,12 @@ priv fn emit_fast_thunk_impl(
             a.fmov_gf(false, 1u32, 2u32)
             a.s_fadd(false, PINNED_XMM_BASE, 0u32, 1u32)
             a.bind(done)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .GetCurrentProcess => {
             // `CURRENT_PROCESS_HANDLE = -1` (`0xFFFF_FFFF_FFFF_FFFF`).
             a.movn(true, FT_RAX, 0u32, 0u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .GetCurrentProcessorNumber => {
             // Fast-path logical processor `0` only on uniprocessor PEBs (`<= 1`) or
@@ -704,7 +725,7 @@ priv fn emit_fast_thunk_impl(
             bails.push(a.bcond(a64_encode.HI))
             a.bind(ret_zero)
             a.movz(false, FT_RAX, 0u32, 0u32)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .EncodePointer | .DecodePointer => {
             // Matches `win32_kernel32.{encode,decode}_pointer` (`ptr ^ state.pointer_cookie`).
@@ -714,7 +735,7 @@ priv fn emit_fast_thunk_impl(
             a.ldr(64u32, 1u32, 0u32, STUB_CTX_OFF_FAST_PTR_COOKIE.to_u32())
             bails.push(a.cbz(true, 1u32))
             a.logic_rr(true, 2u32, FT_RAX, FT_RCX, 1u32, 0u32, 0u32) // eor x19, x20, x1
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
         }
         .Tolower => {
             // Matches `win32_crt.crt_tolower` for 7-bit ASCII `0..=127`; unsigned `> 127`
@@ -725,7 +746,59 @@ priv fn emit_fast_thunk_impl(
             a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 1u32, 25u32, .Lsl0)
             a.addsub_ri(.W32, .Add, .No, 2u32, FT_RCX, 32u32, .Lsl0)
             a.csel(false, FT_RAX, 2u32, FT_RCX, a64_encode.LS)
-            ft_emit_return(mut a, ret_ras)
+            ft_emit_ret(mut a, ret_ras, pic, mut shared_rets)
+        }
+        .PlainHostInt => {
+            // Invoke `[StubCtx + 0x158](target_va, rcx, rdx, r8, r9, call_rsp, ctx, &ok_out) -> rax`.
+            // Pure integer ABI (no FP ops in callee, so guest `FPCR` stays untouched); lazily
+            // spills `v16..v31` via `spill_xmm` when `XBUD` bit 2 is clear so `XMM6..15` survive.
+            a.ldr(64u32, 7u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 7u32))
+            a.ldr(64u32, 17u32, 7u32, STUB_CTX_OFF_PLAIN_DISPATCH_FN.to_u32())
+            bails.push(a.cbz(true, 17u32))
+            let xmm_ok0 = a.tbnz(PINNED_BUDGET_REG, 2u32)
+            a.ldr(64u32, 4u32, 7u32, STUB_CTX_OFF_STUB_SPILL_XMM.to_u32())
+            bails.push(a.cbz(true, 4u32))
+            a.bind(xmm_ok0)
+            a.str(64u32, PINNED_RAS_REG, PINNED_CPU_REG, O_RAS)
+            a.stp_pre(29u32, 30u32, R_SP, -96i32)
+            a.addsub_ri(.W64, .Add, .No, 29u32, R_SP, 0u32, .Lsl0)
+            a.stp_x(9u32, 10u32, R_SP, 16i32)
+            a.stp_x(11u32, 12u32, R_SP, 32i32)
+            a.stp_x(13u32, 14u32, R_SP, 48i32)
+            a.stp_x(PINNED_BUDGET_REG, PINNED_CPU_REG, R_SP, 64i32)
+            a.stp_x(16u32, R_ZR, R_SP, 80i32)
+            let xmm_ok1 = a.tbnz(PINNED_BUDGET_REG, 2u32)
+            let adr_sp = a.adr(16u32)
+            a.br(4u32)
+            a.patch_adr(adr_sp, a.pos())
+            a.str(64u32, PINNED_BUDGET_REG, R_SP, 64u32)
+            a.bind(xmm_ok1)
+            if pic {
+                a.ldr(64u32, 0u32, R_SP, 80u32)
+            } else {
+                a.mov_imm(true, 0u32, guest_va)
+            }
+            a.mov_rr(true, 1u32, 20u32)
+            a.mov_rr(true, 2u32, 21u32)
+            a.mov_rr(true, 3u32, 27u32)
+            a.mov_rr(true, 4u32, 28u32)
+            a.addsub_ri(.W64, .Add, .No, 5u32, FT_RSP, 8u32, .Lsl0)
+            a.ldr(64u32, 6u32, 7u32, STUB_CTX_OFF_PLAIN_DISPATCH_CTX.to_u32())
+            a.addsub_ri(.W64, .Add, .No, 7u32, R_SP, 88u32, .Lsl0)
+            a.blr(17u32)
+            a.ldp_x(PINNED_BUDGET_REG, PINNED_CPU_REG, R_SP, 64i32)
+            a.ldr(64u32, PINNED_RAS_REG, PINNED_CPU_REG, O_RAS)
+            a.ldp_x(16u32, 1u32, R_SP, 80i32)
+            a.ldp_x(9u32, 10u32, R_SP, 16i32)
+            a.ldp_x(11u32, 12u32, R_SP, 32i32)
+            a.ldp_x(13u32, 14u32, R_SP, 48i32)
+            a.ldp_post(29u32, 30u32, R_SP, 96i32)
+            bails.push(a.cbz(true, 1u32))
+            a.mov_rr(true, FT_RAX, 0u32)
+            if !pic {
+                ft_emit_return(mut a, ret_ras)
+            }
         }
     }
 
@@ -753,7 +826,8 @@ pub fn emit_fast_thunk_into(
     cpu_feats: u32,
 ) -> u32 {
     let unused_bails: Vec<u64> = []
-    emit_fast_thunk_impl(mut a, guest_va, kind, bank, cpu_feats, false, mut unused_bails)
+    let unused_rets: Vec<u64> = []
+    emit_fast_thunk_impl(mut a, guest_va, kind, bank, cpu_feats, false, mut unused_bails, mut unused_rets)
 }
 
 /// Assemble the position-independent 39-entry fast-thunk table anchored at
@@ -773,7 +847,7 @@ pub fn emit_static_fast_thunk_table_words(bank: PinnedStubBank) -> Vec<u32> {
 }
 
 /// Like `emit_static_fast_thunk_table_words`, forwarding `cpu_feats` (e.g.
-/// `port_guest_mem.CPU_FEAT_ECV` so `QPC`/`GetTickCount*` emit `dsb ishld; mrs cntvctss_el0`).
+/// `port_guest_mem.CPU_FEAT_ECV` so `QPC`/`GetTickCount*` emit `mrs cntvct_el0; nop`).
 pub fn emit_static_fast_thunk_table_words_with_feats(bank: PinnedStubBank, cpu_feats: u32) -> Vec<u32> {
     if !bank.is_valid()
         || (bank.base & 3u64) != 0u64
@@ -787,8 +861,9 @@ pub fn emit_static_fast_thunk_table_words_with_feats(bank: PinnedStubBank, cpu_f
     for _ in 0u32..STATIC_FAST_THUNK_HEADER_WORDS {
         a.emit(0u32)
     }
-    let offs: [u32; 39] = [0u32; 39]
+    let offs: [u32; 40] = [0u32; 40]
     let shared_bails: Vec<u64> = []
+    let shared_rets: Vec<u64> = []
     for i in 0u32..FAST_THUNK_COUNT {
         let .Some(kind) = FastThunkKind.from_index(i) else {
             return []
@@ -809,10 +884,14 @@ pub fn emit_static_fast_thunk_table_words_with_feats(bank: PinnedStubBank, cpu_f
             return []
         }
         offs[i.to_u64()] = off_bytes.to_u32()
-        let emitted = emit_fast_thunk_impl(mut a, 0u64, kind, bank, cpu_feats, true, mut shared_bails)
+        let emitted = emit_fast_thunk_impl(mut a, 0u64, kind, bank, cpu_feats, true, mut shared_bails, mut shared_rets)
         if emitted == 0u32 || a.overflow() {
             return []
         }
+    }
+    if !shared_rets.is_empty() {
+        ft_bind_all(mut a, shared_rets)
+        ft_emit_return(mut a, bank.ret_ras())
     }
     if !shared_bails.is_empty() {
         ft_bind_all(mut a, shared_bails)

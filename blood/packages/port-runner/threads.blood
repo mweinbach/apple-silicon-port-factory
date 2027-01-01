@@ -42,6 +42,7 @@ priv const UGA_MSG_WINDOWED_POLL_NS: u64 = 4_000_000u64
 priv const TIMEOUT_JOIN_GRACE_NS: u64 = 250_000_000u64
 priv const SYNC_WAKE_NONE: u32 = 0u32
 priv const SYNC_WAKE_ALL: u32 = std.u32.MAX
+priv const SYNC_WAKE_SEM_CASCADE: u32 = std.u32.MAX - 1u32
 priv const SYNC_KIND_EVENT_AUTO: u8 = 1u8
 priv const SYNC_KIND_EVENT_MANUAL: u8 = 2u8
 priv const SYNC_KIND_SEMAPHORE: u8 = 3u8
@@ -51,9 +52,48 @@ priv const SYNC_CACHE_MASK: u64 = SYNC_CACHE_SLOTS - 1u64
 priv const SYNC_CACHE_STRIDE: u64 = 32u64
 priv const SYNC_CACHE_BYTES: u64 = SYNC_CACHE_SLOTS * SYNC_CACHE_STRIDE
 priv const SYNC_CACHE_ADDR_MAX: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+priv const PLAIN_OFF_SYNC_CACHE_VA: u64 = 0u64
+priv const PLAIN_OFF_SYNC_CLOSE_GEN: u64 = 8u64
+priv const PLAIN_OFF_THREAD_PRIO_EPOCH: u64 = 16u64
+priv const PLAIN_OFF_PROCESS_EXITING: u64 = 24u64
+priv const PLAIN_OFF_INHIBIT_SYNC: u64 = 32u64
+priv const PLAIN_OFF_SYNC_MULTI_WAITERS: u64 = 40u64
+priv const PLAIN_OFF_PENDING_PORT_WAITS: u64 = 48u64
+priv const PLAIN_OFF_WSA_EVENTS_COUNT: u64 = 56u64
+priv const PLAIN_OFF_TERMINATING_THREADS: u64 = 64u64
+priv const PLAIN_OFF_ALIAS_COUNT: u64 = 72u64
+priv const PLAIN_OFF_SIG_SLOTS: u64 = 384u64
+priv const PLAIN_SIG_SLOT_STRIDE: u64 = 128u64
+priv const PLAIN_SIG_SLOT_COUNT: u64 = 64u64
+priv const PLAIN_OFF_ALIASES: u64 = 8576u64
+priv const PLAIN_OFF_MULTI_BUCKETS: u64 = 24960u64
+priv const PLAIN_ALIAS_SLOTS: u64 = 1024u64
+priv const PLAIN_ALIAS_MASK: u64 = 1023u64
+priv const PLAIN_ALIAS_STRIDE: u64 = 16u64
+priv const PLAIN_ALIAS_MAX_FILL: u64 = 512u64
+priv const PLAIN_KIND_WFSO: u64 = 1u64
+priv const PLAIN_KIND_WFSO_EX: u64 = 2u64
+priv const PLAIN_KIND_RELEASE_SEMAPHORE: u64 = 3u64
+priv const PLAIN_KIND_SET_EVENT: u64 = 4u64
+priv const PLAIN_KIND_RESET_EVENT: u64 = 5u64
+priv const PLAIN_KIND_WAKE_CV: u64 = 6u64
+priv const PLAIN_KIND_WAKE_ALL_CV: u64 = 7u64
+priv const PLAIN_KIND_GSTPFT: u64 = 8u64
+priv const PLAIN_KIND_SLEEP: u64 = 9u64
+priv const PLAIN_KIND_STRCMP: u64 = 10u64
+priv const PLAIN_KIND_STRNCMP: u64 = 11u64
+priv const PLAIN_KIND_STRNCPY: u64 = 12u64
+priv const PLAIN_KIND_STRNCPY_S: u64 = 13u64
+priv const PLAIN_KIND_WCSCPY_S: u64 = 14u64
+priv const PLAIN_KIND_WCSNCPY_S: u64 = 15u64
+priv const PLAIN_KIND_STRLEN: u64 = 16u64
+priv const PLAIN_KIND_MEMCPY: u64 = 17u64
+priv const PLAIN_KIND_MEMMOVE: u64 = 18u64
+priv const PLAIN_KIND_MEMSET: u64 = 19u64
+priv const PLAIN_KIND_MEMCMP: u64 = 20u64
 priv const SYNC_MULTI_BUCKET_MASK: u64 = 63u64
 priv const FAST_LEAF_K32_COUNT: u64 = 19u64
-priv const FAST_LEAF_CRT_COUNT: u64 = 61u64
+priv const FAST_LEAF_CRT_COUNT: u64 = 110u64
 
 priv const SLOT_COUNT: u64 = 9u64
 priv const SLOT_NT: u64 = 0u64
@@ -135,7 +175,7 @@ priv fn is_thread_handle(h_obj: u64) -> bool {
 priv struct FastCountShard {
     host_calls: std.sync.Atomic<u64>
     fast_k32: [[std.sync.Atomic<u64>; 8]; 3]
-    fast_crt: [[std.sync.Atomic<u64>; 8]; 8]
+    fast_crt: [[std.sync.Atomic<u64>; 8]; 16]
     _pad: [u64; 7]
 }
 
@@ -143,7 +183,7 @@ priv fn new_fast_count_shard() -> FastCountShard {
     FastCountShard {
         host_calls: std.sync.Atomic.new(0u64)
         fast_k32: new_atomic_u64_24()
-        fast_crt: new_atomic_u64_64()
+        fast_crt: new_atomic_u64_128()
         _pad: [0u64; 7]
     }
 }
@@ -204,9 +244,10 @@ priv struct RunnerAtomics {
     spawner_done: std.sync.Atomic<u32>
     timeout_exit: std.sync.Atomic<u32>
     lock_waiters: std.sync.Atomic<u32>
+    lock_waiter_buckets: [[[std.sync.Atomic<u32>; 8]; 8]; 4]
     wait_scratch_va: std.sync.Atomic<u64>
     fast_k32_counts: [[std.sync.Atomic<u64>; 8]; 3]
-    fast_crt_counts: [[std.sync.Atomic<u64>; 8]; 8]
+    fast_crt_counts: [[std.sync.Atomic<u64>; 8]; 16]
     fast_shards: [[FastCountShard; 8]; 8]
     crt_thread_locale_mode: std.sync.Atomic<u32>
     crt_thread_locale_dirty: std.sync.Atomic<u32>
@@ -232,6 +273,12 @@ priv struct RunnerAtomics {
     kuser_va: u64
     kuser_is_direct: bool
     guest_pid: std.sync.Atomic<u32>
+    cv_wakes_fast: std.sync.Atomic<u64>
+    sync_wakes_fast: std.sync.Atomic<u64>
+    d3d_cs_ctx: std.sync.Atomic<u64>
+    plain_ctx: std.sync.Atomic<u64>
+    plain_fn: std.sync.Atomic<u64>
+    thread_prio_epoch: std.sync.Atomic<u64>
 }
 
 priv fn new_atomic_u64_9() -> [std.sync.Atomic<u64>; 9] {
@@ -275,6 +322,15 @@ priv fn new_atomic_u64_64() -> [[std.sync.Atomic<u64>; 8]; 8] {
         new_atomic_u64_8(),
         new_atomic_u64_8(),
         new_atomic_u64_8(),
+    ]
+}
+
+priv fn new_atomic_u64_128() -> [[std.sync.Atomic<u64>; 8]; 16] {
+    [
+        new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(),
+        new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(),
+        new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(),
+        new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8(),
     ]
 }
 
@@ -357,9 +413,15 @@ priv fn new_runner_atomics(
         spawner_done: std.sync.Atomic.new(0u32)
         timeout_exit: std.sync.Atomic.new(0u32)
         lock_waiters: std.sync.Atomic.new(0u32)
+        lock_waiter_buckets: [
+            new_atomic_u32_64(),
+            new_atomic_u32_64(),
+            new_atomic_u32_64(),
+            new_atomic_u32_64(),
+        ]
         wait_scratch_va: std.sync.Atomic.new(0u64)
         fast_k32_counts: new_atomic_u64_24()
-        fast_crt_counts: new_atomic_u64_64()
+        fast_crt_counts: new_atomic_u64_128()
         fast_shards: new_fast_count_shards()
         crt_thread_locale_mode: std.sync.Atomic.new(win32_crt.CRT_DISABLE_PER_THREAD_LOCALE.cast_unsigned())
         crt_thread_locale_dirty: std.sync.Atomic.new(0u32)
@@ -392,6 +454,12 @@ priv fn new_runner_atomics(
         kuser_va: meta.kuser_va
         kuser_is_direct: meta.kuser_is_direct
         guest_pid: std.sync.Atomic.new(meta.guest_pid)
+        cv_wakes_fast: std.sync.Atomic.new(0u64)
+        sync_wakes_fast: std.sync.Atomic.new(0u64)
+        d3d_cs_ctx: std.sync.Atomic.new(0u64)
+        plain_ctx: std.sync.Atomic.new(0u64)
+        plain_fn: std.sync.Atomic.new(0u64)
+        thread_prio_epoch: std.sync.Atomic.new(0u64)
     }
 }
 
@@ -429,8 +497,91 @@ priv fn is_process_exiting(h: RunnerHandle) -> bool {
     std.sync.Shared.with(h.inner) { ri => ri.atomics.process_exiting.load(.Acquire) != 0u64 }
 }
 
-priv fn mark_process_exiting(h: RunnerHandle) {
-    std.sync.Shared.with(h.inner) { ri => ri.atomics.process_exiting.store(1u64, .SeqCst) }
+priv fn plain_kind_for_target(target_va: u64) -> u64 {
+    if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+        return match kid.to_u32() {
+            win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT => PLAIN_KIND_WFSO
+            win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX => PLAIN_KIND_WFSO_EX
+            win32_kernel32.EXP_RELEASE_SEMAPHORE => PLAIN_KIND_RELEASE_SEMAPHORE
+            win32_kernel32.EXP_SET_EVENT => PLAIN_KIND_SET_EVENT
+            win32_kernel32.EXP_RESET_EVENT => PLAIN_KIND_RESET_EVENT
+            win32_kernel32.EXP_WAKE_CONDITION_VARIABLE => PLAIN_KIND_WAKE_CV
+            win32_kernel32.EXP_WAKE_ALL_CONDITION_VARIABLE => PLAIN_KIND_WAKE_ALL_CV
+            win32_kernel32.EXP_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME => PLAIN_KIND_GSTPFT
+            win32_kernel32.EXP_SLEEP => PLAIN_KIND_SLEEP
+            _ => 0u64
+        }
+    }
+    if band_slot(target_va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+        return match cid.to_u32() {
+            win32_crt.EXP_STRCMP => PLAIN_KIND_STRCMP
+            win32_crt.EXP_STRNCMP => PLAIN_KIND_STRNCMP
+            win32_crt.EXP_STRNCPY => PLAIN_KIND_STRNCPY
+            win32_crt.EXP_STRNCPY_S => PLAIN_KIND_STRNCPY_S
+            win32_crt.EXP_WCSCPY_S => PLAIN_KIND_WCSCPY_S
+            win32_crt.EXP_WCSNCPY_S => PLAIN_KIND_WCSNCPY_S
+            win32_crt.EXP_STRLEN => PLAIN_KIND_STRLEN
+            win32_crt.EXP_MEMCPY => PLAIN_KIND_MEMCPY
+            win32_crt.EXP_MEMMOVE => PLAIN_KIND_MEMMOVE
+            win32_crt.EXP_MEMSET => PLAIN_KIND_MEMSET
+            win32_crt.EXP_MEMCMP => PLAIN_KIND_MEMCMP
+            _ => 0u64
+        }
+    }
+    0u64
+}
+
+/// Insert `(va, kind)` into `plain_ctx`'s write-once wait-free alias table.
+/// Callers must serialize mutations (e.g., hold `h.meta` mutex or run pre-publish).
+priv fn plain_insert_alias_locked(pc: u64, va: u64, kind: u64) needs { port_guest_mem.GuestMemSys } {
+    if pc == 0u64 || va == 0u64 || kind == 0u64 {
+        return
+    }
+    let .Ok(cnt) = try port_guest_mem.atomic_load_u64(pc + PLAIN_OFF_ALIAS_COUNT, .Relaxed) else { return }
+    if cnt >= PLAIN_ALIAS_MAX_FILL {
+        return
+    }
+    let idx = ((va >> 4u32) ^ (va >> 14u32) ^ (va >> 24u32)) & PLAIN_ALIAS_MASK
+    for _ in 0u64..PLAIN_ALIAS_SLOTS {
+        let slot = pc + PLAIN_OFF_ALIASES + idx * PLAIN_ALIAS_STRIDE
+        let .Ok(cur) = try port_guest_mem.atomic_load_u64(slot, .Relaxed) else { return }
+        if cur == va {
+            return
+        }
+        if cur == 0u64 {
+            let _ = (try port_guest_mem.atomic_store_u64(slot + 8u64, kind, .Relaxed)).is_ok()
+            let _ = (try port_guest_mem.atomic_store_u64(slot, va, .Release)).is_ok()
+            let _ = (try port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_ALIAS_COUNT, cnt + 1u64, .Relaxed)).is_ok()
+            return
+        }
+        idx = (idx + 1u64) & PLAIN_ALIAS_MASK
+    }
+}
+
+priv fn plain_drain_signalers(pc: u64) needs { port_guest_mem.GuestMemSys } {
+    if pc == 0u64 {
+        return
+    }
+    for i in 0u64..PLAIN_SIG_SLOT_COUNT {
+        let addr = pc + PLAIN_OFF_SIG_SLOTS + i * PLAIN_SIG_SLOT_STRIDE
+        loop {
+            let .Ok(v) = try port_guest_mem.atomic_load_u32(addr, .SeqCst) else { break }
+            if v == 0u32 {
+                break
+            }
+            port_guest_mem.GuestMemSys.thr_yield()
+        }
+    }
+}
+
+priv fn mark_process_exiting(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let pc = std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.process_exiting.store(1u64, .SeqCst)
+        ri.atomics.plain_ctx.load(.Acquire)
+    }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_PROCESS_EXITING, 1u64, .SeqCst)).is_ok()
+    }
     broadcast_all_sync_buckets(h)
 }
 
@@ -438,10 +589,14 @@ priv fn is_destroying(h: RunnerHandle) -> bool {
     std.sync.Shared.with(h.inner) { ri => ri.atomics.destroying.load(.Acquire) != 0u64 }
 }
 
-priv fn mark_destroying(h: RunnerHandle) {
-    std.sync.Shared.with(h.inner) { ri =>
+priv fn mark_destroying(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let pc = std.sync.Shared.with(h.inner) { ri =>
         ri.atomics.destroying.store(1u64, .SeqCst)
         ri.atomics.process_exiting.store(1u64, .SeqCst)
+        ri.atomics.plain_ctx.load(.Acquire)
+    }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_PROCESS_EXITING, 1u64, .SeqCst)).is_ok()
     }
     broadcast_all_sync_buckets(h)
     notify_all_slot_wakes(h)
@@ -516,33 +671,207 @@ priv fn has_wsa_events(h: RunnerHandle) -> bool {
     std.sync.Shared.with(h.inner) { ri => ri.atomics.wsa_events_count.load(.Acquire) != 0u64 }
 }
 
-priv fn set_wsa_events_count(h: RunnerHandle, count: u64) {
-    std.sync.Shared.with(h.inner) { ri => ri.atomics.wsa_events_count.store(count, .Release) }
+priv fn set_wsa_events_count(h: RunnerHandle, count: u64) needs { port_guest_mem.GuestMemSys } {
+    let pc = std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.wsa_events_count.store(count, .Release)
+        ri.atomics.plain_ctx.load(.Acquire)
+    }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_WSA_EVENTS_COUNT, count, .SeqCst)).is_ok()
+    }
 }
 
-priv fn load_cv_epoch(h: RunnerHandle, cv_va: u64) -> u64 {
+priv const FAST_WAKE_SLOTS_PER_BUCKET: u64 = 33u64
+priv const FAST_WAKE_SLOT_OVF: u64 = 32u64
+
+priv fn new_fast_wake_sems() -> Vec<std.sync.Semaphore> {
+    let total = port_runner_config.WAKE_BUCKET_COUNT * FAST_WAKE_SLOTS_PER_BUCKET
+    let v: Vec<std.sync.Semaphore> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        v.push(std.sync.Semaphore.new(0u64))
+    }
+    move v
+}
+
+priv fn fast_wake_wait_key(
+    tbl: u64,
+    _sems: [std.sync.Semaphore],
+    idx: u64,
+    key: u64,
+    seen_epoch: u64,
+    timeout_ns: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let seq: u32 = 0u32
+    let slot = port_guest_mem.GuestMemSys.wake_wait_begin(tbl, idx, key, seen_epoch, mut seq)
+    if slot < 0i32 {
+        return
+    }
+    let clamped_ns = std.num.min(timeout_ns, std.i64.MAX.cast_unsigned())
+    port_guest_mem.GuestMemSys.wake_wait_park(tbl, idx, slot, seq, clamped_ns)
+    port_guest_mem.GuestMemSys.wake_wait_end(tbl, idx, slot)
+}
+
+priv fn apply_win_thread_qos(prio: i32, is_initial: bool) needs { port_metal4.Metal4Ffi } {
+    if prio == 0x0001_0000i32 || prio <= -15i32 {
+        let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_BACKGROUND, 0i32)
+    } else if prio <= -2i32 {
+        let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_UTILITY, 0i32)
+    } else if prio == -1i32 {
+        let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INITIATED, -4i32)
+    } else if prio == 0i32 || prio == 0x0002_0000i32 {
+        if is_initial {
+            let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INTERACTIVE, -1i32)
+        } else {
+            let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INITIATED, 0i32)
+        }
+    } else if prio == 1i32 {
+        let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INTERACTIVE, -1i32)
+    } else {
+        let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INTERACTIVE, 0i32)
+    }
+}
+
+priv fn queue_pending_thread_qos(h: RunnerHandle, th: u64, prio: i32) needs { port_guest_mem.GuestMemSys } {
+    let queued = with_meta(h) { mut m =>
+        let canon = m.thread_aliases.get_cloned(th) ?? th
+        if m.threads.get_cloned(canon) is .Some(ti) && ti.tid != 0u32 && !ti.exited {
+            m.pending_thread_qos.insert(ti.tid, prio)
+            true
+        } else {
+            false
+        }
+    }
+    if queued {
+        let pc = std.sync.Shared.with(h.inner) { ri => ri.atomics.plain_ctx.load(.Acquire) }
+        if pc != 0u64 {
+            let _ = (try port_guest_mem.atomic_fetch_add_u64(pc + PLAIN_OFF_THREAD_PRIO_EPOCH, 1u64, .Release)).is_ok()
+        }
+        std.sync.Shared.with(h.inner) { ri =>
+            let _ = ri.atomics.thread_prio_epoch.fetch_add(1u64, .Release)
+        }
+    }
+}
+
+priv fn maybe_flush_pending_thread_qos(h: RunnerHandle) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, RunnerSyms, RunnerThreadLocal } {
+    let (ri_ep, pc) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.thread_prio_epoch.load(.Acquire), ri.atomics.plain_ctx.load(.Acquire))
+    }
+    let pc_ep = if pc != 0u64 {
+        (try port_guest_mem.atomic_load_u64(pc + PLAIN_OFF_THREAD_PRIO_EPOCH, .Acquire)).ok() ?? 0u64
+    } else {
+        0u64
+    }
+    let ep = if pc_ep > ri_ep { pc_ep } else { ri_ep }
+    if ep == 0u64 || !RunnerThreadLocal.sync_prio_epoch(ep) {
+        if pc != 0u64 && pc_ep != 0u64 {
+            RunnerSyms.plain_note_prio_epoch(pc, pc_ep)
+        }
+        return
+    }
+    let tid = win32_kernel32.get_current_thread_id()
+    if tid == 0u32 {
+        return
+    }
+    let prio_opt = with_meta(h) { mut m => m.pending_thread_qos.remove(tid) }
+    if prio_opt is .Some(prio) {
+        let is_initial = match RunnerThreadLocal.get_frame() {
+            .Some(f) => !f.is_worker
+            .None => false
+        }
+        apply_win_thread_qos(prio, is_initial)
+    }
+    if pc != 0u64 && pc_ep != 0u64 {
+        RunnerSyms.plain_note_prio_epoch(pc, pc_ep)
+    }
+}
+
+priv fn fast_wake_notify_cascade(
+    tbl: u64,
+    idx: u64,
+    key: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let bidx = idx & port_runner_config.WAKE_BUCKET_MASK
+    let ovf: u32 = 0u32
+    let _ = port_guest_mem.GuestMemSys.wake_notify_key(
+        tbl, bidx, key, 1u32, 2u32, mut ovf,
+    )
+}
+
+priv fn fast_wake_notify(
+    tbl: u64,
+    _sems: [std.sync.Semaphore],
+    idx: u64,
+    key: u64,
+    count: u32,
+    match_all: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let bidx = idx & port_runner_config.WAKE_BUCKET_MASK
+    let ovf: u32 = 0u32
+    let _ = port_guest_mem.GuestMemSys.wake_notify_key(
+        tbl, bidx, key, count, if match_all { 1u32 } else { 0u32 }, mut ovf,
+    )
+}
+
+priv fn fast_wake_broadcast_all(
+    tbl: u64,
+    sems: [std.sync.Semaphore],
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..port_runner_config.WAKE_BUCKET_COUNT {
+        fast_wake_notify(tbl, sems, i, 0u64, std.u32.MAX, true)
+    }
+}
+
+priv fn load_cv_epoch(h: RunnerHandle, cv_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     let idx = cv_bucket_idx(cv_va)
-    std.sync.Shared.with(h.inner) { ri => wake_table_load_epoch(ri.cv_wakes, idx) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            port_guest_mem.GuestMemSys.wake_load_epoch(tbl, idx)
+        } else {
+            wake_table_load_epoch(ri.cv_wakes, idx)
+        }
+    }
 }
 
-priv fn wait_cv_bucket(h: RunnerHandle, cv_va: u64, seen_epoch: u64, timeout_ns: u64) {
+priv fn wait_cv_bucket(h: RunnerHandle, cv_va: u64, seen_epoch: u64, timeout_ns: u64) needs { port_guest_mem.GuestMemSys } {
     if timeout_ns == 0u64 || is_process_exiting(h) {
         return
     }
     let idx = cv_bucket_idx(cv_va)
-    std.sync.Shared.with(h.inner) { ri => wake_table_wait_key(ri.cv_wakes, idx, cv_va, seen_epoch, timeout_ns) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_wait_key(tbl, ri.cv_wakes_sems.view_of(), idx, cv_va, seen_epoch, timeout_ns)
+        } else {
+            wake_table_wait_key(ri.cv_wakes, idx, cv_va, seen_epoch, timeout_ns)
+        }
+    }
 }
 
-priv fn notify_cv_one(h: RunnerHandle, cv_va: u64) {
+priv fn notify_cv_one(h: RunnerHandle, cv_va: u64) needs { port_guest_mem.GuestMemSys } {
     if cv_va == 0u64 { return }
     let idx = cv_bucket_idx(cv_va)
-    std.sync.Shared.with(h.inner) { ri => wake_table_notify_one_key(ri.cv_wakes, idx, cv_va) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.cv_wakes_sems.view_of(), idx, cv_va, 1u32, false)
+        } else {
+            wake_table_notify_one_key(ri.cv_wakes, idx, cv_va)
+        }
+    }
 }
 
-priv fn notify_cv_all(h: RunnerHandle, cv_va: u64) {
+priv fn notify_cv_all(h: RunnerHandle, cv_va: u64) needs { port_guest_mem.GuestMemSys } {
     if cv_va == 0u64 { return }
     let idx = cv_bucket_idx(cv_va)
-    std.sync.Shared.with(h.inner) { ri => wake_table_notify_all_key(ri.cv_wakes, idx, cv_va) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.cv_wakes_sems.view_of(), idx, cv_va, std.u32.MAX, false)
+        } else {
+            wake_table_notify_all_key(ri.cv_wakes, idx, cv_va)
+        }
+    }
 }
 
 priv fn try_acquire_guest_lock_once(kind: u8, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
@@ -564,55 +893,104 @@ priv fn wait_guest_lock_once(
     timeout_ns: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
     let seen_epoch = load_cv_epoch(h, va)
-    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.lock_waiters.fetch_add(1u32, .SeqCst) }
+    let bidx = cv_bucket_idx(va)
+    let bg = (bidx >> 6u32) & 3u64
+    let br = (bidx >> 3u32) & 7u64
+    let bc = bidx & 7u64
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.lock_waiter_buckets[bg][br][bc].fetch_add(1u32, .SeqCst)
+        let _ = ri.atomics.lock_waiters.fetch_add(1u32, .SeqCst)
+    }
     let acquired = try_acquire_guest_lock_once(kind, va)
     if !acquired && check_wait_abort(h) is .None {
         wait_cv_bucket(h, va, seen_epoch, timeout_ns)
     }
-    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.lock_waiters.fetch_sub(1u32, .SeqCst) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.lock_waiters.fetch_sub(1u32, .SeqCst)
+        let _ = ri.atomics.lock_waiter_buckets[bg][br][bc].fetch_sub(1u32, .SeqCst)
+    }
     acquired
 }
 
-priv fn notify_lock_one(h: RunnerHandle, lock_va: u64) {
+priv fn notify_lock_one(h: RunnerHandle, lock_va: u64) needs { port_guest_mem.GuestMemSys } {
     if lock_va == 0u64 { return }
-    let has_waiters = std.sync.Shared.with(h.inner) { ri => ri.atomics.lock_waiters.load(.SeqCst) != 0u32 }
+    let bidx = cv_bucket_idx(lock_va)
+    let bg = (bidx >> 6u32) & 3u64
+    let br = (bidx >> 3u32) & 7u64
+    let bc = bidx & 7u64
+    let has_waiters = std.sync.Shared.with(h.inner) { ri => ri.atomics.lock_waiter_buckets[bg][br][bc].load(.SeqCst) != 0u32 }
     if has_waiters {
         notify_cv_one(h, lock_va)
     }
 }
 
-priv fn notify_lock_all(h: RunnerHandle, lock_va: u64) {
+priv fn notify_lock_all(h: RunnerHandle, lock_va: u64) needs { port_guest_mem.GuestMemSys } {
     if lock_va == 0u64 { return }
-    let has_waiters = std.sync.Shared.with(h.inner) { ri => ri.atomics.lock_waiters.load(.SeqCst) != 0u32 }
+    let bidx = cv_bucket_idx(lock_va)
+    let bg = (bidx >> 6u32) & 3u64
+    let br = (bidx >> 3u32) & 7u64
+    let bc = bidx & 7u64
+    let has_waiters = std.sync.Shared.with(h.inner) { ri => ri.atomics.lock_waiter_buckets[bg][br][bc].load(.SeqCst) != 0u32 }
     if has_waiters {
         notify_cv_all(h, lock_va)
     }
 }
 
-priv fn load_sync_handle_epoch(h: RunnerHandle, handle: u64) -> u64 {
+priv fn load_sync_handle_epoch(h: RunnerHandle, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     let idx = sync_bucket_idx(handle)
-    std.sync.Shared.with(h.inner) { ri => wake_table_load_epoch(ri.sync_wakes, idx) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            port_guest_mem.GuestMemSys.wake_load_epoch(tbl, idx)
+        } else {
+            wake_table_load_epoch(ri.sync_wakes, idx)
+        }
+    }
 }
 
-priv fn wait_sync_handle(h: RunnerHandle, handle: u64, seen_epoch: u64, timeout_ns: u64) {
+priv fn wait_sync_handle(h: RunnerHandle, handle: u64, seen_epoch: u64, timeout_ns: u64) needs { port_guest_mem.GuestMemSys } {
     if timeout_ns == 0u64 || is_process_exiting(h) {
         return
     }
     let idx = sync_bucket_idx(handle)
-    std.sync.Shared.with(h.inner) { ri => wake_table_wait_key(ri.sync_wakes, idx, handle, seen_epoch, timeout_ns) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_wait_key(tbl, ri.sync_wakes_sems.view_of(), idx, handle, seen_epoch, timeout_ns)
+        } else {
+            wake_table_wait_key(ri.sync_wakes, idx, handle, seen_epoch, timeout_ns)
+        }
+    }
 }
 
-priv fn enter_sync_multi_handles(h: RunnerHandle, handles: [u64]) {
-    std.sync.Shared.with(h.inner) { ri =>
+priv fn enter_sync_multi_handles(h: RunnerHandle, handles: [u64]) needs { port_guest_mem.GuestMemSys } {
+    let pc = std.sync.Shared.with(h.inner) { ri =>
         for th in handles {
             let ms = sync_bucket_idx(th) & SYNC_MULTI_BUCKET_MASK
             let _ = ri.atomics.sync_multi_buckets[ms >> 3u32][ms & 7u64].fetch_add(1u32, .SeqCst)
         }
         let _ = ri.atomics.sync_multi_waiters.fetch_add(1u32, .SeqCst)
+        ri.atomics.plain_ctx.load(.Acquire)
+    }
+    if pc != 0u64 {
+        for th in handles {
+            let ms = sync_bucket_idx(th) & SYNC_MULTI_BUCKET_MASK
+            let _ = (try port_guest_mem.atomic_fetch_add_u32(pc + PLAIN_OFF_MULTI_BUCKETS + ms * 4u64, 1u32, .SeqCst)).is_ok()
+        }
+        let _ = (try port_guest_mem.atomic_fetch_add_u64(pc + PLAIN_OFF_SYNC_MULTI_WAITERS, 1u64, .SeqCst)).is_ok()
+        plain_drain_signalers(pc)
     }
 }
 
-priv fn leave_sync_multi_handles(h: RunnerHandle, handles: [u64]) {
+priv fn leave_sync_multi_handles(h: RunnerHandle, handles: [u64]) needs { port_guest_mem.GuestMemSys } {
+    let pc = std.sync.Shared.with(h.inner) { ri => ri.atomics.plain_ctx.load(.Acquire) }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_fetch_sub_u64(pc + PLAIN_OFF_SYNC_MULTI_WAITERS, 1u64, .SeqCst)).is_ok()
+        for th in handles {
+            let ms = sync_bucket_idx(th) & SYNC_MULTI_BUCKET_MASK
+            let _ = (try port_guest_mem.atomic_fetch_sub_u32(pc + PLAIN_OFF_MULTI_BUCKETS + ms * 4u64, 1u32, .SeqCst)).is_ok()
+        }
+    }
     std.sync.Shared.with(h.inner) { ri =>
         let _ = ri.atomics.sync_multi_waiters.fetch_sub(1u32, .SeqCst)
         for th in handles {
@@ -722,25 +1100,35 @@ priv fn notify_sync_multi_if_waiting(ri: RunnerInner, idx: u64) {
 /// Wake all waiters parked on the specific sync object `handle` (used for manual-reset
 /// events, timers, `CloseHandle`/`NtClose`, and thread/process exit), plus `sync_global_wake`
 /// only when a `WaitForMultipleObjects` waiter is watching a handle in the same bucket.
-priv fn notify_sync_handle(h: RunnerHandle, handle: u64) {
+priv fn notify_sync_handle(h: RunnerHandle, handle: u64) needs { port_guest_mem.GuestMemSys } {
     let idx = sync_bucket_idx(handle)
     std.sync.Shared.with(h.inner) { ri =>
-        wake_table_notify_all_key(ri.sync_wakes, idx, handle)
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.sync_wakes_sems.view_of(), idx, handle, std.u32.MAX, false)
+        } else {
+            wake_table_notify_all_key(ri.sync_wakes, idx, handle)
+        }
         notify_sync_multi_if_waiting(ri, idx)
     }
 }
 
 /// Wake at most one waiter parked on `handle` (auto-reset `SetEvent`, `ReleaseMutex`).
-priv fn notify_sync_handle_one(h: RunnerHandle, handle: u64) {
+priv fn notify_sync_handle_one(h: RunnerHandle, handle: u64) needs { port_guest_mem.GuestMemSys } {
     let idx = sync_bucket_idx(handle)
     std.sync.Shared.with(h.inner) { ri =>
-        wake_table_notify_one_key(ri.sync_wakes, idx, handle)
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.sync_wakes_sems.view_of(), idx, handle, 1u32, false)
+        } else {
+            wake_table_notify_one_key(ri.sync_wakes, idx, handle)
+        }
         notify_sync_multi_if_waiting(ri, idx)
     }
 }
 
 /// Wake up to `count` waiters parked on `handle` (`ReleaseSemaphore` / `NtReleaseSemaphore`).
-priv fn notify_sync_handle_count(h: RunnerHandle, handle: u64, count: u32) {
+priv fn notify_sync_handle_count(h: RunnerHandle, handle: u64, count: u32) needs { port_guest_mem.GuestMemSys } {
     if count == 0u32 { return }
     if count == 1u32 {
         notify_sync_handle_one(h, handle)
@@ -748,8 +1136,47 @@ priv fn notify_sync_handle_count(h: RunnerHandle, handle: u64, count: u32) {
     }
     let idx = sync_bucket_idx(handle)
     std.sync.Shared.with(h.inner) { ri =>
-        wake_table_notify_count_key(ri.sync_wakes, idx, handle, count)
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify(tbl, ri.sync_wakes_sems.view_of(), idx, handle, count, false)
+        } else {
+            wake_table_notify_count_key(ri.sync_wakes, idx, handle, count)
+        }
         notify_sync_multi_if_waiting(ri, idx)
+    }
+}
+
+/// Coalesced single-waiter wake for `ReleaseSemaphore` / `NtReleaseSemaphore`:
+/// skips an extra kernel wake if a waiter on `handle` is already in flight
+/// (`WOKEN`), and each woken waiter fans out remaining permits off-critical-path.
+priv fn notify_sync_handle_sem_cascade(h: RunnerHandle, handle: u64) needs { port_guest_mem.GuestMemSys } {
+    let idx = sync_bucket_idx(handle)
+    std.sync.Shared.with(h.inner) { ri =>
+        let tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if tbl != 0u64 {
+            fast_wake_notify_cascade(tbl, idx, handle)
+        } else {
+            wake_table_notify_one_key(ri.sync_wakes, idx, handle)
+        }
+        notify_sync_multi_if_waiting(ri, idx)
+    }
+}
+
+priv fn cascade_sem_if_permits(
+    h: RunnerHandle,
+    target_h: u64,
+    sem_addr: u64,
+    close_gen: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if load_sync_close_gen(h) != close_gen {
+        return
+    }
+    let sem = win32_rt_base.Semaphore { addr: sem_addr }
+    let rem = (try sem.count()).ok() ?? 0u32
+    if rem > 0u32 {
+        // Wake at most one waiter and skip when another waiter on `target_h` is
+        // already in flight (`WOKEN`), avoiding an exponential `2^k` wake storm.
+        notify_sync_handle_sem_cascade(h, target_h)
     }
 }
 
@@ -760,6 +1187,8 @@ priv fn dispatch_sync_wake(h: RunnerHandle, handle: u64, wake_count: u32) needs 
     poll_wait_packets(h)
     if wake_count == SYNC_WAKE_ALL {
         notify_sync_handle(h, handle)
+    } else if wake_count == SYNC_WAKE_SEM_CASCADE {
+        notify_sync_handle_sem_cascade(h, handle)
     } else {
         notify_sync_handle_count(h, handle, wake_count)
     }
@@ -767,10 +1196,20 @@ priv fn dispatch_sync_wake(h: RunnerHandle, handle: u64, wake_count: u32) needs 
 
 /// Wake every parked waiter across all 256 CV and 256 sync buckets, plus global
 /// multi-wait, exit, and `GetMessage` buckets (used on process exit, destroy, and APC delivery).
-priv fn broadcast_all_sync_buckets(h: RunnerHandle) {
+priv fn broadcast_all_sync_buckets(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
     std.sync.Shared.with(h.inner) { ri =>
-        wake_table_broadcast_all(ri.cv_wakes)
-        wake_table_broadcast_all(ri.sync_wakes)
+        let cv_tbl = ri.atomics.cv_wakes_fast.load(.Acquire)
+        if cv_tbl != 0u64 {
+            fast_wake_broadcast_all(cv_tbl, ri.cv_wakes_sems.view_of())
+        } else {
+            wake_table_broadcast_all(ri.cv_wakes)
+        }
+        let sy_tbl = ri.atomics.sync_wakes_fast.load(.Acquire)
+        if sy_tbl != 0u64 {
+            fast_wake_broadcast_all(sy_tbl, ri.sync_wakes_sems.view_of())
+        } else {
+            wake_table_broadcast_all(ri.sync_wakes)
+        }
         wake_bucket_notify_all(ri.sync_global_wake)
         wake_bucket_notify_all(ri.exit_wake)
         wake_bucket_notify_all(ri.uga_msg_wake)
@@ -778,7 +1217,7 @@ priv fn broadcast_all_sync_buckets(h: RunnerHandle) {
 }
 
 /// Broadcast a sync-state change to all waiters (for `QueueUserAPC` and tests).
-priv fn notify_sync_change(h: RunnerHandle) {
+priv fn notify_sync_change(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
     broadcast_all_sync_buckets(h)
 }
 
@@ -918,12 +1357,24 @@ priv fn ensure_sync_cache_va(h: RunnerHandle) -> u64 needs { port_guest_mem.Gues
         m.sync_cache_va
     }
     if va != 0u64 {
-        std.sync.Shared.with(h.inner) { ri => ri.atomics.sync_cache_va.store(va, .Release) }
+        let pc = std.sync.Shared.with(h.inner) { ri =>
+            ri.atomics.sync_cache_va.store(va, .Release)
+            ri.atomics.plain_ctx.load(.Acquire)
+        }
+        if pc != 0u64 {
+            let _ = (try port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_SYNC_CACHE_VA, va, .Release)).is_ok()
+        }
     }
     va
 }
 
-priv fn invalidate_sync_cache(h: RunnerHandle) {
+priv fn invalidate_sync_cache(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    // Advance `plain_ctx->sync_close_gen` BEFORE `ri.atomics.sync_close_gen` so
+    // `pc->gen >= ri->gen` always holds and stale `sync_cache` slots cannot match.
+    let pc = std.sync.Shared.with(h.inner) { ri => ri.atomics.plain_ctx.load(.Acquire) }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_fetch_add_u64(pc + PLAIN_OFF_SYNC_CLOSE_GEN, 1u64, .SeqCst)).is_ok()
+    }
     std.sync.Shared.with(h.inner) { ri =>
         let _ = ri.atomics.sync_close_gen.fetch_add(1u64, .SeqCst)
     }
@@ -1074,67 +1525,47 @@ priv fn put_boxed_slot_with<T: std.Portable + std.Storable>(
 priv fn take_slot_mt<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,
-    cell: view std.sync.Mutex<Option<T>>,
+    cell: view std.sync.Mutex<Vec<T>>,
 ) -> Option<T> needs { port_guest_mem.GuestMemSys } {
-    let self_tid = current_nt_tid_u64()
-    loop {
-        let gen = load_slot_gen(h, slot_idx)
-        let got = cell.with { mut slot =>
-            std.mem.take(mut slot)
-        }
-        if got is .Some(v) {
-            store_slot_owner(h, slot_idx, self_tid)
-            return .Some(move v)
-        }
-        if is_destroying(h) || load_slot_owner(h, slot_idx) == self_tid {
-            return .None
-        }
-        wait_slot_wake(h, slot_idx, gen, SLOT_WAIT_MAX_NS)
+    if take_boxed_slot_mt(h, slot_idx, cell) is .Some(v) {
+        (try v.pop()).ok()
+    } else {
+        .None
     }
 }
 
 priv fn try_take_slot_mt<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,
-    cell: view std.sync.Mutex<Option<T>>,
+    cell: view std.sync.Mutex<Vec<T>>,
 ) -> Option<T> needs { port_guest_mem.GuestMemSys } {
-    let self_tid = current_nt_tid_u64()
-    let got = cell.with { mut slot =>
-        std.mem.take(mut slot)
+    if try_take_boxed_slot_mt(h, slot_idx, cell) is .Some(v) {
+        (try v.pop()).ok()
+    } else {
+        .None
     }
-    if got is .Some(v) {
-        store_slot_owner(h, slot_idx, self_tid)
-        return .Some(move v)
-    }
-    .None
 }
 
 priv fn put_slot_staged<T: std.Portable + std.Storable>(
-    cell: view std.sync.Mutex<Option<T>>,
-    staged: view std.sync.Mutex<Option<T>>,
+    cell: view std.sync.Mutex<Vec<T>>,
+    staged: view std.sync.Mutex<Vec<T>>,
 ) {
-    cell.with { mut slot =>
-        slot = staged.with { mut src => std.mem.take(mut src) }
-    }
+    put_boxed_slot_staged(cell, staged)
 }
 
 priv fn put_slot_with<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,
     move val: T,
-    apply: |RunnerInner, view std.sync.Mutex<Option<T>>| -> () from { apply },
+    apply: |RunnerInner, view std.sync.Mutex<Vec<T>>| -> () from { apply },
 ) {
-    let staged = std.sync.Mutex.new(Option<T>.Some(move val))
-    store_slot_owner(h, slot_idx, 0u64)
-    std.sync.Shared.with(h.inner) { ri => apply(ri, staged) }
-    let _ = std.sync.Mutex.into_inner(move staged)
-    notify_slot_wake(h, slot_idx)
+    put_boxed_slot_with(h, slot_idx, opt_into_boxed_vec(Option<T>.Some(move val)), apply)
 }
 
 priv fn put_slot_mt<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,
-    cell: view std.sync.Mutex<Option<T>>,
+    cell: view std.sync.Mutex<Vec<T>>,
     move val: T,
 ) {
     store_slot_owner(h, slot_idx, 0u64)
@@ -1285,7 +1716,7 @@ priv enum WaitResult {
     Timeout
 }
 
-priv fn check_wait_abort(h: RunnerHandle) -> WaitAbort needs { std.sys.Clock } {
+priv fn check_wait_abort(h: RunnerHandle) -> WaitAbort needs { std.sys.Clock, port_guest_mem.GuestMemSys } {
     let (steps, max_steps, has_dl, dl_ns, exiting) = std.sync.Shared.with(h.inner) { ri =>
         (
             ri.atomics.steps_used.load(.Acquire),
@@ -1363,8 +1794,8 @@ priv fn set_last_error_from_ntstatus(status: i32) needs { port_guest_mem.GuestMe
 priv fn probe_current_thread_apc_once(h: RunnerHandle) -> ApcProbe needs { port_guest_mem.GuestMemSys } {
     let tid = win32_kernel32.get_current_thread_id()
     with_k32_slot(h) { mut slot =>
-        if slot is .Some(k32) {
-            if win32_kernel32.has_pending_apc(k32, tid) { .Pending } else { .None }
+        if !slot.is_empty() {
+            if win32_kernel32.has_pending_apc(slot[0], tid) { .Pending } else { .None }
         } else {
             .SlotBusy
         }
@@ -1503,9 +1934,9 @@ priv fn try_wait_single_borrowed(
 ) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
     let tid_snap = cached_tid
     let (res, tid_needed): (WaitProbe, bool) = with_nt_slot(h) { mut slot =>
-        if slot is .Some(nt) {
+        if !slot.is_empty() {
             let gen = load_sync_close_gen(h)
-            wait_single_on_nt_state(nt, gen, cache_va, target_h, tid_snap)
+            wait_single_on_nt_state(slot[0], gen, cache_va, target_h, tid_snap)
         } else {
             (WaitProbe.SlotBusy, false)
         }
@@ -1518,8 +1949,8 @@ priv fn try_wait_single_borrowed(
     if tid_needed {
         let tid = ensure_nt_tid(mut cached_tid)
         return with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) {
-                match nt.handles.get(target_h) {
+            if !slot.is_empty() {
+                match slot[0].handles.get(target_h) {
                     .Some(.Mutant(mtx)) => match mtx.try_acquire_as(tid) {
                         .Object0(_) => .Ready(0u32)
                         .Abandoned(_) => .Ready(WAIT_ABANDONED_0_U32)
@@ -1547,9 +1978,8 @@ priv fn try_wait_single_nt_mut(
     let al: u8 = if alertable != 0u32 { 1u8 } else { 0u8 }
     provide { RunnerRuntimeClock } {
         with_nt_slot(h) { mut slot =>
-            let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
-            let st = win32_ntdll.nt_wait_for_single_object(mut nt, target_h, al, zero_va)
-            slot = .Some(move nt)
+            if slot.is_empty() { return .SlotBusy }
+            let st = win32_ntdll.nt_wait_for_single_object(mut slot[0], target_h, al, zero_va)
             if st < 0 {
                 .NtError(st)
             } else if st == win32_ntdll.STATUS_TIMEOUT {
@@ -1569,22 +1999,22 @@ priv fn try_wait_multiple_any_borrowed(
     nt_tid: u64,
 ) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
     with_nt_slot(h) { mut slot =>
-        if slot is .Some(nt) {
+        if !slot.is_empty() {
             let n = translated.len()
             for i in 0u64..n {
                 let th_i = translated[i]
                 if th_i == win32_abi_core.CURRENT_PROCESS_HANDLE || th_i == win32_abi_core.CURRENT_THREAD_HANDLE {
                     continue
                 }
-                match nt.handles.get(th_i) {
+                match slot[0].handles.get(th_i) {
                     .Some(.Event(_)) => {
-                        if nt.handle_access_of(translated[i]) is .Some(acc) && (acc & 0x0010_0000u32) == 0u32 {
+                        if slot[0].handle_access_of(translated[i]) is .Some(acc) && (acc & 0x0010_0000u32) == 0u32 {
                             return .NtError(win32_ntdll.STATUS_ACCESS_DENIED)
                         }
                     }
                     .Some(.Mutant(_)) | .Some(.Semaphore(_)) => {}
                     .Some(.Timer(_)) => return .NeedNtCall
-                    .Some(.Section(_)) if nt.handles.kind_of(translated[i]) == .Some(.Process) => {}
+                    .Some(.Section(_)) if slot[0].handles.kind_of(translated[i]) == .Some(.Process) => {}
                     .Some(.File(_)) | .Some(.Section(_)) => return .NtError(win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH)
                     .None => return .NeedNtCall
                 }
@@ -1592,13 +2022,13 @@ priv fn try_wait_multiple_any_borrowed(
             for i in 0u64..n {
                 let th_i = translated[i]
                 if th_i == win32_abi_core.CURRENT_PROCESS_HANDLE {
-                    if nt.exit_code.is_some() { return .Ready(i.to_u32()) }
+                    if slot[0].exit_code.is_some() { return .Ready(i.to_u32()) }
                     continue
                 }
                 if th_i == win32_abi_core.CURRENT_THREAD_HANDLE {
                     continue
                 }
-                match nt.handles.get(th_i) {
+                match slot[0].handles.get(th_i) {
                     .Some(.Event(ev)) => {
                         if (try ev.try_wait()).ok() ?? false {
                             return .Ready(i.to_u32())
@@ -1615,8 +2045,8 @@ priv fn try_wait_multiple_any_borrowed(
                             return .Ready(i.to_u32())
                         }
                     }
-                    .Some(.Section(_)) if nt.handles.kind_of(translated[i]) == .Some(.Process) => {
-                        if nt.exit_code.is_some() {
+                    .Some(.Section(_)) if slot[0].handles.kind_of(translated[i]) == .Some(.Process) => {
+                        if slot[0].exit_code.is_some() {
                             return .Ready(i.to_u32())
                         }
                     }
@@ -1645,17 +2075,16 @@ priv fn try_wait_multiple_nt_mut(
     let n = translated.len()
     provide { RunnerRuntimeClock } {
         with_nt_slot(h) { mut slot =>
-            let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
+            if slot.is_empty() { return .SlotBusy }
             let has_timer = false
             for i in 0u64..n {
                 let th = translated[i]
-                if nt.handles.kind_of(th) == .Some(.Timer) {
+                if slot[0].handles.kind_of(th) == .Some(.Timer) {
                     has_timer = true
                 }
                 port_guest_mem.GuestMemSys.wr_u64(buf_va + i * 8u64, th)
             }
-            let st = win32_ntdll.nt_wait_for_multiple_objects(mut nt, n.to_u32(), buf_va, wait_type, al, scratch_va)
-            slot = .Some(move nt)
+            let st = win32_ntdll.nt_wait_for_multiple_objects(mut slot[0], n.to_u32(), buf_va, wait_type, al, scratch_va)
             if st < 0 {
                 .NtError(st)
             } else if st == win32_ntdll.STATUS_TIMEOUT {
@@ -1714,7 +2143,7 @@ priv fn try_signal_sync_fast(
     if prev_va != 0u64 && prev_va <= std.u64.MAX - 4u64 {
         let _ = (try port_guest_mem.wr_u32(prev_va, prev)).is_ok()
     }
-    .Some((1u32, rel_count.cast_unsigned()))
+    .Some((1u32, SYNC_WAKE_SEM_CASCADE))
 }
 
 priv fn k32_nt_sync_on_state(
@@ -1775,7 +2204,7 @@ priv fn k32_nt_sync_on_state(
     }
     let rel = args.i32(1u64)
     let v = win32_kernel32.release_semaphore(nt, handle, rel, args.arg(2u64))
-    let wake = if v != 0u32 && rel > 0i32 { rel.cast_unsigned() } else { SYNC_WAKE_NONE }
+    let wake = if v != 0u32 && rel > 0i32 { SYNC_WAKE_SEM_CASCADE } else { SYNC_WAKE_NONE }
     (v, wake)
 }
 
@@ -1786,9 +2215,9 @@ priv fn try_k32_nt_sync_once(
     cache_va: u64,
 ) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys } {
     with_nt_slot(h) { mut slot =>
-        if slot is .Some(nt) {
+        if !slot.is_empty() {
             let cgen = load_sync_close_gen(h)
-            .Some(k32_nt_sync_on_state(nt, cgen, cache_va, id, args))
+            .Some(k32_nt_sync_on_state(slot[0], cgen, cache_va, id, args))
         } else {
             .None
         }
@@ -2164,14 +2593,29 @@ priv fn wait_single_unlocked(
     let slot_backoff_ns = SLOT_WAIT_INIT_NS
     let scratch_va: u64 = 0u64
     let cache_va: u64 = 0u64
+    let waited_sem_addr: u64 = 0u64
+    let waited_close_gen: u64 = 0u64
+    let waited_non_sem = false
+    let waited_unknown = false
+    defer {
+        if waited_sem_addr != 0u64 {
+            cascade_sem_if_permits(h, target_h, waited_sem_addr, waited_close_gen)
+        } else if waited_unknown && !waited_non_sem {
+            notify_sync_handle_one(h, target_h)
+        }
+    }
+    let first_iter = true
     loop {
-        let abort = check_wait_abort(h)
-        if !(abort is .None) {
-            return wait_abort_result(abort)
+        if !first_iter {
+            let abort = check_wait_abort(h)
+            if !(abort is .None) {
+                return wait_abort_result(abort)
+            }
+            if check_thread_terminate(h).is_some() {
+                return .Exiting
+            }
         }
-        if check_thread_terminate(h).is_some() {
-            return .Exiting
-        }
+        first_iter = false
         let seen_epoch = if timeout_ms != 0u32 { load_sync_handle_epoch(h, target_h) } else { 0u64 }
         poll_ws2_event_selects(h)
         let apc_ready = if alertable != 0u32 {
@@ -2240,6 +2684,20 @@ priv fn wait_single_unlocked(
                 return .Done(WAIT_TIMEOUT_U32)
             }
             sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
+        }
+        if waited_sem_addr == 0u64 && !waited_non_sem {
+            let cgen = load_sync_close_gen(h)
+            match sync_cache_lookup(h, target_h) {
+                .Some((sk, saddr)) => {
+                    if sk == SYNC_KIND_SEMAPHORE {
+                        waited_sem_addr = saddr
+                        waited_close_gen = cgen
+                    } else {
+                        waited_non_sem = true
+                    }
+                }
+                .None => waited_unknown = true
+            }
         }
         wait_sync_handle(h, target_h, seen_epoch, sleep_ns)
         if load_sync_handle_epoch(h, target_h) != seen_epoch {
@@ -2447,7 +2905,7 @@ priv enum CvWaitOutcome {
     Aborted
 }
 
-priv fn is_cv_wait_aborted(h: RunnerHandle) -> bool needs { std.sys.Clock } {
+priv fn is_cv_wait_aborted(h: RunnerHandle) -> bool needs { std.sys.Clock, port_guest_mem.GuestMemSys } {
     let spawner_done = std.sync.Shared.with(h.inner) { ri =>
         ri.atomics.spawner_done.load(.Acquire) != 0u32
     }
@@ -3248,15 +3706,23 @@ priv fn has_terminating_threads(h: RunnerHandle) -> bool {
     std.sync.Shared.with(h.inner) { ri => ri.terminating_threads.load(.Acquire) != 0u32 }
 }
 
-priv fn inc_terminating_threads(h: RunnerHandle) {
+priv fn inc_terminating_threads(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let pc = std.sync.Shared.with(h.inner) { ri => ri.atomics.plain_ctx.load(.Acquire) }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_fetch_add_u64(pc + PLAIN_OFF_TERMINATING_THREADS, 1u64, .SeqCst)).is_ok()
+    }
     std.sync.Shared.with(h.inner) { ri =>
         let _ = ri.terminating_threads.fetch_add(1u32, .SeqCst)
     }
 }
 
-priv fn dec_terminating_threads(h: RunnerHandle) {
-    std.sync.Shared.with(h.inner) { ri =>
+priv fn dec_terminating_threads(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let pc = std.sync.Shared.with(h.inner) { ri =>
         let _ = ri.terminating_threads.fetch_sub(1u32, .SeqCst)
+        ri.atomics.plain_ctx.load(.Acquire)
+    }
+    if pc != 0u64 {
+        let _ = (try port_guest_mem.atomic_fetch_sub_u64(pc + PLAIN_OFF_TERMINATING_THREADS, 1u64, .SeqCst)).is_ok()
     }
 }
 
@@ -3419,7 +3885,7 @@ priv fn merge_context_bytes_by_flags(
 priv fn wait_suspended_thread_context_ready(
     h: RunnerHandle,
     th: u64,
-) -> i32 needs { std.sys.Clock } {
+) -> i32 needs { std.sys.Clock, port_guest_mem.GuestMemSys } {
     let start_ns: u64 = 0u64
     loop {
         // `1` = waiting for worker stack/context init; `<= 0` = terminal NTSTATUS.
@@ -3802,7 +4268,7 @@ priv fn run_worker_task(
             if aot_only {
                 w_jit.set_aot_only(true)
             }
-            if aot_enabled && aot_strict_recording_enabled(h) {
+            if aot_enabled && aot_site_tracking_enabled(h) {
                 w_jit.set_record_strict_sites(true)
             }
             if aot_enabled && !pin_ymm_hi_eff {
@@ -3914,6 +4380,7 @@ priv fn run_worker_body(
             } else {
                 ([], 0u64, true)
             }
+            maybe_flush_pending_thread_qos(h)
             let has_mod_ctx = resumed_bytes.len() == win32_abi_core.CONTEXT_SIZE
             let exit_code: u32 = 0u32
             let was_terminated = false
@@ -4125,6 +4592,7 @@ priv fn finish_guest_thread(
             if ni.closed || ni.refcount == 0u32 {
                 remove_handle_tid = true
                 cleanup_events = .Some((ni.done_event, ni.resume_event))
+                let _ = m.pending_thread_qos.remove(ni.tid)
                 let _ = m.threads.remove(handle)
             } else {
                 m.threads.insert(handle, ni)
@@ -7223,7 +7691,7 @@ priv fn w26_tp_wait_bump_gen(h: RunnerHandle, pwa: u64) -> u64 {
     }
 }
 
-priv fn w26_wait_tp_group_inflight(h: RunnerHandle, group: u64, cancel_pending: u32) {
+priv fn w26_wait_tp_group_inflight(h: RunnerHandle, group: u64, cancel_pending: u32) needs { port_guest_mem.GuestMemSys } {
     if group == 0u64 { return }
     if cancel_pending != 0u32 {
         let cancelled = with_meta(h) { mut m =>

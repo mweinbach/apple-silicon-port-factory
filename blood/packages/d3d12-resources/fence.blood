@@ -93,6 +93,40 @@ pub fn Fence.signal_gpu(f: Fence, queue: port_metal4.CommandQueue, value: u64) n
     f.inner.signal_gpu(queue, value)
 }
 
+/// Enqueue a GPU-side signal of `value` on `queue`, tagging `queue` with `q_tag`
+/// for race-free same-queue wait elision.
+pub fn Fence.signal_gpu_tagged(
+    f: Fence,
+    queue: port_metal4.CommandQueue,
+    q_tag: u64,
+    value: u64,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if f.closed {
+        fail .InvalidCall { message: "cannot signal a closed fence" }
+    }
+    if queue.is_null() {
+        fail .InvalidArg { message: "null command queue handle" }
+    }
+    f.inner.signal_gpu_tagged(queue, q_tag, value)
+}
+
+/// Enqueue a GPU-side wait for `value` on `queue`, returning `false` if elided
+/// because `value` is already completed or was signaled on the same sole-writer queue.
+pub fn Fence.wait_gpu_tagged(
+    f: Fence,
+    queue: port_metal4.CommandQueue,
+    q_tag: u64,
+    value: u64,
+) -> bool needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if f.closed {
+        fail .InvalidCall { message: "cannot wait on a closed fence" }
+    }
+    if queue.is_null() {
+        fail .InvalidArg { message: "null command queue handle" }
+    }
+    f.inner.wait_gpu_tagged(queue, q_tag, value)
+}
+
 /// Enqueue a GPU-side wait for `value` on `queue`.
 pub fn Fence.wait_gpu(f: Fence, queue: port_metal4.CommandQueue, value: u64) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
     if f.closed {

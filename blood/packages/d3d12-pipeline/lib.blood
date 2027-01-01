@@ -237,6 +237,17 @@ pub fn ShaderCompileOptions.defaults() -> ShaderCompileOptions {
     ShaderCompileOptions {}
 }
 
+/// Build `ShaderCompileOptions` for `profile` (`Strict` keeps `MATH_MODE_SAFE`,
+/// `Compat` enables `MATH_MODE_FAST`, `DebugFaults` selects `MATH_MODE_RELAXED`).
+pub fn ShaderCompileOptions.for_profile(profile: shader_types.Profile) -> ShaderCompileOptions {
+    let math_mode = match profile {
+        .Strict => port_metal4.MATH_MODE_SAFE
+        .Compat => port_metal4.MATH_MODE_FAST
+        .DebugFaults => port_metal4.MATH_MODE_RELAXED
+    }
+    ShaderCompileOptions { math_mode, dxbc_profile: profile }
+}
+
 priv fn hash_shader_compile_opts(opts: ShaderCompileOptions, mut k: shader_types.KeyHasher) {
     k.u32(opts.lang_version)
     k.u32(opts.math_mode.to_u32())
@@ -300,7 +311,87 @@ priv struct CompiledStage {
     dxbc_translation: Option<native_dxbc.Translation>
     dxbc_decl_threadgroup: Option<[u32; 3]>
     dxil_numthreads: Option<[u32; 3]> = .None
+    uses_uav: Option<bool> = .None
+    reads_srv_tex: Option<bool> = .None
+    reads_srv_buf: Option<bool> = .None
+    reads_cbv_buf: Option<bool> = .None
+    writes_uav_tex: Option<bool> = .None
+    writes_uav_buf: Option<bool> = .None
+    reads_uav_tex: Option<bool> = .None
+    reads_uav_buf: Option<bool> = .None
+    access_plan: shader_types.StageAccessPlan = shader_types.StageAccessPlan.unknown()
     from_rw_disk: bool = false
+}
+
+priv fn slot_plan_may_use_uav(sp: SlotPlan) -> bool {
+    if (sp.flags & dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0u32 {
+        return true
+    }
+    for i in 0u64..sp.table_ranges.len() {
+        if sp.table_ranges[i].range_type == .Uav {
+            return true
+        }
+    }
+    for i in 0u64..sp.ops.len() {
+        if sp.ops[i] is .RootVa { kind: .Uav, .. } {
+            return true
+        }
+    }
+    false
+}
+
+fn stage_uses_uav(flag: Option<bool>, sp: SlotPlan) -> bool {
+    match flag {
+        .Some(b) => b
+        .None => slot_plan_may_use_uav(sp)
+    }
+}
+
+/// True when a `Compat` pixel shader on a depth/stencil-only pipeline (zero
+/// non-`Invalid` color attachments) has no discard, no UAV writes, no non-target
+/// system-value outputs, and no alpha-to-coverage / dual-source / partial mask,
+/// so the Metal 4 pipeline can omit its fragment stage completely.
+fn can_elide_null_fragment(
+    src: ShaderSource,
+    ps: CompiledStage,
+    blend: BlendState,
+    rtv_formats: [u32],
+    sample_count: u32,
+    sample_mask: u32,
+    compile_opts: ShaderCompileOptions,
+) -> bool {
+    if compile_opts.dxbc_profile != .Compat
+        || blend.alpha_to_coverage
+        || blend.dual_source
+        || partial_sample_mask(sample_count, sample_mask).is_some()
+    {
+        return false
+    }
+    for i in 0u64..rtv_formats.len() {
+        if rtv_formats[i] != 0u32 {
+            return false
+        }
+    }
+    let no_discard = match ps.reflection {
+        .Some(refl) => match refl.info {
+            .Fragment { discards: false, .. } => true
+            _ => false
+        }
+        .None => false
+    }
+    if !no_discard {
+        return false
+    }
+    if ps.writes_uav_tex != .Some(false) || ps.writes_uav_buf != .Some(false) {
+        return false
+    }
+    match src {
+        .Dxil { bytes } | .Dxbc { bytes } => match (try dxbc_core.Container.parse(bytes.view_of())) {
+            .Ok(c) => c.ps_has_only_target_outputs()
+            .Err(_) => false
+        }
+        _ => false
+    }
 }
 
 priv fn compile_msl_library(

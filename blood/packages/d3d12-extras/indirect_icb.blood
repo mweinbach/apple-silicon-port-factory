@@ -1033,15 +1033,19 @@ pub fn execute_indirect_gpu_icb(
         }
 
         // 1. Encode `span.count` commands into the pooled ICB in a single compute dispatch.
-        let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+        let ce = try { rt.begin_ext_compute_dispatch_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
         dispatch_icb_encode_kernel(ce, encode_tbl, encode_pso, params_va, span.count)
-        port_metal4.encoder_barrier_after_encoder_stages(
-            ce.handle(),
-            port_metal4.STAGE_DISPATCH,
-            d3d12_cmdlist.STAGE_MASK_COMPUTE,
-            port_metal4.VISIBILITY_DEVICE,
-        )
-        try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+        if is_compute {
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(),
+                port_metal4.STAGE_DISPATCH,
+                port_metal4.STAGE_DISPATCH,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            try { rt.finish_ext_compute_dispatch_encoder(cmd_id, keep.view_of(), 0u64)? } catch { e => fail err_from_cmd(e) }
+        } else {
+            try { rt.finish_ext_compute_dispatch_encoder(cmd_id, keep.view_of(), d3d12_cmdlist.STAGE_MASK_RENDER)? } catch { e => fail err_from_cmd(e) }
+        }
 
         // 2. Execute the encoded range via `execute_commands_indirect_{render,compute}`.
         if is_compute {
@@ -1057,11 +1061,11 @@ pub fn execute_indirect_gpu_icb(
                 port_metal4.encoder_barrier_after_encoder_stages(
                     pd.encoder.handle(),
                     port_metal4.STAGE_DISPATCH,
-                    d3d12_cmdlist.STAGE_MASK_COMPUTE,
+                    port_metal4.STAGE_DISPATCH,
                     port_metal4.VISIBILITY_DEVICE,
                 )
             }
-            try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+            try { rt.finish_ext_compute_dispatch_encoder(cmd_id, keep.view_of(), 0u64)? } catch { e => fail err_from_cmd(e) }
             match exec_res { .Ok(_) => {}, .Err(e) => fail e }
         } else if is_mesh {
             let prep_opt = try { rt.begin_ext_mesh_render_encoder(dev, psos, cmd_id)? } catch {
@@ -1072,6 +1076,14 @@ pub fn execute_indirect_gpu_icb(
                 break
             }
             let exec_res = try pool.active_icbs[icb_idx].icb.execute_commands_indirect_render(re, range_va)
+            if exec_res is .Ok(_) && ci + 1u32 < num_chunks {
+                port_metal4.encoder_barrier_after_stages(
+                    re.handle(),
+                    d3d12_cmdlist.STAGE_MASK_RENDER,
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
             try { rt.finish_ext_render_encoder(cmd_id, keep.view_of(), true)? } catch { e => fail err_from_cmd(e) }
             match exec_res { .Ok(_) => {}, .Err(e) => fail e }
         } else {
@@ -1083,6 +1095,14 @@ pub fn execute_indirect_gpu_icb(
                 break
             }
             let exec_res = try pool.active_icbs[icb_idx].icb.execute_commands_indirect_render(pd.encoder, range_va)
+            if exec_res is .Ok(_) && ci + 1u32 < num_chunks {
+                port_metal4.encoder_barrier_after_stages(
+                    pd.encoder.handle(),
+                    d3d12_cmdlist.STAGE_MASK_RENDER,
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
             try { rt.finish_ext_render_encoder(cmd_id, keep.view_of(), true)? } catch { e => fail err_from_cmd(e) }
             match exec_res { .Ok(_) => {}, .Err(e) => fail e }
         }
@@ -1180,14 +1200,18 @@ priv fn execute_indirect_gpu_expanded(
     push_non_null_handle(mut keep, pool.kernels.arg_table.handle())
     push_non_null_handle(mut keep, arg_handle)
     push_non_null_handle(mut keep, cnt_handle)
-    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
-    dispatch_icb_encode_kernel(ce, pool.kernels.arg_table, pool.kernels.expand_pso, pva, eff_max)
-    port_metal4.encoder_barrier_after_encoder_stages(
-        ce.handle(), port_metal4.STAGE_DISPATCH, d3d12_cmdlist.STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
-    )
-    try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
     let is_compute = sig.terminal == .Dispatch
     let is_mesh = sig.terminal == .DispatchMesh
+    let ce = try { rt.begin_ext_compute_dispatch_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    dispatch_icb_encode_kernel(ce, pool.kernels.arg_table, pool.kernels.expand_pso, pva, eff_max)
+    if is_compute {
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
+        )
+        try { rt.finish_ext_compute_dispatch_encoder(cmd_id, keep.view_of(), 0u64)? } catch { e => fail err_from_cmd(e) }
+    } else {
+        try { rt.finish_ext_compute_dispatch_encoder(cmd_id, keep.view_of(), d3d12_cmdlist.STAGE_MASK_RENDER)? } catch { e => fail err_from_cmd(e) }
+    }
     let tbl = try { rt.raw_arg_table(cmd_id, is_compute)? } catch { e => fail err_from_cmd(e) }
     let skipped = false
     if is_compute {
@@ -1201,7 +1225,7 @@ priv fn execute_indirect_gpu_expanded(
                     }
                     dispatch_threadgroups_indirect(pd.encoder, args_out_va + i.to_u64() * work_size.to_u64(), pd.threadgroup_size[0], pd.threadgroup_size[1], pd.threadgroup_size[2])?
                 }
-                try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+                try { rt.finish_ext_compute_dispatch_encoder(cmd_id, keep.view_of(), 0u64)? } catch { e => fail err_from_cmd(e) }
             }
         }
     } else if is_mesh {
@@ -1294,7 +1318,15 @@ pub fn execute_indirect_with_icb(
             r.is_cpu_accessible()
         } catch { e => fail err_from_resource(e) }
     }
-    if arg_cpu && cnt_cpu {
+    let use_direct_native = cnt_cpu
+        && !sig.modifies_root_args
+        && sig.arguments.len() == 1u64
+        && max_command_count <= 16u32
+        && (sig.terminal == .Dispatch
+            || sig.terminal == .Draw
+            || sig.terminal == .DrawIndexed
+            || sig.terminal == .DispatchMesh)
+    if (arg_cpu && cnt_cpu) || use_direct_native {
         return execute_indirect(
             mut rt, dev, psos, cmd_id, sig, max_command_count,
             argument_buffer, argument_buffer_offset, count_buffer,
@@ -1365,7 +1397,15 @@ pub fn execute_indirect_cmd_with_icb(
             r.is_cpu_accessible()
         } catch { e => fail err_from_resource(e) }
     }
-    if arg_cpu && cnt_cpu {
+    let use_direct_native = cnt_cpu
+        && !sig.modifies_root_args
+        && sig.arguments.len() == 1u64
+        && max_command_count <= 16u32
+        && (sig.terminal == .Dispatch
+            || sig.terminal == .Draw
+            || sig.terminal == .DrawIndexed
+            || sig.terminal == .DispatchMesh)
+    if (arg_cpu && cnt_cpu) || use_direct_native {
         return execute_indirect(
             mut rt, dev, psos, cmd_id, sig, max_command_count,
             argument_buffer, argument_buffer_offset, count_buffer,

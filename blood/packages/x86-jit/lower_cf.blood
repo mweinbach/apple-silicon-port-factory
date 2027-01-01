@@ -153,6 +153,7 @@ priv fn try_lower_fused_zero_jcc(
         R_T0
     }
     emit_x87_flush_top(mut em)
+    emit_flush_ymm_dirty(mut em)
     emit_sub_budget(mut em, done_count + 2u32)
     let is_x = bits == 64u32
     let taken_br = if cc == .E { em.a.cbz(is_x, cmp_reg) } else { em.a.cbnz(is_x, cmp_reg) }
@@ -187,6 +188,7 @@ priv fn lower_jcc(
     let cond = eval_cond_live(mut em, cc, R_T2)
     flush_flags(mut em, live_out)
     emit_x87_flush_top(mut em)
+    emit_flush_ymm_dirty(mut em)
     emit_sub_budget(mut em, total)
     match cond {
         .Const(true) => emit_static_exit(mut em, target, .CondBranch, .CondTaken)
@@ -257,9 +259,44 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
         }
         let target = op0.imm
         if em.stub_opts.mode != .None && em.stub_opts.enable_ras {
+            let pair_rsb = em.opts.pin_regs
+                && em.opts.emit_chain_slots
+                && em.stub_opts.mode == .Direct
+                && !em.opts.opt_region
+                && !em.a.overflow()
+            let fast_ras = em.opts.pin_regs
+                && em.stub_opts.mode == .Direct
+                && em.opts.budget_light
+                && em.opts.budget_no_fwd_dec
             emit_push_return_rip_reg(mut em, ret_rip, R_T2)
+            if pair_rsb {
+                let adr_pos = em.a.adr(R_T3)
+                emit_pinned_inline_ras_push(mut em.a, R_T2, R_T3, fast_ras)
+                flush_flags(mut em, live_out)
+                emit_sub_budget(mut em, total)
+                emit_x87_flush_top(mut em)
+                emit_flush_ymm_dirty(mut em)
+                let br_pos = em.a.bl()
+                if !em.a.overflow() && br_pos <= std.u32.MAX.to_u64() {
+                    let link_idx = em.links.len()
+                    em.links.push(BlockLink {
+                        word_offset: br_pos.to_u32()
+                        kind: .Call
+                        target_rip: target
+                        patched_host_addr: 0u64
+                        orig_word: A64_BL_SELF
+                    })
+                    em.cold_exits.push(ColdStaticExit { br_pos, target_rip: target, reason: .Call, link_idx })
+                }
+                emit_inline_direct_ret_pad(mut em, adr_pos, ret_rip)
+                return .Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: target }
+            }
             emit_stub_ret_pad_adr(mut em, R_T3, ret_rip)
-            emit_stub_call_returning(mut em, .RasPush)
+            if em.opts.pin_regs {
+                emit_pinned_inline_ras_push(mut em.a, R_T2, R_T3, fast_ras)
+            } else {
+                emit_stub_call_returning(mut em, .RasPush)
+            }
         } else {
             emit_push_return_rip(mut em, ret_rip)
         }
@@ -279,6 +316,7 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
             // cleanly at `ins.ip` on miss (possible Win32 host hook or cold target).
             flush_and_clobber_nzcv(mut em, live_out)
             emit_x87_flush_top(mut em)
+            emit_flush_ymm_dirty(mut em)
             emit_load_ic_site_off(mut em, ins.ip)
             emit_stub_call_returning(mut em, .ProbeOnly)
             let cbz_pos = em.a.cbz(true, R_T3)
@@ -289,10 +327,26 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
                 site_tag: stub_ic_site_tag(ins.ip, em.stub_opts.enable_ic)
             })
             em.a.mov_rr(true, R_T4, R_T3)
+            let pair_ind_rsb = em.opts.pin_regs
+                && em.stub_opts.mode == .Direct
+                && em.stub_opts.enable_ras
+            let ind_adr_pos: u64 = 0u64
             if em.stub_opts.enable_ras {
+                let fast_ras = em.opts.pin_regs
+                    && em.stub_opts.mode == .Direct
+                    && em.opts.budget_light
+                    && em.opts.budget_no_fwd_dec
                 emit_push_return_rip_reg(mut em, ret_rip, R_T2)
-                emit_stub_ret_pad_adr(mut em, R_T3, ret_rip)
-                emit_stub_call_returning(mut em, .RasPush)
+                if pair_ind_rsb {
+                    ind_adr_pos = em.a.adr(R_T3)
+                } else {
+                    emit_stub_ret_pad_adr(mut em, R_T3, ret_rip)
+                }
+                if em.opts.pin_regs {
+                    emit_pinned_inline_ras_push(mut em.a, R_T2, R_T3, fast_ras)
+                } else {
+                    emit_stub_call_returning(mut em, .RasPush)
+                }
             } else {
                 emit_push_return_rip(mut em, ret_rip)
             }
@@ -303,7 +357,12 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
             if em.opts.pin_regs {
                 em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, PINNED_BUDGET_REG, 7u32, .Lsl0)
                 let bud_out = em.a.bcond(a64_encode.LE)
-                em.a.br(R_T4)
+                if pair_ind_rsb {
+                    em.a.blr(R_T4)
+                    emit_inline_direct_ret_pad(mut em, ind_adr_pos, ret_rip)
+                } else {
+                    em.a.br(R_T4)
+                }
                 em.a.bind(bud_out)
                 emit_dynamic_exit(mut em, .Call)
             } else {
@@ -336,7 +395,7 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
 /// Preserves `R_T0`, `R_T3`, `R_T4` (unless chosen as `val_reg`), and `NZCV`.
 priv fn emit_push_return_rip_reg(mut em: Emitter, ret_rip: u64, val_reg: u32) {
     let rsp_idx = x86_cpu.GPR_RSP.to_u8()
-    if em.opts.pin_regs && !(em.opts.tso && em.opts.stack_tso) {
+    if em.opts.pin_regs && !em_needs_stack_tso(em) {
         em.a.mov_imm(true, val_reg, ret_rip)
         em.a.str_pre(val_reg, hg(rsp_idx), -8i32)
         emit_store_last_bits_if_tracked(mut em, rsp_idx, 64u16, false)
@@ -345,7 +404,7 @@ priv fn emit_push_return_rip_reg(mut em: Emitter, ret_rip: u64, val_reg: u32) {
     emit_load_gpr64_idx(mut em, rsp_idx, R_ADDR)
     em.a.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, 8u32, .Lsl0)
     em.a.mov_imm(true, val_reg, ret_rip)
-    emit_store_mem_tso(mut em, R_ADDR, 64u32, val_reg, em.opts.tso && em.opts.stack_tso)
+    emit_store_mem_tso(mut em, R_ADDR, 64u32, val_reg, em_needs_stack_tso(em))
     emit_store_gpr64_idx(mut em, rsp_idx, R_ADDR)
 }
 
@@ -358,7 +417,7 @@ priv fn emit_push_return_rip(mut em: Emitter, ret_rip: u64) {
 priv fn emit_ret_pop(mut em: Emitter, imm: u64) {
     let rsp_idx = x86_cpu.GPR_RSP.to_u8()
     let pop_bytes = 8i64 + imm.to_i64()
-    if em.opts.pin_regs && !(em.opts.tso && em.opts.stack_tso) {
+    if em.opts.pin_regs && !em_needs_stack_tso(em) {
         let rsp_r = hg(rsp_idx)
         if pop_bytes <= 255i64 {
             em.a.ldr_post(R_T0, rsp_r, pop_bytes.to_i32())
@@ -370,7 +429,7 @@ priv fn emit_ret_pop(mut em: Emitter, imm: u64) {
         return
     }
     emit_load_gpr64_idx(mut em, rsp_idx, R_ADDR)
-    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso && em.opts.stack_tso)
+    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em_needs_stack_tso(em))
     em.a.add_imm(true, R_T1, R_ADDR, pop_bytes)
     emit_store_gpr64_idx(mut em, rsp_idx, R_T1)
 }
@@ -387,17 +446,75 @@ priv fn lower_ret(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> 
         return .Bailout(.UnsupportedOperand)
     }
     let total = done_count + 1u32
-    emit_ret_pop(mut em, imm)
+    let pre = em.ret_preloaded
+    em.ret_preloaded = 0u8
+    let want_inline_ras = em.opts.pin_regs && em.stub_opts.mode == .Direct && em.stub_opts.enable_ras && !em.a.overflow()
+    let skip_ret_bud = em.opts.budget_light && em.opts.budget_no_fwd_dec
+    if pre == 0u8 {
+        if want_inline_ras
+            && !em.x87_top_dirty
+            && !em.x87_sw_top_dirty
+            && em.ymm_dirty_pending == 0u16
+            && skip_ret_bud
+        {
+            em.a.ldp_x(2u32, 3u32, PINNED_RAS_REG, 0i32)
+            pre = 3u8
+        }
+        emit_ret_pop(mut em, imm)
+    }
     if em.stub_opts.mode != .None {
         flush_and_clobber_nzcv(mut em, em.cur_live_out)
         emit_sub_budget(mut em, total)
-        if !em.stub_opts.enable_ras && em.opts.pin_regs && em.opts.budget_no_fwd_dec && !em.budget_debited_at_entry {
-            // `stub_lookup_ret` overwrites `w1 = STUB_NO_IC_SITE`, clearing the bit-0 tag.
-            em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(total.to_i64() * 8i64))
+        if want_inline_ras && !em.a.overflow() {
+            emit_x87_flush_top(mut em)
+            emit_flush_ymm_dirty(mut em)
+            // Under `budget_light && budget_no_fwd_dec`, omit the inline RAS hit
+            // budget check/debit (matching Rust `term_tests_budget`) as well as the
+            // null-RAS and zero-host guards (callers bind a `StubRuntime` with RAS
+            // enabled whose empty `rip == 0` slots hold `bank.ret_ras()`).
+            let s_bud: u64 = 0u64
+            if !skip_ret_bud {
+                em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, PINNED_BUDGET_REG, 7u32, .Lsl0)
+                s_bud = em.a.bcond(a64_encode.LE)
+            }
+            let s_noras: u64 = 0u64
+            if !skip_ret_bud {
+                s_noras = em.a.cbz(true, 5u32)
+            }
+            if pre < 3u8 {
+                em.a.ldp_x(2u32, 3u32, PINNED_RAS_REG, 0i32)
+            }
+            em.a.addsub_ri(.W64, .Sub, .No, 17u32, 5u32, 16u32, .Lsl0)
+            em.a.logic_rr(true, 2u32, 2u32, 2u32, 0u32, 0u32, 0u32) // eor x2, x2, x0
+            let s_ne = em.a.cbnz(true, 2u32)
+            let s_h0: u64 = 0u64
+            if !skip_ret_bud {
+                s_h0 = em.a.cbz(true, 3u32)
+            }
+            em.a.bfxil0(5u32, 17u32, 16u32)
+            if !skip_ret_bud && em.opts.budget_no_fwd_dec && !em.budget_debited_at_entry {
+                em.a.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, 8u32, .Lsl0)
+            }
+            em.a.ret_r(3u32)
+            if !skip_ret_bud {
+                em.a.bind(s_bud)
+                em.a.bind(s_noras)
+            }
+            em.a.bind(s_ne)
+            if !skip_ret_bud {
+                em.a.bind(s_h0)
+            }
+            emit_load_ic_site_off(mut em, ins.ip)
+            emit_stub_direct_slot(mut em, .RetRas)
+        } else {
+            if !em.stub_opts.enable_ras && em.opts.pin_regs && em.opts.budget_no_fwd_dec && !em.budget_debited_at_entry {
+                // `stub_lookup_ret` overwrites `w1 = STUB_NO_IC_SITE`, clearing the bit-0 tag.
+                em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(total.to_i64() * 8i64))
+            }
+            emit_load_ic_site_off(mut em, ins.ip)
+            let kind: StubKind = if em.stub_opts.enable_ras { .RetRas } else { .LookupRet }
+            emit_stub_exit(mut em, kind, .Ret)
         }
-        emit_load_ic_site_off(mut em, ins.ip)
-        let kind: StubKind = if em.stub_opts.enable_ras { .RetRas } else { .LookupRet }
-        emit_stub_exit(mut em, kind, .Ret)
     } else {
         flush_flags(mut em, em.cur_live_out)
         emit_sub_budget(mut em, total)
@@ -411,7 +528,7 @@ priv fn lower_leave(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
         return .Bailout(.UnsupportedWidth { bits: 16u32 })
     }
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RBP.to_u8(), R_ADDR)
-    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso)
+    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em_needs_plain_tso(em))
     em.a.addsub_ri(.W64, .Add, .No, R_T1, R_ADDR, 8u32, .Lsl0)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RBP.to_u8(), R_T0)
@@ -441,6 +558,7 @@ priv fn lower_jcxz(
         R_T0
     }
     emit_x87_flush_top(mut em)
+    emit_flush_ymm_dirty(mut em)
     emit_sub_budget(mut em, done_count + 1u32)
     let taken_br = em.a.cbz(is_64, cmp_reg)
     emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
@@ -492,6 +610,7 @@ priv fn lower_loop(
         R_T0
     }
     emit_x87_flush_top(mut em)
+    emit_flush_ymm_dirty(mut em)
     emit_sub_budget(mut em, done_count + 1u32)
     match zf_cond {
         .Const(false) => {

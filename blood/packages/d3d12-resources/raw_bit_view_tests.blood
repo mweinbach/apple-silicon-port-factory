@@ -53,11 +53,12 @@ test "create_raw_bit_srv creates tagged Metal alias views and rejects invalid in
         let base = dev.get_desc_heap(heap_id)?.cpu_descriptor_handle_for_heap_start()
 
         // R8_UNORM -> R8Uint, R16_FLOAT -> R16Uint, R8G8B8A8_UNORM -> R32Uint, R32_UINT -> R32Uint (identity).
+        let pfv = port_metal4.TEXTURE_USAGE_PIXEL_FORMAT_VIEW
         let fmts: [u32; 4] = [61u32, 54u32, 28u32, 42u32]
         for i in 0u64..fmts.len() {
             let td = texture_2d_desc(fmts[i], 4u32, 4u32, 1u16, 1u16, 1u32, 0u32)
-            let tid = dev.create_committed_resource(
-                heap_props_default(), HEAP_FLAG_NONE, td, STATE_COMMON, .None, "raw-src-$i",
+            let tid = dev.create_committed_resource_with_usage(
+                heap_props_default(), HEAP_FLAG_NONE, td, STATE_COMMON, .None, pfv, "raw-src-$i",
             )?
             let slot = base.offset(i.to_u32(), inc)?
             dev.create_raw_bit_srv(tid, .None, slot)?
@@ -67,10 +68,10 @@ test "create_raw_bit_srv creates tagged Metal alias views and rejects invalid in
         }
 
         // Ordinary SRV is NOT tagged as a raw-bit view.
-        let t_rgba = dev.create_committed_resource(
+        let t_rgba = dev.create_committed_resource_with_usage(
             heap_props_default(), HEAP_FLAG_NONE,
             texture_2d_desc(28u32, 4u32, 4u32, 1u16, 2u16, 1u32, 0u32),
-            STATE_COMMON, .None, "raw-arr",
+            STATE_COMMON, .None, pfv, "raw-arr",
         )?
         dev.create_srv(.Some(t_rgba), .None, base.offset(4u32, inc)?)?
         assert !is_raw_bit_view_entry(dev.get_desc_heap(heap_id)?.read_table_entry(4u32)?)
@@ -98,10 +99,10 @@ test "create_raw_bit_srv creates tagged Metal alias views and rejects invalid in
         }), base.offset(6u32, inc)?)) is .Err(.Unsupported { .. })
 
         // R9G9B9E5_SHAREDEXP -> R32Uint live alias check under MTL_DEBUG_LAYER=1.
-        let t_rgb9e5 = dev.create_committed_resource(
+        let t_rgb9e5 = dev.create_committed_resource_with_usage(
             heap_props_default(), HEAP_FLAG_NONE,
             texture_2d_desc(67u32, 4u32, 4u32, 1u16, 1u16, 1u32, 0u32),
-            STATE_COMMON, .None, "raw-rgb9e5",
+            STATE_COMMON, .None, pfv, "raw-rgb9e5",
         )?
         dev.create_raw_bit_srv(t_rgb9e5, .None, base.offset(7u32, inc)?)?
         assert is_raw_bit_view_entry(dev.get_desc_heap(heap_id)?.read_table_entry(7u32)?)

@@ -1288,7 +1288,7 @@ test "kb2v videotoolbox end to end mock hook edge extend and async decode hook" 
         assert str_contains(read_error_str(mut st_unavail), "VideoToolbox")
         st_unavail.destroy()
 
-        provide { Kb2vDecodeHook.VideoToolbox, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
+        provide { Kb2vDecodeHook.VideoToolbox, BinkAudioSink.Discard, AsyncDecodeHook.Inline, OsFileHook.Unavailable } {
             let st = Bink2State.new()
             let hb = bink_open_memory_with_hooks(mut st, scratch, 0u32)
             assert hb != 0u64
@@ -1312,7 +1312,7 @@ test "kb2v videotoolbox end to end mock hook edge extend and async decode hook" 
         let .Ok(kb2v_small) = (try bink2_codec.build_kb2v(20u32, 20u32, 30u32, 1u32, false, mock_stream)) else { assert false; return }
         let small_va = scratch + 8192u64
         assert guest_write_exact(small_va, kb2v_small.view_of())
-        provide { MockKb2vHook, BinkAudioSink.Discard, MockAsyncHook } {
+        provide { MockKb2vHook, BinkAudioSink.Discard, MockAsyncHook, OsFileHook.Unavailable } {
             let st2 = Bink2State.new()
             assert bink_start_async_thread_with_hooks(mut st2, 0i32, 0u64) == 1i32
             assert st2.is_async_thread_running(0u64)
@@ -1339,5 +1339,106 @@ test "kb2v videotoolbox end to end mock hook edge extend and async decode hook" 
         }
 
         free_scratch(scratch, slen)
+    }
+}
+
+// Guest archive fixture. Keep the cursor and close count in guest memory so
+// the mock can check that all four operations share a stable file slot.
+priv layer TestOsFile(base: u64, length: u64): OsFileHook needs { port_guest_mem.GuestMemSys } {
+    fn call(fn_va: u64, slot_va: u64, arg1: u64, arg2: u64) -> Option<u64> {
+        if fn_va == 1u64 {
+            if arg1 != base || !guest_wr_u64(slot_va, base) { return .Some(0u64) }
+            assert guest_wr_u64(base, 0u64)
+            return .Some(1u64)
+        }
+        assert guest_rd_u64(slot_va) == .Some(base)
+        if fn_va == 3u64 {
+            assert guest_wr_u64(base, arg1)
+            return .Some(0u64)
+        }
+        if fn_va == 4u64 {
+            let count = guest_rd_u64(base + 8u64) ?? 0u64
+            assert guest_wr_u64(base + 8u64, count + 1u64)
+            return .Some(0u64)
+        }
+        if fn_va == 5u64 { return .Some(arg2 + 1u64) }
+        assert fn_va == 2u64
+        let cursor = guest_rd_u64(base) ?? length
+        if cursor >= length { return .Some(0u64) }
+        // Deliberately deliver short reads, even within the header.
+        let n = std.num.min(17u64, std.num.min(arg2, length - cursor))
+        let tmp: [u8; 17] = [0u8; 17]
+        assert guest_read_exact(base + 32u64 + cursor, mut tmp[0u64..n])
+        assert guest_write_exact(arg1, tmp[0u64..n])
+        assert guest_wr_u64(base, cursor + n)
+        .Some(n)
+    }
+}
+
+test "registered OS file callbacks open a bounded archive member, decode it, and close on every path" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, slen) = alloc_scratch()
+        defer free_scratch(base, slen)
+        let st = Bink2State.new()
+        defer st.destroy()
+        let movie = make_3frame_kb2h()
+        let pos = 3u64
+        let src = base + 32u64 + pos
+        assert guest_write_exact(src, movie.view_of())
+        let opts = base + 8193u64
+        assert guest_wr_u64(opts, pos)
+        let args = Win64Args { rcx: base, rdx: opts, r8: BINKFILEOFFSET.to_u64() }
+        let reg = Win64Args { rcx: 1u64, rdx: 2u64, r8: 3u64, r9: 4u64 }
+        let .Some(set_va) = export_va("BinkSetOSFileCallbacks") else { assert false; return }
+        let .Some(open_va) = export_va("BinkOpenWithOptions") else { assert false; return }
+        assert dispatch_va(mut st, set_va, reg) == .Some(0u64)
+        let len = movie.len() + pos
+        provide { TestOsFile(base, len), Kb2vDecodeHook.Unavailable, BinkAudioSink.Discard, AsyncDecodeHook.Inline } {
+            // The guest's name is opaque, not a host pathname. No VFS is mounted.
+            let h = dispatch_va_with_hooks(mut st, open_va, args) ?? 0u64
+            assert h != 0u64
+            assert (guest_rd_u64(base) ?? len) < len
+            assert guest_rd_u64(base + 8u64) == .Some(0u64)
+            assert guest_rd_u64(h + BINK_OFF_FILE_OFFSET) == .Some(pos)
+            assert guest_rd_u32(h + BINK_OFF_FRAMES) == .Some(3u32)
+            // Replacing the registration cannot invalidate a live file.
+            bink_set_os_file_callbacks(mut st, 0u64, 0u64, 0u64, 0u64)
+            let first = guest_rd_u64(base) ?? 0u64
+            assert bink_do_frame_with_hooks(mut st, h) == 0i32
+            let second = guest_rd_u64(base) ?? 0u64
+            assert second > first && second < len
+            bink_next_frame(mut st, h)
+            assert bink_do_frame_with_hooks(mut st, h) == 0i32
+            assert (guest_rd_u64(base) ?? 0u64) > second
+            bink_close_with_hooks(mut st, h)
+            bink_close_with_hooks(mut st, h)
+            assert guest_rd_u64(base + 8u64) == .Some(1u64)
+
+            // Reject missing seek, failed open, oversized replies, EOF, bad lengths.
+            bink_set_os_file_callbacks(mut st, 1u64, 2u64, 0u64, 4u64)
+            assert bink_open_with_options_with_hooks(mut st, base, opts, BINKFILEOFFSET) == 0u64
+            bink_set_os_file_callbacks(mut st, 1u64, 2u64, 3u64, 4u64)
+            assert bink_open_with_hooks(mut st, base + 1u64, 0u32) == 0u64
+            assert guest_rd_u64(base + 8u64) == .Some(1u64)
+            bink_set_os_file_callbacks(mut st, 1u64, 5u64, 3u64, 4u64)
+            assert bink_open_with_hooks(mut st, base, 0u32) == 0u64
+            assert guest_rd_u64(base + 8u64) == .Some(2u64)
+            bink_set_os_file_callbacks(mut st, 1u64, 2u64, 3u64, 4u64)
+            // Truncated metadata, unlike a truncated packet, must fail during open.
+            assert guest_wr_u32(src + 4u64, 36u32)
+            assert bink_open_with_options_with_hooks(mut st, base, opts, BINKFILEOFFSET) == 0u64
+            assert guest_rd_u64(base + 8u64) == .Some(3u64)
+            assert guest_rd_u64(base) == .Some(pos + 44u64)
+
+            // A file larger than the contiguous buffer cap still needs just
+            // the header and index at open. EOF during playback is a read error.
+            assert guest_wr_u32(src + 4u64, MAX_BINK_FILE_BYTES.to_u32())
+            let big = bink_open_with_options_with_hooks(mut st, base, opts, BINKFILEOFFSET)
+            assert big != 0u64
+            assert guest_rd_u64(base) == .Some(first)
+            bink_close_with_hooks(mut st, big)
+            assert guest_rd_u64(base + 8u64) == .Some(4u64)
+            assert st.live_bink_count() == 0u32
+        }
     }
 }

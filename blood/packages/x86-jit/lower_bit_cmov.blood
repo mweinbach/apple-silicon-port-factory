@@ -298,7 +298,7 @@ priv fn lower_bit_test(
             if use_folded {
                 emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
             } else {
-                emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, em.opts.tso)
+                emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, em_needs_plain_tso(em))
             }
         } else {
             em.a.movz(true, R_T2, 1u32, 0u32)
@@ -309,7 +309,7 @@ priv fn lower_bit_test(
                 if use_folded {
                     emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
                 } else {
-                    emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, em.opts.tso)
+                    emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, em_needs_plain_tso(em))
                 }
                 match mode {
                     1u8 => em.a.logic_rr(true, 1u32, R_T3, R_T0, R_T2, 0u32, 0u32)
@@ -319,7 +319,7 @@ priv fn lower_bit_test(
                 if use_folded {
                     emit_store_mem_reuse_op(mut em, op0.mem, ins.addr_size_bits, bits, R_T3)
                 } else {
-                    emit_store_mem_tso(mut em, R_ADDR, bits, R_T3, em.opts.tso)
+                    emit_store_mem_tso(mut em, R_ADDR, bits, R_T3, em_needs_plain_tso(em))
                 }
             }
         }
@@ -524,6 +524,7 @@ priv fn lower_double_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, is_right: b
     em.a.addsub_rr(.W32, .Sub, .No, R_T3, R_T3, R_T2, 0u32) // inv = bits - cnt (1..=bits-1)
     let need_cf = (live_out & F_CF) != 0u8
     let need_of = (live_out & F_OF) != 0u8
+    let xras_saved = emit_xras_save(mut em)
     if is_right {
         em.a.shiftv(x, 9u32, R_T4, R_T0, R_T2) // dst >> cnt
         em.a.shiftv(x, 8u32, R_T5, R_T1, R_T3) // src << (bits - cnt)
@@ -563,6 +564,7 @@ priv fn lower_double_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, is_right: b
             emit_store_szp_eager(mut em, R_T4, bits, live_out)
         }
     }
+    emit_xras_restore(mut em, xras_saved)
 
     if !is_imm {
         if bits == 32u32 && op0.kind == .Reg {

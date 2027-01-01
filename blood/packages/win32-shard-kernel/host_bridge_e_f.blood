@@ -46,10 +46,12 @@ priv layer WaveKernel32EHost(
         let (cpus, _, _, ok) = wb_sys_summary()
         if !ok || cpus == 0u32 { return .None }
         let mask = if cpus >= 64u32 { std.u64.MAX } else { (1u64 << cpus.to_u64()) - 1u64 }
+        let raw_p = port_guest_mem.perf_core_count()
+        let pcores = if raw_p > 0u32 { std.num.min(raw_p, cpus) } else { cpus }
         .Some(win32_kernel32_e.CpuTopology {
             guest_logical: cpus
-            guest_p_cores: cpus
-            guest_e_cores: 0u32
+            guest_p_cores: pcores
+            guest_e_cores: cpus - pcores
             cache_line_bytes: 64u32
             l2_bytes: 4_194_304u32
             active_mask: mask

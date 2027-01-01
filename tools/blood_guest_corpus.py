@@ -3361,7 +3361,10 @@ def _invoke_prewarm(
             stage_dir = None
             target_aot_dir = aot_dir
 
-    prewarm_extra: dict[str, str | None] = {"PORT_SHADER_CACHE_JOBS": "0"}
+    prewarm_extra: dict[str, str | None] = {
+        "PORT_SHADER_CACHE_JOBS": "0",
+        "PORT_AOT_EXCEPTION_ENTRIES": "1",
+    }
     try:
         env = _clean_runner_env(repo_root, drive_c, target_aot_dir, log_dir, pso_dir, prewarm_extra)
         fail, combined, rc = _prewarm_single_pe(caps, exe_path, target_aot_dir, env, timeout, log_dir, tag)

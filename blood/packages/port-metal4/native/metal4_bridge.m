@@ -999,6 +999,518 @@ uint64_t aspf_mtl_residency_count(aspf_mtl_t set_h) {
 // MTL4CommandQueue / MTL4CommandAllocator / MTL4CommandBuffer
 // ---------------------------------------------------------------------------
 static const uint8_t kAspfOwningDeviceKey = 0;
+static const uint8_t kAspfQueueAsyncKey = 0;
+static const uint8_t kAspfDrawableQueueKey = 0;
+
+#define ASPF_QUEUE_MAX_COALESCE 4u
+#define ASPF_QUEUE_MAX_DEFERRED_SIGS 8u
+#define ASPF_DEF_SIG_REG_CAP 32u
+
+typedef struct {
+    const void *ev_ret;
+    uint64_t val;
+} AspfDefSig;
+
+typedef struct {
+    AspfDefSig items[ASPF_QUEUE_MAX_DEFERRED_SIGS];
+    uint32_t count;
+} AspfDefSigBatch;
+
+typedef struct {
+    uintptr_t ev_key;
+    const void *q_ret;
+} AspfDefSigReg;
+
+static _Atomic uint32_t g_deferred_sig_total = 0u;
+static pthread_mutex_t g_deferred_sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static AspfDefSigReg g_deferred_sig_reg[ASPF_DEF_SIG_REG_CAP];
+
+static inline void aspf_def_sig_batch_release(AspfDefSigBatch *b) {
+    for (uint32_t i = 0u; i < b->count; ++i) {
+        if (b->items[i].ev_ret != NULL) {
+            id tmp = (__bridge_transfer id)b->items[i].ev_ret;
+            (void)tmp;
+            b->items[i].ev_ret = NULL;
+        }
+    }
+    b->count = 0u;
+}
+
+static inline BOOL aspf_def_sig_reg_add(id ev, id q) {
+    uintptr_t key = (uintptr_t)(__bridge void *)ev;
+    const void *q_ptr = (__bridge const void *)q;
+    pthread_mutex_lock(&g_deferred_sig_mu);
+    uint32_t free_idx = ASPF_DEF_SIG_REG_CAP;
+    for (uint32_t i = 0u; i < ASPF_DEF_SIG_REG_CAP; ++i) {
+        if (g_deferred_sig_reg[i].ev_key == key && g_deferred_sig_reg[i].q_ret == q_ptr) {
+            pthread_mutex_unlock(&g_deferred_sig_mu);
+            return YES;
+        }
+        if (free_idx == ASPF_DEF_SIG_REG_CAP && g_deferred_sig_reg[i].ev_key == 0u) {
+            free_idx = i;
+        }
+    }
+    if (free_idx == ASPF_DEF_SIG_REG_CAP) {
+        pthread_mutex_unlock(&g_deferred_sig_mu);
+        return NO;
+    }
+    g_deferred_sig_reg[free_idx].ev_key = key;
+    g_deferred_sig_reg[free_idx].q_ret = (__bridge_retained const void *)q;
+    atomic_fetch_add_explicit(&g_deferred_sig_total, 1u, memory_order_release);
+    pthread_mutex_unlock(&g_deferred_sig_mu);
+    return YES;
+}
+
+static inline uint32_t aspf_def_sig_reg_remove_batch(
+    id q, const AspfDefSigBatch *b, const void *out_q_rels[ASPF_QUEUE_MAX_DEFERRED_SIGS]
+) {
+    uint32_t rn = 0u;
+    if (b->count == 0u) {
+        return 0u;
+    }
+    const void *q_ptr = (__bridge const void *)q;
+    pthread_mutex_lock(&g_deferred_sig_mu);
+    for (uint32_t k = 0u; k < b->count; ++k) {
+        uintptr_t key = (uintptr_t)b->items[k].ev_ret;
+        for (uint32_t i = 0u; i < ASPF_DEF_SIG_REG_CAP; ++i) {
+            if (g_deferred_sig_reg[i].ev_key == key && g_deferred_sig_reg[i].q_ret == q_ptr) {
+                g_deferred_sig_reg[i].ev_key = 0u;
+                out_q_rels[rn++] = g_deferred_sig_reg[i].q_ret;
+                g_deferred_sig_reg[i].q_ret = NULL;
+                atomic_fetch_sub_explicit(&g_deferred_sig_total, 1u, memory_order_acq_rel);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_deferred_sig_mu);
+    return rn;
+}
+
+static inline void aspf_release_q_refs(const void *rels[], uint32_t n) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (rels[i] != NULL) {
+            id tmp = (__bridge_transfer id)rels[i];
+            (void)tmp;
+        }
+    }
+}
+
+static BOOL aspf_queue_flush_pending(id q);
+
+static inline void aspf_flush_deferred_signal_for_event_impl(__unsafe_unretained id ev, const void *skip_q_ptr) {
+    if (__builtin_expect(ev == nil || atomic_load_explicit(&g_deferred_sig_total, memory_order_acquire) == 0u, 1)) {
+        return;
+    }
+    uintptr_t key = (uintptr_t)(__bridge void *)ev;
+    for (uint32_t attempt = 0u; attempt < ASPF_DEF_SIG_REG_CAP; ++attempt) {
+        id q_to_flush = nil;
+        pthread_mutex_lock(&g_deferred_sig_mu);
+        for (uint32_t i = 0u; i < ASPF_DEF_SIG_REG_CAP; ++i) {
+            if (g_deferred_sig_reg[i].ev_key == key && g_deferred_sig_reg[i].q_ret != skip_q_ptr) {
+                q_to_flush = (__bridge id)g_deferred_sig_reg[i].q_ret;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_deferred_sig_mu);
+        if (q_to_flush == nil) {
+            return;
+        }
+        (void)aspf_queue_flush_pending(q_to_flush);
+    }
+}
+
+static inline void aspf_flush_deferred_signal_for_event(__unsafe_unretained id ev) {
+    aspf_flush_deferred_signal_for_event_impl(ev, NULL);
+}
+
+@interface AspfQueueAsyncState : NSObject {
+@public
+    dispatch_queue_t dq;
+    _Atomic uint64_t pending;
+    pthread_mutex_t batch_mu;
+    id batch_cbs[ASPF_QUEUE_MAX_COALESCE];
+    uint32_t batch_count;
+    BOOL batch_has_ml;
+    id batch_sig_ev;
+    uint64_t batch_sig_val;
+    id def_sig_ev[ASPF_QUEUE_MAX_DEFERRED_SIGS];
+    uint64_t def_sig_val[ASPF_QUEUE_MAX_DEFERRED_SIGS];
+    uint32_t def_sig_count;
+}
+@end
+
+@implementation AspfQueueAsyncState
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        pthread_mutex_init(&batch_mu, NULL);
+        atomic_init(&pending, 0u);
+    }
+    return self;
+}
+- (void)dealloc {
+    pthread_mutex_destroy(&batch_mu);
+}
+@end
+
+static _Atomic uint64_t g_stat_cb_batches = 0u;
+static _Atomic uint64_t g_stat_cb_total = 0u;
+static _Atomic uint64_t g_stat_cb_coalesced = 0u;
+static _Atomic uint64_t g_stat_cb_ml_async = 0u;
+static _Atomic uint64_t g_stat_cb_fifo_async = 0u;
+static _Atomic uint64_t g_stat_cb_inline = 0u;
+static _Atomic uint64_t g_stat_mb_ok = 0u;
+static _Atomic uint64_t g_stat_mb_drop = 0u;
+static _Atomic uint64_t g_stat_mb_replaced = 0u;
+static _Atomic uint64_t g_stat_mb_nil_dr = 0u;
+static _Atomic uint64_t g_stat_mb_fmt_skip = 0u;
+static _Atomic uint64_t g_stat_mb_blit_copy = 0u;
+static _Atomic uint64_t g_stat_mb_blit_rp = 0u;
+
+static inline BOOL aspf_env_bool_default(int *cache, const char *name, const char *alt, BOOL def_val) {
+    int v = __atomic_load_n(cache, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *env = getenv(name);
+        if ((env == NULL || env[0] == '\0') && alt != NULL) {
+            env = getenv(alt);
+        }
+        if (env == NULL || env[0] == '\0') {
+            v = def_val ? 1 : 0;
+        } else {
+            v = (env[0] == '0' && env[1] == '\0') ? 0 : 1;
+        }
+        __atomic_store_n(cache, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+
+// Default OFF (matches legacy-rust `queue.rs`): offloading ordinary commits onto a
+// separate thread regresses Cauldron Lake p95 by +1.1-1.6 ms. Set PORT_ASYNC_COMMIT=1
+// to offload every commit.
+static inline BOOL aspf_async_commit_all_enabled(void) {
+    static int cached = -1;
+    return aspf_env_bool_default(&cached, "PORT_ASYNC_COMMIT", NULL, NO);
+}
+
+// Default ON: offload only commits containing MetalFX/ML work (preCommit submits ANE
+// synchronously) while keeping ordinary render/compute commits inline when idle.
+static inline BOOL aspf_async_ml_commit_enabled(void) {
+    static int cached = -1;
+    return aspf_env_bool_default(&cached, "PORT_ASYNC_ML_COMMIT", NULL, YES);
+}
+
+// Default OFF: coalesce up to 4 non-ML CBs and their progress-event signals between
+// fence signals/waits, residency removals, and presents.
+static inline BOOL aspf_cb_coalesce_enabled(void) {
+    static int cached = -1;
+    return aspf_env_bool_default(&cached, "PORT_CB_COALESCE", NULL, NO);
+}
+
+static inline BOOL aspf_fence_signal_coalesce_enabled(void) {
+    static int cached = -1;
+    return aspf_env_bool_default(&cached, "PORT_FENCE_SIGNAL_COALESCE", NULL, NO);
+}
+
+int32_t aspf_mtl4_present_mb_enabled(void) {
+    static int cached = -1;
+    return aspf_env_bool_default(&cached, "PORT_PRESENT_MAILBOX", NULL, YES) ? 1 : 0;
+}
+
+int32_t aspf_mtl_enc_stats_enabled(void) {
+    static int cached = -1;
+    return aspf_env_bool_default(&cached, "PORT_ENC_STATS", "AW2_ENC_STATS", NO) ? 1 : 0;
+}
+
+static _Atomic uint64_t g_uav_brk_seen[16];
+static _Atomic uint64_t g_uav_brk_counts[16];
+
+void aspf_mtl_enc_stats_note_uav_break(
+    uint32_t is_trans, uint32_t before, uint32_t after, uint32_t is_buf, uint32_t ruav_bits
+) {
+    if (!aspf_mtl_enc_stats_enabled()) {
+        return;
+    }
+    uint64_t tag = ((uint64_t)(is_trans & 1u) << 63u)
+        | ((uint64_t)(ruav_bits & 7u) << 59u)
+        | (1ULL << 58u)
+        | ((uint64_t)(is_buf & 3u) << 56u)
+        | ((uint64_t)(before & 0xFFFFFFu) << 24u)
+        | (uint64_t)(after & 0xFFFFFFu);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        uint64_t cur = atomic_load_explicit(&g_uav_brk_seen[i], memory_order_relaxed);
+        if (cur == tag) {
+            atomic_fetch_add_explicit(&g_uav_brk_counts[i], 1ULL, memory_order_relaxed);
+            return;
+        }
+        if (cur == 0u) {
+            uint64_t exp = 0u;
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_uav_brk_seen[i], &exp, tag, memory_order_relaxed, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&g_uav_brk_counts[i], 1ULL, memory_order_relaxed);
+                return;
+            }
+            if (exp == tag) {
+                atomic_fetch_add_explicit(&g_uav_brk_counts[i], 1ULL, memory_order_relaxed);
+                return;
+            }
+        }
+    }
+}
+
+void aspf_mtl_enc_stats_print(const uint64_t *vals, uint32_t count) {
+    if (!aspf_mtl_enc_stats_enabled()) {
+        return;
+    }
+    uint64_t v[48];
+    memset(v, 0, sizeof(v));
+    uint32_t n = count < 48u ? count : 48u;
+    if (vals != NULL && n > 0u) {
+        memcpy(v, vals, (size_t)n * sizeof(uint64_t));
+    }
+    fprintf(
+        stderr,
+        "[enc-stats] cls=%llu rp_draw=%llu cs_enc=%llu barriers=%llu rtv_cs=%llu rtv_rp=%llu dsv_rp=%llu uav_clr=%llu "
+        "brk_bar=%llu(att=%llu alias=%llu uav=%llu com=%llu oth=%llu) brk_tgt=%llu brk_cs=%llu brk_clr=%llu brk_ts=%llu brk_occ=%llu brk_oth=%llu om_reuse=%llu "
+        "cb_split=%llu r2r_el=%llu r2r_unm=%llu bar_ecs=%llu bar_qcs=%llu bar_qgf=%llu bar_ast=%llu "
+        "mb_enq=%llu mb_drop=%llu mb_sync=%llu | "
+        "cb_batches=%llu cb_tot=%llu cb_coal=%llu cb_ml=%llu cb_fifo=%llu cb_inl=%llu "
+        "mb_ok=%llu mb_rep=%llu mb_nildr=%llu mb_fskip=%llu mb_copy=%llu mb_rp=%llu mb_cdrop=%llu | "
+        "ecs(d=%llu f=%llu[%llu,%llu,%llu] b=%llu byp=%llu,%llu) disp(ex=%llu inv=%llu punb=%llu va=%llu tex=%llu skip=%llu) rclr(bar=%llu cls=%llu imm=%llu)\n",
+        (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3],
+        (unsigned long long)v[4], (unsigned long long)v[5], (unsigned long long)v[6], (unsigned long long)v[7],
+        (unsigned long long)v[8], (unsigned long long)v[19], (unsigned long long)v[20], (unsigned long long)v[21],
+        (unsigned long long)v[22], (unsigned long long)v[23], (unsigned long long)v[9], (unsigned long long)v[10],
+        (unsigned long long)v[11], (unsigned long long)v[12], (unsigned long long)v[13], (unsigned long long)v[14],
+        (unsigned long long)v[15], (unsigned long long)v[24], (unsigned long long)v[25], (unsigned long long)v[26],
+        (unsigned long long)v[27], (unsigned long long)v[28], (unsigned long long)v[29], (unsigned long long)v[30],
+        (unsigned long long)v[16], (unsigned long long)v[17], (unsigned long long)v[18],
+        (unsigned long long)atomic_load_explicit(&g_stat_cb_batches, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_cb_total, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_cb_coalesced, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_cb_ml_async, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_cb_fifo_async, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_cb_inline, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_mb_ok, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_mb_replaced, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_mb_nil_dr, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_mb_fmt_skip, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_mb_blit_copy, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_mb_blit_rp, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_stat_mb_drop, memory_order_relaxed),
+        (unsigned long long)v[31], (unsigned long long)v[32], (unsigned long long)v[40], (unsigned long long)v[41], (unsigned long long)v[42],
+        (unsigned long long)v[33], (unsigned long long)v[43], (unsigned long long)v[44],
+        (unsigned long long)v[34], (unsigned long long)v[35], (unsigned long long)v[36],
+        (unsigned long long)v[37], (unsigned long long)v[38], (unsigned long long)v[39],
+        (unsigned long long)v[45], (unsigned long long)v[46], (unsigned long long)v[47]
+    );
+    if (v[21] > 0u) {
+        fprintf(stderr, "[enc-uav-brk]");
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            uint64_t tag = atomic_load_explicit(&g_uav_brk_seen[i], memory_order_relaxed);
+            if (tag == 0u) {
+                break;
+            }
+            uint64_t cnt = atomic_load_explicit(&g_uav_brk_counts[i], memory_order_relaxed);
+            uint32_t is_tr = (uint32_t)((tag >> 63u) & 1u);
+            uint32_t is_buf = (uint32_t)((tag >> 56u) & 3u);
+            uint32_t ruav = (uint32_t)((tag >> 59u) & 7u);
+            uint32_t bef = (uint32_t)((tag >> 24u) & 0xFFFFFFu);
+            uint32_t aft = (uint32_t)(tag & 0xFFFFFFu);
+            fprintf(
+                stderr,
+                " %s(0x%x->0x%x,b=%u,r=%u)=%llu",
+                is_tr ? "tr" : "uav", bef, aft, is_buf, ruav, (unsigned long long)cnt
+            );
+        }
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
+}
+
+static inline void aspf_queue_attach_async(id q) {
+    if (q == nil) {
+        return;
+    }
+    BOOL want_dq = aspf_async_commit_all_enabled() || aspf_async_ml_commit_enabled();
+    BOOL want_coal = aspf_cb_coalesce_enabled();
+    if (!want_dq && !want_coal) {
+        return;
+    }
+    AspfQueueAsyncState *st = [AspfQueueAsyncState new];
+    if (st == nil) {
+        return;
+    }
+    if (want_dq) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        st->dq = dispatch_queue_create("d3d12-metal-commit", attr);
+    }
+    objc_setAssociatedObject(q, &kAspfQueueAsyncKey, st, OBJC_ASSOCIATION_RETAIN);
+}
+
+static inline AspfQueueAsyncState *aspf_queue_async_state(id q) {
+    if (q == nil) {
+        return nil;
+    }
+    return (AspfQueueAsyncState *)objc_getAssociatedObject(q, &kAspfQueueAsyncKey);
+}
+
+static inline AspfQueueAsyncState *aspf_queue_pending_state(id q) {
+    AspfQueueAsyncState *st = aspf_queue_async_state(q);
+    if (st != nil && st->dq != nil && atomic_load_explicit(&st->pending, memory_order_acquire) != 0u) {
+        return st;
+    }
+    return nil;
+}
+
+static inline uint32_t aspf_take_def_sigs_locked(
+    id q, AspfQueueAsyncState *st, AspfDefSigBatch *out,
+    const void *out_q_rels[ASPF_QUEUE_MAX_DEFERRED_SIGS]
+) {
+    uint32_t dn = st->def_sig_count;
+    out->count = dn;
+    if (dn == 0u) {
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < dn; ++i) {
+        out->items[i].ev_ret = (__bridge_retained const void *)st->def_sig_ev[i];
+        out->items[i].val = st->def_sig_val[i];
+        st->def_sig_ev[i] = nil;
+        st->def_sig_val[i] = 0u;
+    }
+    st->def_sig_count = 0u;
+    return aspf_def_sig_reg_remove_batch(q, out, out_q_rels);
+}
+
+static BOOL aspf_queue_submit_small(
+    id q_obj, AspfQueueAsyncState *st,
+    id c0, id c1, id c2, id c3, uint32_t count,
+    id sig_ev_obj, uint64_t sig_val, BOOL prefer_async,
+    AspfDefSigBatch extra_sigs
+) {
+    if (q_obj == nil || count == 0u || !aspf_has_mtl26()) {
+        aspf_def_sig_batch_release(&extra_sigs);
+        return count == 0u;
+    }
+    ASPF_MTL_AVAIL_PUSH
+    id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)q_obj;
+    id<MTLEvent> sig_ev = (id<MTLEvent>)sig_ev_obj;
+    BOOL has_dq = (st != nil && st->dq != nil);
+    BOOL want_async = prefer_async && aspf_async_ml_commit_enabled();
+    BOOL all_async = aspf_async_commit_all_enabled();
+    BOOL fifo_async = has_dq && atomic_load_explicit(&st->pending, memory_order_acquire) != 0u;
+    if (aspf_mtl_enc_stats_enabled()) {
+        atomic_fetch_add_explicit(&g_stat_cb_batches, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_stat_cb_total, count, memory_order_relaxed);
+    }
+    if (has_dq && (all_async || want_async || fifo_async)) {
+        if (aspf_mtl_enc_stats_enabled()) {
+            if (want_async) {
+                atomic_fetch_add_explicit(&g_stat_cb_ml_async, 1u, memory_order_relaxed);
+            } else {
+                atomic_fetch_add_explicit(&g_stat_cb_fifo_async, 1u, memory_order_relaxed);
+            }
+        }
+        atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+        dispatch_async(st->dq, ^{
+            @autoreleasepool {
+                __unsafe_unretained id<MTL4CommandBuffer> arr[ASPF_QUEUE_MAX_COALESCE] = {
+                    (id<MTL4CommandBuffer>)c0, (id<MTL4CommandBuffer>)c1,
+                    (id<MTL4CommandBuffer>)c2, (id<MTL4CommandBuffer>)c3,
+                };
+                @try {
+                    [q commit:arr count:(NSUInteger)count];
+                    if (sig_ev != nil) {
+                        [q signalEvent:sig_ev value:sig_val];
+                    }
+                    for (uint32_t si = 0u; si < extra_sigs.count; ++si) {
+                        id<MTLEvent> sev = (__bridge id<MTLEvent>)extra_sigs.items[si].ev_ret;
+                        if (sev != nil) {
+                            [q signalEvent:sev value:extra_sigs.items[si].val];
+                        }
+                    }
+                } @catch (NSException *ex) {
+                    NSLog(@"MTL4CommandQueue async commit failed: %@", ex);
+                } @finally {
+                    for (uint32_t si = 0u; si < extra_sigs.count; ++si) {
+                        if (extra_sigs.items[si].ev_ret != NULL) {
+                            id tmp = (__bridge_transfer id)extra_sigs.items[si].ev_ret;
+                            (void)tmp;
+                        }
+                    }
+                }
+            }
+            atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+        });
+        return YES;
+    }
+    if (aspf_mtl_enc_stats_enabled()) {
+        atomic_fetch_add_explicit(&g_stat_cb_inline, 1u, memory_order_relaxed);
+    }
+    __unsafe_unretained id<MTL4CommandBuffer> arr[ASPF_QUEUE_MAX_COALESCE] = {
+        (id<MTL4CommandBuffer>)c0, (id<MTL4CommandBuffer>)c1,
+        (id<MTL4CommandBuffer>)c2, (id<MTL4CommandBuffer>)c3,
+    };
+    BOOL ok = NO;
+    @try {
+        [q commit:arr count:(NSUInteger)count];
+        if (sig_ev != nil) {
+            [q signalEvent:sig_ev value:sig_val];
+        }
+        for (uint32_t si = 0u; si < extra_sigs.count; ++si) {
+            id<MTLEvent> sev = (__bridge id<MTLEvent>)extra_sigs.items[si].ev_ret;
+            if (sev != nil) {
+                [q signalEvent:sev value:extra_sigs.items[si].val];
+            }
+        }
+        ok = YES;
+    } @catch (NSException *ex) {
+        NSLog(@"MTL4CommandQueue commit failed: %@", ex);
+        ok = NO;
+    } @finally {
+        aspf_def_sig_batch_release(&extra_sigs);
+    }
+    return ok;
+    ASPF_MTL_AVAIL_POP
+}
+
+static BOOL aspf_queue_flush_pending(id q) {
+    AspfQueueAsyncState *st = aspf_queue_async_state(q);
+    if (st == nil) {
+        return YES;
+    }
+    pthread_mutex_lock(&st->batch_mu);
+    uint32_t n = st->batch_count;
+    if (n == 0u) {
+        pthread_mutex_unlock(&st->batch_mu);
+        return YES;
+    }
+    id c0 = st->batch_cbs[0]; st->batch_cbs[0] = nil;
+    id c1 = n > 1u ? st->batch_cbs[1] : nil; if (n > 1u) st->batch_cbs[1] = nil;
+    id c2 = n > 2u ? st->batch_cbs[2] : nil; if (n > 2u) st->batch_cbs[2] = nil;
+    id c3 = n > 3u ? st->batch_cbs[3] : nil; if (n > 3u) st->batch_cbs[3] = nil;
+    BOOL has_ml = st->batch_has_ml;
+    id sig_ev = st->batch_sig_ev; st->batch_sig_ev = nil;
+    uint64_t sig_val = st->batch_sig_val;
+    st->batch_count = 0u;
+    st->batch_has_ml = NO;
+    st->batch_sig_val = 0u;
+    AspfDefSigBatch extra_sigs;
+    extra_sigs.count = 0u;
+    const void *q_rels[ASPF_QUEUE_MAX_DEFERRED_SIGS];
+    uint32_t q_rel_n = aspf_take_def_sigs_locked(q, st, &extra_sigs, q_rels);
+    pthread_mutex_unlock(&st->batch_mu);
+    aspf_release_q_refs(q_rels, q_rel_n);
+    return aspf_queue_submit_small(q, st, c0, c1, c2, c3, n, sig_ev, sig_val, has_ml, extra_sigs);
+}
+
+static inline void aspf_queue_drain_async(id q) {
+    (void)aspf_queue_flush_pending(q);
+    AspfQueueAsyncState *st = aspf_queue_pending_state(q);
+    if (st != nil) {
+        dispatch_sync(st->dq, ^{});
+    }
+}
 
 static inline void aspf_track_owning_device(id obj, id<MTLDevice> dev) {
     if (obj != nil && dev != nil) {
@@ -1015,6 +1527,7 @@ aspf_mtl_t aspf_mtl4_queue_new(aspf_mtl_t dev_h) {
         @autoreleasepool {
             id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
             aspf_track_owning_device(q, dev);
+            aspf_queue_attach_async(q);
             return aspf_wrap(q);
         }
     ASPF_MTL_AVAIL_POP }
@@ -1026,7 +1539,19 @@ void aspf_mtl4_queue_add_residency(aspf_mtl_t q_h, aspf_mtl_t set_h) {
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
         if (q != nil && set != nil) {
-            [q addResidencySet:set];
+            (void)aspf_queue_flush_pending(q);
+            AspfQueueAsyncState *st = aspf_queue_pending_state(q);
+            if (st != nil) {
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        [q addResidencySet:set];
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+            } else {
+                [q addResidencySet:set];
+            }
         }
     ASPF_MTL_AVAIL_POP }
 }
@@ -1036,7 +1561,19 @@ void aspf_mtl4_queue_remove_residency(aspf_mtl_t q_h, aspf_mtl_t set_h) {
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
         if (q != nil && set != nil) {
-            [q removeResidencySet:set];
+            (void)aspf_queue_flush_pending(q);
+            AspfQueueAsyncState *st = aspf_queue_pending_state(q);
+            if (st != nil) {
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        [q removeResidencySet:set];
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+            } else {
+                [q removeResidencySet:set];
+            }
         }
     ASPF_MTL_AVAIL_POP }
 }
@@ -1046,7 +1583,50 @@ void aspf_mtl4_queue_signal_event(aspf_mtl_t q_h, aspf_mtl_t ev_h, uint64_t valu
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLEvent> ev = (id<MTLEvent>)aspf_unwrap(ev_h);
         if (q != nil && ev != nil) {
-            [q signalEvent:ev value:value];
+            if (aspf_fence_signal_coalesce_enabled() && aspf_cb_coalesce_enabled()) {
+                aspf_flush_deferred_signal_for_event_impl(ev, (__bridge const void *)q);
+                AspfQueueAsyncState *cst = aspf_queue_async_state(q);
+                if (cst != nil) {
+                    pthread_mutex_lock(&cst->batch_mu);
+                    if (cst->batch_count > 0u) {
+                        BOOL updated = NO;
+                        for (uint32_t i = 0u; i < cst->def_sig_count; ++i) {
+                            if (cst->def_sig_ev[i] == ev) {
+                                if (value > cst->def_sig_val[i]) {
+                                    cst->def_sig_val[i] = value;
+                                }
+                                updated = YES;
+                                break;
+                            }
+                        }
+                        if (!updated && cst->def_sig_count < ASPF_QUEUE_MAX_DEFERRED_SIGS && aspf_def_sig_reg_add(ev, q)) {
+                            cst->def_sig_ev[cst->def_sig_count] = ev;
+                            cst->def_sig_val[cst->def_sig_count] = value;
+                            cst->def_sig_count += 1u;
+                            updated = YES;
+                        }
+                        pthread_mutex_unlock(&cst->batch_mu);
+                        if (updated) {
+                            return;
+                        }
+                    } else {
+                        pthread_mutex_unlock(&cst->batch_mu);
+                    }
+                }
+            }
+            (void)aspf_queue_flush_pending(q);
+            AspfQueueAsyncState *st = aspf_queue_pending_state(q);
+            if (st != nil) {
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        [q signalEvent:ev value:value];
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+            } else {
+                [q signalEvent:ev value:value];
+            }
         }
     ASPF_MTL_AVAIL_POP }
 }
@@ -1056,7 +1636,20 @@ void aspf_mtl4_queue_wait_event(aspf_mtl_t q_h, aspf_mtl_t ev_h, uint64_t value)
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLEvent> ev = (id<MTLEvent>)aspf_unwrap(ev_h);
         if (q != nil && ev != nil) {
-            [q waitForEvent:ev value:value];
+            aspf_flush_deferred_signal_for_event(ev);
+            (void)aspf_queue_flush_pending(q);
+            AspfQueueAsyncState *st = aspf_queue_pending_state(q);
+            if (st != nil) {
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        [q waitForEvent:ev value:value];
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+            } else {
+                [q waitForEvent:ev value:value];
+            }
         }
     ASPF_MTL_AVAIL_POP }
 }
@@ -1066,7 +1659,20 @@ void aspf_mtl4_queue_signal_drawable(aspf_mtl_t q_h, aspf_mtl_t drawable_h) {
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLDrawable> dr = (id<MTLDrawable>)aspf_unwrap(drawable_h);
         if (q != nil && dr != nil) {
-            [q signalDrawable:dr];
+            (void)aspf_queue_flush_pending(q);
+            AspfQueueAsyncState *st = aspf_queue_pending_state(q);
+            if (st != nil) {
+                objc_setAssociatedObject(dr, &kAspfDrawableQueueKey, st, OBJC_ASSOCIATION_RETAIN);
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        [q signalDrawable:dr];
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+            } else {
+                [q signalDrawable:dr];
+            }
         }
     ASPF_MTL_AVAIL_POP }
 }
@@ -1076,7 +1682,19 @@ void aspf_mtl4_queue_wait_drawable(aspf_mtl_t q_h, aspf_mtl_t drawable_h) {
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLDrawable> dr = (id<MTLDrawable>)aspf_unwrap(drawable_h);
         if (q != nil && dr != nil) {
-            [q waitForDrawable:dr];
+            (void)aspf_queue_flush_pending(q);
+            AspfQueueAsyncState *st = aspf_queue_pending_state(q);
+            if (st != nil) {
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        [q waitForDrawable:dr];
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+            } else {
+                [q waitForDrawable:dr];
+            }
         }
     ASPF_MTL_AVAIL_POP }
 }
@@ -1164,10 +1782,301 @@ int32_t aspf_mtl4_queue_commit(
                     }
                 }];
             }
+            (void)aspf_queue_flush_pending(q);
+            AspfQueueAsyncState *raw_st = aspf_queue_async_state(q);
+            AspfQueueAsyncState *st = (raw_st != nil && raw_st->dq != nil &&
+                (aspf_async_commit_all_enabled() ||
+                 atomic_load_explicit(&raw_st->pending, memory_order_acquire) != 0u)) ? raw_st : nil;
+            if (st != nil) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (aspf_unwrap(cbs[i]) == nil) {
+                        return -1;
+                    }
+                }
+                if (count <= 4u) {
+                    id<MTL4CommandBuffer> c0 = (id<MTL4CommandBuffer>)aspf_unwrap(cbs[0]);
+                    id<MTL4CommandBuffer> c1 = count > 1u ? (id<MTL4CommandBuffer>)aspf_unwrap(cbs[1]) : nil;
+                    id<MTL4CommandBuffer> c2 = count > 2u ? (id<MTL4CommandBuffer>)aspf_unwrap(cbs[2]) : nil;
+                    id<MTL4CommandBuffer> c3 = count > 3u ? (id<MTL4CommandBuffer>)aspf_unwrap(cbs[3]) : nil;
+                    atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                    dispatch_async(st->dq, ^{
+                        @autoreleasepool {
+                            __unsafe_unretained id<MTL4CommandBuffer> arr[4] = { c0, c1, c2, c3 };
+                            @try {
+                                if (opts != nil) {
+                                    [q commit:arr count:(NSUInteger)count options:opts];
+                                } else {
+                                    [q commit:arr count:(NSUInteger)count];
+                                }
+                            } @catch (NSException *ex) {
+                                NSLog(@"MTL4CommandQueue async commit failed: %@", ex);
+                                if (inflight_box != nil) {
+                                    atomic_fetch_sub_explicit(&inflight_box->value, 1, memory_order_seq_cst);
+                                }
+                                if (sem != nil) {
+                                    dispatch_semaphore_signal(sem);
+                                }
+                            }
+                        }
+                        atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                    });
+                    return 0;
+                }
+                const void **held = (const void **)calloc((size_t)count, sizeof(void *));
+                if (held == NULL) {
+                    return -1;
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    held[i] = CFBridgingRetain(aspf_unwrap(cbs[i]));
+                }
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        __unsafe_unretained id<MTL4CommandBuffer> *arr =
+                            (__unsafe_unretained id<MTL4CommandBuffer> *)calloc((size_t)count, sizeof(id));
+                        BOOL ok = NO;
+                        if (arr != NULL) {
+                            for (uint32_t i = 0u; i < count; ++i) {
+                                arr[i] = (__bridge id<MTL4CommandBuffer>)held[i];
+                            }
+                            @try {
+                                if (opts != nil) {
+                                    [q commit:arr count:(NSUInteger)count options:opts];
+                                } else {
+                                    [q commit:arr count:(NSUInteger)count];
+                                }
+                                ok = YES;
+                            } @catch (NSException *ex) {
+                                NSLog(@"MTL4CommandQueue async commit failed: %@", ex);
+                            }
+                            free((void *)arr);
+                        }
+                        for (uint32_t i = 0u; i < count; ++i) {
+                            id rel = CFBridgingRelease(held[i]);
+                            (void)rel;
+                        }
+                        free((void *)held);
+                        if (!ok) {
+                            if (inflight_box != nil) {
+                                atomic_fetch_sub_explicit(&inflight_box->value, 1, memory_order_seq_cst);
+                            }
+                            if (sem != nil) {
+                                dispatch_semaphore_signal(sem);
+                            }
+                        }
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+                return 0;
+            }
             return aspf_mtl4_commit_impl(q, cbs, count, opts, NULL, 0) ? 0 : -1;
         }
     ASPF_MTL_AVAIL_POP }
     return -1;
+}
+
+int32_t aspf_mtl4_queue_commit_ex(
+    aspf_mtl_t q_h, const aspf_mtl_t *cbs, uint32_t count,
+    aspf_mtl_t progress_ev_h, uint64_t progress_val, int32_t prefer_async
+) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id q = aspf_unwrap(q_h);
+        if (q == nil || cbs == NULL || count == 0u || !aspf_handle_opt_valid(progress_ev_h)) {
+            return -1;
+        }
+        id sig_ev = progress_ev_h != 0u ? aspf_unwrap(progress_ev_h) : nil;
+        if (progress_ev_h != 0u && sig_ev == nil) {
+            return -1;
+        }
+        @autoreleasepool {
+            BOOL is_ml = prefer_async != 0;
+            AspfQueueAsyncState *st = aspf_queue_async_state(q);
+            if (st != nil && aspf_cb_coalesce_enabled() && count <= ASPF_QUEUE_MAX_COALESCE) {
+                id in_cbs[ASPF_QUEUE_MAX_COALESCE];
+                for (uint32_t i = 0u; i < count; ++i) {
+                    in_cbs[i] = aspf_unwrap(cbs[i]);
+                    if (in_cbs[i] == nil) {
+                        return -1;
+                    }
+                }
+                id fc0 = nil, fc1 = nil, fc2 = nil, fc3 = nil, fsig = nil;
+                uint32_t fn = 0u;
+                uint64_t fval = 0u;
+                BOOL fml = NO;
+                id sc0 = nil, sc1 = nil, sc2 = nil, sc3 = nil, ssig = nil;
+                uint32_t sn = 0u;
+                uint64_t sval = 0u;
+                BOOL sml = NO;
+                BOOL coalesced = NO;
+                AspfDefSigBatch fsigs; fsigs.count = 0u;
+                AspfDefSigBatch ssigs; ssigs.count = 0u;
+                const void *fq_rels[ASPF_QUEUE_MAX_DEFERRED_SIGS];
+                const void *sq_rels[ASPF_QUEUE_MAX_DEFERRED_SIGS];
+                uint32_t fq_rel_n = 0u;
+                uint32_t sq_rel_n = 0u;
+                pthread_mutex_lock(&st->batch_mu);
+                if (st->batch_count > 0u) {
+                    BOOL need_flush = (is_ml && !st->batch_has_ml)
+                        || (st->batch_count + count > ASPF_QUEUE_MAX_COALESCE)
+                        || (st->batch_sig_ev != nil && sig_ev != nil && st->batch_sig_ev != sig_ev)
+                        || (st->batch_sig_ev != nil && sig_ev == nil);
+                    if (!need_flush) {
+                        for (uint32_t i = 0u; i < count && !need_flush; ++i) {
+                            for (uint32_t j = 0u; j < st->batch_count; ++j) {
+                                if (in_cbs[i] == st->batch_cbs[j]) {
+                                    need_flush = YES;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (need_flush) {
+                        fn = st->batch_count;
+                        fc0 = st->batch_cbs[0]; st->batch_cbs[0] = nil;
+                        if (fn > 1u) { fc1 = st->batch_cbs[1]; st->batch_cbs[1] = nil; }
+                        if (fn > 2u) { fc2 = st->batch_cbs[2]; st->batch_cbs[2] = nil; }
+                        if (fn > 3u) { fc3 = st->batch_cbs[3]; st->batch_cbs[3] = nil; }
+                        fml = st->batch_has_ml;
+                        fsig = st->batch_sig_ev; st->batch_sig_ev = nil;
+                        fval = st->batch_sig_val;
+                        st->batch_count = 0u;
+                        st->batch_has_ml = NO;
+                        st->batch_sig_val = 0u;
+                        fq_rel_n = aspf_take_def_sigs_locked(q, st, &fsigs, fq_rels);
+                    } else {
+                        coalesced = YES;
+                    }
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    st->batch_cbs[st->batch_count++] = in_cbs[i];
+                }
+                if (is_ml) {
+                    st->batch_has_ml = YES;
+                }
+                if (sig_ev != nil) {
+                    st->batch_sig_ev = sig_ev;
+                    if (progress_val > st->batch_sig_val) {
+                        st->batch_sig_val = progress_val;
+                    }
+                }
+                if (st->batch_has_ml || st->batch_count >= ASPF_QUEUE_MAX_COALESCE) {
+                    sn = st->batch_count;
+                    sc0 = st->batch_cbs[0]; st->batch_cbs[0] = nil;
+                    if (sn > 1u) { sc1 = st->batch_cbs[1]; st->batch_cbs[1] = nil; }
+                    if (sn > 2u) { sc2 = st->batch_cbs[2]; st->batch_cbs[2] = nil; }
+                    if (sn > 3u) { sc3 = st->batch_cbs[3]; st->batch_cbs[3] = nil; }
+                    sml = st->batch_has_ml;
+                    ssig = st->batch_sig_ev; st->batch_sig_ev = nil;
+                    sval = st->batch_sig_val;
+                    st->batch_count = 0u;
+                    st->batch_has_ml = NO;
+                    st->batch_sig_val = 0u;
+                    sq_rel_n = aspf_take_def_sigs_locked(q, st, &ssigs, sq_rels);
+                }
+                pthread_mutex_unlock(&st->batch_mu);
+                aspf_release_q_refs(fq_rels, fq_rel_n);
+                aspf_release_q_refs(sq_rels, sq_rel_n);
+                if (coalesced && aspf_mtl_enc_stats_enabled()) {
+                    atomic_fetch_add_explicit(&g_stat_cb_coalesced, 1u, memory_order_relaxed);
+                }
+                if (fn > 0u && !aspf_queue_submit_small(q, st, fc0, fc1, fc2, fc3, fn, fsig, fval, fml, fsigs)) {
+                    aspf_def_sig_batch_release(&ssigs);
+                    return -1;
+                }
+                if (sn > 0u && !aspf_queue_submit_small(q, st, sc0, sc1, sc2, sc3, sn, ssig, sval, sml, ssigs)) {
+                    return -1;
+                }
+                return 0;
+            }
+            if (!aspf_queue_flush_pending(q)) {
+                return -1;
+            }
+            if (count <= ASPF_QUEUE_MAX_COALESCE) {
+                id c0 = aspf_unwrap(cbs[0]);
+                id c1 = count > 1u ? aspf_unwrap(cbs[1]) : nil;
+                id c2 = count > 2u ? aspf_unwrap(cbs[2]) : nil;
+                id c3 = count > 3u ? aspf_unwrap(cbs[3]) : nil;
+                if (c0 == nil || (count > 1u && c1 == nil) || (count > 2u && c2 == nil) || (count > 3u && c3 == nil)) {
+                    return -1;
+                }
+                AspfDefSigBatch no_sigs; no_sigs.count = 0u;
+                return aspf_queue_submit_small(q, st, c0, c1, c2, c3, count, sig_ev, progress_val, is_ml, no_sigs) ? 0 : -1;
+            }
+            if (st != nil && st->dq != nil &&
+                (aspf_async_commit_all_enabled() ||
+                 (is_ml && aspf_async_ml_commit_enabled()) ||
+                 atomic_load_explicit(&st->pending, memory_order_acquire) != 0u)) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (aspf_unwrap(cbs[i]) == nil) {
+                        return -1;
+                    }
+                }
+                const void **held = (const void **)calloc((size_t)count, sizeof(void *));
+                if (held == NULL) {
+                    return -1;
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    held[i] = CFBridgingRetain(aspf_unwrap(cbs[i]));
+                }
+                if (aspf_mtl_enc_stats_enabled()) {
+                    atomic_fetch_add_explicit(&g_stat_cb_batches, 1u, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&g_stat_cb_total, count, memory_order_relaxed);
+                    atomic_fetch_add_explicit(is_ml ? &g_stat_cb_ml_async : &g_stat_cb_fifo_async, 1u, memory_order_relaxed);
+                }
+                id<MTL4CommandQueue> mq = (id<MTL4CommandQueue>)q;
+                id<MTLEvent> mev = (id<MTLEvent>)sig_ev;
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        __unsafe_unretained id<MTL4CommandBuffer> *arr =
+                            (__unsafe_unretained id<MTL4CommandBuffer> *)calloc((size_t)count, sizeof(id));
+                        if (arr != NULL) {
+                            for (uint32_t i = 0u; i < count; ++i) {
+                                arr[i] = (__bridge id<MTL4CommandBuffer>)held[i];
+                            }
+                            @try {
+                                [mq commit:arr count:(NSUInteger)count];
+                                if (mev != nil) {
+                                    [mq signalEvent:mev value:progress_val];
+                                }
+                            } @catch (NSException *ex) {
+                                NSLog(@"MTL4CommandQueue async commit failed: %@", ex);
+                            }
+                            free((void *)arr);
+                        }
+                        for (uint32_t i = 0u; i < count; ++i) {
+                            id rel = CFBridgingRelease(held[i]);
+                            (void)rel;
+                        }
+                        free((void *)held);
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+                return 0;
+            }
+            if (aspf_mtl_enc_stats_enabled()) {
+                atomic_fetch_add_explicit(&g_stat_cb_batches, 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_stat_cb_total, count, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_stat_cb_inline, 1u, memory_order_relaxed);
+            }
+            id<MTL4CommandQueue> mq = (id<MTL4CommandQueue>)q;
+            if (!aspf_mtl4_commit_impl(mq, cbs, count, nil, NULL, 0)) {
+                return -1;
+            }
+            if (sig_ev != nil) {
+                [mq signalEvent:(id<MTLEvent>)sig_ev value:progress_val];
+            }
+            return 0;
+        }
+    ASPF_MTL_AVAIL_POP }
+    return -1;
+}
+
+void aspf_mtl4_queue_flush(aspf_mtl_t q_h) {
+    id q = aspf_unwrap(q_h);
+    if (q != nil) {
+        (void)aspf_queue_flush_pending(q);
+    }
 }
 
 int32_t aspf_mtl4_queue_commit_sync(
@@ -1181,6 +2090,7 @@ int32_t aspf_mtl4_queue_commit_sync(
             return -1;
         }
         @autoreleasepool {
+            aspf_queue_drain_async(q);
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
             if (done == nil) {
                 aspf_write_err_cstr(err, err_cap, "dispatch_semaphore_create failed");
@@ -1303,13 +2213,19 @@ aspf_mtl_t aspf_mtl_event_new(aspf_mtl_t dev_h) {
 }
 
 uint64_t aspf_mtl_event_signaled_value(aspf_mtl_t ev_h) {
-    id<MTLSharedEvent> ev = (id<MTLSharedEvent>)aspf_unwrap(ev_h);
-    return ev != nil ? [ev signaledValue] : 0;
+    if (__builtin_expect(ev_h == 0u || (ev_h & 7u) != 0u, 0)) {
+        return 0u;
+    }
+    __unsafe_unretained id<MTLSharedEvent> ev =
+        (__bridge id<MTLSharedEvent>)(const void *)(uintptr_t)ev_h;
+    aspf_flush_deferred_signal_for_event(ev);
+    return [ev signaledValue];
 }
 
 void aspf_mtl_event_set_signaled_value(aspf_mtl_t ev_h, uint64_t val) {
     id<MTLSharedEvent> ev = (id<MTLSharedEvent>)aspf_unwrap(ev_h);
     if (ev != nil) {
+        aspf_flush_deferred_signal_for_event(ev);
         [ev setSignaledValue:val];
     }
 }
@@ -1319,6 +2235,7 @@ int32_t aspf_mtl_event_wait_ms(aspf_mtl_t ev_h, uint64_t val, uint64_t timeout_m
     if (ev == nil) {
         return -1;
     }
+    aspf_flush_deferred_signal_for_event(ev);
     if (timeout_ms == UINT64_MAX) {
         while (![ev waitUntilSignaledValue:val timeoutMS:1000]) {
         }
@@ -1353,6 +2270,7 @@ void aspf_mtl_event_notify_atomic_sem(
     if (ev == nil || listener == nil) {
         return;
     }
+    aspf_flush_deferred_signal_for_event(ev);
     if ((completed_addr != 0 && (completed_addr & 7u) != 0) ||
         (global_epoch_addr != 0 && (global_epoch_addr & 7u) != 0) ||
         (armed_addr != 0 && (armed_addr & 7u) != 0) ||
@@ -3304,8 +4222,529 @@ aspf_mtl_t aspf_mtl_drawable_texture(aspf_mtl_t drawable_h) {
 void aspf_mtl_drawable_present(aspf_mtl_t drawable_h) {
     id<MTLDrawable> drawable = (id<MTLDrawable>)aspf_unwrap(drawable_h);
     if (drawable != nil) {
+        AspfQueueAsyncState *st = (AspfQueueAsyncState *)objc_getAssociatedObject(drawable, &kAspfDrawableQueueKey);
+        if (st != nil) {
+            objc_setAssociatedObject(drawable, &kAspfDrawableQueueKey, nil, OBJC_ASSOCIATION_RETAIN);
+            if (atomic_load_explicit(&st->pending, memory_order_acquire) != 0u) {
+                atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+                dispatch_async(st->dq, ^{
+                    @autoreleasepool {
+                        [drawable present];
+                    }
+                    atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+                });
+                return;
+            }
+        }
         [drawable present];
     }
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated 3-slot staging-mailbox present thread (sync_interval == 0)
+// ---------------------------------------------------------------------------
+// Keeps `CAMetalLayer.nextDrawable`, `waitForDrawable:`, and `signalDrawable:`
+// completely off the app's Direct MTL4CommandQueue and render thread so macOS
+// compositor backpressure cannot stall subsequent GPU frames.
+#define ASPF_PMB_SLOTS 3u
+#define ASPF_PMB_RING  6u
+
+@interface AspfPresentMailbox : NSObject {
+@public
+    id<MTLDevice> dev;
+    id pq; // id<MTL4CommandQueue>
+    id<MTLSharedEvent> pq_ev;
+    uint64_t pq_ticket;
+    id<MTLTexture> staging[ASPF_PMB_SLOTS];
+    id res_set; // id<MTLResidencySet>
+    uint32_t st_w;
+    uint32_t st_h;
+    uint32_t st_fmt;
+    _Atomic uint64_t slot_pq_val[ASPF_PMB_SLOTS];
+    id<MTLSharedEvent> slot_q_ev[ASPF_PMB_SLOTS];
+    uint64_t slot_q_val[ASPF_PMB_SLOTS];
+    id ring_alloc[ASPF_PMB_RING]; // id<MTL4CommandAllocator>
+    id ring_cb[ASPF_PMB_RING];    // id<MTL4CommandBuffer>
+    id ring_tbl[ASPF_PMB_RING];   // id<MTL4ArgumentTable>
+    uint64_t ring_ticket[ASPF_PMB_RING];
+    uint32_t ring_cursor;
+    pthread_t thread;
+    BOOL thread_started;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_cond_t drain_cv;
+    BOOL has_job;
+    BOOL busy;
+    BOOL shutdown;
+    uint32_t job_slot;
+    id<MTLEvent> job_src_ev;
+    uint64_t job_src_val;
+    CAMetalLayer *job_layer;
+    id job_layer_res;
+    id<MTLRenderPipelineState> job_pso;
+    uint32_t job_pso_fmt;
+    double job_ox;
+    double job_oy;
+    double job_vw;
+    double job_vh;
+}
+@end
+
+@implementation AspfPresentMailbox
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        pthread_mutex_init(&mu, NULL);
+        pthread_cond_init(&cv, NULL);
+        pthread_cond_init(&drain_cv, NULL);
+        for (uint32_t i = 0u; i < ASPF_PMB_SLOTS; ++i) {
+            atomic_init(&slot_pq_val[i], 0u);
+        }
+    }
+    return self;
+}
+- (void)dealloc {
+    pthread_cond_destroy(&drain_cv);
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mu);
+}
+@end
+
+static void *aspf_pmb_worker_main(void *arg) {
+    AspfPresentMailbox *mb = (AspfPresentMailbox *)CFBridgingRelease(arg);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_setname_np("d3d12-present");
+    if (!aspf_has_mtl26()) {
+        return NULL;
+    }
+    ASPF_MTL_AVAIL_PUSH
+    id<MTL4CommandQueue> pq = (id<MTL4CommandQueue>)mb->pq;
+    id<MTLSharedEvent> pq_ev = mb->pq_ev;
+    id<MTLDevice> dev = mb->dev;
+    for (;;) {
+        uint32_t slot = 0u;
+        id<MTLEvent> src_ev = nil;
+        uint64_t src_val = 0u;
+        CAMetalLayer *layer = nil;
+        id<MTLResidencySet> layer_res = nil;
+        id<MTLRenderPipelineState> pso = nil;
+        uint32_t pso_fmt = 0u;
+        double ox = 0.0, oy = 0.0, vw = 0.0, vh = 0.0;
+        id<MTLTexture> st_tex = nil;
+        pthread_mutex_lock(&mb->mu);
+        while (!mb->has_job && !mb->shutdown) {
+            pthread_cond_wait(&mb->cv, &mb->mu);
+        }
+        if (mb->shutdown || !mb->has_job) {
+            if (mb->has_job) {
+                uint32_t drop_s = mb->job_slot;
+                mb->has_job = NO;
+                mb->job_src_ev = nil;
+                mb->job_layer = nil;
+                mb->job_layer_res = nil;
+                mb->job_pso = nil;
+                atomic_store_explicit(&mb->slot_pq_val[drop_s], 0u, memory_order_release);
+            }
+            pthread_cond_broadcast(&mb->drain_cv);
+            pthread_mutex_unlock(&mb->mu);
+            break;
+        }
+        slot = mb->job_slot;
+        src_ev = mb->job_src_ev; mb->job_src_ev = nil;
+        src_val = mb->job_src_val;
+        layer = mb->job_layer; mb->job_layer = nil;
+        layer_res = (id<MTLResidencySet>)mb->job_layer_res; mb->job_layer_res = nil;
+        pso = mb->job_pso; mb->job_pso = nil;
+        pso_fmt = mb->job_pso_fmt;
+        ox = mb->job_ox; oy = mb->job_oy; vw = mb->job_vw; vh = mb->job_vh;
+        st_tex = mb->staging[slot];
+        mb->has_job = NO;
+        mb->busy = YES;
+        pthread_mutex_unlock(&mb->mu);
+
+        BOOL submitted = NO;
+        @autoreleasepool {
+            id<CAMetalDrawable> dr = layer != nil ? [layer nextDrawable] : nil;
+            id<MTLTexture> dr_tex = dr != nil ? [dr texture] : nil;
+            if (dr == nil || dr_tex == nil || st_tex == nil) {
+                if (aspf_mtl_enc_stats_enabled()) {
+                    atomic_fetch_add_explicit(&g_stat_mb_nil_dr, 1u, memory_order_relaxed);
+                }
+            } else {
+                uint32_t r = mb->ring_cursor % ASPF_PMB_RING;
+                mb->ring_cursor = r + 1u;
+                uint64_t rtk = mb->ring_ticket[r];
+                if (rtk != 0u && [pq_ev signaledValue] < rtk) {
+                    (void)[pq_ev waitUntilSignaledValue:rtk timeoutMS:100u];
+                }
+                BOOL slot_ready = (rtk == 0u || [pq_ev signaledValue] >= rtk);
+                id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)mb->ring_alloc[r];
+                id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)mb->ring_cb[r];
+                if (slot_ready) {
+                    if (alloc == nil) {
+                        alloc = [dev newCommandAllocator];
+                        mb->ring_alloc[r] = alloc;
+                    }
+                    if (cb == nil) {
+                        cb = [dev newCommandBuffer];
+                        mb->ring_cb[r] = cb;
+                    }
+                }
+                if (slot_ready && alloc != nil && cb != nil) {
+                    BOOL can_copy = !dr_tex.framebufferOnly
+                        && dr_tex.pixelFormat == st_tex.pixelFormat
+                        && dr_tex.width == st_tex.width
+                        && dr_tex.height == st_tex.height;
+                    BOOL can_rp = (pso != nil && (uint32_t)dr_tex.pixelFormat == pso_fmt);
+                    if (!can_copy && !can_rp) {
+                        if (aspf_mtl_enc_stats_enabled()) {
+                            atomic_fetch_add_explicit(&g_stat_mb_fmt_skip, 1u, memory_order_relaxed);
+                        }
+                    } else {
+                        @try {
+                            [alloc reset];
+                            [cb beginCommandBufferWithAllocator:alloc];
+                            if (layer_res != nil) {
+                                [cb useResidencySet:layer_res];
+                            }
+                            if (can_copy) {
+                                id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                                if (ce != nil) {
+                                    [ce barrierAfterQueueStages:MTLStageAll
+                                                   beforeStages:MTLStageBlit
+                                              visibilityOptions:MTL4VisibilityOptionDevice];
+                                    [ce copyFromTexture:st_tex toTexture:dr_tex];
+                                    [ce endEncoding];
+                                    submitted = YES;
+                                    if (aspf_mtl_enc_stats_enabled()) {
+                                        atomic_fetch_add_explicit(&g_stat_mb_blit_copy, 1u, memory_order_relaxed);
+                                    }
+                                }
+                            } else {
+                                id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)mb->ring_tbl[r];
+                                if (tbl == nil) {
+                                    MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
+                                    td.maxBufferBindCount = 0;
+                                    td.maxTextureBindCount = 1;
+                                    td.maxSamplerStateBindCount = 0;
+                                    td.initializeBindings = YES;
+                                    NSError *terr = nil;
+                                    tbl = [dev newArgumentTableWithDescriptor:td error:&terr];
+                                    mb->ring_tbl[r] = tbl;
+                                }
+                                if (tbl != nil) {
+                                    [tbl setTexture:st_tex.gpuResourceID atIndex:0];
+                                    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+                                    MTLRenderPassColorAttachmentDescriptor *ca = pass.colorAttachments[0];
+                                    ca.texture = dr_tex;
+                                    ca.loadAction = MTLLoadActionClear;
+                                    ca.storeAction = MTLStoreActionStore;
+                                    ca.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                                    id<MTL4RenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+                                    if (re != nil) {
+                                        [re barrierAfterQueueStages:MTLStageAll
+                                                       beforeStages:MTLStageFragment
+                                                  visibilityOptions:MTL4VisibilityOptionDevice];
+                                        [re setRenderPipelineState:pso];
+                                        [re setCullMode:MTLCullModeNone];
+                                        [re setFrontFacingWinding:MTLWindingClockwise];
+                                        MTLViewport mvp = { ox, oy, vw, vh, 0.0, 1.0 };
+                                        [re setViewport:mvp];
+                                        NSUInteger dw = dr_tex.width > 0 ? dr_tex.width : 1;
+                                        NSUInteger dh = dr_tex.height > 0 ? dr_tex.height : 1;
+                                        NSUInteger sx = ox > 0.0 ? (NSUInteger)ox : 0;
+                                        NSUInteger sy = oy > 0.0 ? (NSUInteger)oy : 0;
+                                        if (sx >= dw) sx = dw - 1;
+                                        if (sy >= dh) sy = dh - 1;
+                                        NSUInteger sw = vw >= 1.0 ? (NSUInteger)vw : 1;
+                                        NSUInteger sh = vh >= 1.0 ? (NSUInteger)vh : 1;
+                                        if (sw > dw - sx) sw = dw - sx;
+                                        if (sh > dh - sy) sh = dh - sy;
+                                        MTLScissorRect sr = { sx, sy, sw, sh };
+                                        [re setScissorRect:sr];
+                                        [re setArgumentTable:tbl atStages:MTLRenderStageFragment];
+                                        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                        [re endEncoding];
+                                        submitted = YES;
+                                        if (aspf_mtl_enc_stats_enabled()) {
+                                            atomic_fetch_add_explicit(&g_stat_mb_blit_rp, 1u, memory_order_relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            [cb endCommandBuffer];
+                            if (submitted) {
+                                if (src_ev != nil) {
+                                    [pq waitForEvent:src_ev value:src_val];
+                                }
+                                [pq waitForDrawable:dr];
+                                __unsafe_unretained id<MTL4CommandBuffer> cbs[1] = { cb };
+                                [pq commit:cbs count:1];
+                                [pq signalDrawable:dr];
+                                uint64_t tk = ++mb->pq_ticket;
+                                [pq signalEvent:pq_ev value:tk];
+                                mb->ring_ticket[r] = tk;
+                                atomic_store_explicit(&mb->slot_pq_val[slot], tk, memory_order_release);
+                                [dr present];
+                                if (aspf_mtl_enc_stats_enabled()) {
+                                    atomic_fetch_add_explicit(&g_stat_mb_ok, 1u, memory_order_relaxed);
+                                }
+                            }
+                        } @catch (NSException *ex) {
+                            NSLog(@"d3d12-present mailbox commit failed: %@", ex);
+                            submitted = NO;
+                        }
+                    }
+                }
+            }
+        }
+        if (!submitted) {
+            atomic_store_explicit(&mb->slot_pq_val[slot], 0u, memory_order_release);
+        }
+        pthread_mutex_lock(&mb->mu);
+        mb->busy = NO;
+        pthread_cond_broadcast(&mb->drain_cv);
+        pthread_mutex_unlock(&mb->mu);
+    }
+    ASPF_MTL_AVAIL_POP
+    return NULL;
+}
+
+aspf_mtl_t aspf_mtl4_present_mb_new(aspf_mtl_t dev_h) {
+    if (!aspf_has_mtl26() || !aspf_mtl4_present_mb_enabled()) {
+        return 0u;
+    }
+    ASPF_MTL_AVAIL_PUSH
+    id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
+    if (dev == nil) {
+        return 0u;
+    }
+    @autoreleasepool {
+        AspfPresentMailbox *mb = [AspfPresentMailbox new];
+        if (mb == nil) {
+            return 0u;
+        }
+        MTL4CommandQueueDescriptor *qd = [MTL4CommandQueueDescriptor new];
+        qd.label = @"d3d12-present-mailbox";
+        NSError *qerr = nil;
+        id<MTL4CommandQueue> pq = [dev newMTL4CommandQueueWithDescriptor:qd error:&qerr];
+        if (pq == nil) {
+            pq = [dev newMTL4CommandQueue];
+        }
+        id<MTLSharedEvent> pq_ev = [dev newSharedEvent];
+        if (pq == nil || pq_ev == nil) {
+            return 0u;
+        }
+        mb->dev = dev;
+        mb->pq = pq;
+        mb->pq_ev = pq_ev;
+        void *retained = (void *)CFBridgingRetain(mb);
+        if (pthread_create(&mb->thread, NULL, aspf_pmb_worker_main, retained) != 0) {
+            id rel = CFBridgingRelease(retained);
+            (void)rel;
+            return 0u;
+        }
+        mb->thread_started = YES;
+        return aspf_wrap(mb);
+    }
+    ASPF_MTL_AVAIL_POP
+}
+
+void aspf_mtl4_present_mb_drain(aspf_mtl_t mb_h, int32_t destroy) {
+    AspfPresentMailbox *mb = (AspfPresentMailbox *)aspf_unwrap(mb_h);
+    if (mb == nil) {
+        return;
+    }
+    pthread_mutex_lock(&mb->mu);
+    if (destroy != 0) {
+        mb->shutdown = YES;
+        if (mb->has_job) {
+            uint32_t drop_s = mb->job_slot;
+            mb->has_job = NO;
+            mb->job_src_ev = nil;
+            mb->job_layer = nil;
+            mb->job_layer_res = nil;
+            mb->job_pso = nil;
+            atomic_store_explicit(&mb->slot_pq_val[drop_s], 0u, memory_order_release);
+        }
+        pthread_cond_broadcast(&mb->cv);
+        while (mb->busy) {
+            pthread_cond_wait(&mb->drain_cv, &mb->mu);
+        }
+    } else {
+        while (mb->has_job || mb->busy) {
+            pthread_cond_wait(&mb->drain_cv, &mb->mu);
+        }
+    }
+    pthread_mutex_unlock(&mb->mu);
+    if (destroy != 0) {
+        if (mb->thread_started) {
+            pthread_join(mb->thread, NULL);
+            mb->thread_started = NO;
+        }
+        if (mb->pq_ev != nil && mb->pq_ticket > 0u) {
+            (void)[mb->pq_ev waitUntilSignaledValue:mb->pq_ticket timeoutMS:100u];
+        }
+        if (aspf_has_mtl26() && mb->res_set != nil) { ASPF_MTL_AVAIL_PUSH
+            if (mb->pq != nil) {
+                [(id<MTL4CommandQueue>)mb->pq removeResidencySet:(id<MTLResidencySet>)mb->res_set];
+            }
+            [(id<MTLResidencySet>)mb->res_set endResidency];
+            mb->res_set = nil;
+        ASPF_MTL_AVAIL_POP }
+        for (uint32_t i = 0u; i < ASPF_PMB_SLOTS; ++i) {
+            mb->staging[i] = nil;
+            mb->slot_q_ev[i] = nil;
+        }
+        for (uint32_t i = 0u; i < ASPF_PMB_RING; ++i) {
+            mb->ring_alloc[i] = nil;
+            mb->ring_cb[i] = nil;
+            mb->ring_tbl[i] = nil;
+        }
+    }
+}
+
+int32_t aspf_mtl4_present_mb_acquire(
+    aspf_mtl_t mb_h, aspf_mtl_t dev_h, uint32_t width, uint32_t height, uint32_t mtl_fmt,
+    uint32_t *out_slot, aspf_mtl_t *out_tex, aspf_mtl_t *out_res_set
+) {
+    if (!aspf_has_mtl26() || out_slot == NULL || out_tex == NULL || out_res_set == NULL || width == 0u || height == 0u) {
+        return -1;
+    }
+    *out_slot = 0u;
+    *out_tex = 0u;
+    *out_res_set = 0u;
+    AspfPresentMailbox *mb = (AspfPresentMailbox *)aspf_unwrap(mb_h);
+    id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
+    if (mb == nil || dev == nil) {
+        return -1;
+    }
+    ASPF_MTL_AVAIL_PUSH
+    @autoreleasepool {
+        if (mb->st_w != width || mb->st_h != height || mb->st_fmt != mtl_fmt || mb->res_set == nil) {
+            aspf_mtl4_present_mb_drain(mb_h, 0);
+            if (mb->pq_ev != nil && mb->pq_ticket > 0u) {
+                (void)[mb->pq_ev waitUntilSignaledValue:mb->pq_ticket timeoutMS:100u];
+                if ([mb->pq_ev signaledValue] < mb->pq_ticket) {
+                    return 0;
+                }
+            }
+            for (uint32_t i = 0u; i < ASPF_PMB_SLOTS; ++i) {
+                if (mb->slot_q_ev[i] != nil && [mb->slot_q_ev[i] signaledValue] < mb->slot_q_val[i]) {
+                    (void)[mb->slot_q_ev[i] waitUntilSignaledValue:mb->slot_q_val[i] timeoutMS:100u];
+                }
+            }
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)mtl_fmt
+                                                                                          width:(NSUInteger)width
+                                                                                         height:(NSUInteger)height
+                                                                                      mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            td.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> next_st[ASPF_PMB_SLOTS];
+            for (uint32_t i = 0u; i < ASPF_PMB_SLOTS; ++i) {
+                next_st[i] = [dev newTextureWithDescriptor:td];
+                if (next_st[i] == nil) {
+                    return -1;
+                }
+                next_st[i].label = @"d3d12-present-mb-staging";
+            }
+            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+            rd.initialCapacity = ASPF_PMB_SLOTS;
+            rd.label = @"d3d12-present-mb-res";
+            NSError *rerr = nil;
+            id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rd error:&rerr];
+            if (rset == nil) {
+                return -1;
+            }
+            for (uint32_t i = 0u; i < ASPF_PMB_SLOTS; ++i) {
+                [rset addAllocation:next_st[i]];
+            }
+            [rset commit];
+            [rset requestResidency];
+            if (mb->res_set != nil) {
+                [(id<MTL4CommandQueue>)mb->pq removeResidencySet:(id<MTLResidencySet>)mb->res_set];
+                [(id<MTLResidencySet>)mb->res_set endResidency];
+            }
+            [(id<MTL4CommandQueue>)mb->pq addResidencySet:rset];
+            for (uint32_t i = 0u; i < ASPF_PMB_SLOTS; ++i) {
+                mb->staging[i] = next_st[i];
+                atomic_store_explicit(&mb->slot_pq_val[i], 0u, memory_order_release);
+                mb->slot_q_ev[i] = nil;
+                mb->slot_q_val[i] = 0u;
+            }
+            mb->res_set = rset;
+            mb->st_w = width;
+            mb->st_h = height;
+            mb->st_fmt = mtl_fmt;
+        }
+        uint64_t pq_done = [mb->pq_ev signaledValue];
+        for (uint32_t i = 0u; i < ASPF_PMB_SLOTS; ++i) {
+            uint64_t need_pq = atomic_load_explicit(&mb->slot_pq_val[i], memory_order_acquire);
+            if (need_pq == UINT64_MAX || pq_done < need_pq) {
+                continue;
+            }
+            id<MTLSharedEvent> qev = mb->slot_q_ev[i];
+            if (qev != nil && [qev signaledValue] < mb->slot_q_val[i]) {
+                continue;
+            }
+            *out_slot = i;
+            *out_tex = aspf_wrap(mb->staging[i]);
+            *out_res_set = aspf_wrap(mb->res_set);
+            return 1;
+        }
+        if (aspf_mtl_enc_stats_enabled()) {
+            atomic_fetch_add_explicit(&g_stat_mb_drop, 1u, memory_order_relaxed);
+        }
+        return 0;
+    }
+    ASPF_MTL_AVAIL_POP
+}
+
+void aspf_mtl4_present_mb_submit(
+    aspf_mtl_t mb_h, uint32_t slot, aspf_mtl_t src_ev_h, uint64_t src_val,
+    aspf_mtl_t layer_h, aspf_mtl_t layer_res_h, aspf_mtl_t pso_h, uint32_t pso_fmt,
+    double ox, double oy, double vw, double vh
+) {
+    AspfPresentMailbox *mb = (AspfPresentMailbox *)aspf_unwrap(mb_h);
+    if (mb == nil || slot >= ASPF_PMB_SLOTS) {
+        return;
+    }
+    id<MTLSharedEvent> src_ev = (id<MTLSharedEvent>)aspf_unwrap(src_ev_h);
+    CAMetalLayer *layer = (CAMetalLayer *)aspf_unwrap(layer_h);
+    id layer_res = aspf_unwrap(layer_res_h);
+    id<MTLRenderPipelineState> pso = (id<MTLRenderPipelineState>)aspf_unwrap(pso_h);
+    pthread_mutex_lock(&mb->mu);
+    if (mb->shutdown) {
+        pthread_mutex_unlock(&mb->mu);
+        return;
+    }
+    if (mb->has_job) {
+        uint32_t old_slot = mb->job_slot;
+        if (old_slot != slot && old_slot < ASPF_PMB_SLOTS) {
+            atomic_store_explicit(&mb->slot_pq_val[old_slot], 0u, memory_order_release);
+        }
+        if (aspf_mtl_enc_stats_enabled()) {
+            atomic_fetch_add_explicit(&g_stat_mb_replaced, 1u, memory_order_relaxed);
+        }
+    }
+    mb->slot_q_ev[slot] = src_ev;
+    mb->slot_q_val[slot] = src_val;
+    atomic_store_explicit(&mb->slot_pq_val[slot], UINT64_MAX, memory_order_release);
+    mb->job_slot = slot;
+    mb->job_src_ev = (id<MTLEvent>)src_ev;
+    mb->job_src_val = src_val;
+    mb->job_layer = layer;
+    mb->job_layer_res = layer_res;
+    mb->job_pso = pso;
+    mb->job_pso_fmt = pso_fmt;
+    mb->job_ox = ox;
+    mb->job_oy = oy;
+    mb->job_vw = vw;
+    mb->job_vh = vh;
+    mb->has_job = YES;
+    pthread_cond_signal(&mb->cv);
+    pthread_mutex_unlock(&mb->mu);
 }
 
 int32_t aspf_mtl_capture_supports_trace(void) {
@@ -3926,7 +5365,12 @@ int32_t aspf_mtl_device_supports_tex_view_pool(aspf_mtl_t dev_h) {
         return 0;
     }
     if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
-        if (NSClassFromString(@"MTLResourceViewPoolDescriptor") != Nil &&
+        static Class s_desc_cls = Nil;
+        static dispatch_once_t s_once;
+        dispatch_once(&s_once, ^{
+            s_desc_cls = NSClassFromString(@"MTLResourceViewPoolDescriptor");
+        });
+        if (s_desc_cls != Nil &&
             ASPF_RESPONDS(dev, newTextureViewPoolWithDescriptor:error:)) {
             return 1;
         }
@@ -4290,6 +5734,7 @@ aspf_mtl_t aspf_mtl4_queue_new_labeled(aspf_mtl_t dev_h, const char *label, char
                 q = nil;
             }
             aspf_track_owning_device(q, dev);
+            aspf_queue_attach_async(q);
             return aspf_wrap(q);
         }
     ASPF_MTL_AVAIL_POP }
@@ -4329,6 +5774,7 @@ void aspf_mtl4_queue_add_residency_batch(aspf_mtl_t q_h, const aspf_mtl_t *sets,
     if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         if (q != nil && sets != NULL && count > 0) {
+            aspf_queue_drain_async(q);
             aspf_queue_residency_batch(q, sets, count, YES);
         }
     ASPF_MTL_AVAIL_POP }
@@ -4338,6 +5784,7 @@ void aspf_mtl4_queue_remove_residency_batch(aspf_mtl_t q_h, const aspf_mtl_t *se
     if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         if (q != nil && sets != NULL && count > 0) {
+            aspf_queue_drain_async(q);
             aspf_queue_residency_batch(q, sets, count, NO);
         }
     ASPF_MTL_AVAIL_POP }
@@ -5278,6 +6725,28 @@ void aspf_mtl_drawable_present_min_dur(aspf_mtl_t drawable_h, double min_duratio
     id<MTLDrawable> drawable = (id<MTLDrawable>)aspf_unwrap(drawable_h);
     if (drawable == nil) {
         return;
+    }
+    AspfQueueAsyncState *st = (AspfQueueAsyncState *)objc_getAssociatedObject(drawable, &kAspfDrawableQueueKey);
+    if (st != nil) {
+        objc_setAssociatedObject(drawable, &kAspfDrawableQueueKey, nil, OBJC_ASSOCIATION_RETAIN);
+        if (atomic_load_explicit(&st->pending, memory_order_acquire) != 0u) {
+            atomic_fetch_add_explicit(&st->pending, 1u, memory_order_acq_rel);
+            dispatch_async(st->dq, ^{
+                @autoreleasepool {
+                    @try {
+                        if (isfinite(min_duration_secs) && min_duration_secs > 0.0) {
+                            [drawable presentAfterMinimumDuration:(CFTimeInterval)min_duration_secs];
+                        } else {
+                            [drawable present];
+                        }
+                    } @catch (NSException *ex) {
+                        (void)ex;
+                    }
+                }
+                atomic_fetch_sub_explicit(&st->pending, 1u, memory_order_release);
+            });
+            return;
+        }
     }
     @try {
         if (isfinite(min_duration_secs) && min_duration_secs > 0.0) {
@@ -8550,6 +10019,7 @@ int32_t aspf_mtl4_queue_commit_with_feedback(
                     }
                 }];
             }
+            aspf_queue_drain_async(q);
             return aspf_mtl4_commit_impl(q, cbs, count, opts, NULL, 0) ? 0 : -1;
         }
     ASPF_MTL_AVAIL_POP }
@@ -9874,6 +11344,7 @@ int32_t aspf_mtl4_queue_update_texture_mappings(
         if (!ASPF_RESPONDS(q, updateTextureMappings:heap:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
+        aspf_queue_drain_async(q);
         MTL4UpdateSparseTextureMappingOperation stack_ops[32];
         MTL4UpdateSparseTextureMappingOperation *buf = count <= 32u
             ? stack_ops
@@ -9920,6 +11391,7 @@ int32_t aspf_mtl4_queue_copy_texture_mappings(
         if (!ASPF_RESPONDS(q, copyTextureMappingsFromTexture:toTexture:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
+        aspf_queue_drain_async(q);
         MTL4CopySparseTextureMappingOperation stack_ops[32];
         MTL4CopySparseTextureMappingOperation *buf = count <= 32u
             ? stack_ops
@@ -9963,6 +11435,7 @@ int32_t aspf_mtl4_queue_update_buffer_mappings(
         if (!ASPF_RESPONDS(q, updateBufferMappings:heap:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
+        aspf_queue_drain_async(q);
         MTL4UpdateSparseBufferMappingOperation stack_ops[32];
         MTL4UpdateSparseBufferMappingOperation *buf = count <= 32u
             ? stack_ops
@@ -10006,6 +11479,7 @@ int32_t aspf_mtl4_queue_copy_buffer_mappings(
         if (!ASPF_RESPONDS(q, copyBufferMappingsFromBuffer:toBuffer:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
+        aspf_queue_drain_async(q);
         MTL4CopySparseBufferMappingOperation stack_ops[32];
         MTL4CopySparseBufferMappingOperation *buf = count <= 32u
             ? stack_ops

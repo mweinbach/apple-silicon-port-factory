@@ -2530,6 +2530,8 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
     assert pw_opts.jit == x86_aot_cache.runner_aot_jit_opts_with_flags(f_both)
     assert pw_opts.jit.pin_regs && pw_opts.jit.tso && pw_opts.jit.lse2_tso && pw_opts.jit.opt_region
     assert pw_opts.max_blocks == AOT_UNBOUNDED_MAX_BLOCKS
+    assert !pw_opts.exception_entries
+    assert runner_prewarm_opts(.Some(0u64), 2u32, f_both, [], true).exception_entries
     assert pw_opts.skip_hook_vas.len() == 2u64
     assert pw_opts.skip_hook_vas[0] == 0x1_4000_1020u64
 
@@ -3181,6 +3183,7 @@ priv layer TestJitObsRecorder(move log: std.sync.Shared<std.sync.Mutex<TestJitOb
 
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
     fn finish_aot_fault(_fault: x86_jit_exec.JitHwFault, _resumed: bool) {}
+    fn share_state() -> Option<x86_jit_exec.JitExecState> { .None }
 
     fn set_fast_thunk_pid(pid: u32) {
         std.sync.Shared.with_mutex(log) { mut l =>
@@ -3195,6 +3198,8 @@ priv layer TestJitObsRecorder(move log: std.sync.Shared<std.sync.Mutex<TestJitOb
             l.pointer_cookie_calls += 1u64
         }
     }
+
+    fn set_fast_thunk_plain_dispatch(_fn_ptr: u64, _ctx: u64) {}
 
     fn set_fast_thunk_qpc_freq(freq: u64) {
         std.sync.Shared.with_mutex(log) { mut l =>
@@ -3824,7 +3829,7 @@ priv fn cv_bucket_wait_worker(
     cv_va: u64,
     seen_epoch: u64,
     move woke_cnt: std.sync.Shared<std.sync.Atomic<u64>>,
-) {
+) needs { port_guest_mem.GuestMemSys } {
     defer close_runner_handle(move h)
     defer std.sync.Shared.release_atomic(move woke_cnt)
     wait_cv_bucket(h, cv_va, seen_epoch, 5_000_000_000u64)
@@ -4585,9 +4590,8 @@ test "code_inv ring replays range invalidations and falls back to clear on untra
 
             // Targeted invalidation of `page_b` evicts `page_b` and keeps `page_a` cached.
             with_nt_slot(h) { mut slot =>
-                if std.mem.take(mut slot) is .Some(nt) {
-                    nt.record_code_invalidation(page_b, ps)
-                    slot = .Some(move nt)
+                if !slot.is_empty() {
+                    slot[0].record_code_invalidation(page_b, ps)
                 }
             }
             port_guest_mem.GuestMemSys.wr_u8(page_b + 1u64, 33u8)
@@ -6439,5 +6443,195 @@ test "w36 hkcu user.reg persistence resolve flush clean skip volatile and symlin
         assert resolved_link == .Some(std.path.join(link_pfx, "user.reg"))
         with_meta(h) { mut m => m.reg_persist_path = resolved_link.clone() }
         assert !flush_runner_hkcu_registry(h, false, false)
+    }
+}
+
+test "AOT training feeds only module-relative cache misses to the prewarmer" {
+    let bg = x86_aot_cache.AotBgTracker.new(x86_aot_cache.AotBgConfig.default(), 0u64)
+    let base = 0x1_3000_0000u64
+    let key = aot_format.AotKey.new([1u64, 2u64], base, 0x2000u64, 0xABCDu64, aot_format.KNOB_BIT_XMM_PIN)
+    bg.register_module("lib.dll", key, [0x20u32])?
+    let spans = [(base, 0x2000u64, key.id())]
+    let sites = [
+        x86_jit_exec.StrictSiteSample { kind: x86_jit_exec.STRICT_EVT_AOT_MISS, rip: base + 0x77u64, count: 3u64 },
+        x86_jit_exec.StrictSiteSample { kind: x86_jit_exec.STRICT_EVT_AOT_MISS, rip: base + 0x77u64, count: 4u64 },
+        x86_jit_exec.StrictSiteSample { kind: x86_jit_exec.STRICT_EVT_BAILOUT, rip: base + 0x20u64, count: 17u64 },
+        x86_jit_exec.StrictSiteSample { kind: x86_jit_exec.STRICT_EVT_TRAP, rip: base + 0x38u64, count: 8u64 },
+        x86_jit_exec.StrictSiteSample { kind: x86_jit_exec.STRICT_EVT_AOT_MISS, rip: base - 1u64, count: 5u64 },
+        x86_jit_exec.StrictSiteSample { kind: x86_jit_exec.STRICT_EVT_AOT_MISS, rip: base + 0x2000u64, count: 7u64 },
+    ]
+    record_aot_profile_misses(mut bg, spans, sites)
+    assert bg.pending_profile_len(key.id()) == 1u64
+}
+
+test "fast_plain C dispatcher sync, per-bucket multi-wait, invalidation, and CRT parity" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        RunnerSyms,
+    } {
+        let cache_va = port_guest_mem.vm_alloc(0u64, SYNC_CACHE_BYTES, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(cache_va, SYNC_CACHE_BYTES)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(cache_va, SYNC_CACHE_BYTES)
+        let buf_va = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(buf_va, 4096u64)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(buf_va, 4096u64)
+
+        let sync_tbl = port_guest_mem.GuestMemSys.wake_table_new()
+        defer port_guest_mem.GuestMemSys.wake_table_free(sync_tbl)
+        let cv_tbl = port_guest_mem.GuestMemSys.wake_table_new()
+        defer port_guest_mem.GuestMemSys.wake_table_free(cv_tbl)
+        let pc = RunnerSyms.plain_new(0u64, 0u64, 0u64, sync_tbl, cv_tbl, 0u64, 0u32)
+        assert pc != 0u64
+        defer RunnerSyms.plain_free(pc)
+
+        let va_wfso = 0x7FFF_0001_0000u64
+        let va_rel = 0x7FFF_0001_0010u64
+        let va_set = 0x7FFF_0001_0020u64
+        let va_rst = 0x7FFF_0001_0030u64
+        let va_wcv = 0x7FFF_0001_0040u64
+        let va_wacv = 0x7FFF_0001_0050u64
+        let va_ft = 0x7FFF_0001_0060u64
+        let va_strcmp = 0x7FFF_0001_0070u64
+        let va_strncpy_s = 0x7FFF_0001_0080u64
+        let va_wcscpy_s = 0x7FFF_0001_0090u64
+        let va_wcsncpy_s = 0x7FFF_0001_00A0u64
+        let va_memcpy = 0x7FFF_0001_00B0u64
+        RunnerSyms.plain_add_alias(pc, va_wfso, PLAIN_KIND_WFSO)
+        RunnerSyms.plain_add_alias(pc, va_rel, PLAIN_KIND_RELEASE_SEMAPHORE)
+        RunnerSyms.plain_add_alias(pc, va_set, PLAIN_KIND_SET_EVENT)
+        RunnerSyms.plain_add_alias(pc, va_rst, PLAIN_KIND_RESET_EVENT)
+        RunnerSyms.plain_add_alias(pc, va_wcv, PLAIN_KIND_WAKE_CV)
+        RunnerSyms.plain_add_alias(pc, va_wacv, PLAIN_KIND_WAKE_ALL_CV)
+        RunnerSyms.plain_add_alias(pc, va_ft, PLAIN_KIND_GSTPFT)
+        RunnerSyms.plain_add_alias(pc, va_strcmp, PLAIN_KIND_STRCMP)
+        RunnerSyms.plain_add_alias(pc, va_strncpy_s, PLAIN_KIND_STRNCPY_S)
+        RunnerSyms.plain_add_alias(pc, va_wcscpy_s, PLAIN_KIND_WCSCPY_S)
+        RunnerSyms.plain_add_alias(pc, va_wcsncpy_s, PLAIN_KIND_WCSNCPY_S)
+        RunnerSyms.plain_add_alias(pc, va_memcpy, PLAIN_KIND_MEMCPY)
+
+        // Populate semaphore (bucket 0) and auto-reset event (bucket 1) in fake cache.
+        let sem_va = buf_va + 0u64
+        let ev_va = buf_va + 16u64
+        let prev_va = buf_va + 32u64
+        let cv_va = buf_va + 64u64
+        let ft_va = buf_va + 96u64
+        port_guest_mem.GuestMemSys.wr_u32(sem_va, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(sem_va + 4u64, 4u32)
+        let h_sem = 0x100u64
+        let h_ev = 0x104u64
+        let s_sem = cache_va + (((h_sem >> 2u32) ^ (h_sem >> 11u32)) & SYNC_CACHE_MASK) * SYNC_CACHE_STRIDE
+        port_guest_mem.GuestMemSys.wr_u64(s_sem, 2u64)
+        port_guest_mem.GuestMemSys.wr_u64(s_sem + 8u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(s_sem + 16u64, h_sem)
+        port_guest_mem.GuestMemSys.wr_u64(s_sem + 24u64, (SYNC_KIND_SEMAPHORE.to_u64() << 56u32) | sem_va)
+        let s_ev = cache_va + (((h_ev >> 2u32) ^ (h_ev >> 11u32)) & SYNC_CACHE_MASK) * SYNC_CACHE_STRIDE
+        port_guest_mem.GuestMemSys.wr_u64(s_ev, 2u64)
+        port_guest_mem.GuestMemSys.wr_u64(s_ev + 8u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(s_ev + 16u64, h_ev)
+        port_guest_mem.GuestMemSys.wr_u64(s_ev + 24u64, (SYNC_KIND_EVENT_AUTO.to_u64() << 56u32) | ev_va)
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_SYNC_CACHE_VA, cache_va, .Release)?
+
+        // WFSO immediate acquire, then timeout=0 -> WAIT_TIMEOUT (258).
+        let ok: u64 = 0u64
+        let rv = RunnerSyms.plain_dispatch(va_wfso, h_sem, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(sem_va) == 0u32
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_wfso, h_sem, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 258u64
+
+        // ReleaseSemaphore + lpPreviousCount (also checks unaligned prev_va).
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_rel, h_sem, 2u64, prev_va + 1u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 1u64
+        assert port_guest_mem.GuestMemSys.rd_u32(sem_va) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u8(prev_va + 1u64) == 0u8
+
+        // Per-bucket multi-wait: bucket 0 bails h_sem while bucket 1 (h_ev) stays fast.
+        let b0 = sync_bucket_idx(h_sem) & SYNC_MULTI_BUCKET_MASK
+        let _ = port_guest_mem.atomic_fetch_add_u32(pc + PLAIN_OFF_MULTI_BUCKETS + b0 * 4u64, 1u32, .SeqCst)?
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_rel, h_sem, 1u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 0u64
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_set, h_ev, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 1u64
+        assert (port_guest_mem.GuestMemSys.rd_u32(ev_va) & 1u32) == 1u32
+        let _ = port_guest_mem.atomic_fetch_sub_u32(pc + PLAIN_OFF_MULTI_BUCKETS + b0 * 4u64, 1u32, .SeqCst)?
+
+        // ResetEvent, WakeConditionVariable, WakeAllConditionVariable, GSTPFT.
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_rst, h_ev, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 1u64 && (port_guest_mem.GuestMemSys.rd_u32(ev_va) & 1u32) == 0u32
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_wcv, cv_va, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && port_guest_mem.GuestMemSys.rd_u64(cv_va) == 1u64
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_wacv, cv_va, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && port_guest_mem.GuestMemSys.rd_u64(cv_va) == 2u64
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_ft, ft_va, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && port_guest_mem.GuestMemSys.rd_u64(ft_va) > 116_444_736_000_000_000u64
+
+        // Pending IOCP wait, inhibit_sync, close_gen invalidation, and prio_epoch bail/recovery.
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_PENDING_PORT_WAITS, 1u64, .SeqCst)?
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_rel, h_sem, 1u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 0u64
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_PENDING_PORT_WAITS, 0u64, .SeqCst)?
+
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_INHIBIT_SYNC, 1u64, .Release)?
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_wfso, h_sem, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 0u64
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_INHIBIT_SYNC, 0u64, .Release)?
+
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_SYNC_CLOSE_GEN, 2u64, .SeqCst)?
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_wfso, h_sem, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 0u64
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_SYNC_CLOSE_GEN, 1u64, .SeqCst)?
+
+        port_guest_mem.atomic_store_u64(pc + PLAIN_OFF_THREAD_PRIO_EPOCH, 3u64, .Release)?
+        ok = 0u64
+        let _ = RunnerSyms.plain_dispatch(va_wfso, h_sem, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 0u64
+        RunnerSyms.plain_note_prio_epoch(pc, 3u64)
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_wfso, h_sem, 0u64, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 0u64
+
+        // CRT helpers: strcmp, strncpy_s (truncate), wcscpy_s, wcsncpy_s, memcpy.
+        let s1 = buf_va + 256u64
+        let s2 = buf_va + 288u64
+        let dst = buf_va + 320u64
+        port_guest_mem.GuestMemSys.wr_u8(s1, 97u8)
+        port_guest_mem.GuestMemSys.wr_u8(s1 + 1u64, 98u8)
+        port_guest_mem.GuestMemSys.wr_u8(s1 + 2u64, 99u8)
+        port_guest_mem.GuestMemSys.wr_u8(s1 + 3u64, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(s2, 97u8)
+        port_guest_mem.GuestMemSys.wr_u8(s2 + 1u64, 98u8)
+        port_guest_mem.GuestMemSys.wr_u8(s2 + 2u64, 99u8)
+        port_guest_mem.GuestMemSys.wr_u8(s2 + 3u64, 0u8)
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_strcmp, s1, s2, 0u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 0u64
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_strncpy_s, dst, 3u64, s1, std.u64.MAX, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 80u64 && port_guest_mem.GuestMemSys.rd_u8(dst + 2u64) == 0u8
+        let ws = buf_va + 384u64
+        let wd = buf_va + 416u64
+        port_guest_mem.GuestMemSys.wr_u16(ws, 65u16)
+        port_guest_mem.GuestMemSys.wr_u16(ws + 2u64, 66u16)
+        port_guest_mem.GuestMemSys.wr_u16(ws + 4u64, 0u16)
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_wcscpy_s, wd, 4u64, ws, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 0u64 && port_guest_mem.GuestMemSys.rd_u16(wd + 2u64) == 66u16
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_wcsncpy_s, wd, 2u64, ws, std.u64.MAX, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == 80u64 && port_guest_mem.GuestMemSys.rd_u16(wd + 2u64) == 0u16
+        ok = 0u64
+        rv = RunnerSyms.plain_dispatch(va_memcpy, dst + 16u64, s1, 4u64, 0u64, 0u64, pc, mut ok)
+        assert ok == 1u64 && rv == dst + 16u64 && port_guest_mem.GuestMemSys.rd_u8(dst + 18u64) == 99u8
     }
 }

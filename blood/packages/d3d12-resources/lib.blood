@@ -304,10 +304,9 @@ priv fn ScalerId.from_parts(index: u32, generation: u32) -> ScalerId { ScalerId 
 // Internal generational slot table (retires slots on u32.MAX generation wrap)
 // ---------------------------------------------------------------------------
 
-@derive(Copy)
 priv struct TableSlot<T> {
     generation: u32
-    value: Option<T>
+    value: Vec<T>
 }
 
 priv struct Table<T> {
@@ -324,7 +323,8 @@ priv fn Table.insert<T>(mut t: Table<T>, move val: T) -> (u32, u32) fails { D3d1
     if (try t.free.pop()) is .Ok(idx) {
         let i = idx.to_u64()
         let gen = t.slots[i].generation
-        t.slots[i].value = .Some(move val)
+        t.slots[i].value.clear()
+        t.slots[i].value.push(move val)
         t.live += 1
         return (idx, gen)
     }
@@ -333,7 +333,9 @@ priv fn Table.insert<T>(mut t: Table<T>, move val: T) -> (u32, u32) fails { D3d1
         fail .OutOfMemory { message: "handle table capacity exhausted" }
     }
     let idx = len.to_u32()
-    t.slots.push(TableSlot { generation: 1, value: .Some(move val) })
+    let box_v: Vec<T> = Vec.with_capacity(1u64)
+    box_v.push(move val)
+    t.slots.push(TableSlot { generation: 1, value: move box_v })
     t.live += 1
     (idx, 1)
 }
@@ -342,7 +344,23 @@ priv fn Table.contains<T>(t: Table<T>, index: u32, generation: u32) -> bool {
     if generation == 0 { return false }
     let i = index.to_u64()
     if i >= t.slots.len() { return false }
-    t.slots[i].generation == generation && t.slots[i].value.is_some()
+    t.slots[i].generation == generation && !t.slots[i].value.is_empty()
+}
+
+priv fn Table.resolve_index<T>(
+    t: Table<T>,
+    index: u32,
+    generation: u32,
+    kind: str,
+) -> u64 fails { D3d12Error } {
+    if generation == 0 {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation || t.slots[i].value.is_empty() {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    i
 }
 
 priv fn Table.get_view<T>(
@@ -355,31 +373,29 @@ priv fn Table.get_view<T>(
         fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
     }
     let i = index.to_u64()
-    if i >= t.slots.len() || t.slots[i].generation != generation {
+    if i >= t.slots.len() || t.slots[i].generation != generation || t.slots[i].value.is_empty() {
         fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
     }
-    match t.slots[i].value {
-        .Some(v) => v
-        .None => fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
-    }
+    t.slots[i].value[0]
 }
 
 priv fn Table.take<T: std.Storable>(mut t: Table<T>, index: u32, generation: u32) -> Option<T> {
     if !t.contains(index, generation) { return .None }
-    std.mem.replace(mut t.slots[index.to_u64()].value, .None)
+    (try t.slots[index.to_u64()].value.pop()).ok()
 }
 
 priv fn Table.put_back<T>(mut t: Table<T>, index: u32, move val: T) {
     let i = index.to_u64()
     if i < t.slots.len() {
-        t.slots[i].value = .Some(move val)
+        t.slots[i].value.clear()
+        t.slots[i].value.push(move val)
     }
 }
 
 priv fn Table.remove<T: std.Storable>(mut t: Table<T>, index: u32, generation: u32) -> Option<T> {
     if !t.contains(index, generation) { return .None }
     let i = index.to_u64()
-    let taken = std.mem.replace(mut t.slots[i].value, .None)
+    let taken = (try t.slots[i].value.pop()).ok()
     let gen = t.slots[i].generation
     if gen < std.u32.MAX {
         t.slots[i].generation = gen + 1
@@ -395,7 +411,7 @@ priv fn Table.remove<T: std.Storable>(mut t: Table<T>, index: u32, generation: u
 priv fn Table.drain_all<T: std.Storable>(mut t: Table<T>) -> Vec<T> {
     let out: Vec<T> = Vec.with_capacity(t.live)
     for slot in mut t.slots {
-        if std.mem.replace(mut slot.value, .None) is .Some(v) {
+        if (try slot.value.pop()) is .Ok(v) {
             out.push(move v)
         }
         let gen = slot.generation
@@ -576,8 +592,10 @@ priv fn checked_descriptor_slot(rel: u64, inc: u32) -> Option<u32> {
         if (rel & 31u64) != 0u64 { return .None }
         .Some((rel >> 5).to_u32())
     } else if inc == RESOURCE_DESCRIPTOR_SIZE {
-        if (rel % 24u64) != 0u64 { return .None }
-        .Some((rel / 24u64).to_u32())
+        if (rel & 7u64) != 0u64 { return .None }
+        let q = std.u64.wrapping_mul(rel >> 3, 0xAAAA_AAAA_AAAA_AAABu64)
+        if q > 0x5555_5555_5555_5555u64 { return .None }
+        .Some(q.to_u32())
     } else {
         let inc_u64 = inc.to_u64()
         if inc_u64 == 0u64 || (rel % inc_u64) != 0u64 { return .None }
@@ -614,12 +632,17 @@ pub struct D3d12Device {
     priv fences: Table<Fence>
     priv desc_heaps: DescHeapTable
     priv cpu_heap_ranges: Vec<DescHeapRange>
+    priv last_cpu_range_0: Option<DescHeapRange> = .None
+    priv last_cpu_range_1: Option<DescHeapRange> = .None
     priv gpu_heap_ranges: Vec<DescHeapRange>
     priv swapchains: Table<Swapchain>
     priv scalers: Table<SpatialScaler>
     priv samplers: Map<SamplerKey, port_metal4.SamplerState>
     priv compiler: Option<port_metal4.Compiler>
     priv va_index: Vec<BufferVaEntry>
+    priv va_prefix_max: Vec<u64> = []
+    priv va_has_overlap: bool = false
+    priv va_index_gen: u64 = 1u64
     priv tex_id_index: Map<u64, ResourceId>
     priv next_cpu_heap_base: u64
     priv next_placed_uid: u64
@@ -631,6 +654,7 @@ pub struct D3d12Device {
     priv live_direct_timestamp_heaps: u32
     priv ts_scratch_verified: bool
     priv vsync_enabled: bool
+    priv d3d_cs_ctx: u64 = 0u64
 }
 
 /// Open a fresh, isolated `D3d12Device` backed by `metal_core.device.Device.open_default`.
@@ -711,6 +735,9 @@ pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, 
     }
 
     // 3. Descriptor heaps.
+    if dev.d3d_cs_ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_heap_clear(dev.d3d_cs_ctx)
+    }
     let dhs = dev.desc_heaps.drain_all()
     for i in 0u64..dhs.len() {
         if dhs[i].gpu_buf is .Some(b) {
@@ -723,6 +750,8 @@ pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, 
     dev.live_desc_heap_bytes = 0
     let empty_cpu_hr: Vec<DescHeapRange> = []
     dev.cpu_heap_ranges = empty_cpu_hr
+    dev.last_cpu_range_0 = .None
+    dev.last_cpu_range_1 = .None
     let empty_gpu_hr: Vec<DescHeapRange> = []
     dev.gpu_heap_ranges = empty_gpu_hr
 
@@ -769,6 +798,10 @@ pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, 
     dev.live_ctex_bytes = 0
     let empty_va: Vec<BufferVaEntry> = []
     dev.va_index = empty_va
+    let empty_pm: Vec<u64> = []
+    dev.va_prefix_max = empty_pm
+    dev.va_has_overlap = false
+    dev.va_index_gen = std.u64.wrapping_add(dev.va_index_gen, 1u64)
     let empty_tex_ids: Map<u64, ResourceId> = Map.new()
     dev.tex_id_index = empty_tex_ids
 
@@ -839,12 +872,11 @@ pub fn D3d12Device.vsync_enabled(dev: D3d12Device) -> bool {
 pub fn D3d12Device.set_vsync_enabled(mut dev: D3d12Device, enabled: bool) {
     dev.vsync_enabled = enabled
     for i in 0u64..dev.swapchains.slots.len() {
-        if std.mem.replace(mut dev.swapchains.slots[i].value, .None) is .Some(sc) {
-            sc.vsync_enabled = enabled
-            if sc.layer.is_none() {
-                sc.display_sync = enabled
+        if !dev.swapchains.slots[i].value.is_empty() {
+            dev.swapchains.slots[i].value[0].vsync_enabled = enabled
+            if dev.swapchains.slots[i].value[0].layer.is_none() {
+                dev.swapchains.slots[i].value[0].display_sync = enabled
             }
-            dev.swapchains.slots[i].value = .Some(move sc)
         }
     }
 }
@@ -858,8 +890,8 @@ pub fn D3d12Device.device_removed_reason(dev: D3d12Device) -> u32 {
 pub fn D3d12Device.mark_device_removed(mut dev: D3d12Device, reason: u32) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     dev.removed_reason = if reason == S_OK { DXGI_ERROR_DEVICE_REMOVED } else { reason }
     for i in 0u64..dev.fences.slots.len() {
-        if dev.fences.slots[i].value is .Some(f) {
-            f.inner.signal_cpu(std.u64.MAX)
+        if !dev.fences.slots[i].value.is_empty() {
+            dev.fences.slots[i].value[0].inner.signal_cpu(std.u64.MAX)
         }
     }
 }
@@ -1114,24 +1146,86 @@ priv fn D3d12Device.take_scaler(mut dev: D3d12Device, id: ScalerId) -> SpatialSc
     s
 }
 
+priv fn D3d12Device.va_lower_bound(dev: D3d12Device, start: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = dev.va_index.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if dev.va_index[mid].start < start {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn D3d12Device.va_upper_bound(dev: D3d12Device, gpu_va: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = dev.va_index.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if dev.va_index[mid].start <= gpu_va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn D3d12Device.rebuild_va_prefix_max(mut dev: D3d12Device) {
+    let n = dev.va_index.len()
+    dev.va_prefix_max.clear()
+    let cur_max: u64 = 0u64
+    let overlap = false
+    for i in 0u64..n {
+        let e = dev.va_index[i]
+        if i > 0u64 && e.start < cur_max {
+            overlap = true
+        }
+        if e.end > cur_max {
+            cur_max = e.end
+        }
+        dev.va_prefix_max.push(cur_max)
+    }
+    dev.va_has_overlap = overlap
+}
+
 priv fn D3d12Device.register_buffer_va(mut dev: D3d12Device, start: u64, len: u64, id: ResourceId) {
     if start == 0 || len == 0 { return }
     let end = std.u64.saturating_add(start, len)
-    dev.va_index.push(BufferVaEntry { start, end, resource: id })
+    let entry = BufferVaEntry { start, end, resource: id }
+    let pos = dev.va_lower_bound(start)
+    let n = dev.va_index.len()
+    dev.va_index.push(entry)
+    let j = n
+    while j > pos {
+        dev.va_index[j] = dev.va_index[j - 1u64]
+        j -= 1u64
+    }
+    dev.va_index[pos] = entry
+    dev.rebuild_va_prefix_max()
+    dev.va_index_gen = std.u64.wrapping_add(dev.va_index_gen, 1u64)
 }
 
 priv fn D3d12Device.unregister_buffer_va(mut dev: D3d12Device, start: u64, id: ResourceId) {
     if start == 0 { return }
-    let i: u64 = 0
-    while i < dev.va_index.len() {
-        let e = dev.va_index[i]
-        if e.start == start && e.resource == id {
-            match (try dev.va_index.swap_remove(i)) {
-                .Ok(_) => return
-                .Err(_) => return
+    let n = dev.va_index.len()
+    let i = dev.va_lower_bound(start)
+    while i < n && dev.va_index[i].start == start {
+        if dev.va_index[i].resource == id {
+            let j = i
+            while j + 1u64 < n {
+                dev.va_index[j] = dev.va_index[j + 1u64]
+                j += 1u64
             }
+            let _ = try dev.va_index.pop()
+            dev.rebuild_va_prefix_max()
+            dev.va_index_gen = std.u64.wrapping_add(dev.va_index_gen, 1u64)
+            return
         }
-        i += 1
+        i += 1u64
     }
 }
 
@@ -1161,6 +1255,70 @@ pub fn D3d12Device.resolve_buffer_va(dev: D3d12Device, gpu_va: u64) -> Vec<Buffe
     out
 }
 
+/// Monotonic generation bumped whenever `va_index` changes.
+pub fn D3d12Device.va_index_gen(dev: D3d12Device) -> u64 {
+    dev.va_index_gen
+}
+
+/// Zero-allocation lookup for `gpu_va` in `va_index`.
+/// Returns `(res_raw, safe_lo, safe_hi, multi)`:
+/// - Single unambiguous owner: `(id.to_raw(), safe_lo, safe_hi, false)` where
+///   `[safe_lo, safe_hi)` is the maximal subrange containing `gpu_va` disjoint from
+///   every other registered buffer (safe to cache until `va_index_gen` changes).
+/// - Two or more overlapping placed buffers: `(first_raw, 0, 0, true)`.
+/// - No match: `(0, 0, 0, false)`.
+pub fn D3d12Device.resolve_buffer_va_one(dev: D3d12Device, gpu_va: u64) -> (u64, u64, u64, bool) {
+    let n = dev.va_index.len()
+    if gpu_va == 0u64 || n == 0u64 {
+        return (0u64, 0u64, 0u64, false)
+    }
+    let pos = dev.va_upper_bound(gpu_va)
+    if pos == 0u64 {
+        return (0u64, 0u64, 0u64, false)
+    }
+    if !dev.va_has_overlap {
+        let e = dev.va_index[pos - 1u64]
+        if gpu_va < e.end {
+            return (e.resource.to_raw(), e.start, e.end, false)
+        }
+        return (0u64, 0u64, 0u64, false)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = if pos < n { dev.va_index[pos].start } else { std.u64.MAX }
+    let found = false
+    let found_raw: u64 = 0u64
+    let found_start: u64 = 0u64
+    let found_end: u64 = 0u64
+    let j = pos - 1u64
+    loop {
+        let pm = dev.va_prefix_max[j]
+        if pm <= gpu_va {
+            if pm > lo { lo = pm }
+            break
+        }
+        let e = dev.va_index[j]
+        if gpu_va < e.end {
+            if found {
+                return (found_raw, 0u64, 0u64, true)
+            }
+            found = true
+            found_raw = e.resource.to_raw()
+            found_start = e.start
+            found_end = e.end
+        } else if e.end > lo {
+            lo = e.end
+        }
+        if j == 0u64 {
+            break
+        }
+        j -= 1u64
+    }
+    if !found {
+        return (0u64, 0u64, 0u64, false)
+    }
+    (found_raw, std.num.max(found_start, lo), std.num.min(found_end, hi), false)
+}
+
 /// Return a snapshot of all live registered buffer GPU virtual address ranges.
 pub fn D3d12Device.buffer_va_entries(dev: D3d12Device) -> Vec<BufferVaEntry> {
     dev.va_index.clone()
@@ -1185,9 +1343,10 @@ pub fn D3d12Device.resolve_texture_view_info(
     if i >= dev.resources.slots.len() || dev.resources.slots[i].generation != rid.generation {
         return .None
     }
-    match dev.resources.slots[i].value {
-        .Some(r) => r.resolve_view_info(mtl_resource_id)
-        .None => .None
+    if dev.resources.slots[i].value.is_empty() {
+        .None
+    } else {
+        dev.resources.slots[i].value[0].resolve_view_info(mtl_resource_id)
     }
 }
 
@@ -1429,7 +1588,8 @@ pub fn D3d12Device.create_placed_resource(
 
 priv fn D3d12Device.mark_placed_aliases(mut dev: D3d12Device, heap_id: HeapId, uids: [u64]) {
     for i in 0u64..dev.resources.slots.len() {
-        let should_mark = if dev.resources.slots[i].value is .Some(r) {
+        let should_mark = if !dev.resources.slots[i].value.is_empty() {
+            let r = dev.resources.slots[i].value[0]
             if r.placed_heap_id is .Some(hid) && hid == heap_id {
                 let found = for j in 0u64..uids.len() {
                     if r.placed_uid == uids[j] { break true }
@@ -1444,9 +1604,9 @@ priv fn D3d12Device.mark_placed_aliases(mut dev: D3d12Device, heap_id: HeapId, u
             false
         }
         if should_mark {
-            if std.mem.replace(mut dev.resources.slots[i].value, .None) is .Some(r) {
+            if (try dev.resources.slots[i].value.pop()) is .Ok(r) {
                 r.may_alias_placed = true
-                dev.resources.slots[i].value = .Some(move r)
+                dev.resources.slots[i].value.push(move r)
             }
         }
     }
@@ -1605,10 +1765,9 @@ pub fn D3d12Device.resource_state(dev: D3d12Device, id: ResourceId, subresource:
 }
 
 pub fn D3d12Device.set_resource_state(mut dev: D3d12Device, id: ResourceId, subresource: u32, state: u32) fails { D3d12Error } {
-    let r = dev.take_resource(id)?
-    let out = try r.set_subresource_state(subresource, state)
-    dev.resources.put_back(id.index, move r)
-    match out { .Ok(_) => {}, .Err(e) => fail e }
+    let _ = dev.require_core()?
+    let i = dev.resources.resolve_index(id.index, id.generation, "ResourceId")?
+    dev.resources.slots[i].value[0].set_subresource_state(subresource, state)?
 }
 
 pub fn D3d12Device.transition_resource_state(
@@ -1618,10 +1777,9 @@ pub fn D3d12Device.transition_resource_state(
     state_before: u32,
     state_after: u32,
 ) fails { D3d12Error } {
-    let r = dev.take_resource(id)?
-    let out = try r.transition_subresource_state(subresource, state_before, state_after)
-    dev.resources.put_back(id.index, move r)
-    match out { .Ok(_) => {}, .Err(e) => fail e }
+    let _ = dev.require_core()?
+    let i = dev.resources.resolve_index(id.index, id.generation, "ResourceId")?
+    dev.resources.slots[i].value[0].transition_subresource_state(subresource, state_before, state_after)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1682,6 +1840,17 @@ pub fn D3d12Device.create_descriptor_heap(
                 }
                 dev.descriptor_gen = std.u64.wrapping_add(dev.descriptor_gen, 1)
             }
+            if dev.d3d_cs_ctx != 0u64 && kind <= DESC_HEAP_TYPE_SAMPLER {
+                let backing = if is_sv {
+                    cpu_base
+                } else {
+                    port_guest_mem.GuestMemSys.slice_ptr(dev.desc_heaps.slots[idx.to_u64()].value.host_bytes.view_of())
+                }
+                port_guest_mem.GuestMemSys.d3d_heap_upsert(
+                    dev.d3d_cs_ctx, cpu_base, backing, byte_len, kind, inc, desc.num_descriptors,
+                    if is_sv { 1u32 } else { 0u32 },
+                )
+            }
             hid
         }
         .Err(e) => {
@@ -1699,7 +1868,16 @@ pub fn D3d12Device.destroy_descriptor_heap(mut dev: D3d12Device, id: DescHeapId)
     let .Some(h) = dev.desc_heaps.remove(id.index, id.generation) else {
         fail .StaleHandle { kind: "DescHeapId", raw: id.to_raw() }
     }
+    if dev.d3d_cs_ctx != 0u64 && h.kind <= DESC_HEAP_TYPE_SAMPLER {
+        port_guest_mem.GuestMemSys.d3d_heap_remove(dev.d3d_cs_ctx, h.cpu_base)
+    }
     remove_heap_range(mut dev.cpu_heap_ranges, h.cpu_base, id)
+    if dev.last_cpu_range_0 is .Some(r0) && r0.id == id {
+        dev.last_cpu_range_0 = .None
+    }
+    if dev.last_cpu_range_1 is .Some(r1) && r1.id == id {
+        dev.last_cpu_range_1 = .None
+    }
     if h.shader_visible && h.gpu_base != 0 {
         remove_heap_range(mut dev.gpu_heap_ranges, h.gpu_base, id)
     }
@@ -1826,10 +2004,21 @@ priv fn D3d12Device.write_table_entry_resolved(
             .Some(rec) => {
                 dev.desc_heaps.slots[h_idx].value.uav_meta.insert(idx, rec)
                 dev.desc_heaps.slots[h_idx].value.uav_count = dev.desc_heaps.slots[h_idx].value.uav_meta.len().to_u32()
+                if idx < dev.desc_heaps.slots[h_idx].value.uav_min_idx {
+                    dev.desc_heaps.slots[h_idx].value.uav_min_idx = idx
+                }
+                if idx > dev.desc_heaps.slots[h_idx].value.uav_max_idx {
+                    dev.desc_heaps.slots[h_idx].value.uav_max_idx = idx
+                }
             }
             .None => {
                 if dev.desc_heaps.slots[h_idx].value.uav_count != 0u32 && dev.desc_heaps.slots[h_idx].value.uav_meta.remove(idx).is_some() {
-                    dev.desc_heaps.slots[h_idx].value.uav_count = dev.desc_heaps.slots[h_idx].value.uav_meta.len().to_u32()
+                    let nc = dev.desc_heaps.slots[h_idx].value.uav_meta.len().to_u32()
+                    dev.desc_heaps.slots[h_idx].value.uav_count = nc
+                    if nc == 0u32 {
+                        dev.desc_heaps.slots[h_idx].value.uav_min_idx = std.u32.MAX
+                        dev.desc_heaps.slots[h_idx].value.uav_max_idx = 0u32
+                    }
                 }
             }
         }
@@ -2046,6 +2235,41 @@ pub fn D3d12Device.create_sampler(
     dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_SAMPLER, entry, .None)?
 }
 
+priv fn D3d12Device.resolve_cpu_handle_live_mut(
+    mut dev: D3d12Device,
+    handle: CpuDescriptorHandle,
+    expected_kind: u32,
+) -> (DescHeapId, u32) fails { D3d12Error } {
+    let ptr = handle.ptr
+    if ptr == 0 {
+        fail .InvalidPointer { message: "null CPU descriptor handle" }
+    }
+    let found: Option<DescHeapRange> = if dev.last_cpu_range_0 is .Some(r0) && ptr >= r0.base && ptr < r0.end {
+        .Some(r0)
+    } else if dev.last_cpu_range_1 is .Some(r1) && ptr >= r1.base && ptr < r1.end {
+        dev.last_cpu_range_1 = dev.last_cpu_range_0
+        dev.last_cpu_range_0 = .Some(r1)
+        .Some(r1)
+    } else {
+        let hit = find_heap_range(dev.cpu_heap_ranges.view_of(), ptr)
+        if hit is .Some(rh) {
+            dev.last_cpu_range_1 = dev.last_cpu_range_0
+            dev.last_cpu_range_0 = .Some(rh)
+        }
+        hit
+    }
+    let .Some(r) = found else {
+        fail .OutOfBounds { message: "CPU descriptor handle does not refer to any live DescriptorHeap slot" }
+    }
+    let .Some(slot) = checked_descriptor_slot(ptr - r.base, r.increment_size) else {
+        fail .InvalidArg { message: "CPU descriptor handle is misaligned to increment size ${r.increment_size}" }
+    }
+    if r.kind != expected_kind {
+        fail .InvalidArg { message: "descriptor heap type mismatch (expected $expected_kind, got ${r.kind})" }
+    }
+    (r.id, slot)
+}
+
 priv fn D3d12Device.resolve_cpu_handle_live(
     dev: D3d12Device,
     handle: CpuDescriptorHandle,
@@ -2137,9 +2361,17 @@ priv fn D3d12Device.finish_sv_copy_meta(
     if heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
         let src_uav = dev.desc_heaps.slots[src_i].value.uav_count
         let dst_uav = dev.desc_heaps.slots[dst_i].value.uav_count
-        if src_uav == 0u32 && dst_uav != 0u32 {
-            prune_uav_meta_in_place(mut dev.desc_heaps.slots[dst_i].value, dst_idx, num_descriptors)
-        } else if src_uav != 0u32 {
+        let src_overlaps = src_uav != 0u32
+            && src_idx.to_u64() + num_descriptors.to_u64() > dev.desc_heaps.slots[src_i].value.uav_min_idx.to_u64()
+            && src_idx <= dev.desc_heaps.slots[src_i].value.uav_max_idx
+        let dst_overlaps = dst_uav != 0u32
+            && dst_idx.to_u64() + num_descriptors.to_u64() > dev.desc_heaps.slots[dst_i].value.uav_min_idx.to_u64()
+            && dst_idx <= dev.desc_heaps.slots[dst_i].value.uav_max_idx
+        if !src_overlaps {
+            if dst_overlaps {
+                prune_uav_meta_in_place(mut dev.desc_heaps.slots[dst_i].value, dst_idx, num_descriptors)
+            }
+        } else {
             let dst_h = dev.desc_heaps.take_at(dst_i)
             copy_uav_meta_disjoint(mut dst_h, dst_idx, dev.desc_heaps.slots[src_i].value, src_idx, num_descriptors)
             dev.desc_heaps.put_back(dst_id.index, move dst_h)
@@ -2221,7 +2453,11 @@ pub fn D3d12Device.copy_descriptors_by_id_direct(
     if num_descriptors == 0 { return }
     let _ = dev.require_core()?
     if dst_id == src_id {
+        let di = dst_id.index.to_u64()
         dev.copy_descriptors_same_heap(dst_id, dst_idx, src_idx, num_descriptors, heap_type, inc, false)?
+        if dev.d3d_cs_ctx != 0u64 && heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+            dev.sync_d3d_cs_uav_copy(di, dst_idx, di, src_idx, num_descriptors)
+        }
         return
     }
     let count = num_descriptors.to_u64()
@@ -2234,9 +2470,15 @@ pub fn D3d12Device.copy_descriptors_by_id_direct(
         let src_slice = dev.desc_heaps.slots[src_i].value.host_bytes.view_of()[src_off..src_off + byte_len]
         dev.desc_heaps.slots[dst_i].value.write_gpu_checked_direct(buf, dst_off, src_slice)?
         dev.finish_sv_copy_meta(dst_id, dst_i, dst_idx, src_i, src_idx, num_descriptors, heap_type)
+        if dev.d3d_cs_ctx != 0u64 && heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+            dev.sync_d3d_cs_uav_copy(dst_i, dst_idx, src_i, src_idx, num_descriptors)
+        }
         return
     }
     dev.copy_cpu_to_cpu_disjoint(dst_id, dst_i, dst_idx, src_i, src_idx, num_descriptors, heap_type, dst_off, src_off, byte_len)
+    if dev.d3d_cs_ctx != 0u64 && heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+        dev.sync_d3d_cs_uav_copy(dst_i, dst_idx, src_i, src_idx, num_descriptors)
+    }
 }
 
 /// `CopyDescriptorsSimple`: copy `num_descriptors` contiguous descriptors from a
@@ -2252,8 +2494,8 @@ pub fn D3d12Device.copy_descriptors_simple(
     let _ = dev.require_core()?
     let inc = descriptor_increment_size(heap_type)?
     if num_descriptors == 0 { return }
-    let (dst_id, dst_idx) = dev.resolve_cpu_handle_live(dest_start, heap_type)?
-    let (src_id, src_idx) = dev.resolve_cpu_handle_live(src_start, heap_type)?
+    let (dst_id, dst_idx) = dev.resolve_cpu_handle_live_mut(dest_start, heap_type)?
+    let (src_id, src_idx) = dev.resolve_cpu_handle_live_mut(src_start, heap_type)?
     if dst_id == src_id {
         dev.copy_descriptors_same_heap(dst_id, dst_idx, src_idx, num_descriptors, heap_type, inc, true)?
         return
@@ -2285,10 +2527,14 @@ pub fn D3d12Device.copy_descriptors_simple_direct(
     let _ = dev.require_core()?
     let inc = descriptor_increment_size(heap_type)?
     if num_descriptors == 0 { return }
-    let (dst_id, dst_idx) = dev.resolve_cpu_handle_live(dest_start, heap_type)?
-    let (src_id, src_idx) = dev.resolve_cpu_handle_live(src_start, heap_type)?
+    let (dst_id, dst_idx) = dev.resolve_cpu_handle_live_mut(dest_start, heap_type)?
+    let (src_id, src_idx) = dev.resolve_cpu_handle_live_mut(src_start, heap_type)?
     if dst_id == src_id {
+        let di = dst_id.index.to_u64()
         dev.copy_descriptors_same_heap(dst_id, dst_idx, src_idx, num_descriptors, heap_type, inc, true)?
+        if dev.d3d_cs_ctx != 0u64 && heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+            dev.sync_d3d_cs_uav_copy(di, dst_idx, di, src_idx, num_descriptors)
+        }
         return
     }
     let count = num_descriptors.to_u64()
@@ -2301,9 +2547,106 @@ pub fn D3d12Device.copy_descriptors_simple_direct(
         let src_slice = dev.desc_heaps.slots[src_i].value.host_bytes.view_of()[src_off..src_off + byte_len]
         dev.desc_heaps.slots[dst_i].value.write_gpu_checked_direct(buf, dst_off, src_slice)?
         dev.finish_sv_copy_meta(dst_id, dst_i, dst_idx, src_i, src_idx, num_descriptors, heap_type)
+        if dev.d3d_cs_ctx != 0u64 && heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+            dev.sync_d3d_cs_uav_copy(dst_i, dst_idx, src_i, src_idx, num_descriptors)
+        }
         return
     }
     dev.copy_cpu_to_cpu_disjoint(dst_id, dst_i, dst_idx, src_i, src_idx, num_descriptors, heap_type, dst_off, src_off, byte_len)
+    if dev.d3d_cs_ctx != 0u64 && heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+        dev.sync_d3d_cs_uav_copy(dst_i, dst_idx, src_i, src_idx, num_descriptors)
+    }
+}
+
+/// Bind (or clear with `0`) the opaque C D3D12 command-stream context whose shadow
+/// descriptor-heap table mirrors live `CBV_SRV_UAV` and `SAMPLER` heaps.
+pub fn D3d12Device.set_d3d_cs_ctx(mut dev: D3d12Device, ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    if dev.d3d_cs_ctx != 0u64 && dev.d3d_cs_ctx != ctx {
+        port_guest_mem.GuestMemSys.d3d_heap_clear(dev.d3d_cs_ctx)
+    }
+    dev.d3d_cs_ctx = ctx
+    if ctx == 0u64 || dev.destroyed {
+        return
+    }
+    for i in 0u64..dev.cpu_heap_ranges.len() {
+        let r = dev.cpu_heap_ranges[i]
+        if r.kind <= DESC_HEAP_TYPE_SAMPLER {
+            let si = r.id.index.to_u64()
+            if si < dev.desc_heaps.slots.len() && dev.desc_heaps.slots[si].occupied {
+                let backing = if dev.desc_heaps.slots[si].value.shader_visible {
+                    dev.desc_heaps.slots[si].value.cpu_base
+                } else {
+                    port_guest_mem.GuestMemSys.slice_ptr(dev.desc_heaps.slots[si].value.host_bytes.view_of())
+                }
+                port_guest_mem.GuestMemSys.d3d_heap_upsert(
+                    ctx,
+                    dev.desc_heaps.slots[si].value.cpu_base,
+                    backing,
+                    dev.desc_heaps.slots[si].value.byte_len,
+                    dev.desc_heaps.slots[si].value.kind,
+                    dev.desc_heaps.slots[si].value.increment_size,
+                    dev.desc_heaps.slots[si].value.count,
+                    if dev.desc_heaps.slots[si].value.shader_visible { 1u32 } else { 0u32 },
+                )
+                if dev.desc_heaps.slots[si].value.kind == DESC_HEAP_TYPE_CBV_SRV_UAV && dev.desc_heaps.slots[si].value.uav_count != 0u32 {
+                    let cbase = dev.desc_heaps.slots[si].value.cpu_base
+                    let keys = dev.desc_heaps.slots[si].value.uav_meta.keys_view()
+                    for ki in 0u64..keys.len() {
+                        port_guest_mem.GuestMemSys.d3d_heap_set_uav_bit(dev.d3d_cs_ctx, cbase, keys[ki], 1u32)
+                    }
+                    dev.sync_d3d_cs_uav_slot(si)
+                }
+            }
+        }
+    }
+}
+
+priv fn D3d12Device.sync_d3d_cs_uav_copy(
+    dev: D3d12Device,
+    dst_i: u64,
+    dst_idx: u32,
+    src_i: u64,
+    src_idx: u32,
+    num: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if dev.d3d_cs_ctx == 0u64 {
+        return
+    }
+    let dbase = dev.desc_heaps.slots[dst_i].value.cpu_base
+    let sbase = dev.desc_heaps.slots[src_i].value.cpu_base
+    port_guest_mem.GuestMemSys.d3d_heap_copy_uav_bits(dev.d3d_cs_ctx, dbase, dst_idx, sbase, src_idx, num)
+    dev.sync_d3d_cs_uav_slot(dst_i)
+}
+
+priv fn D3d12Device.sync_d3d_cs_uav_slot(dev: D3d12Device, slot_i: u64) needs { port_guest_mem.GuestMemSys } {
+    if dev.d3d_cs_ctx == 0u64 || slot_i >= dev.desc_heaps.slots.len() || !dev.desc_heaps.slots[slot_i].occupied {
+        return
+    }
+    port_guest_mem.GuestMemSys.d3d_heap_set_uav(
+        dev.d3d_cs_ctx,
+        dev.desc_heaps.slots[slot_i].value.cpu_base,
+        dev.desc_heaps.slots[slot_i].value.uav_count,
+        dev.desc_heaps.slots[slot_i].value.uav_min_idx,
+        dev.desc_heaps.slots[slot_i].value.uav_max_idx,
+    )
+}
+
+/// Sync updated UAV bit & index bounds for the heap slot at `cpu_ptr` into the shadow C table.
+pub fn D3d12Device.sync_d3d_cs_uav_at(dev: D3d12Device, cpu_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if dev.d3d_cs_ctx == 0u64 || cpu_ptr == 0u64 {
+        return
+    }
+    if (try dev.resolve_cpu_handle(CpuDescriptorHandle { ptr: cpu_ptr }, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))) is .Ok((hid, idx)) {
+        let si = hid.index.to_u64()
+        let cbase = dev.desc_heaps.slots[si].value.cpu_base
+        let is_uav = if dev.desc_heaps.slots[si].value.uav_count != 0u32 && dev.desc_heaps.slots[si].value.uav_meta.contains(idx) {
+            1u32
+        } else {
+            0u32
+        }
+        port_guest_mem.GuestMemSys.d3d_heap_set_uav_bit(dev.d3d_cs_ctx, cbase, idx, is_uav)
+        dev.sync_d3d_cs_uav_slot(si)
+    }
 }
 
 // ---------------------------------------------------------------------------

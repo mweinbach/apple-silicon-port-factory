@@ -191,3 +191,37 @@ pub fn compile_region_outcome_with_stats_and_ro(
     let no_trace = pc_trace_log_disabled()
     compile_region_outcome_with_trace_ro(reg, opts, stub_opts, mut no_trace, ro_bytes)?
 }
+
+/// Like `compile_block_outcome_with_stubs_and_ro`, additionally supplying sorted
+/// PE `VolatileMetadata` covered ranges (`[start_rva, end_rva)`) and volatile access
+/// RVAs relative to `[vol_base, vol_end)` (honored when `opts.volatile_meta && opts.tso`).
+pub fn compile_block_outcome_with_stubs_and_ro_vol(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> CompileStubOutcome fails { JitError } {
+    let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
+    compile_block_outcome_impl_ro_vol(insns, opts, exit_live_flags, eff_stub, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)?
+}
+
+/// Like `compile_region_outcome_with_stats_and_ro`, additionally supplying sorted
+/// PE `VolatileMetadata` tables (honored when `opts.volatile_meta && opts.tso`).
+pub fn compile_region_outcome_with_stats_and_ro_vol(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
+) -> CompileRegionOutcome fails { JitError } {
+    let no_trace = pc_trace_log_disabled()
+    compile_region_outcome_with_trace_ro_vol(reg, opts, stub_opts, mut no_trace, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)?
+}

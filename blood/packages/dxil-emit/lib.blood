@@ -158,6 +158,8 @@ priv struct EmitState {
     pub scalar_allocas: Map<u64, u32>
     /// Constant word offsets `(ptr_id -> word)` for accesses into `scalar_allocas`.
     pub scalar_offsets: Map<u64, u32>
+    /// Dynamically indexed private compute allocas promoted to `threadgroup uint[words][tg_n]` (maps alloca ID -> `tg_n`).
+    pub tg_allocas: Map<u64, u32>
     /// Active pixel output plan (set for fragment stage).
     pub pixel_plan: Option<dxil_bind.PixelOutputPlan>
     /// Active geometry shader lowering config (set for geometry stage).
@@ -190,6 +192,38 @@ priv struct EmitState {
     pub emulated_vs_mesh: bool = false
     /// SSA result IDs of `.Resource(_)` ops whose lane 4 (residency status) is extracted.
     pub residency_values: Set<u64> = Set.new()
+    /// True while emitting a non-ray `Profile.Compat` body where static-index
+    /// descriptors may be unpacked once in the entry block before control flow.
+    pub hoist_descriptors: bool = false
+    /// Deduplication map `(key -> hoisted local name)` for the current body.
+    pub hoisted_map: Map<str, str> = Map.new()
+    /// Unconditional entry-block descriptor declarations for the current body.
+    pub hoisted_decls: Vec<str> = []
+    /// Post-early-out descriptor assignments inserted at `block_texts[hoist_block]` when `hoist_block != 0`.
+    pub hoisted_inits: Vec<str> = []
+    /// Target basic block where deferred hoisted descriptors are initialized (`0` = function entry).
+    pub hoist_block: u64 = 0u64
+    /// Blocks strictly preceding `hoist_block` (including leading early-out return arms) where hoisted vars are uninitialized.
+    pub hoist_pre_blocks: Set<u64> = Set.new()
+    /// Static binding keys proved fault-free via must-execute blocks and reused `>= 2` times.
+    pub hoist_allowed_keys: Set<str> = Set.new()
+    /// True while emitting a non-ray `Profile.Compat` body where 8-byte pointers
+    /// stored directly inside `root` may be read once at entry (never dereferenced).
+    pub hoist_root_ptrs: bool = false
+    /// Top-level `root` byte size (for bounds-checking entry-block pointer loads).
+    pub root_size: u32 = 0u32
+    /// Word offsets in `root` whose `PFTable<ulong>->slots` base pointer was pre-loaded into `pf_rt_<w>`.
+    pub hoisted_root_table_words: Set<u32> = Set.new()
+    /// Unconditional block-0 pointer declarations emitted strictly before `hoisted_decls`.
+    pub hoisted_entry_decls: Vec<str> = []
+    /// Deduplication map for `hoisted_entry_decls`.
+    pub hoisted_entry_map: Map<str, str> = Map.new()
+    /// True when mesh vertex outputs only target `local_index` (bypass `pf_v` TGSM staging).
+    pub mesh_direct_vertex: bool = false
+    /// True when mesh primitive outputs only target `local_index` (bypass `pf_p` TGSM staging).
+    pub mesh_direct_primitive: bool = false
+    /// True when mesh output counts stay in a private `uint2` register (no TGSM barriers).
+    pub mesh_direct_counts: bool = false
 }
 
 priv fn emit_state_new(native_half: bool) -> EmitState {
@@ -199,6 +233,7 @@ priv fn emit_state_new(native_half: bool) -> EmitState {
         warnings: []
         scalar_allocas: Map.new()
         scalar_offsets: Map.new()
+        tg_allocas: Map.new()
         pixel_plan: .None
         gs_config: .None
         ray_queries: Set.new()
@@ -422,7 +457,377 @@ priv fn table_expr_for(
             _ => {}
         }
     }
+    if !is_local && !st.hoisted_root_table_words.is_empty() {
+        match r.binding {
+            .Table { offset, index } | .StaticSampler { offset, index } => {
+                if (offset % 4u32) == 0u32 {
+                    let word = offset / 4u32
+                    if st.hoisted_root_table_words.contains(word) {
+                        let sub: str = match r.index_value {
+                            .Some(v) => "${index}ul + ulong(v$v - ${r.register}u)"
+                            .None => "${index}u"
+                        }
+                        return "reinterpret_cast<constant $ty*>(pf_rt_$word)[$sub]"
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     table_expr(r, ty)?
+}
+
+/// Maximum descriptor-table slot index eligible for unconditional entry-block
+/// hoisting (bounded below `65536 / 24 = 2730` so null tables patched to the
+/// 64 KiB zero root buffer always read valid zero descriptors).
+priv const MAX_HOIST_TABLE_INDEX: u32 = 2048u32
+
+priv fn static_binding_key(r: dxil_bind.ResourceAccess) -> Option<str> {
+    if r.index_value.is_some() {
+        return .None
+    }
+    match r.binding {
+        .Root { offset } => .Some("r:$offset")
+        .Table { offset, index } | .StaticSampler { offset, index } => {
+            if index >= MAX_HOIST_TABLE_INDEX {
+                .None
+            } else {
+                .Some("t:$offset:$index")
+            }
+        }
+        _ => .None
+    }
+}
+
+priv const MAX_HOISTED_DESCRIPTORS: u64 = 20u64
+
+priv fn is_in_finite_root_range(root: dxil_bind.RootArgumentLayout, offset: u32, index: u32) -> bool {
+    for tbl in root.tables {
+        if tbl.offset != offset { continue }
+        for rng in tbl.ranges {
+            if rng.num_descriptors is .Some(n) && n > 0u32 && index >= rng.descriptor_offset {
+                if index - rng.descriptor_offset < n {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_descriptor_access_dx_op(op: u32) -> bool {
+    (op >= 59u32 && op <= 74u32)
+        || op == 78u32
+        || op == 79u32
+        || op == 81u32
+        || op == 139u32
+        || op == 140u32
+        || op == 223u32
+}
+
+priv fn block_has_descriptor_access(blk: dxil_parse.Block) -> bool {
+    for inst in blk.code {
+        if inst.op is .Dx { opcode, .. } && is_descriptor_access_dx_op(opcode) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn follow_unique_jump_chain(
+    shader: dxil_parse.Shader,
+    pred_count: [u32],
+    start: u64,
+    mut chain: Vec<u64>,
+) -> Option<u64> {
+    let cur = start
+    for _ in 0u32..4u32 {
+        if cur >= shader.blocks.len() || pred_count[cur] != 1u32 {
+            return .None
+        }
+        chain.push(cur)
+        match shader.blocks[cur].exit {
+            .Jump(t) => {
+                if t >= shader.blocks.len() {
+                    return .None
+                }
+                if pred_count[t] != 1u32 {
+                    return .Some(t)
+                }
+                cur = t
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn is_pure_return_arm(
+    shader: dxil_parse.Shader,
+    start: u64,
+    mut arm_blocks: Vec<u64>,
+) -> bool {
+    let cur = start
+    for _ in 0u32..4u32 {
+        if cur >= shader.blocks.len() {
+            return false
+        }
+        let blk = shader.blocks[cur]
+        if block_has_descriptor_access(blk) {
+            return false
+        }
+        arm_blocks.push(cur)
+        match blk.exit {
+            .Return => return true
+            .Jump(t) => cur = t
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn compute_safe_hoist_keys(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    ordered: OrderedLayout,
+    allow_post_early_out: bool,
+) -> (Set<str>, u64, Set<u64>) {
+    let out: Set<str> = Set.new()
+    let empty_pre: Set<u64> = Set.new()
+    let nblks = shader.blocks.len()
+    if nblks == 0u64 || plan.access.is_empty() {
+        return (out, 0u64, empty_pre)
+    }
+    let pred_count: Vec<u32> = Vec.filled(nblks, 0u32)
+    pred_count[0] = 1u32
+    for bi in 0u64..nblks {
+        match shader.blocks[bi].exit {
+            .Jump(t) => {
+                if t < nblks { pred_count[t] += 1u32 }
+            }
+            .Branch { yes, no, .. } => {
+                if yes < nblks { pred_count[yes] += 1u32 }
+                if no < nblks { pred_count[no] += 1u32 }
+            }
+            .Switch { default_target, cases, .. } => {
+                if default_target < nblks { pred_count[default_target] += 1u32 }
+                for c in cases {
+                    if c.target < nblks { pred_count[c.target] += 1u32 }
+                }
+            }
+            .Return => {}
+        }
+    }
+    let max_table_idx: Map<u32, u32> = Map.new()
+    let entry_roots: Set<u32> = Set.new()
+    let visited: Set<u64> = Set.new()
+    let pre_all: Set<u64> = Set.new()
+    let active_hoist_blk: u64 = 0u64
+    let active_pre: Set<u64> = Set.new()
+    let pending_hoist_blk: u64 = 0u64
+    let pending_pre: Set<u64> = Set.new()
+    let cur: u64 = 0u64
+    while cur < nblks && visited.insert(cur) {
+        let grew = false
+        for inst in shader.blocks[cur].code {
+            let .Dx { opcode, .. } = inst.op else { continue }
+            if !is_descriptor_access_dx_op(opcode) { continue }
+            for aid in inst.args {
+                let .Some(ridx) = plan.handles.get_cloned(aid) else { continue }
+                if ridx >= plan.access.len() { continue }
+                let r = plan.access[ridx]
+                if r.index_value.is_some() { continue }
+                match r.binding {
+                    .Table { offset, index } => {
+                        if index < MAX_HOIST_TABLE_INDEX {
+                            let prev = max_table_idx.get_cloned(offset) ?? 0u32
+                            if index > prev || !max_table_idx.contains(offset) {
+                                max_table_idx.insert(offset, index)
+                                grew = true
+                            }
+                        }
+                    }
+                    .Root { offset } => {
+                        if entry_roots.insert(offset) {
+                            grew = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if grew && pending_hoist_blk != active_hoist_blk {
+            active_hoist_blk = pending_hoist_blk
+            active_pre = pending_pre.clone()
+        }
+        match shader.blocks[cur].exit {
+            .Jump(t) => {
+                if t < nblks && pred_count[t] == 1u32 {
+                    let _ = pre_all.insert(cur)
+                    cur = t
+                } else {
+                    break
+                }
+            }
+            .Branch { yes, no, .. } if yes < nblks && no < nblks && yes != no => {
+                let cy: Vec<u64> = []
+                let cn: Vec<u64> = []
+                let ry = follow_unique_jump_chain(shader, pred_count.view_of(), yes, mut cy)
+                let rn = follow_unique_jump_chain(shader, pred_count.view_of(), no, mut cn)
+                let arm_ret_y: Vec<u64> = []
+                let arm_ret_n: Vec<u64> = []
+                if ry == .Some(no) && pred_count[no] == 2u32 {
+                    let _ = pre_all.insert(cur)
+                    for b in cy { let _ = pre_all.insert(b) }
+                    cur = no
+                } else if rn == .Some(yes) && pred_count[yes] == 2u32 {
+                    let _ = pre_all.insert(cur)
+                    for b in cn { let _ = pre_all.insert(b) }
+                    cur = yes
+                } else if ry is .Some(my) && rn == .Some(my) && pred_count[my] == 2u32 {
+                    let _ = pre_all.insert(cur)
+                    for b in cy { let _ = pre_all.insert(b) }
+                    for b in cn { let _ = pre_all.insert(b) }
+                    cur = my
+                } else if allow_post_early_out && pred_count[no] == 1u32 && is_pure_return_arm(shader, yes, mut arm_ret_y) {
+                    let _ = pre_all.insert(cur)
+                    for b in arm_ret_y { let _ = pre_all.insert(b) }
+                    pending_hoist_blk = no
+                    pending_pre = pre_all.clone()
+                    cur = no
+                } else if allow_post_early_out && pred_count[yes] == 1u32 && is_pure_return_arm(shader, no, mut arm_ret_n) {
+                    let _ = pre_all.insert(cur)
+                    for b in arm_ret_n { let _ = pre_all.insert(b) }
+                    pending_hoist_blk = yes
+                    pending_pre = pre_all.clone()
+                    cur = yes
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    let counts: Map<str, u32> = Map.new()
+    for bi in 0u64..nblks {
+        if active_pre.contains(bi) { continue }
+        for inst in shader.blocks[bi].code {
+            let .Dx { opcode, .. } = inst.op else { continue }
+            if !is_descriptor_access_dx_op(opcode) { continue }
+            for aid in inst.args {
+                let .Some(ridx) = plan.handles.get_cloned(aid) else { continue }
+                if ridx >= plan.access.len() { continue }
+                let r = plan.access[ridx]
+                if r.index_value.is_some() || ordered_layout_typed(ordered, r) { continue }
+                let safe = match r.binding {
+                    .StaticSampler { index, .. } => index < MAX_HOIST_TABLE_INDEX
+                    .Root { offset } => !((offset % 4u32) == 0u32 && offset.to_u64() + 8u64 <= plan.root.size.to_u64())
+                        && entry_roots.contains(offset)
+                    .Table { offset, index } => {
+                        if index >= MAX_HOIST_TABLE_INDEX {
+                            false
+                        } else if is_in_finite_root_range(plan.root, offset, index) {
+                            true
+                        } else {
+                            match max_table_idx.get_cloned(offset) {
+                                .Some(mx) => index <= mx
+                                .None => false
+                            }
+                        }
+                    }
+                    _ => false
+                }
+                if !safe { continue }
+                let .Some(bk) = static_binding_key(r) else { continue }
+                let prev = counts.get_cloned(bk) ?? 0u32
+                counts.insert(bk, prev + 1u32)
+            }
+        }
+    }
+    let cands: Vec<(str, u32)> = []
+    for k in counts.keys_view() {
+        let c = counts.get_cloned(k) ?? 0u32
+        if c >= 2u32 {
+            cands.push((k.clone(), c))
+        }
+    }
+    for i in 1u64..cands.len() {
+        let cur_c = cands[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev_c = cands[j - 1u64].clone()
+            if cur_c.1 < prev_c.1 || (cur_c.1 == prev_c.1 && cur_c.0 >= prev_c.0) {
+                break
+            }
+            cands[j] = prev_c
+            j -= 1u64
+        }
+        cands[j] = cur_c
+    }
+    let lim = if cands.len() < MAX_HOISTED_DESCRIPTORS { cands.len() } else { MAX_HOISTED_DESCRIPTORS }
+    for i in 0u64..lim {
+        let _ = out.insert(cands[i].0.clone())
+    }
+    (out, active_hoist_blk, active_pre)
+}
+
+priv fn can_hoist_static(st: EmitState, r: dxil_bind.ResourceAccess, is_local: bool) -> bool {
+    if !st.hoist_descriptors
+        || is_local
+        || ordered_layout_typed(st.ordered, r)
+        || r.index_value.is_some()
+        || st.hoist_pre_blocks.contains(st.current_block)
+    {
+        return false
+    }
+    match static_binding_key(r) {
+        .Some(bk) => st.hoist_allowed_keys.contains(bk)
+        .None => false
+    }
+}
+
+priv fn hoist_descriptor_uncond(
+    mut st: EmitState,
+    key: str,
+    prefix: str,
+    decl_ty: str,
+    init_expr: str,
+) -> str {
+    if st.hoisted_map.get_cloned(key) is .Some(name) {
+        return name
+    }
+    let idx = st.hoisted_decls.len()
+    let name = "${prefix}$idx"
+    if st.hoist_block == 0u64 {
+        st.hoisted_decls.push("  $decl_ty $name = $init_expr;\n")
+    } else {
+        let var_ty: str = if decl_ty.starts_with("const ") && !decl_ty.ends_with("*") {
+            decl_ty[6u64..decl_ty.len()].clone()
+        } else {
+            decl_ty.clone()
+        }
+        st.hoisted_decls.push("  $var_ty $name;\n")
+        st.hoisted_inits.push("  $name = $init_expr;\n")
+    }
+    st.hoisted_map.insert(key.clone(), name.clone())
+    name
+}
+
+priv fn hoist_entry_ptr(
+    mut st: EmitState,
+    key: str,
+    prefix: str,
+    decl_ty: str,
+    init_expr: str,
+) -> str {
+    if st.hoisted_entry_map.get_cloned(key) is .Some(name) {
+        return name
+    }
+    let idx = st.hoisted_entry_decls.len()
+    let name = "${prefix}$idx"
+    st.hoisted_entry_decls.push("  $decl_ty $name = $init_expr;\n")
+    st.hoisted_entry_map.insert(key.clone(), name.clone())
+    name
 }
 
 priv fn join_comma(items: [str]) -> str {
@@ -643,6 +1048,44 @@ priv fn emit_common_body_in_scope(
     emit_decls: bool,
 ) -> ControlFlow fails { EmitError } {
     st.residency_values = collect_residency_values(shader)?
+    st.hoisted_map = Map.new()
+    st.hoisted_decls = []
+    st.hoisted_inits = []
+    st.hoist_block = 0u64
+    st.hoist_pre_blocks = Set.new()
+    st.hoist_root_ptrs = false
+    st.root_size = plan.root.size
+    st.hoisted_root_table_words = Set.new()
+    st.hoisted_entry_decls = []
+    st.hoisted_entry_map = Map.new()
+    let has_gradients = !cfg.no_fragment_faults && !hints.fragment_gradients.is_empty()
+    let has_masked_grad = has_gradients && !hints.varying_blocks.is_empty()
+    if cfg.profile == .Compat && st.ray_stage.is_none() && !shader.disable_optimizations {
+        st.hoist_root_ptrs = true
+        for r in plan.access {
+            if ordered_layout_typed(st.ordered, r) { continue }
+            match r.binding {
+                .Table { offset, .. } | .StaticSampler { offset, .. } => {
+                    if (offset % 4u32) == 0u32 && offset.to_u64() + 8u64 <= plan.root.size.to_u64() {
+                        let woff = offset / 4u32
+                        if st.hoisted_root_table_words.insert(woff) {
+                            st.hoisted_entry_decls.push("  constant ulong* pf_rt_$woff = reinterpret_cast<constant PFTable<ulong>*>(root + $woff)->slots;\n")
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let allow_post = !has_masked_grad && hints.masked_rendezvous.is_none()
+        let (keys, hblk, hpre) = compute_safe_hoist_keys(shader, plan, st.ordered, allow_post)
+        st.hoist_allowed_keys = keys
+        st.hoist_block = hblk
+        st.hoist_pre_blocks = hpre
+        st.hoist_descriptors = !st.hoist_allowed_keys.is_empty()
+    } else {
+        st.hoist_allowed_keys = Set.new()
+        st.hoist_descriptors = false
+    }
     if emit_decls {
         emit_local_declarations(mut out, plan, hints, st, const_scope)
     }
@@ -650,14 +1093,13 @@ priv fn emit_common_body_in_scope(
     for (phi_id, _) in hints.unobserved_phi_edges.items_view() {
         let _ = unobserved_phis.insert(phi_id)
     }
-    let has_gradients = !cfg.no_fragment_faults && !hints.fragment_gradients.is_empty()
-    let has_masked_grad = has_gradients && !hints.varying_blocks.is_empty()
     let defs: Vec<Option<(u64, u64)>> = if has_gradients {
         build_def_sites(shader)
     } else {
         []
     }
     let block_texts: Vec<str> = Vec.with_capacity(shader.blocks.len())
+    let declared_ssa: Set<u64> = Set.new()
     let split_site: Option<(u64, str, str)> = .None
     for n in 0u64..shader.blocks.len() {
         st.current_block = n
@@ -707,6 +1149,7 @@ priv fn emit_common_body_in_scope(
                     || hints.discarded_atomics.contains(id)
                     || is_discarded_u64_atomic
                 if !skip_decl {
+                    let _ = declared_ssa.insert(id)
                     let mty = msl_type_for(ty, st.native_half)?
                     if inst.op is .Phi(_) && unobserved_phis.contains(id) {
                         // Zero-initialize so any total copy/select touching the
@@ -783,16 +1226,33 @@ priv fn emit_common_body_in_scope(
         || dxil_bind.shader_uses_derivatives(shader)
         || uses_wave
     let flow_mode: FlowMode = if has_masked_grad { .MaskedQuad } else { .Normal }
+    for he in st.hoisted_entry_decls {
+        out.push_str(he)
+    }
+    for hd in st.hoisted_decls {
+        out.push_str(hd)
+    }
+    if st.hoist_block != 0u64 && !st.hoisted_inits.is_empty() && st.hoist_block < block_texts.len() {
+        let hbuf = std.bytes.Bytes.new()
+        for hi in st.hoisted_inits {
+            hbuf.push_str(hi)
+        }
+        hbuf.push_str(block_texts[st.hoist_block])
+        block_texts[st.hoist_block] = bytes_to_str(move hbuf)?
+    }
     let cf = emit_control_flow(
         mut out,
         shader,
         hints,
         block_texts,
         split_site,
+        declared_ssa,
+        st.residency_values,
         exit_stmt,
         convergent,
         st.native_half,
         flow_mode,
+        cfg.profile == .Compat,
     )?
     if cf == .BlockSelector {
         if plan.memory.group_sync {
@@ -827,11 +1287,20 @@ priv fn emit_instruction(
         _ => false
     }
     let is_precise = cfg.fast_math
-        && (shader.precise.contains(inst.loc) || is_fp_binary_strict || is_fcmp_strict)
+        && (shader.precise.contains(inst.loc)
+            || (!cfg.is_compat() && (is_fp_binary_strict || is_fcmp_strict)))
     if is_precise {
         let inner = std.bytes.Bytes.new()
         emit_instruction_inner(mut inner, shader, plan, hints, cfg, mut st, inst, false)?
-        out.push_str("  {\n#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
+        if cfg.profile == .Compat {
+            // `#pragma METAL fp math_mode(safe)` degrades the entire enclosing
+            // function's `no-infs`/`no-nans`/`no-signed-zeros` attributes in Metal
+            // Clang. Use Clang-scoped pragmas in `.Compat` to forbid reassociation
+            // and contraction locally without disabling function-wide fast-math.
+            out.push_str("  {\n#pragma clang fp reassociate(off)\n#pragma clang fp contract(off)\n")
+        } else {
+            out.push_str("  {\n#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
+        }
         out.push_str(bytes_to_str(move inner)?)
         out.push_str("  }\n")
         return
@@ -869,7 +1338,7 @@ priv fn emit_instruction_inner(
             return
         }
         .Compare { predicate, flags } => {
-            emit_compare(mut out, shader, inst, predicate, flags, fast, st.native_half)?
+            emit_compare(mut out, shader, inst, predicate, flags, fast, cfg.is_compat(), st.native_half)?
             return
         }
         .Select => {
@@ -940,7 +1409,7 @@ priv fn emit_dx_op(
         return
     }
     if shader.mesh.is_some() && op >= 168u32 && op <= 173u32 {
-        emit_mesh_intrinsic(mut out, shader, inst, op)?
+        emit_mesh_intrinsic(mut out, shader, inst, op, mut st)?
         return
     }
     if shader.tessellation.is_some() && dxil_parse.tess_handles(op) {
@@ -1027,7 +1496,7 @@ priv fn emit_dx_op(
     }
     if dxil_wave.is_wave_opcode(op) {
         let wstage: shader_types.ShaderStage = if st.emulated_vs_mesh { .Mesh } else { plan.stage }
-        emit_wave_op(mut out, shader, wstage, inst, op, mut st)?
+        emit_wave_op(mut out, shader, wstage, cfg.profile == .Compat, inst, op, mut st)?
         return
     }
     if dxil_ray.is_ray_query_opcode(op) {
@@ -1150,6 +1619,7 @@ pub fn emit_shader(
     let native_half = (cfg.native_min_float && stage == .Compute) || shader.native_16bit
     let st = emit_state_new(native_half)
     prepare_scalar_allocas(shader, plan, hints, mut st)
+    prepare_tg_allocas(shader, plan, hints, cfg, mut st)
 
     let stage_buf = std.bytes.Bytes.with_capacity(4096u64)
     let stage_info_opt: Option<shader_types.StageInfo> = .None

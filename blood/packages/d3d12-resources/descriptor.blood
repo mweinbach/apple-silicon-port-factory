@@ -93,6 +93,8 @@ pub struct DescriptorHeap {
     priv host_bytes: Vec<u8>
     priv uav_meta: Map<u32, (ResourceId, Option<UavDesc>)>
     priv uav_count: u32
+    priv uav_min_idx: u32 = std.u32.MAX
+    priv uav_max_idx: u32 = 0u32
 }
 
 fn DescriptorHeap.empty() -> DescriptorHeap {
@@ -662,7 +664,12 @@ fn prune_uav_meta_in_place(mut dst_h: DescriptorHeap, dst_idx: u32, num_descript
             if dst_h.uav_meta.is_empty() { break }
         }
     }
-    dst_h.uav_count = dst_h.uav_meta.len().to_u32()
+    let nc = dst_h.uav_meta.len().to_u32()
+    dst_h.uav_count = nc
+    if nc == 0u32 {
+        dst_h.uav_min_idx = std.u32.MAX
+        dst_h.uav_max_idx = 0u32
+    }
 }
 
 fn copy_uav_meta_disjoint(
@@ -705,7 +712,16 @@ fn copy_uav_meta_disjoint(
             }
         }
     }
-    dst_h.uav_count = dst_h.uav_meta.len().to_u32()
+    let nc = dst_h.uav_meta.len().to_u32()
+    dst_h.uav_count = nc
+    if nc == 0u32 {
+        dst_h.uav_min_idx = std.u32.MAX
+        dst_h.uav_max_idx = 0u32
+    } else if num_descriptors > 0u32 {
+        let last = dst_idx + num_descriptors - 1u32
+        if dst_idx < dst_h.uav_min_idx { dst_h.uav_min_idx = dst_idx }
+        if last > dst_h.uav_max_idx { dst_h.uav_max_idx = last }
+    }
 }
 
 fn copy_uav_meta_same_heap(
@@ -733,4 +749,12 @@ fn copy_uav_meta_same_heap(
         }
     }
     h.uav_count = h.uav_meta.len().to_u32()
+    if h.uav_count == 0u32 {
+        h.uav_min_idx = std.u32.MAX
+        h.uav_max_idx = 0u32
+    } else if num_descriptors > 0u32 {
+        let last = dst_idx + num_descriptors - 1u32
+        if dst_idx < h.uav_min_idx { h.uav_min_idx = dst_idx }
+        if last > h.uav_max_idx { h.uav_max_idx = last }
+    }
 }

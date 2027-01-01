@@ -220,11 +220,26 @@ priv fn verify_decoded_mapped_blocks(
     }
     let spans: Vec<CodeSpan> = []
     let pdata: Vec<PdataRange> = []
+    let vol_ranges: Vec<(u32, u32)> = []
+    let vol_access: Vec<u32> = []
     if !guest_code.is_empty() {
         if vopts.is_mapped_pe {
             let pe = try { pe_image.Pe.parse_mapped(guest_code)? } catch { e => fail .Pe(e) }
             spans = build_pe_exec_spans(pe)
             pdata = build_pe_pdata(pe)
+            if jit_opts.volatile_meta && jit_opts.tso {
+                let vm_opt: Option<pe_image.VolatileMetadata> = match (try pe.volatile_metadata_at_base(guest_base_va)) {
+                    .Ok(opt) => opt
+                    .Err(_) => .None
+                }
+                if vm_opt is .Some(vm) {
+                    vol_ranges.reserve(vm.ranges.len())
+                    for r in vm.ranges {
+                        vol_ranges.push((r.start_rva, r.end_rva))
+                    }
+                    vol_access = move vm.access_rvas
+                }
+            }
         } else {
             let len = std.num.min(guest_code.len(), std.u32.MAX.to_u64() + 1u64)
             spans.push(CodeSpan { rva_start: 0u64, rva_end: len, data_off: 0u64 })
@@ -266,7 +281,9 @@ priv fn verify_decoded_mapped_blocks(
             }
         }
         let recomp_opt: Option<(x86_jit.CompiledBlock, Vec<x86_jit.StubPatchSite>)> = if !guest_code.is_empty() {
-            recompile_block_for_verify(guest_code, spans.view_of(), pdata.view_of(), blk_cfg, skip_hook_vas, b.ip, stub_opts, ro_view)
+            let vol_base = if vol_ranges.is_empty() && vol_access.is_empty() { 0u64 } else { guest_base_va }
+            let vol_end = if vol_base == 0u64 { 0u64 } else { std.u64.saturating_add(guest_base_va, guest_code.len()) }
+            recompile_block_for_verify(guest_code, spans.view_of(), pdata.view_of(), blk_cfg, skip_hook_vas, b.ip, stub_opts, ro_view, vol_base, vol_end, vol_ranges.view_of(), vol_access.view_of())
         } else {
             let glen = b.guest.to_u64()
             if glen == 0u64 {
@@ -280,7 +297,9 @@ priv fn verify_decoded_mapped_blocks(
                 mcfg.base_va = b.ip
                 mcfg.pref_base = b.ip
                 mcfg.img_size = glen
-                recompile_block_for_verify(mem_buf.view_of(), mspans, empty_pdata, mcfg, skip_hook_vas, b.ip, stub_opts, ro_view)
+                let empty_vr: [(u32, u32)] = []
+                let empty_va: [u32] = []
+                recompile_block_for_verify(mem_buf.view_of(), mspans, empty_pdata, mcfg, skip_hook_vas, b.ip, stub_opts, ro_view, 0u64, 0u64, empty_vr, empty_va)
             }
         }
         let .Some((exp_blk, exp_sites)) = move recomp_opt else {
@@ -382,7 +401,8 @@ priv fn verify_decoded_mapped_blocks(
                 let site_region_off = site_off32.to_u64()
                 let tgt_word = stub_kind_word_off(soffs, site.kind).to_u64()
                 let tgt_region_off = checked_add_u64_err(bank_off, tgt_word * aot_format.CODE_WORD_BYTES)?
-                exp_blk.aot_words[swo] = encode_branch_checked(site_region_off, tgt_region_off, false)?
+                let is_bl = exp_blk.aot_words[swo] == x86_jit.A64_BL_SELF
+                exp_blk.aot_words[swo] = encode_branch_checked(site_region_off, tgt_region_off, is_bl)?
             }
         }
         let hot_word_idx = (blk_off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES

@@ -805,7 +805,7 @@ priv fn store_temporal_spatial_fb(
     handle: u64,
     sd: d3d12_resources.SpatialScalerDesc,
     nfb: d3d12_extras.MetalFxScaler,
-) {
+) needs { port_guest_mem.GuestMemSys } {
     let key = SpatialFbKey { handle, desc: sd }
     let retired = with_upscalers_ext(ext) { mut tbl =>
         if tbl.scalers.contains(handle) && !tbl.spatial_fb.contains(key) && tbl.spatial_fb.len() < SPATIAL_FB_CACHE_CAP {
@@ -972,6 +972,7 @@ priv fn try_reclaim_dlss_cubin_retired_if_idle(
     ext: ExtHandle,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     if !has_ext_dlss_cubin_retired(ext) { return }
+    flush_d3d_cs(ext)
     let .Some(.Some(st)) = std.sync.Shared.with(ext.inner, { ex_h => take_lazy_if_ready_once(ex_h.d3d12) }) else {
         return
     }
@@ -1158,6 +1159,7 @@ priv fn note_d3d12_uav_created_if_tracked(
     ext: ExtHandle,
     rsp: u64,
 ) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    flush_d3d_cs(ext)
     std.sync.Shared.with(ext.inner) { ex_h =>
         cubin_record_last_uav_in_cell(ex_h.d3d12, ext, rsp)
     }

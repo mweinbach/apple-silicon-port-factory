@@ -148,6 +148,7 @@ priv fn make_empty_meta(
         cs_implicit_uav_barrier: false
         vsync: true
         shader_pso_opt_v2: false
+        shader_profile: .None
         input_live: false
         hdc_to_hwnd: Map.new()
         d3d12_trace_path: .None
@@ -177,6 +178,7 @@ priv fn run_main_guest_body(
     entry_va: u64,
     verbose: bool,
 ) -> (u8, str) needs { RunnerHostServices } {
+    let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INTERACTIVE, -1i32)
     let main_stack_limit = with_meta(handle) { mut m => m.stack_limit }
     let tl = new_thread_local_state(teb_va, main_stack_limit, stack_base, false, next_call_count_shard(handle))
     defer close_thread_local_handle(move tl)
@@ -205,7 +207,7 @@ priv fn run_main_guest_body(
             if aot_only {
                 jit_state.set_aot_only(true)
             }
-            if aot_enabled && aot_strict_recording_enabled(handle) {
+            if aot_enabled && aot_site_tracking_enabled(handle) {
                 jit_state.set_record_strict_sites(true)
             }
             if aot_enabled && !pin_ymm_hi_eff {
@@ -506,6 +508,7 @@ priv fn apply_runner_meta_extras(
     meta.cs_implicit_uav_barrier = env.cs_implicit_uav_barrier ?? false
     meta.vsync = env.vsync ?? true
     meta.shader_pso_opt_v2 = env.shader_pso_opt_v2 ?? false
+    meta.shader_profile = env.shader_profile.clone()
     meta.d3d12_trace_path = env.d3d12_trace.clone()
     meta.d3d12_behaviors = env.d3d12_behaviors.clone()
     meta.dpapi_keychain = env.dpapi_keychain
@@ -545,15 +548,15 @@ priv fn try_sync_meta_for_timeout_report(
     gpu_pso_err: u64,
     gpu_presents: u64,
 ) -> Vec<str> {
-    ri.meta.try_with { mut m =>
-        m.limits.steps_used = 0u64
-        m.limits.record_steps(steps_used)
-        m.host_calls = host_calls
-        m.gpu_exec_lists = gpu_exec
-        m.gpu_pso_ok = gpu_pso_ok
-        m.gpu_pso_err = gpu_pso_err
-        m.gpu_presents = gpu_presents
-        m.unresolved_labels.clone()
+    ri.meta.try_with { mut mv =>
+        mv[0].limits.steps_used = 0u64
+        mv[0].limits.record_steps(steps_used)
+        mv[0].host_calls = host_calls
+        mv[0].gpu_exec_lists = gpu_exec
+        mv[0].gpu_pso_ok = gpu_pso_ok
+        mv[0].gpu_pso_err = gpu_pso_err
+        mv[0].gpu_presents = gpu_presents
+        mv[0].unresolved_labels.clone()
     } ?? []
 }
 

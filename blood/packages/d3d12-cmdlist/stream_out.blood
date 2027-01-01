@@ -143,12 +143,17 @@ pub fn CmdRuntime.dispatch_stream_output(
             let ce = ensure_compute_encoder(dev, mut rt.cmdlists.slots[idx].value, port_metal4.STAGE_DISPATCH)?
             // Serialize back-to-back SO dispatches sharing the same ComputeEncoder
             // (Metal 4 does not auto-synchronize intra-encoder compute writes).
-            if (rt.cmdlists.slots[idx].value.enc.enc_written_stages & port_metal4.STAGE_DISPATCH) != 0u64 {
+            if (rt.cmdlists.slots[idx].value.enc.enc_dirty_for_disp & port_metal4.STAGE_DISPATCH) != 0u64 {
                 port_metal4.encoder_barrier_after_encoder_stages(
                     ce.handle(),
                     port_metal4.STAGE_DISPATCH,
                     port_metal4.STAGE_DISPATCH,
                     port_metal4.VISIBILITY_DEVICE,
+                )
+                note_compute_intra_barrier(
+                    mut rt.cmdlists.slots[idx].value.enc,
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.STAGE_DISPATCH,
                 )
             }
             let tbl = rt.cmdlists.slots[idx].value.cs_arg_table
@@ -182,8 +187,10 @@ pub fn CmdRuntime.dispatch_stream_output(
             ce.set_pso(mtl_pso)
             retain_aux_once(mut rt.cmdlists.slots[idx].value, mtl_pso.handle())
             ce.dispatch_threadgroups(1u32, 1u32, 1u32, 1u32, 1u32, 1u32)
-            rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
-            rt.cmdlists.slots[idx].value.enc.unbarriered_dispatch = true
+            note_compute_written(
+                mut rt.cmdlists.slots[idx].value.enc,
+                port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT,
+            )
             rt.cmdlists.slots[idx].value.enc.cs_arg_table_bound = false
             rt.cmdlists.slots[idx].value.enc.has_unreplayable_ext = true
             rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ALL

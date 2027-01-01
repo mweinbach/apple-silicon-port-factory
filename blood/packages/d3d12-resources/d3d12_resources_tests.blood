@@ -1212,3 +1212,88 @@ test "uav textures on atomic-capable 32/64-bit formats set ShaderAtomic usage" {
         assert (dev.get_resource(r_srv)?.mtl_usage() & TEXTURE_USAGE_SHADER_ATOMIC) == 0u32
     }
 }
+
+test "single-plane depth omits PixelFormatView while stencil-bearing keeps it" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+        let ds_flag = d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        let pfv = port_metal4.TEXTURE_USAGE_PIXEL_FORMAT_VIEW
+        // D32_FLOAT (40), R32_TYPELESS (39), D16_UNORM (55), R16_TYPELESS (53).
+        for fmt in [40u32, 39u32, 55u32, 53u32] {
+            let rid = dev.create_committed_resource(
+                heap_props_default(), HEAP_FLAG_NONE,
+                texture_2d_desc(fmt, 8u32, 8u32, 1u16, 1u16, 1u32, ds_flag),
+                STATE_DEPTH_WRITE, .None, "ds-single-$fmt",
+            )?
+            assert (dev.get_resource(rid)?.mtl_usage() & pfv) == 0u32
+        }
+        // R32G8X24_TYPELESS (19), D32_FLOAT_S8X24_UINT (20), R24G8_TYPELESS (44), D24_UNORM_S8_UINT (45).
+        for fmt in [19u32, 20u32, 44u32, 45u32] {
+            let rid = dev.create_committed_resource(
+                heap_props_default(), HEAP_FLAG_NONE,
+                texture_2d_desc(fmt, 8u32, 8u32, 1u16, 1u16, 1u32, ds_flag),
+                STATE_DEPTH_WRITE, .None, "ds-stencil-$fmt",
+            )?
+            assert (dev.get_resource(rid)?.mtl_usage() & pfv) == pfv
+        }
+    }
+}
+
+test "va_index_gen increments and resolve_buffer_va_one narrows ranges and detects overlap" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+        let g0 = dev.va_index_gen()
+        let hdesc = d3d12_types.HeapDesc {
+            size_in_bytes: 512u64 * 1024u64
+            properties: heap_props_default()
+            alignment: 0u64
+            flags: HEAP_FLAG_NONE
+        }
+        let heap_id = dev.create_heap(hdesc, "va-one-heap")?
+        let r1 = dev.create_placed_resource(heap_id, 0u64, buffer_desc(256u64 * 1024u64, 0u32), STATE_COMMON, .None, "va-r1")?
+        let g1 = dev.va_index_gen()
+        assert g1 != g0
+        let va1 = dev.get_resource(r1)?.gpu_virtual_address()
+        assert va1 != 0u64
+        let (raw0, lo0, hi0, m0) = dev.resolve_buffer_va_one(va1 + 0x1000u64)
+        assert raw0 == r1.to_raw() && lo0 == va1 && hi0 == va1 + 256u64 * 1024u64 && !m0
+        let (raw_z, _, _, mz) = dev.resolve_buffer_va_one(0u64)
+        assert raw_z == 0u64 && !mz
+        // Overlapping placed sub-range at +64 KiB (64 KiB long).
+        let r2 = dev.create_placed_resource(heap_id, 64u64 * 1024u64, buffer_desc(64u64 * 1024u64, 0u32), STATE_COMMON, .None, "va-r2")?
+        let g2 = dev.va_index_gen()
+        assert g2 != g1
+        let va2 = dev.get_resource(r2)?.gpu_virtual_address()
+        if va2 >= va1 && va2 < va1 + 256u64 * 1024u64 {
+            let (raw1, lo1, hi1, m1) = dev.resolve_buffer_va_one(va1 + 0x1000u64)
+            assert raw1 == r1.to_raw() && lo1 == va1 && hi1 == va2 && !m1
+            let (_, _, _, m_ov) = dev.resolve_buffer_va_one(va2 + 0x100u64)
+            assert m_ov
+            let (raw2, lo2, hi2, m2) = dev.resolve_buffer_va_one(va2 + 64u64 * 1024u64 + 0x100u64)
+            assert raw2 == r1.to_raw() && lo2 == va2 + 64u64 * 1024u64 && hi2 == va1 + 256u64 * 1024u64 && !m2
+        } else {
+            let (raw_r2, lo_r2, hi_r2, m_r2) = dev.resolve_buffer_va_one(va2 + 0x100u64)
+            assert raw_r2 == r2.to_raw() && lo_r2 <= va2 && hi_r2 > va2 + 0x100u64 && !m_r2
+        }
+        dev.destroy_resource(r2)?
+        assert dev.va_index_gen() != g2
+        let (raw3, lo3, hi3, m3) = dev.resolve_buffer_va_one(va1 + 64u64 * 1024u64 + 0x100u64)
+        assert raw3 == r1.to_raw() && lo3 == va1 && hi3 == va1 + 256u64 * 1024u64 && !m3
+        // Multiple committed buffers stay sorted across binary search and removal.
+        let c1 = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, buffer_desc(4096u64, 0u32), STATE_COMMON, .None, "va-c1")?
+        let c2 = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, buffer_desc(8192u64, 0u32), STATE_COMMON, .None, "va-c2")?
+        let c3 = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, buffer_desc(4096u64, 0u32), STATE_COMMON, .None, "va-c3")?
+        let vc1 = dev.get_resource(c1)?.gpu_virtual_address()
+        let vc2 = dev.get_resource(c2)?.gpu_virtual_address()
+        let vc3 = dev.get_resource(c3)?.gpu_virtual_address()
+        assert dev.resolve_buffer_va_one(vc1 + 128u64).0 == c1.to_raw()
+        assert dev.resolve_buffer_va_one(vc2 + 4096u64).0 == c2.to_raw()
+        assert dev.resolve_buffer_va_one(vc3 + 64u64).0 == c3.to_raw()
+        dev.destroy_resource(c2)?
+        assert dev.resolve_buffer_va_one(vc2 + 4096u64).0 == 0u64
+        assert dev.resolve_buffer_va_one(vc1 + 128u64).0 == c1.to_raw()
+        assert dev.resolve_buffer_va_one(vc3 + 64u64).0 == c3.to_raw()
+    }
+}

@@ -169,6 +169,39 @@ struct PendingDsvClear {
 }
 
 /// Internal encoder bookkeeping paired with `RecordedState` (non-`Copy`).
+/// Subresource key for an unbarriered render-target or depth-stencil write
+/// inside the current command list (used to defer `STAGE_FRAGMENT -> STAGE_FRAGMENT`
+/// queue barriers until a subsequent render pass overlaps an attachment).
+@derive(Copy, Eq)
+struct UnbarrieredTarget {
+    resource: u64
+    mip: u16
+    plane: u16
+    first_slice: u32
+    slices: u32
+}
+
+@derive(Copy, Eq)
+struct BlitSpan {
+    res_raw: u64
+    is_buf: bool
+    start: u64
+    end: u64
+}
+
+@derive(Copy, Eq)
+struct CachedTargetView {
+    resource: u64
+    format: u32
+    phys_ty: u32 = 0u32
+    level: u32 = 0u32
+    slice: u32 = 0u32
+    slice_count: u32 = 1u32
+    single_subres: bool = false
+    tex: port_metal4.Texture
+    last_reset: u64
+}
+
 struct EncoderState {
     open_rtvs: Vec<d3d12_resources.TargetView>
     open_dsv: Option<d3d12_resources.TargetView>
@@ -184,6 +217,17 @@ struct EncoderState {
     active_vis_opened: bool
     /// Stages that have executed work inside the currently open encoder.
     enc_written_stages: u64
+    /// Compute-encoder stages written since the last intra-encoder barrier
+    /// targeting `STAGE_DISPATCH`, `STAGE_BLIT`, or `STAGE_AS`. Kept separate
+    /// from `enc_written_stages` so a single copy/fill does not re-barrier every
+    /// subsequent dispatch for the remainder of the compute encoder.
+    enc_dirty_for_disp: u64 = 0u64
+    enc_dirty_for_blit: u64 = 0u64
+    enc_dirty_for_as: u64 = 0u64
+    /// Per-consumer-stage queue-barrier producer masks already waited on since
+    /// the currently open encoder began (no other encoder can run until it
+    /// closes, so redundant `barrierAfterQueueStages` on those bits are skipped).
+    enc_queue_sync: QueueBarrierSync = QueueBarrierSync.empty()
     /// True when at least one `STAGE_DISPATCH` has run in the open compute encoder
     /// without a subsequent intra-encoder `STAGE_DISPATCH -> STAGE_DISPATCH` barrier.
     unbarriered_dispatch: bool
@@ -191,6 +235,45 @@ struct EncoderState {
     enc_close_vis: u32
     /// Deferred barrier waiting for the next encoder/operation.
     pending_barrier: PendingBarrier
+    /// Barrier deferred until the currently open render pass closes (used when a
+    /// transition targets an attachment resource not bound in the open pass).
+    pending_after_render_close: PendingBarrier = PendingBarrier.empty()
+    /// Attachments written by earlier render passes / standalone clears in this
+    /// command list without a subsequent `STAGE_FRAGMENT -> STAGE_FRAGMENT` sync.
+    unbarriered_rts: Vec<UnbarrieredTarget> = []
+    /// Conservative overflow flag (starts `true` on reset so the first render
+    /// pass in a command list synchronizes with any prior command list's RTs).
+    unbarriered_rt_overflow: bool = true
+    /// True when the currently open render encoder executed a draw whose
+    /// pipeline may access a UAV (forces `STAGE_MASK_RENDER -> STAGE_MASK_ALL`
+    /// on render-encoder close so UAV barriers need not wait on non-UAV draws).
+    enc_had_render_uav: bool = false
+    enc_had_render_uav_wtex: bool = false
+    enc_had_render_uav_wbuf: bool = false
+    /// Bitmask of render-stage UAV activity from prior closed render passes in
+    /// this command list whose closing producer barrier was deferred until a
+    /// subsequent barrier or command-list close (`bit 0 = any`, `bit 1 = wtex`,
+    /// `bit 2 = wbuf`).
+    cl_dirty_render_uav: u8 = 0u8
+    /// True when the open compute encoder performed a readback/internal/query blit
+    /// whose `STAGE_BLIT -> STAGE_BLIT` producer barrier must be emitted on close.
+    enc_needs_blit_pub: bool = false
+    /// Deferred `STAGE_BLIT -> STAGE_BLIT` producer obligation carried to CL close.
+    cl_dirty_blit_pub: bool = false
+    /// Deferred `.Uav` WAR break mask (`bit 0 = tex, bit 1 = buf`) set when a
+    /// `.Uav` barrier arrives inside a render pass that has read UAVs without
+    /// writing that class; flushed before a subsequent draw writes that class.
+    enc_pending_uav_write_break_mask: u8 = 0u8
+    /// Deferred producer stages from `STATE_UNORDERED_ACCESS` / `.Uav` barriers
+    /// waiting to synchronize before the next render-stage draw that accesses a
+    /// UAV (starts at `STAGE_MASK_COMPUTE` on reset for cross-CL soundness).
+    pending_render_uav_after: u64 = STAGE_MASK_COMPUTE
+    /// Deferred producer stages from `STATE_NON_PIXEL_SHADER_RESOURCE` (textures
+    /// vs buffers) and `STATE_VERTEX_AND_CONSTANT_BUFFER` waiting to synchronize
+    /// before the next draw whose pre-raster stages read that resource class.
+    pending_pre_srv_tex_after: u64 = STAGE_MASK_ALL
+    pending_pre_srv_buf_after: u64 = STAGE_MASK_ALL
+    pending_pre_vb_cbv_after: u64 = STAGE_MASK_ALL
     pending_rtv_clears: Vec<PendingRtvClear>
     pending_dsv_clears: Vec<PendingDsvClear>
     /// Diagnostic counters useful for verifying clear coalescing & pass counts.
@@ -224,6 +307,123 @@ struct EncoderState {
     replay: ReplayLog
     /// Set when raw extension encoder passes or MetalFX scalers were recorded directly.
     has_unreplayable_ext: bool
+    /// Set when a MetalFX scaler or `MTL4MachineLearningCommandEncoder` pass was
+    /// recorded so `execute_command_lists` can selectively offload its commit when
+    /// `PORT_ASYNC_ML_COMMIT` is enabled while keeping ordinary commits inline.
+    has_ml_work: bool = false
+    /// Resource IDs cleared by `ClearUnorderedAccessView*` inside the current compute
+    /// encoder without an intervening `STAGE_DISPATCH -> STAGE_DISPATCH` barrier, so
+    /// disjoint UAV clears run in parallel while same-resource clears and subsequent
+    /// dispatches stay strictly ordered.
+    unbarriered_uav_clears: [u64; 8] = [0u64; 8]
+    unbarriered_uav_clear_len: u64 = 0u64
+    unbarriered_uav_clear_all: bool = false
+    /// Per-class resource access observed inside the currently open compute
+    /// encoder since the last `STAGE_DISPATCH -> STAGE_DISPATCH` barrier, plus
+    /// deferred per-class intra-encoder hazards (bit 0: before read, bit 1: before write).
+    cs_enc_wrote_tex: bool = false
+    cs_enc_wrote_buf: bool = false
+    cs_enc_read_tex: bool = false
+    cs_enc_read_buf: bool = false
+    cs_pend_disp_tex: u8 = 0u8
+    cs_pend_disp_buf: u8 = 0u8
+    /// Exact per-resource compute access sets since the last `STAGE_DISPATCH ->
+    /// STAGE_DISPATCH` barrier (capped at 64; overflow sets `*_all = true`).
+    cs_wrote_bufs: Vec<u64> = []
+    cs_read_bufs: Vec<u64> = []
+    cs_wrote_texs: Vec<u64> = []
+    cs_read_texs: Vec<u64> = []
+    cs_wrote_buf_mask: u64 = 0u64
+    cs_read_buf_mask: u64 = 0u64
+    cs_wrote_tex_mask: u64 = 0u64
+    cs_read_tex_mask: u64 = 0u64
+    cs_wrote_buf_all: bool = false
+    cs_read_buf_all: bool = false
+    cs_wrote_tex_all: bool = false
+    cs_read_tex_all: bool = false
+    /// Deferred per-resource intra-encoder hazards `(res_raw, mask)` where
+    /// `bit 0 = before read`, `bit 1 = before write`. Overflow folds into
+    /// `cs_pend_disp_*`; `*_any` caches the OR of all entry masks.
+    cs_pend_buf: Vec<(u64, u8)> = []
+    cs_pend_tex: Vec<(u64, u8)> = []
+    cs_pend_buf_any: u8 = 0u8
+    cs_pend_tex_any: u8 = 0u8
+    /// Reused scratch sets populated by `resolve_compute_dispatch_access`.
+    disp_r_bufs: Vec<u64> = []
+    disp_w_bufs: Vec<u64> = []
+    disp_r_texs: Vec<u64> = []
+    disp_w_texs: Vec<u64> = []
+    disp_unb_mask: u8 = 0u8
+    /// Exact per-span blit accesses since the last `STAGE_BLIT -> STAGE_BLIT` barrier.
+    cs_blit_writes: Vec<BlitSpan> = []
+    cs_blit_reads: Vec<BlitSpan> = []
+    cs_blit_writes_all: bool = false
+    cs_blit_reads_all: bool = false
+    /// Deferred cross-stage `STAGE_DISPATCH <-> STAGE_BLIT` flags for compute
+    /// encoders (published into `pending_barrier` on close if unsynced), plus
+    /// force-sync latches set when a same-stage intra-encoder barrier resets the
+    /// exact access set while the opposite stage still has an unsynced dependency.
+    cs_pend_disp_to_blit: bool = false
+    cs_pend_blit_to_disp: bool = false
+    cs_pre_blit_w: Vec<u64> = []
+    cs_pre_blit_r: Vec<u64> = []
+    cs_pre_blit_all: bool = false
+    cs_blit_disp_force: bool = false
+    /// Lazily deferred `STAGE_AS` consumer producer masks (flushed only before
+    /// an actual `STAGE_AS` build/copy/postbuild command).
+    pending_as_enc_after: u64 = 0u64
+    pending_as_q_after: u64 = 0u64
+    /// Single-subresource RTVs cleared via compute inside the active
+    /// `resource_barrier` batch (so `RENDER_TARGET -> *` avoids a duplicate
+    /// `STAGE_FRAGMENT -> STAGE_DISPATCH` queue barrier).
+    batch_cs_cleared_rtvs: Vec<u64> = []
+    /// Resource IDs cleared by `run_compute_rtv_clears` whose `STAGE_DISPATCH`
+    /// publication is deferred so disjoint RTV compute clears do not serialize.
+    unbarriered_rtv_clears: [u64; 8] = [0u64; 8]
+    unbarriered_rtv_clear_len: u64 = 0u64
+    unbarriered_rtv_clear_all: bool = false
+    /// Per-command-list encoder/clear counters accumulated into `CmdRuntime` on
+    /// `close_command_list` for opt-in `PORT_ENC_STATS=1` reporting.
+    stat_rp_draw: u64 = 0u64
+    stat_rtv_clear_cs: u64 = 0u64
+    stat_rtv_clear_rp: u64 = 0u64
+    stat_dsv_clear_rp: u64 = 0u64
+    stat_uav_clear: u64 = 0u64
+    stat_rp_break_barrier: u64 = 0u64
+    stat_rp_break_targets: u64 = 0u64
+    stat_rp_break_compute: u64 = 0u64
+    stat_rp_break_clear: u64 = 0u64
+    stat_rp_break_ts: u64 = 0u64
+    stat_rp_break_occ: u64 = 0u64
+    stat_rp_break_other: u64 = 0u64
+    stat_om_reused: u64 = 0u64
+    stat_rp_break_bar_att: u64 = 0u64
+    stat_rp_break_bar_alias: u64 = 0u64
+    stat_rp_break_bar_uav: u64 = 0u64
+    stat_rp_break_bar_com: u64 = 0u64
+    stat_rp_break_bar_oth: u64 = 0u64
+    stat_cb_pre_split: u64 = 0u64
+    stat_bar_enc_cs: u64 = 0u64
+    stat_bar_q_cs: u64 = 0u64
+    stat_bar_q_gfx: u64 = 0u64
+    stat_bar_after_stages: u64 = 0u64
+    stat_ecs_disp: u64 = 0u64
+    stat_ecs_flush: u64 = 0u64
+    stat_ecs_blit: u64 = 0u64
+    stat_disp_exact: u64 = 0u64
+    stat_disp_invalid: u64 = 0u64
+    stat_disp_plan_unb: u64 = 0u64
+    stat_disp_va_miss: u64 = 0u64
+    stat_disp_tex_miss: u64 = 0u64
+    stat_disp_skip_uav: u64 = 0u64
+    stat_ecs_fd: u64 = 0u64
+    stat_ecs_fb: u64 = 0u64
+    stat_ecs_fa: u64 = 0u64
+    stat_cs_bypass_common: u64 = 0u64
+    stat_cs_bypass_copy: u64 = 0u64
+    stat_rtv_clr_from_bar: u64 = 0u64
+    stat_rtv_clr_from_close: u64 = 0u64
+    stat_rtv_clr_from_imm: u64 = 0u64
     /// Currently bound mesh pipeline (`SetPipelineState` with `MeshPsoId`), if any.
     active_mesh_pso: Option<d3d12_pipeline.MeshPsoId>
     /// Whether `active_mesh_pso` needs rebinding onto the active render encoder.
@@ -237,6 +437,10 @@ struct EncoderState {
     ts_scratch_active: Option<TimestampScratchSlice>
     ts_scratch_cursor: u32
     pending_staged_ts: Vec<PendingStagedTimestamp>
+    /// Cached `MTLTexture` format views (e.g. sRGB RTV views) preserved across
+    /// command-list resets to avoid per-pass `newTextureViewWithPixelFormat` allocs.
+    target_view_cache: Vec<CachedTargetView> = []
+    reset_epoch: u64 = 0u64
 }
 
 fn EncoderState.new() -> EncoderState {
@@ -285,6 +489,157 @@ fn EncoderState.new() -> EncoderState {
         ts_scratch_cursor: 0u32
         pending_staged_ts: []
     }
+}
+
+fn EncoderState.reset(mut e: EncoderState, want_replay: bool) {
+    e.open_rtvs.clear()
+    e.open_dsv = .None
+    e.pass_width = 0u32
+    e.pass_height = 0u32
+    e.open_vis_buf_bits = 0u64
+    e.open_vis_type = port_metal4.VISIBILITY_TYPE_RESET
+    e.active_vis_buf = port_metal4.Buffer.null()
+    e.active_vis_offset = 0u64
+    e.active_vis_mode = port_metal4.VISIBILITY_MODE_DISABLED
+    e.active_vis_opened = false
+    e.enc_written_stages = 0u64
+    e.enc_dirty_for_disp = 0u64
+    e.enc_dirty_for_blit = 0u64
+    e.enc_dirty_for_as = 0u64
+    e.enc_queue_sync.clear()
+    e.unbarriered_dispatch = false
+    e.cs_enc_wrote_tex = false
+    e.cs_enc_wrote_buf = false
+    e.cs_enc_read_tex = false
+    e.cs_enc_read_buf = false
+    e.cs_pend_disp_tex = 0u8
+    e.cs_pend_disp_buf = 0u8
+    e.cs_wrote_bufs.clear()
+    e.cs_read_bufs.clear()
+    e.cs_wrote_texs.clear()
+    e.cs_read_texs.clear()
+    e.cs_wrote_buf_mask = 0u64
+    e.cs_read_buf_mask = 0u64
+    e.cs_wrote_tex_mask = 0u64
+    e.cs_read_tex_mask = 0u64
+    e.cs_wrote_buf_all = false
+    e.cs_read_buf_all = false
+    e.cs_wrote_tex_all = false
+    e.cs_read_tex_all = false
+    e.cs_pend_buf.clear()
+    e.cs_pend_tex.clear()
+    e.cs_pend_buf_any = 0u8
+    e.cs_pend_tex_any = 0u8
+    e.disp_r_bufs.clear()
+    e.disp_w_bufs.clear()
+    e.disp_r_texs.clear()
+    e.disp_w_texs.clear()
+    e.disp_unb_mask = 0u8
+    e.cs_blit_writes.clear()
+    e.cs_blit_reads.clear()
+    e.cs_blit_writes_all = false
+    e.cs_blit_reads_all = false
+    e.cs_pend_disp_to_blit = false
+    e.cs_pend_blit_to_disp = false
+    e.cs_pre_blit_w.clear()
+    e.cs_pre_blit_r.clear()
+    e.cs_pre_blit_all = false
+    e.cs_blit_disp_force = false
+    e.pending_as_enc_after = 0u64
+    e.pending_as_q_after = 0u64
+    e.batch_cs_cleared_rtvs.clear()
+    e.unbarriered_rtv_clear_len = 0u64
+    e.unbarriered_rtv_clear_all = false
+    e.enc_close_vis = port_metal4.VISIBILITY_DEVICE
+    e.pending_barrier.clear()
+    e.pending_after_render_close.clear()
+    e.unbarriered_rts.clear()
+    e.unbarriered_rt_overflow = true
+    e.enc_had_render_uav = false
+    e.enc_had_render_uav_wtex = false
+    e.enc_had_render_uav_wbuf = false
+    e.cl_dirty_render_uav = 0u8
+    e.enc_needs_blit_pub = false
+    e.cl_dirty_blit_pub = false
+    e.enc_pending_uav_write_break_mask = 0u8
+    e.pending_render_uav_after = STAGE_MASK_COMPUTE
+    e.pending_pre_srv_tex_after = STAGE_MASK_ALL
+    e.pending_pre_srv_buf_after = STAGE_MASK_ALL
+    e.pending_pre_vb_cbv_after = STAGE_MASK_ALL
+    e.pending_rtv_clears.clear()
+    e.pending_dsv_clears.clear()
+    e.render_pass_count = 0u64
+    e.compute_encoder_count = 0u64
+    e.barrier_emit_count = 0u64
+    e.cur_upload_pos = 0u64
+    e.cur_upload_cap = 0u64
+    e.cur_upload_cpu_ptr = 0u64
+    e.cur_upload_gpu_va = 0u64
+    e.dirty_vb_mask = 0u32
+    e.nonzero_vb_mask = 0u32
+    if e.retained_ids.len() > 0u64 { e.retained_ids = Set.new() }
+    if e.static_sampler_ids.len() > 0u64 { e.static_sampler_ids = Set.new() }
+    e.cached_scissors_empty = false
+    e.gfx_arg_table_bound = false
+    e.cs_arg_table_bound = false
+    e.barrier_tracker.clear()
+    e.barrier_tracker.ib_bindless_war = false
+    e.non_fatal_unsupported_count = 0u64
+    e.last_unsupported_msg = ""
+    e.replay.clear_with(want_replay)
+    e.has_unreplayable_ext = false
+    e.has_ml_work = false
+    e.unbarriered_uav_clear_len = 0u64
+    e.unbarriered_uav_clear_all = false
+    e.stat_rp_draw = 0u64
+    e.stat_rtv_clear_cs = 0u64
+    e.stat_rtv_clear_rp = 0u64
+    e.stat_dsv_clear_rp = 0u64
+    e.stat_uav_clear = 0u64
+    e.stat_rp_break_barrier = 0u64
+    e.stat_rp_break_targets = 0u64
+    e.stat_rp_break_compute = 0u64
+    e.stat_rp_break_clear = 0u64
+    e.stat_rp_break_ts = 0u64
+    e.stat_rp_break_occ = 0u64
+    e.stat_rp_break_other = 0u64
+    e.stat_om_reused = 0u64
+    e.stat_rp_break_bar_att = 0u64
+    e.stat_rp_break_bar_alias = 0u64
+    e.stat_rp_break_bar_uav = 0u64
+    e.stat_rp_break_bar_com = 0u64
+    e.stat_rp_break_bar_oth = 0u64
+    e.stat_cb_pre_split = 0u64
+    e.stat_bar_enc_cs = 0u64
+    e.stat_bar_q_cs = 0u64
+    e.stat_bar_q_gfx = 0u64
+    e.stat_bar_after_stages = 0u64
+    e.stat_ecs_disp = 0u64
+    e.stat_ecs_flush = 0u64
+    e.stat_ecs_blit = 0u64
+    e.stat_disp_exact = 0u64
+    e.stat_disp_invalid = 0u64
+    e.stat_disp_plan_unb = 0u64
+    e.stat_disp_va_miss = 0u64
+    e.stat_disp_tex_miss = 0u64
+    e.stat_disp_skip_uav = 0u64
+    e.stat_ecs_fd = 0u64
+    e.stat_ecs_fb = 0u64
+    e.stat_ecs_fa = 0u64
+    e.stat_cs_bypass_common = 0u64
+    e.stat_cs_bypass_copy = 0u64
+    e.stat_rtv_clr_from_bar = 0u64
+    e.stat_rtv_clr_from_close = 0u64
+    e.stat_rtv_clr_from_imm = 0u64
+    e.active_mesh_pso = .None
+    e.mesh_pso_dirty = false
+    e.mesh_arg_table_bound = false
+    e.active_state_object_id = 0u64
+    e.ts_scratch_slices.clear()
+    e.ts_scratch_active = .None
+    e.ts_scratch_cursor = 0u32
+    e.pending_staged_ts.clear()
+    e.reset_epoch += 1u64
 }
 
 /// Complete CPU-side D3D12 command-list state (non-`Copy`).

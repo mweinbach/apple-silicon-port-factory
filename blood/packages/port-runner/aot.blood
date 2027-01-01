@@ -67,6 +67,7 @@ priv fn runner_prewarm_opts(
     threads: u32,
     aot_flags: x86_aot_cache.RunnerAotFlags,
     move skip_hook_vas: Vec<u64>,
+    exception_entries: bool = false,
 ) -> x86_aot_cache.PrewarmOptions {
     let opts = x86_aot_cache.PrewarmOptions.default()
     opts.jit = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
@@ -76,7 +77,7 @@ priv fn runner_prewarm_opts(
         .None => x86_aot_cache.DEFAULT_MAX_BLOCKS
     }
     opts.max_blocks = cap_blocks
-    opts.exception_entries = cap_blocks == AOT_UNBOUNDED_MAX_BLOCKS
+    opts.exception_entries = exception_entries
     opts.max_host_code_bytes = std.num.min(AOT_DEFAULT_MAX_HOST_BYTES, aot_format.MAX_CODE)
     opts.threads = x86_aot_cache.clamp_prewarm_threads(threads)
     opts.skip_hook_vas = move skip_hook_vas
@@ -93,6 +94,8 @@ priv struct AotLoadPolicy {
     pin_ymm_hi: bool = false
     aot_cpu_feats: u32 = 0u32
     host_cpu_feats: u32 = 0u32
+    jit_opt: u32 = 0u32
+    volatile_meta: bool = false
 }
 
 /// Build the deduplicated, preference-ordered `RunnerAotFlags` list to probe when
@@ -109,16 +112,23 @@ priv fn aot_load_flag_candidates(policy: AotLoadPolicy) -> Vec<x86_aot_cache.Run
     let want_feats = policy.aot_cpu_feats & policy.host_cpu_feats & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS
     let feat_tiers: [u32; 2] = [want_feats, 0u32]
     let out: Vec<x86_aot_cache.RunnerAotFlags> = Vec.with_capacity(8u64)
-    for cf in feat_tiers {
-        let raw: [x86_aot_cache.RunnerAotFlags; 4] = [
-            x86_aot_cache.RunnerAotFlags { lse2_tso: want_lse2, opt_region: policy.aot_opt, cpu_feats: cf },
-            x86_aot_cache.RunnerAotFlags { lse2_tso: want_lse2, opt_region: !policy.aot_opt, cpu_feats: cf },
-            x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: policy.aot_opt, cpu_feats: cf },
-            x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: !policy.aot_opt, cpu_feats: cf },
-        ]
-        for cand in raw {
-            if !out.contains(cand) {
-                out.push(cand)
+    let want_jo = policy.jit_opt
+    let want_vm = policy.volatile_meta
+    let opt_tiers: [(u32, bool); 2] = [(want_jo, want_vm), (0u32, false)]
+    let n_opt_tiers: u64 = if want_jo != 0u32 || want_vm { 2u64 } else { 1u64 }
+    for oi in 0u64..n_opt_tiers {
+        let (jo, vm) = opt_tiers[oi]
+        for cf in feat_tiers {
+            let raw: [x86_aot_cache.RunnerAotFlags; 4] = [
+                x86_aot_cache.RunnerAotFlags { lse2_tso: want_lse2, opt_region: policy.aot_opt, cpu_feats: cf, jit_opt: jo, volatile_meta: vm },
+                x86_aot_cache.RunnerAotFlags { lse2_tso: want_lse2, opt_region: !policy.aot_opt, cpu_feats: cf, jit_opt: jo, volatile_meta: vm },
+                x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: policy.aot_opt, cpu_feats: cf, jit_opt: jo, volatile_meta: vm },
+                x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: !policy.aot_opt, cpu_feats: cf, jit_opt: jo, volatile_meta: vm },
+            ]
+            for cand in raw {
+                if !out.contains(cand) {
+                    out.push(cand)
+                }
             }
         }
     }
@@ -314,6 +324,7 @@ priv fn prewarm_mapped_modules(
     aot_flags: x86_aot_cache.RunnerAotFlags,
     extra_hook_vas: [u64],
     verbose: bool,
+    exception_entries: bool = false,
 ) -> (u8, str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
     let store = match (try x86_aot_cache.AotStore.with_limit(aot_dir, AOT_STORE_MAX_BYTES)) {
         .Ok(s) => s
@@ -356,7 +367,7 @@ priv fn prewarm_mapped_modules(
             }
         }
         let mod_hooks = collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
-        let opts = runner_prewarm_opts(max_blocks_opt, eff_threads, aot_flags, move mod_hooks)
+        let opts = runner_prewarm_opts(max_blocks_opt, eff_threads, aot_flags, move mod_hooks, exception_entries)
         load_aot_profile_hints(aot_dir, mod_name, snap.view_of(), mod_base, opts.jit, mut opts)
         if (try pe_image.Pe.parse_mapped(snap.view_of())) is .Ok(pe_ro) {
             let (ro_base, ro_end, ro_bytes) = extract_pe_rdata_ro(pe_ro, snap.view_of())
@@ -451,6 +462,7 @@ priv fn emit_static_o_mapped_modules(
     aot_dir_opt: Option<str>,
     extra_hook_vas: [u64],
     verbose: bool,
+    exception_entries: bool = false,
 ) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
     if out_dir.is_empty() || str_contains_nul(out_dir) {
         emit_stderr_line("error: invalid --emit-static-o directory")
@@ -497,7 +509,7 @@ priv fn emit_static_o_mapped_modules(
             }
         }
         let mod_hooks = collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
-        let opts = runner_prewarm_opts(max_blocks_opt, eff_threads, aot_flags, mod_hooks.clone())
+        let opts = runner_prewarm_opts(max_blocks_opt, eff_threads, aot_flags, mod_hooks.clone(), exception_entries)
         opts.jit = jit_opts
         if aot_dir_opt is .Some(adir) {
             load_aot_profile_hints(adir, mod_name, snap.view_of(), mod_base, jit_opts, mut opts)
@@ -597,7 +609,8 @@ priv struct AotRuntime {
     static_dylibs_loaded: bool
     loaded_keys: Set<str>
     loaded_images: Vec<x86_aot_cache.LoadedAot>
-    loaded_mod_ranges: Vec<(u64, u64)>
+    // Guest base, image size, and the exact disk-cache key selected at load.
+    loaded_mod_ranges: Vec<(u64, u64, u64)>
     static_clones: Vec<x86_aot_cache.StaticJitClone>
     strict: x86_aot_cache.StrictTracker
     bg: Option<x86_aot_cache.AotBgTracker>
@@ -1635,7 +1648,7 @@ priv fn load_aot_for_runner_modules(
                 with_aot_rt(h) { mut rt =>
                     if (loaded_box.with { mut lb => std.mem.take(mut lb) }) is .Some(img) {
                         rt.loaded_images.push(move img)
-                        rt.loaded_mod_ranges.push((mod_base, mod_size))
+                        rt.loaded_mod_ranges.push((mod_base, mod_size, matched_key.id()))
                     }
                     if std.mem.take(mut rt.bg) is .Some(bg) {
                         let _ = (try bg.register_module(mod_name, matched_key, compiled_rvas.view_of())).is_ok()
@@ -1791,8 +1804,31 @@ priv fn revive_aot_range(
     }
 }
 
-priv fn aot_strict_recording_enabled(h: RunnerHandle) -> bool {
-    with_aot_rt(h) { mut rt => rt.strict_mode != AOT_STRICT_OFF }
+priv fn aot_site_tracking_enabled(h: RunnerHandle) -> bool {
+    // Background profiling reuses the bounded per-thread miss counters.
+    with_aot_rt(h) { mut rt => rt.strict_mode != AOT_STRICT_OFF || rt.bg.is_some() }
+}
+
+// Only lookup misses are acquisition targets. A bailout or fault already has
+// native code and adding an entry point cannot fix its runtime condition.
+priv fn record_aot_profile_misses(
+    mut tracker: x86_aot_cache.AotBgTracker,
+    ranges: [(u64, u64, u64)],
+    sites: [x86_jit_exec.StrictSiteSample],
+) {
+    for s in sites {
+        if s.kind != x86_jit_exec.STRICT_EVT_AOT_MISS || s.rip == 0u64 || s.count == 0u64 {
+            continue
+        }
+        for range in ranges {
+            if s.rip < range.0 { continue }
+            let rva = s.rip - range.0
+            if rva < range.1 && rva <= std.u32.MAX.to_u64() {
+                let _ = tracker.record_hit(range.2, rva.to_u32(), s.count)
+                break
+            }
+        }
+    }
 }
 
 priv fn strict_reason_from_evt(kind: u8) -> x86_aot_cache.FallbackReason {
@@ -1826,6 +1862,14 @@ priv fn record_runner_jit_telemetry(
         rt.total_aot_traps = std.u64.saturating_add(rt.total_aot_traps, traps)
         rt.resumed_aot_traps = std.u64.saturating_add(rt.resumed_aot_traps, resumed)
         if aot_enabled && (rt.disk_mods + rt.static_mods) > 0u64 {
+            // Aggregate once per telemetry drain. The existing background
+            // tick and clean-exit flush own all profile I/O (PORT_AOT=2).
+            if !sites.is_empty() && rt.bg.is_some() {
+                if std.mem.take(mut rt.bg) is .Some(bg) {
+                    record_aot_profile_misses(mut bg, rt.loaded_mod_ranges.view_of(), sites.view_of())
+                    rt.bg = .Some(move bg)
+                }
+            }
             let site_misses: u64 = 0u64
             let site_bails: u64 = 0u64
             let site_traps: u64 = 0u64
@@ -2273,6 +2317,8 @@ pub fn find_cached_exe_preferred_base(
     aot_opt: bool,
     aot_cpu_feats: u32,
     host_cpu_feats: u32,
+    jit_opt: u32 = 0u32,
+    volatile_meta: bool = false,
 ) -> Option<u64> needs { std.sys.Fs } {
     let .Ok(pe) = try pe_image.Pe.parse(pe_header_bytes) else { return .None }
     let norm = x86_aot_cache.normalize_module_name(path_basename(mod_name))
@@ -2293,6 +2339,8 @@ pub fn find_cached_exe_preferred_base(
         pin_ymm_hi: false
         aot_cpu_feats
         host_cpu_feats
+        jit_opt
+        volatile_meta
     }
     let cand_flags = aot_load_flag_candidates(policy)
     let cand_specs: Vec<(x86_jit.JitOptions, [u64; 2])> = Vec.with_capacity(cand_flags.len())
@@ -2480,6 +2528,8 @@ pub fn prepare_cli_aot_base(
             pin_ymm_hi: false
             aot_cpu_feats: aot_flags.cpu_feats
             host_cpu_feats
+            jit_opt: aot_flags.jit_opt
+            volatile_meta: aot_flags.volatile_meta
         }
         match find_static_aot_forced_base(exe_name, hdr_bytes.view_of(), policy) {
             .Some(sb) => .Some(sb)
@@ -2496,6 +2546,7 @@ pub fn prepare_cli_aot_base(
                     exe_name, hdr_bytes.view_of(), eff_aot_dir, eff_aot_fb,
                     can_use_lse2, jit_lse2, aot_flags.lse2_tso, aot_flags.opt_region,
                     aot_flags.cpu_feats, host_cpu_feats,
+                    aot_flags.jit_opt, aot_flags.volatile_meta,
                 )
             }
         }

@@ -1115,7 +1115,21 @@ const DESTROY_EXTERNAL_WAIT_TIMEOUT_MS: u64 = 5000
 priv struct ScratchRef {
     handle: port_metal4.MtlHandle
     refs: u64
+    pool_cap: u64
+    cpu_ptr: u64
+    gpu_va: u64
 }
+
+@derive(Copy, Eq)
+priv struct PooledUpload {
+    buf: port_metal4.Buffer
+    cap: u64
+    cpu_ptr: u64
+    gpu_va: u64
+}
+
+const SCRATCH_UPLOAD_POOL_CAP: u64 = 64u64
+const SCRATCH_UPLOAD_POOL_MAX_BYTES: u64 = 1048576u64
 
 /// Disjoint device handle + scratch residency state kept separate from
 /// `CmdRuntime.cmdlists` so hot-path command recording can mutate a slot's
@@ -1126,6 +1140,47 @@ struct ScratchState {
     scratch_residency: port_metal4.ResidencySet
     scratch_dirty: bool
     scratch_refs: Map<u64, ScratchRef>
+    upload_pool: Vec<PooledUpload>
+    zero_root_cbv_buf: port_metal4.Buffer = port_metal4.Buffer.null()
+    zero_root_cbv_va: u64 = 0u64
+    /// Shared 512-entry direct-mapped range cache for `D3d12Device.resolve_buffer_va_one`
+    /// across all command lists (invalidated lazily via `va_cache_gen`).
+    va_cache_gen: u64 = 0u64
+    va_cache_lo: [u64; 512] = [0u64; 512]
+    va_cache_hi: [u64; 512] = [0u64; 512]
+    va_cache_val: [u64; 512] = [0u64; 512]
+}
+
+fn ScratchState.ensure_zero_root_cbv_va(
+    mut s: ScratchState,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if s.zero_root_cbv_va != 0u64 {
+        return s.zero_root_cbv_va
+    }
+    if s.mtl_dev.is_null() {
+        fail .InvalidCall { message: "zero root CBV requested before device binding" }
+    }
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new(s.mtl_dev, 65536u64, opts, "d3d12-zero-root-cbv")? } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    let zeros: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < 65536u64 {
+        if (try buf.write(off, zeros)) is .Err(e) {
+            port_metal4.release(buf.handle())
+            fail err_from_metal(e)
+        }
+        off += 4096u64
+    }
+    if (try s.track_handle(buf.handle())) is .Err(e) {
+        port_metal4.release(buf.handle())
+        fail e
+    }
+    let va = buf.gpu_address()
+    s.zero_root_cbv_buf = buf
+    s.zero_root_cbv_va = va
+    va
 }
 
 fn ScratchState.empty() -> ScratchState {
@@ -1135,6 +1190,7 @@ fn ScratchState.empty() -> ScratchState {
         scratch_residency: port_metal4.ResidencySet.null()
         scratch_dirty: false
         scratch_refs: Map.new()
+        upload_pool: []
     }
 }
 
@@ -1148,7 +1204,7 @@ fn ScratchState.track_handle(
         if cur.refs == std.u64.MAX {
             fail .Overflow { message: "scratch residency refcount overflow" }
         }
-        s.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs + 1 })
+        s.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs + 1, pool_cap: cur.pool_cap, cpu_ptr: cur.cpu_ptr, gpu_va: cur.gpu_va })
         return
     }
     if s.scratch_residency.is_null() {
@@ -1162,7 +1218,86 @@ fn ScratchState.track_handle(
     }
     s.scratch_residency.add(h)
     s.scratch_dirty = true
-    s.scratch_refs.insert(key, ScratchRef { handle: h, refs: 1 })
+    s.scratch_refs.insert(key, ScratchRef { handle: h, refs: 1, pool_cap: 0u64, cpu_ptr: 0u64, gpu_va: 0u64 })
+}
+
+fn ScratchState.acquire_upload_buffer(
+    mut s: ScratchState,
+    need: u64,
+    default_chunk: u64,
+) -> (port_metal4.Buffer, u64, u64, u64) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if need <= SCRATCH_UPLOAD_POOL_MAX_BYTES && !s.upload_pool.is_empty() {
+        let best_idx: Option<u64> = .None
+        let best_cap: u64 = std.u64.MAX
+        let n = s.upload_pool.len()
+        for i in 0u64..n {
+            let pc = s.upload_pool[i].cap
+            if pc >= need && pc < best_cap {
+                best_cap = pc
+                best_idx = .Some(i)
+                if pc == default_chunk {
+                    break
+                }
+            }
+        }
+        if best_idx is .Some(bi) {
+            if (try s.upload_pool.swap_remove(bi)) is .Ok(entry) {
+                // Already resident in `scratch_residency` with `refs == 1`.
+                return (entry.buf, entry.cap, entry.cpu_ptr, entry.gpu_va)
+            }
+        }
+    }
+    let cap = std.num.max(need, default_chunk)
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new(s.mtl_dev, cap, opts, "d3d12-cmd-upload")? } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    if (try s.track_handle(buf.handle())) is .Err(e) {
+        port_metal4.release(buf.handle())
+        fail e
+    }
+    let actual_cap = buf.length()
+    let cpu_ptr = buf.contents()
+    let gpu_va = buf.gpu_address()
+    if actual_cap <= SCRATCH_UPLOAD_POOL_MAX_BYTES {
+        let key = buf.handle().bits()
+        if s.scratch_refs.lookup(key) is .Some(cur) {
+            s.scratch_refs.insert(key, ScratchRef {
+                handle: cur.handle
+                refs: cur.refs
+                pool_cap: actual_cap
+                cpu_ptr
+                gpu_va
+            })
+        }
+    }
+    (buf, actual_cap, cpu_ptr, gpu_va)
+}
+
+fn ScratchState.untrack_or_recycle_buffer(
+    mut s: ScratchState,
+    buf: port_metal4.Buffer,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    let h = buf.handle()
+    if h.is_null() { return false }
+    let key = h.bits()
+    let .Some(cur) = s.scratch_refs.lookup(key) else { return false }
+    if cur.refs > 1 {
+        s.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs - 1, pool_cap: cur.pool_cap, cpu_ptr: cur.cpu_ptr, gpu_va: cur.gpu_va })
+        return false
+    }
+    if cur.pool_cap > 0u64 && cur.pool_cap <= SCRATCH_UPLOAD_POOL_MAX_BYTES && s.upload_pool.len() < SCRATCH_UPLOAD_POOL_CAP {
+        // Last active reference dropped (GPU work finished): keep resident with
+        // `refs == 1` so reuse avoids `Buffer.new` and `MTLResidencySet.commit`.
+        s.upload_pool.push(PooledUpload { buf, cap: cur.pool_cap, cpu_ptr: cur.cpu_ptr, gpu_va: cur.gpu_va })
+        return true
+    }
+    let _ = s.scratch_refs.remove(key)
+    if !s.scratch_residency.is_null() {
+        s.scratch_residency.remove(cur.handle)
+        s.scratch_dirty = true
+    }
+    false
 }
 
 fn ScratchState.untrack_handle(
@@ -1173,7 +1308,7 @@ fn ScratchState.untrack_handle(
     let key = h.bits()
     let .Some(cur) = s.scratch_refs.lookup(key) else { return }
     if cur.refs > 1 {
-        s.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs - 1 })
+        s.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs - 1, pool_cap: cur.pool_cap, cpu_ptr: cur.cpu_ptr, gpu_va: cur.gpu_va })
         return
     }
     let _ = s.scratch_refs.remove(key)
@@ -1235,6 +1370,8 @@ pub struct CmdRuntime {
     priv indirect_clamp_cache: IndirectClampCache
     /// Shared scratch `MTL4CounterHeap` ring for staged timestamp query heaps.
     priv ts_scratch: TimestampScratchPool
+    /// Accumulated encoder/clear/present counters printed when `PORT_ENC_STATS=1`.
+    priv enc_stats: [u64; 48] = [0u64; 48]
 }
 
 /// Construct an empty `CmdRuntime` with replay-log recording disabled by default.
@@ -1382,6 +1519,15 @@ fn CmdRuntime.untrack_scratch_handle(
     rt.scratch.untrack_handle(h)
 }
 
+fn CmdRuntime.release_scratch_buffer(
+    mut rt: CmdRuntime,
+    buf: port_metal4.Buffer,
+) needs { port_metal4.Metal4Ffi } {
+    if !rt.scratch.untrack_or_recycle_buffer(buf) {
+        port_metal4.release(buf.handle())
+    }
+}
+
 /// Commit pending scratch residency mutations and attach the set to `q_mtl` if needed.
 fn CmdRuntime.commit_scratch_residency(
     mut rt: CmdRuntime,
@@ -1396,6 +1542,7 @@ fn CmdRuntime.commit_scratch_residency(
 pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     if rt.destroyed { return }
     rt.destroyed = true
+    port_metal4.enc_stats_print(rt.enc_stats)
 
     // 1. Drain queues first so in-flight GPU submissions finish before freeing
     //    command buffers, allocators, upload buffers, and residency sets.
@@ -1429,6 +1576,7 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
     let cl_list = rt.cmdlists.drain_all()
     while (try cl_list.pop()) is .Ok(cl) {
         release_cmdlist_handles(mut rt, mut cl)
+        release_target_view_cache(mut cl)
     }
 
     // 4. Release all command allocators (pinned submissions keep their own retain).
@@ -1449,6 +1597,14 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
     rt.rect_clear_cache.release()
     rt.indirect_clamp_cache.release()
     rt.ts_scratch.destroy()
+    while (try rt.scratch.upload_pool.pop()) is .Ok(entry) {
+        port_metal4.release(entry.buf.handle())
+    }
+    if !rt.scratch.zero_root_cbv_buf.is_null() {
+        port_metal4.release(rt.scratch.zero_root_cbv_buf.handle())
+        rt.scratch.zero_root_cbv_buf = port_metal4.Buffer.null()
+        rt.scratch.zero_root_cbv_va = 0u64
+    }
     if !rt.scratch.scratch_residency.is_null() {
         let keys = rt.scratch.scratch_refs.keys_view()
         let to_rm: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keys.len())

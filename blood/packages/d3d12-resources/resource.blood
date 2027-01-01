@@ -484,13 +484,25 @@ priv fn build_texture_descriptor(
     }
     if allow_uav {
         usage |= port_metal4.TEXTURE_USAGE_SHADER_WRITE
-        if samples == 1 && is_atomic_mtl_pixel_format(fmt) {
+        if samples == 1 && desc.dimension != d3d12_types.DIM_TEXTURE1D && is_atomic_mtl_pixel_format(fmt) {
             usage |= port_metal4.TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_ATOMIC
         }
     }
-    let (s1, _) = d3d12_types.format_support(desc.format)
-    let castable = (s1 & d3d12_types.SUPPORT1_CAST_WITHIN_BIT_LAYOUT) != 0
-    if allow_depth || fi.has_stencil() || d3d12_types.is_typeless(desc.format) || (!deny_srv && castable && samples == 1) {
+    // `MTLTextureUsagePixelFormatView` can disable Apple GPU lossless compression
+    // (including depth/Hi-Z compression). Ordinary sRGB casts and single-plane depth
+    // formats (`Depth32Float`/`Depth16Unorm`, whose SRVs keep the same Metal format)
+    // do not require it; keep it only for stencil-bearing depth/stencil planes,
+    // compressed typeless formats, BC6H signedness aliases, and native UAV pair casts.
+    let native_pair_cast = (desc.format is 15 | 33 | 48)
+        && allow_uav
+        && samples == 1
+        && desc.dimension != d3d12_types.DIM_TEXTURE1D
+    if native_pair_cast
+        || fi.has_stencil()
+        || fmt == port_metal4.PIXEL_FORMAT_DEPTH32_STENCIL8
+        || (fi.is_bc() && d3d12_types.is_typeless(desc.format))
+        || (desc.format is 95 | 96)
+    {
         usage |= port_metal4.TEXTURE_USAGE_PIXEL_FORMAT_VIEW
     }
     let td = port_metal4.TextureDesc {
@@ -990,6 +1002,7 @@ pub fn Resource.is_placed(r: Resource) -> bool { r.placed_heap_id.is_some() }
 pub fn Resource.is_reserved(r: Resource) -> bool { r.is_reserved }
 pub fn Resource.placed_heap(r: Resource) -> Option<HeapId> { r.placed_heap_id }
 pub fn Resource.placed_offset(r: Resource) -> u64 { r.placed_offset }
+pub fn Resource.placed_size(r: Resource) -> u64 { r.placed_size }
 pub fn Resource.may_alias_placed(r: Resource) -> bool { r.may_alias_placed }
 pub fn Resource.clear_value(r: Resource) -> Option<d3d12_types.ClearValue> { r.clear_value }
 pub fn Resource.subresource_count(r: Resource) -> u32 { r.states.count() }

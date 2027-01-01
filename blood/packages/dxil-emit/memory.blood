@@ -156,6 +156,89 @@ priv fn prepare_scalar_allocas(
     }
 }
 
+priv const MAX_TG_ALLOCA_BYTES: u64 = 16_384u64
+
+priv fn compute_tg_total_threads(plan: dxil_bind.BindingPlan) -> u32 {
+    if plan.stage != .Compute {
+        return 0u32
+    }
+    match plan.reflection.info {
+        .Compute { threadgroup_size } => {
+            let prod = threadgroup_size[0].to_u64()
+                * threadgroup_size[1].to_u64()
+                * threadgroup_size[2].to_u64()
+            if prod >= 1u64 && prod <= 1024u64 { prod.to_u32() } else { 0u32 }
+        }
+        _ => 0u32
+    }
+}
+
+/// Validate `hints.tg_locals` candidates and populate `st.tg_allocas` when total
+/// threadgroup memory stays within 16 KiB on a `Compute` stage in `compat`.
+priv fn prepare_tg_allocas(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+) {
+    if hints.tg_locals.is_empty() || cfg.profile != .Compat || shader.disable_optimizations || plan.stage != .Compute {
+        return
+    }
+    let tg_n = compute_tg_total_threads(plan)
+    if tg_n < 1u32 || tg_n > 256u32 {
+        return
+    }
+    let used_bytes = plan.memory.shared_bytes
+    if used_bytes >= MAX_TG_ALLOCA_BYTES {
+        return
+    }
+    for id in hints.tg_locals.keys_view() {
+        let .Some(w) = hints.tg_locals.get_cloned(id) else { continue }
+        if w < 2u32
+            || st.scalar_allocas.contains(id)
+            || hints.omitted_values.contains(id)
+            || plan.memory.atomics.contains(id)
+            || plan.memory.half_allocs.contains(id)
+            || plan.memory.local_words.get_cloned(id) != .Some(w)
+        {
+            continue
+        }
+        let ok = true
+        for blk in shader.blocks {
+            if !ok { break }
+            for inst in blk.code {
+                for aid in inst.args {
+                    if plan.memory.origin_of(aid) == .Some(id) {
+                        let allowed = match inst.op {
+                            .Memory(.Alloca { .. })
+                            | .Memory(.Offset { .. })
+                            | .Memory(.Bitcast)
+                            | .Memory(.Lifetime)
+                            | .Memory(.Load)
+                            | .Memory(.Store)
+                            | .Phi(_)
+                            | .Select => true
+                            _ => false
+                        }
+                        if !allowed {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                if !ok { break }
+            }
+        }
+        if !ok { continue }
+        let need = w.to_u64() * tg_n.to_u64() * 4u64
+        if need > 0u64 && used_bytes + need <= MAX_TG_ALLOCA_BYTES {
+            st.tg_allocas.insert(id, tg_n)
+            used_bytes += need
+        }
+    }
+}
+
 /// Emit file-scope AS0 immutable constant arrays inside `namespace pf_lut_<scope>`.
 priv fn emit_constant_declarations(
     mut out: std.bytes.Bytes,
@@ -218,6 +301,8 @@ priv fn emit_local_declarations(
             for k in 0u32..w {
                 out.push_str("  uint pf_mem${loc.id}_$k = 0u;\n")
             }
+        } else if st.tg_allocas.get_cloned(loc.id) is .Some(tg_n) {
+            out.push_str("  threadgroup uint pf_mem${loc.id}[${loc.words}][$tg_n];\n")
         } else {
             out.push_str("  uint pf_mem${loc.id}[${loc.words}];\n")
         }
@@ -373,15 +458,21 @@ priv fn emit_storage_op(
             let index = if is_half { "(($ptr_expr) >> 1)" } else { "(($ptr_expr) >> 2)" }
             let valid = "$index < ${words}u"
             let is_atomic = plan.memory.is_atomic(base) || hints.serialized_shared.contains(base)
-            let cell = "pf_mem$base[$index]"
+            let is_tg_loc = st.tg_allocas.contains(base)
+            let cell = if is_tg_loc { "pf_mem$base[$index][local_index]" } else { "pf_mem$base[$index]" }
             let compat = cfg.is_compat()
+            let unchecked = cfg.profile == .Compat
+                && (cfg.compatibility_flags & dxbc_core.COMPAT_BOUNDS_CHECK) == 0u32
+                && words > 0u32
             match mop {
                 .Load => {
                     let .Some(res_id) = inst.result else {
                         fail .Invalid("load missing result")
                     }
                     if is_half {
-                        let hexpr: str = if compat && words > 0u32 {
+                        let hexpr: str = if unchecked {
+                            cell
+                        } else if compat && words > 0u32 {
                             "select(half(0), pf_mem$base[min($index, ${words - 1u32}u)], $valid)"
                         } else {
                             "($valid ? $cell : half(0))"
@@ -398,17 +489,23 @@ priv fn emit_storage_op(
                             let sidx = "pf_sidx$res_id"
                             out.push_str("  uint $sidx = $index;\n")
                             if sw == 2u32 {
-                                "select(pf_mem${base}_0, pf_mem${base}_1, $sidx == 1u)"
+                                "select(0u, select(pf_mem${base}_0, pf_mem${base}_1, $sidx == 1u), $sidx < 2u)"
                             } else if sw == 3u32 {
-                                "select(select(pf_mem${base}_0, pf_mem${base}_1, $sidx == 1u), pf_mem${base}_2, $sidx >= 2u)"
+                                "select(0u, select(select(pf_mem${base}_0, pf_mem${base}_1, $sidx == 1u), pf_mem${base}_2, $sidx == 2u), $sidx < 3u)"
                             } else {
-                                "select(select(pf_mem${base}_0, pf_mem${base}_1, $sidx == 1u), select(pf_mem${base}_2, pf_mem${base}_3, $sidx == 3u), $sidx >= 2u)"
+                                "select(0u, select(select(pf_mem${base}_0, pf_mem${base}_1, $sidx == 1u), select(pf_mem${base}_2, pf_mem${base}_3, $sidx == 3u), $sidx >= 2u), $sidx < 4u)"
                             }
                         }
                     } else if is_atomic {
                         "($valid ? atomic_load_explicit(&$cell, memory_order_relaxed) : 0u)"
+                    } else if unchecked {
+                        cell
                     } else if compat && words > 0u32 {
-                        let clamped = "pf_mem$base[min($index, ${words - 1u32}u)]"
+                        let clamped = if is_tg_loc {
+                            "pf_mem$base[min($index, ${words - 1u32}u)][local_index]"
+                        } else {
+                            "pf_mem$base[min($index, ${words - 1u32}u)]"
+                        }
                         "select(0u, $clamped, $valid)"
                     } else {
                         "($valid ? $cell : 0u)"
@@ -454,7 +551,11 @@ priv fn emit_storage_op(
                     let val_id = inst.args[1]
                     let val_expr = value_for(shader, val_id, nh)?
                     if is_half {
-                        out.push_str("  if ($valid) $cell = $val_expr;\n")
+                        if unchecked {
+                            out.push_str("  $cell = $val_expr;\n")
+                        } else {
+                            out.push_str("  if ($valid) $cell = $val_expr;\n")
+                        }
                     } else {
                     let bits: str = if shader_ty(shader, val_id)? == dxil_parse.MIN_FLOAT && nh {
                         "as_type<uint>(float($val_expr))"
@@ -466,6 +567,8 @@ priv fn emit_storage_op(
                         out.push_str("  pf_mem${base}_$w = $bits;\n")
                     } else if is_atomic {
                         out.push_str("  if ($valid) atomic_store_explicit(&$cell, $bits, memory_order_relaxed);\n")
+                    } else if unchecked {
+                        out.push_str("  $cell = $bits;\n")
                     } else {
                         out.push_str("  if ($valid) $cell = $bits;\n")
                     }
@@ -556,7 +659,18 @@ priv fn emit_barrier(
         if explicit_device {
             out.push_str(DEVICE_FENCE_MSL)
         }
-        out.push_str("  threadgroup_barrier($flags, $scope);\n")
+        let tg_n = compute_tg_total_threads(plan)
+        if plan.config.profile == .Compat
+            && !b.uav
+            && !explicit_device
+            && scope == "thread_scope_threadgroup"
+            && tg_n >= 1u32
+            && tg_n <= 32u32
+        {
+            out.push_str("  simdgroup_barrier($flags);\n")
+        } else {
+            out.push_str("  threadgroup_barrier($flags, $scope);\n")
+        }
         if explicit_device {
             out.push_str(DEVICE_FENCE_MSL)
         }
@@ -574,7 +688,7 @@ priv fn is_read_only_constant_buf(
     cfg: dxil_bind.StageEmitConfig,
     r: dxil_bind.ResourceAccess,
 ) -> bool {
-    (r.class == .Cbv || r.class == .Srv)
+    (r.class == .Cbv || (r.class == .Srv && !cfg.is_compat()))
         && !r.write
         && !r.atomic
         && !r.globally_coherent
@@ -589,6 +703,20 @@ priv fn emit_buffer_bind(
     r: dxil_bind.ResourceAccess,
     read_only_const: bool,
     is_local: bool,
+    mut st: EmitState,
+) fails { EmitError } {
+    let need_slot = r.kind is .TypedBuffer { .. }
+    emit_buffer_bind_mode(mut out, r, read_only_const, false, is_local, true, need_slot, mut st)?
+}
+
+priv fn emit_buffer_bind_mode(
+    mut out: std.bytes.Bytes,
+    r: dxil_bind.ResourceAccess,
+    read_only_const: bool,
+    read_only_device: bool,
+    is_local: bool,
+    need_size: bool,
+    need_slot: bool,
     mut st: EmitState,
 ) fails { EmitError } {
     if !is_local && ordered_layout_typed(st.ordered, r) {
@@ -640,8 +768,15 @@ priv fn emit_buffer_bind(
         "coherent(device) device uint*"
     } else if read_only_const {
         "constant uint*"
+    } else if read_only_device {
+        "const device uint*"
     } else {
         "device uint*"
+    }
+    let hoist_key: Option<str> = if !need_slot && can_hoist_static(st, r, is_local) {
+        static_binding_key(r)
+    } else {
+        .None
     }
     match r.binding {
         .Constants { offset, words } => {
@@ -655,7 +790,9 @@ priv fn emit_buffer_bind(
             } else {
                 out.push_str("    constant uint* p = root + $woff;\n")
             }
-            out.push_str("    ulong size = ${bytes}ul;\n")
+            if need_size {
+                out.push_str("    ulong size = ${bytes}ul;\n")
+            }
         }
         .Root { offset } => {
             if (offset % 4u32) != 0u32 {
@@ -668,16 +805,37 @@ priv fn emit_buffer_bind(
             }
             if is_local {
                 out.push_str("    $ptr_decl p = reinterpret_cast<const device $addr_ty*>(pf_local_root + $woff)->data;\n")
+            } else if st.hoist_root_ptrs && offset.to_u64() + 8u64 <= st.root_size.to_u64() {
+                let init = "reinterpret_cast<constant $addr_ty*>(root + $woff)->data"
+                let hvar = hoist_entry_ptr(mut st, "rp|$woff|$ptr_decl", "pf_rd", ptr_decl, init)
+                out.push_str("    $ptr_decl p = $hvar;\n")
+            } else if hoist_key is .Some(bk) {
+                let init = "reinterpret_cast<constant $addr_ty*>(root + $woff)->data"
+                let hvar = hoist_descriptor_uncond(mut st, "bp|$bk|$ptr_decl", "pf_hdp", ptr_decl, init)
+                out.push_str("    $ptr_decl p = $hvar;\n")
             } else {
                 out.push_str("    $ptr_decl p = reinterpret_cast<constant $addr_ty*>(root + $woff)->data;\n")
             }
-            out.push_str("    ulong size = $sz;\n")
+            if need_size {
+                out.push_str("    ulong size = $sz;\n")
+            }
         }
         _ => {
             let slot = table_expr_for(st, r, buf_ty, is_local)?
-            out.push_str("    constant $buf_ty& slot = $slot;\n")
-            out.push_str("    $ptr_decl p = slot.data;\n")
-            out.push_str("    ulong size = uint(slot.meta);\n")
+            if hoist_key is .Some(bk) {
+                let hvar = hoist_descriptor_uncond(mut st, "bp|$bk|$ptr_decl", "pf_hdp", ptr_decl, "$slot.data")
+                out.push_str("    $ptr_decl p = $hvar;\n")
+                if need_size {
+                    let zvar = hoist_descriptor_uncond(mut st, "bz|$bk", "pf_hdz", "const ulong", "uint($slot.meta)")
+                    out.push_str("    ulong size = $zvar;\n")
+                }
+            } else {
+                out.push_str("    constant $buf_ty& slot = $slot;\n")
+                out.push_str("    $ptr_decl p = slot.data;\n")
+                if need_size {
+                    out.push_str("    ulong size = uint(slot.meta);\n")
+                }
+            }
         }
     }
 }
@@ -697,10 +855,18 @@ priv fn emit_buffer_op(
 ) fails { EmitError } {
     let a = inst.args
     let is_load = op == 59u32 || op == 68u32 || op == 139u32
+    let may_alias_atomic = dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat())
     let ro_const = is_load && is_read_only_constant_buf(plan, cfg, r)
-    out.push_str("  { // ${inst.loc.to_string()} buffer\n")
-    emit_buffer_bind(mut out, r, ro_const, is_local, mut st)?
-
+    let ro_dev = is_load
+        && !ro_const
+        && cfg.is_compat()
+        && r.class == .Srv
+        && !r.write
+        && !r.atomic
+        && !r.globally_coherent
+        && !r.counter
+        && !r.raster_ordered
+        && !may_alias_atomic
     let align: u32 = if op == 139u32 || op == 140u32 {
         shader_uint(shader, a[a.len() - 1u64])?
     } else {
@@ -710,36 +876,75 @@ priv fn emit_buffer_op(
         fail .Unsupported("raw buffer alignment $align")
     }
     let align2 = align == 2u32
-    if align2 && (r.globally_coherent || dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat())) {
+    if align2 && (r.globally_coherent || may_alias_atomic) {
         fail .Unsupported("2-byte aligned raw buffer access on atomic or coherent buffer")
     }
+    let want_res = is_load && match inst.result {
+        .Some(rid) => st.residency_values.contains(rid)
+        .None => false
+    }
+    let unchecked_buf = cfg.profile == .Compat
+        && !want_res
+        && (cfg.compatibility_flags & dxbc_core.COMPAT_BOUNDS_CHECK) == 0u32
+        && !align2
+        && !r.globally_coherent
+        && !may_alias_atomic
     let (load_fn, store_fn): (str, str) = if align2 {
         st.flags.need_buf_rw_a2 = true
         ("pf_load_u32_a2", "pf_store_u32_a2")
     } else if r.globally_coherent {
         st.flags.need_coherent = true
         ("pf_coherent_load", "pf_coherent_store")
-    } else if dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat()) {
+    } else if may_alias_atomic {
         st.flags.need_atomic_buf = true
         ("pf_atomic_load", "pf_atomic_store")
+    } else if unchecked_buf {
+        st.flags.need_buf_rw_raw = true
+        ("pf_load_raw", "pf_store_raw")
     } else {
         st.flags.need_buf_rw = true
         ("pf_load", "pf_store")
     }
+    out.push_str("  { // ${inst.loc.to_string()} buffer\n")
+    emit_buffer_bind_mode(mut out, r, ro_const, ro_dev, is_local, !unchecked_buf, want_res, mut st)?
 
     let struct_stride: Option<(u32, str)> = .None
-    let base_expr: str = match r.kind {
-        .ConstantBuffer { .. } => "ulong(${value_str(shader, a[1])?}) * 16ul"
-        .Raw => "ulong(${value_str(shader, a[1])?})"
-        .Structured { stride } => {
-            let idx = value_str(shader, a[1])?
-            let field = value_str(shader, a[2])?
-            struct_stride = .Some((stride, field.clone()))
-            "ulong($idx) * ${stride}ul + ulong($field)"
+    if unchecked_buf {
+        let word_expr: str = match r.kind {
+            .ConstantBuffer { .. } => "uint(${value_str(shader, a[1])?}) * 4u"
+            .Raw => "(uint(${value_str(shader, a[1])?}) >> 2)"
+            .Structured { stride } => {
+                let idx = value_str(shader, a[1])?
+                let field = value_str(shader, a[2])?
+                struct_stride = .Some((stride, field.clone()))
+                if stride % 4u32 == 0u32 {
+                    let sw = stride / 4u32
+                    match (try shader.uint(a[2])) {
+                        .Ok(0u32) => "uint($idx) * ${sw}u"
+                        .Ok(cf) => "uint($idx) * ${sw}u + ${cf / 4u32}u"
+                        .Err(_) => "uint($idx) * ${sw}u + (uint($field) >> 2)"
+                    }
+                } else {
+                    "(uint($idx) * ${stride}u + uint($field)) >> 2"
+                }
+            }
+            _ => fail .Invalid("non-buffer binding for buffer opcode $op")
         }
-        _ => fail .Invalid("non-buffer binding for buffer opcode $op")
+        out.push_str("    uint pf_w = $word_expr;\n")
+    } else {
+        let base_expr: str = match r.kind {
+            .ConstantBuffer { .. } => "ulong(${value_str(shader, a[1])?}) * 16ul"
+            .Raw => "ulong(${value_str(shader, a[1])?})"
+            .Structured { stride } => {
+                let idx = value_str(shader, a[1])?
+                let field = value_str(shader, a[2])?
+                struct_stride = .Some((stride, field.clone()))
+                "ulong($idx) * ${stride}ul + ulong($field)"
+            }
+            _ => fail .Invalid("non-buffer binding for buffer opcode $op")
+        }
+        out.push_str("    ulong base = $base_expr;\n")
     }
-    out.push_str("    ulong base = $base_expr;\n")
 
     if is_load {
         let .Some(id) = inst.result else { fail .Invalid("buffer load missing result") }
@@ -751,7 +956,6 @@ priv fn emit_buffer_op(
             .CBuffer(.F32) | .Resource(.F32) => "float"
             _ => "uint"
         }
-        let want_res = st.residency_values.contains(id)
         if want_res {
             if r.binding is .Root { .. } || r.binding is .Constants { .. } {
                 fail .Unsupported("residency query on an unsized root buffer descriptor")
@@ -760,10 +964,110 @@ priv fn emit_buffer_op(
             out.push_str("    uint pf_rb = (uint(slot.meta >> 32) >> 29) & 3u;\n")
             out.push_str("    bool pf_all_res = p != nullptr && (pf_rb == 1u || pf_rb == 2u);\n")
         }
+        let lvec_ok = if (load_fn != "pf_load" && load_fn != "pf_load_raw") || want_res {
+            false
+        } else {
+            let end_lane: u32 = if mask == 0xFu32 || mask == 0xEu32 || mask == 0xCu32 {
+                4u32
+            } else if mask == 0x7u32 || mask == 0x6u32 {
+                3u32
+            } else if mask == 0x3u32 {
+                2u32
+            } else {
+                5u32
+            }
+            if end_lane > 4u32 {
+                false
+            } else if struct_stride is .Some((stride, _)) {
+                if (try shader.uint(a[2])) is .Ok(cf) {
+                    cf.to_u64() + end_lane.to_u64() * 4u64 <= stride.to_u64()
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        }
+        let nonnull_sz = cfg.is_compat() && !want_res && match r.binding {
+            .Table { .. } | .Heap { .. } => true
+            .Constants { .. } => true
+            .Root { .. } => match r.kind {
+                .ConstantBuffer { bytes } => bytes <= 65536u32
+                _ => false
+            }
+            _ => false
+        }
+        let emitted_vec = false
+        if lvec_ok {
+            let cbv_a16 = ro_const && op == 59u32 && cfg.is_compat() && match r.kind {
+                .ConstantBuffer { bytes } => match r.binding {
+                    .Table { .. } | .Heap { .. } => true
+                    .Root { .. } => (bytes & 15u32) == 0u32
+                    _ => false
+                }
+                _ => false
+            }
+            if unchecked_buf {
+                st.flags.need_buf_rw_raw = true
+                let l4_fn = if cbv_a16 { "pf_load4_cbv_raw" } else { "pf_load4_raw" }
+                if mask == 0xFu32 {
+                    out.push_str("    v$id = as_type<${comp}4>($l4_fn(p, pf_w));\n")
+                } else if mask == 0x7u32 {
+                    out.push_str("    v$id.xyz = as_type<${comp}3>(pf_load3_raw(p, pf_w));\n")
+                } else if mask == 0xEu32 {
+                    out.push_str("    v$id.yzw = as_type<${comp}3>(pf_load3_raw(p, pf_w + 1u));\n")
+                } else if mask == 0x3u32 {
+                    out.push_str("    v$id.xy = as_type<${comp}2>(pf_load2_raw(p, pf_w));\n")
+                } else if mask == 0x6u32 {
+                    out.push_str("    v$id.yz = as_type<${comp}2>(pf_load2_raw(p, pf_w + 1u));\n")
+                } else {
+                    out.push_str("    v$id.zw = as_type<${comp}2>(pf_load2_raw(p, pf_w + 2u));\n")
+                }
+            } else {
+            st.flags.need_buf_rw_vec = true
+            let cbv_p16 = !cbv_a16 && ro_const && op == 59u32 && cfg.is_compat() && match (r.kind, r.binding) {
+                (.ConstantBuffer { .. }, .Constants { words, .. }) => (words & 3u32) == 0u32
+                _ => false
+            }
+            let struct_whole = cfg.is_compat() && struct_stride.is_some() && match r.binding {
+                .Table { .. } | .Heap { .. } => true
+                _ => false
+            }
+            let l4_fn = if nonnull_sz {
+                if cbv_a16 { "pf_load4_cbv_sz" } else if cbv_p16 { "pf_load4_cbv_p_sz" } else if struct_whole { "pf_load4_struct_sz" } else { "pf_load4_sz" }
+            } else if cbv_a16 { "pf_load4_cbv" } else if cbv_p16 { "pf_load4_cbv_p" } else if struct_whole { "pf_load4_struct" } else { "pf_load4" }
+            let l3_fn = if nonnull_sz {
+                if cbv_a16 || cbv_p16 { "pf_load3_cbv_sz" } else if struct_whole { "pf_load3_struct_sz" } else { "pf_load3_sz" }
+            } else if cbv_a16 || cbv_p16 { "pf_load3_cbv" } else if struct_whole { "pf_load3_struct" } else { "pf_load3" }
+            let l2_fn = if nonnull_sz {
+                if cbv_a16 || cbv_p16 { "pf_load2_cbv_sz" } else if struct_whole { "pf_load2_struct_sz" } else { "pf_load2_sz" }
+            } else if cbv_a16 || cbv_p16 { "pf_load2_cbv" } else if struct_whole { "pf_load2_struct" } else { "pf_load2" }
+            if mask == 0xFu32 {
+                out.push_str("    v$id = as_type<${comp}4>($l4_fn(p, size, base));\n")
+            } else if mask == 0x7u32 {
+                out.push_str("    v$id.xyz = as_type<${comp}3>($l3_fn(p, size, base));\n")
+            } else if mask == 0xEu32 {
+                out.push_str("    v$id.yzw = as_type<${comp}3>($l3_fn(p, size, base + 4ul));\n")
+            } else if mask == 0x3u32 {
+                out.push_str("    v$id.xy = as_type<${comp}2>($l2_fn(p, size, base));\n")
+            } else if mask == 0x6u32 {
+                out.push_str("    v$id.yz = as_type<${comp}2>($l2_fn(p, size, base + 4ul));\n")
+            } else {
+                out.push_str("    v$id.zw = as_type<${comp}2>($l2_fn(p, size, base + 8ul));\n")
+            }
+            }
+            emitted_vec = true
+        }
+        let scalar_load_fn = if nonnull_sz && load_fn == "pf_load" { "pf_load_sz" } else { load_fn }
         for j in 0u32..4u32 {
+            if emitted_vec { break }
             if (mask & (1u32 << j)) != 0u32 {
                 let lane_off = j * 4u32
-                let call = "$load_fn(p, size, base + ${lane_off}ul)"
+                let call = if unchecked_buf {
+                    if j == 0u32 { "pf_load_raw(p, pf_w)" } else { "pf_load_raw(p, pf_w + ${j}u)" }
+                } else {
+                    "$scalar_load_fn(p, size, base + ${lane_off}ul)"
+                }
                 if want_res {
                     let in_stride_cond: str = if struct_stride is .Some((stride, field_str)) {
                         let need = lane_off.to_u64() + 4u64
@@ -830,11 +1134,90 @@ priv fn emit_buffer_op(
             fail .Invalid("short buffer store instruction")
         }
         let mask = shader_uint(shader, a[7])?
+        let svec_ok = if store_fn != "pf_store" && store_fn != "pf_store_raw" {
+            false
+        } else {
+            let end_lane: u32 = if mask == 0xFu32 || mask == 0xEu32 || mask == 0xCu32 {
+                4u32
+            } else if mask == 0x7u32 || mask == 0x6u32 {
+                3u32
+            } else if mask == 0x3u32 {
+                2u32
+            } else {
+                5u32
+            }
+            if end_lane > 4u32 {
+                false
+            } else if struct_stride is .Some((stride, _)) {
+                if (try shader.uint(a[2])) is .Ok(cf) {
+                    cf.to_u64() + end_lane.to_u64() * 4u64 <= stride.to_u64()
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        }
+        let store_sz = cfg.is_compat() && match r.binding {
+            .Table { .. } | .Heap { .. } => true
+            _ => false
+        }
+        let s_emitted_vec = false
+        if svec_ok {
+            if unchecked_buf {
+                st.flags.need_buf_rw_raw = true
+            } else {
+                st.flags.need_buf_rw_vec = true
+            }
+            let s4_fn = if unchecked_buf { "pf_store4_raw" } else if store_sz { "pf_store4_sz" } else { "pf_store4" }
+            let s3_fn = if unchecked_buf { "pf_store3_raw" } else if store_sz { "pf_store3_sz" } else { "pf_store3" }
+            let s2_fn = if unchecked_buf { "pf_store2_raw" } else if store_sz { "pf_store2_sz" } else { "pf_store2" }
+            let a0 = if unchecked_buf { "pf_w" } else { "size, base" }
+            let a1 = if unchecked_buf { "pf_w + 1u" } else { "size, base + 4ul" }
+            let a2 = if unchecked_buf { "pf_w + 2u" } else { "size, base + 8ul" }
+            if mask == 0xFu32 {
+                let e0 = value_str(shader, a[3])?
+                let e1 = value_str(shader, a[4])?
+                let e2 = value_str(shader, a[5])?
+                let e3 = value_str(shader, a[6])?
+                out.push_str("    $s4_fn(p, $a0, uint4(as_type<uint>($e0), as_type<uint>($e1), as_type<uint>($e2), as_type<uint>($e3)));\n")
+            } else if mask == 0x7u32 {
+                let e0 = value_str(shader, a[3])?
+                let e1 = value_str(shader, a[4])?
+                let e2 = value_str(shader, a[5])?
+                out.push_str("    $s3_fn(p, $a0, uint3(as_type<uint>($e0), as_type<uint>($e1), as_type<uint>($e2)));\n")
+            } else if mask == 0xEu32 {
+                let e1 = value_str(shader, a[4])?
+                let e2 = value_str(shader, a[5])?
+                let e3 = value_str(shader, a[6])?
+                out.push_str("    $s3_fn(p, $a1, uint3(as_type<uint>($e1), as_type<uint>($e2), as_type<uint>($e3)));\n")
+            } else if mask == 0x3u32 {
+                let e0 = value_str(shader, a[3])?
+                let e1 = value_str(shader, a[4])?
+                out.push_str("    $s2_fn(p, $a0, uint2(as_type<uint>($e0), as_type<uint>($e1)));\n")
+            } else if mask == 0x6u32 {
+                let e1 = value_str(shader, a[4])?
+                let e2 = value_str(shader, a[5])?
+                out.push_str("    $s2_fn(p, $a1, uint2(as_type<uint>($e1), as_type<uint>($e2)));\n")
+            } else {
+                let e2 = value_str(shader, a[5])?
+                let e3 = value_str(shader, a[6])?
+                out.push_str("    $s2_fn(p, $a2, uint2(as_type<uint>($e2), as_type<uint>($e3)));\n")
+            }
+            s_emitted_vec = true
+        }
+        let scalar_store_fn = if store_sz && store_fn == "pf_store" { "pf_store_sz" } else { store_fn }
         for j in 0u32..4u32 {
+            if s_emitted_vec { break }
             if (mask & (1u32 << j)) != 0u32 {
                 let lane_off = j * 4u32
                 let val_expr = value_str(shader, a[3u64 + j.to_u64()])?
-                let stmt = "$store_fn(p, size, base + ${lane_off}ul, as_type<uint>($val_expr));"
+                let stmt = if unchecked_buf {
+                    let widx = if j == 0u32 { "pf_w" } else { "pf_w + ${j}u" }
+                    "pf_store_raw(p, $widx, as_type<uint>($val_expr));"
+                } else {
+                    "$scalar_store_fn(p, size, base + ${lane_off}ul, as_type<uint>($val_expr));"
+                }
                 if struct_stride is .Some((stride, field_str)) {
                     let need = lane_off.to_u64() + 4u64
                     if (try shader.uint(a[2])) is .Ok(cf) {

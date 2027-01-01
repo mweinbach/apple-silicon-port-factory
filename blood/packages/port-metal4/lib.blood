@@ -4,6 +4,31 @@ priv const ERR_BUF_CAP: u32 = 1024
 
 priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { MetalError } {
     if s.is_empty() { return c"" }
+    match s {
+        "d3d12-render-pass" => return c"d3d12-render-pass"
+        "d3d12-clear-rtv" => return c"d3d12-clear-rtv"
+        "d3d12-clear-dsv" => return c"d3d12-clear-dsv"
+        "d3d12-clear-rtv-rect" => return c"d3d12-clear-rtv-rect"
+        "d3d12-clear-dsv-rect" => return c"d3d12-clear-dsv-rect"
+        "d3d12-gfx-arg-table" => return c"d3d12-gfx-arg-table"
+        "d3d12-cs-arg-table" => return c"d3d12-cs-arg-table"
+        "d3d12-arg-table" => return c"d3d12-arg-table"
+        "d3d12-clear-tex-arg-table" => return c"d3d12-clear-tex-arg-table"
+        "d3d12-rect-clear-arg-table" => return c"d3d12-rect-clear-arg-table"
+        "d3d12-present-blit" => return c"d3d12-present-blit"
+        "d3d12-cmd-upload" => return c"d3d12-cmd-upload"
+        "d3d12-uav-clear" => return c"d3d12-uav-clear"
+        "d3d12-rect-clear" => return c"d3d12-rect-clear"
+        "d3d12-resolve-subresource" => return c"d3d12-resolve-subresource"
+        "d3d12-copy-staging" => return c"d3d12-copy-staging"
+        "d3d12-copy-uploader" => return c"d3d12-copy-uploader"
+        "d3d12-icb-compute" => return c"d3d12-icb-compute"
+        "d3d12-icb-draw" => return c"d3d12-icb-draw"
+        "d3d12-icb-mesh" => return c"d3d12-icb-mesh"
+        "d3d12-pass-timing" => return c"d3d12-pass-timing"
+        "d3d12 sampler" => return c"d3d12 sampler"
+        _ => {}
+    }
     try { std.ffi.CStr.from_str(s)? } catch {
         std.Malformed { .. } => fail .InvalidArgument { message: "string contains interior NUL byte" }
     }
@@ -399,6 +424,85 @@ pub fn CommandQueue.commit(q: CommandQueue, cbs: [CommandBuffer], inflight_atomi
     let count = checked_u32_len(cbs.len())?
     let rc = Metal4Ffi.queue_commit(q.raw, cbs, count, inflight_atomic.addr(), signal_sem.bits())
     if rc != 0 { fail .Failed { message: "MTL4 commit failed" } }
+}
+
+pub fn CommandQueue.commit_ex(
+    q: CommandQueue, cbs: [CommandBuffer], progress_ev: SharedEvent, progress_val: u64, prefer_async: bool,
+) needs { Metal4Ffi } fails { MetalError } {
+    if cbs.is_empty() {
+        fail .InvalidArgument { message: "command buffer slice must be non-empty" }
+    }
+    let count = checked_u32_len(cbs.len())?
+    let pa: i32 = if prefer_async { 1 } else { 0 }
+    let rc = Metal4Ffi.queue_commit_ex(q.raw, cbs, count, progress_ev.raw, progress_val, pa)
+    if rc != 0 { fail .Failed { message: "MTL4 commit failed" } }
+}
+
+pub fn CommandQueue.flush(q: CommandQueue) needs { Metal4Ffi } {
+    if q.raw != 0u64 {
+        Metal4Ffi.queue_flush(q.raw)
+    }
+}
+
+pub fn present_mailbox_enabled() -> bool needs { Metal4Ffi } {
+    Metal4Ffi.present_mb_enabled() != 0
+}
+
+pub fn present_mailbox_new(dev: Device) -> MtlHandle needs { Metal4Ffi } {
+    MtlHandle { raw: Metal4Ffi.present_mb_new(dev.raw) }
+}
+
+/// Acquire a free staging texture from `mb`. Returns `(rc, slot, tex, res_set)` where
+/// `rc == 1` succeeded (caller owns retained `tex` and `res_set`), `rc == 0` means all
+/// 3 staging slots are busy (drop present), and `rc < 0` indicates an error.
+pub fn present_mailbox_acquire(
+    mb: MtlHandle, dev: Device, width: u32, height: u32, mtl_fmt: u32,
+) -> (i32, u32, Texture, ResidencySet) needs { Metal4Ffi } {
+    let slot_a: [u32; 1] = [0u32]
+    let tex_a: [u64; 1] = [0u64]
+    let res_a: [u64; 1] = [0u64]
+    let rc = Metal4Ffi.present_mb_acquire(mb.raw, dev.raw, width, height, mtl_fmt, mut slot_a, mut tex_a, mut res_a)
+    (rc, slot_a[0], Texture { raw: tex_a[0] }, ResidencySet { raw: res_a[0] })
+}
+
+pub fn present_mailbox_submit(
+    mb: MtlHandle, slot: u32, src_ev: SharedEvent, src_val: u64,
+    layer: MetalLayer, layer_res: ResidencySet, pso: RenderPipeline, pso_fmt: u32,
+    ox: f64, oy: f64, vw: f64, vh: f64,
+) needs { Metal4Ffi } {
+    Metal4Ffi.present_mb_submit(
+        mb.raw, slot, src_ev.raw, src_val,
+        layer.raw, layer_res.raw, pso.raw, pso_fmt,
+        ox, oy, vw, vh,
+    )
+}
+
+pub fn present_mailbox_drain(mb: MtlHandle, destroy: bool) needs { Metal4Ffi } {
+    if mb.raw != 0u64 {
+        let d: i32 = if destroy { 1 } else { 0 }
+        Metal4Ffi.present_mb_drain(mb.raw, d)
+    }
+}
+
+pub fn enc_stats_enabled() -> bool needs { Metal4Ffi } {
+    Metal4Ffi.enc_stats_enabled() != 0
+}
+
+pub fn enc_stats_print(vals: [u64]) needs { Metal4Ffi } {
+    if vals.is_empty() {
+        return
+    }
+    Metal4Ffi.enc_stats_print(vals, vals.len().to_u32())
+}
+
+pub fn enc_stats_note_uav_break(
+    is_trans: u32,
+    before: u32,
+    after: u32,
+    is_buf: u32,
+    ruav_bits: u32,
+) needs { Metal4Ffi } {
+    Metal4Ffi.enc_stats_note_uav_break(is_trans, before, after, is_buf, ruav_bits)
 }
 
 pub fn CommandQueue.commit_sync(q: CommandQueue, cbs: [CommandBuffer]) needs { Metal4Ffi } fails { MetalError } {

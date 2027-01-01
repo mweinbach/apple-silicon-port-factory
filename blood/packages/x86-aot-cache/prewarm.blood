@@ -671,6 +671,8 @@ priv struct PrewarmState {
     jt_reanalyze: Map<u64, u8>
     block_insn_counts: Map<u64, u32>
     jt_sites: Set<u64>
+    /// VAs discovered solely from `RootSource.Profile` (not any static root or edge).
+    profile_only: Set<u64>
 }
 
 /// True iff `rva` lies at a clean function entry boundary inside an executable span
@@ -1028,26 +1030,31 @@ priv fn schedule_chunk_order(
     chunk_lo: u64,
     chunk_len: u64,
     include_cond_fall: bool = false,
+    is_deferred: [bool] = [],
 ) -> Option<(Vec<u64>, u64)> {
     if chunk_len < 2u64 {
         return .None
     }
+    let has_def = !is_deferred.is_empty()
     if chunk_has_tail_branch(compiled, order, chunk_lo, chunk_len) {
         let chunk_blocks: Vec<aot_format.layout.ChunkBlock> = Vec.with_capacity(chunk_len)
         for i in 0u64..chunk_len {
             let blk = compiled[order[chunk_lo + i].1]
+            let skip_links = has_def && is_deferred[chunk_lo + i]
             let words_copy: Vec<u32> = Vec.with_capacity(blk.aot_words.len())
             for w in blk.aot_words {
                 words_copy.push(w)
             }
-            let links_copy: Vec<aot_format.layout.AotLink> = Vec.with_capacity(blk.links.len())
-            for l in blk.links {
-                links_copy.push(aot_format.layout.AotLink {
-                    site: l.word_offset
-                    fallback: std.u32.saturating_add(l.word_offset, 1u32)
-                    cond: aot_format.NO_COND_OFF
-                    target: l.target_rip
-                })
+            let links_copy: Vec<aot_format.layout.AotLink> = Vec.with_capacity(if skip_links { 0u64 } else { blk.links.len() })
+            if !skip_links {
+                for l in blk.links {
+                    links_copy.push(aot_format.layout.AotLink {
+                        site: l.word_offset
+                        fallback: std.u32.saturating_add(l.word_offset, 1u32)
+                        cond: aot_format.NO_COND_OFF
+                        target: l.target_rip
+                    })
+                }
             }
             chunk_blocks.push(aot_format.layout.ChunkBlock {
                 ip: blk.entry_rip
@@ -1064,6 +1071,9 @@ priv fn schedule_chunk_order(
 
     let edges: Vec<(u64, u64)> = []
     for src in 0u64..chunk_len {
+        if has_def && is_deferred[chunk_lo + src] {
+            continue
+        }
         let blk = compiled[order[chunk_lo + src].1]
         let has_target = false
         let target: u64 = 0u64
@@ -1328,6 +1338,14 @@ priv fn is_uncond_b_word(w: u32) -> bool {
     (w & 0xFC00_0000u32) == 0x1400_0000u32
 }
 
+priv fn is_bl_word(w: u32) -> bool {
+    (w & 0xFC00_0000u32) == 0x9400_0000u32
+}
+
+priv fn is_bl_or_blr_word(w: u32) -> bool {
+    is_bl_word(w) || (w & 0xFFFF_FC1Fu32) == 0xD63F_0000u32
+}
+
 priv fn is_br_or_ret_word(w: u32) -> bool {
     let masked = w & 0xFFFF_FC1Fu32
     masked == 0xD61F_0000u32 || masked == 0xD65F_0000u32
@@ -1486,6 +1504,11 @@ priv fn find_hot_cold_split(
                 let start = wo
                 if start > 0u64 && ((words[start - 1u64] & 0x9F00_0000u32) == 0x1000_0000u32 || words[start - 1u64] == x86_jit.A64_NOP) {
                     start -= 1u64
+                }
+                // Keep inline `.LookupRet` pads glued immediately after `BL`/`BLR` call sites
+                // inside the hot section so the hardware RSB return PC stays paired.
+                if s.kind == .LookupRet && start > 0u64 && is_bl_or_blr_word(words[start - 1u64]) {
+                    continue
                 }
                 if s.kind == .ClearYmmHi && start > 0u64 && (words[start - 1u64] & 0x7F80_0000u32) == 0x5280_0000u32 {
                     start -= 1u64
@@ -1741,6 +1764,7 @@ priv fn pack_image_full(
     opt_region: bool,
     skip_hook_vas: [u64],
     split_hot_cold: bool = false,
+    defer_interior_vas: [u64] = [],
 ) -> aot_format.Image fails { AotCacheError } {
     let img = aot_format.Image.new()
     let stub_offs: [u32; 18] = [0u32; 18]
@@ -1766,6 +1790,27 @@ priv fn pack_image_full(
     order.sort_unstable_by { a, b =>
         let c = cmp_u64(a.0, b.0)
         if c == .Equal { cmp_u64(a.1, b.1) } else { c }
+    }
+
+    // Mark profile-only blocks whose entry falls strictly inside an earlier non-deferred
+    // block's guest byte span so we keep them compiled while pushing their hot bodies to
+    // the end of each chunk's `phys` order (preserving `blocks_sorted` and monotonic
+    // `cold_off` without interleaving mid-block resumes inside hot static functions).
+    let is_deferred: Vec<bool> = []
+    if !defer_interior_vas.is_empty() {
+        is_deferred = Vec.filled(n, false)
+        let prev_end: u64 = 0u64
+        for i in 0u64..n {
+            let ip = order[i].0
+            if ip < prev_end && contains_sorted_u64(defer_interior_vas, ip) {
+                is_deferred[i] = true
+            } else {
+                let end = std.u64.saturating_add(ip, compiled[order[i].1].guest_bytes.to_u64())
+                if end > prev_end {
+                    prev_end = end
+                }
+            }
+        }
     }
 
     let empty_sv: Vec<x86_jit.StubPatchSite> = []
@@ -1830,7 +1875,7 @@ priv fn pack_image_full(
 
         let chunk_len = pos - chunk_start
         let perm_opt: Option<(Vec<u64>, u64)> = if schedule_layout {
-            schedule_chunk_order(compiled.view_of(), order.view_of(), chunk_start, chunk_len, opt_region)
+            schedule_chunk_order(compiled.view_of(), order.view_of(), chunk_start, chunk_len, opt_region, is_deferred.view_of())
         } else {
             .None
         }
@@ -1845,6 +1890,24 @@ priv fn pack_image_full(
         } else {
             for bi in 0u64..chunk_len {
                 phys.push(bi)
+            }
+        }
+        if !is_deferred.is_empty() {
+            let main_phys: Vec<u64> = Vec.with_capacity(chunk_len)
+            let def_phys: Vec<u64> = []
+            for p in 0u64..phys.len() {
+                let bi = phys[p]
+                if is_deferred[chunk_start + bi] {
+                    def_phys.push(bi)
+                } else {
+                    main_phys.push(bi)
+                }
+            }
+            if !def_phys.is_empty() {
+                for bi in def_phys {
+                    main_phys.push(bi)
+                }
+                phys = move main_phys
             }
         }
 
@@ -1993,7 +2056,8 @@ priv fn pack_image_full(
                     let site_region_off = site_off32.to_u64()
                     let tgt_word = stub_kind_word_off(soffs, site.kind).to_u64()
                     let tgt_region_off = checked_add_u64_err(cur_bank_off, tgt_word * aot_format.CODE_WORD_BYTES)?
-                    let b_word = encode_branch_checked(site_region_off, tgt_region_off, false)?
+                    let is_bl = compiled[idx].aot_words[swo] == x86_jit.A64_BL_SELF
+                    let b_word = encode_branch_checked(site_region_off, tgt_region_off, is_bl)?
                     img.code[(site_region_off - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES] = b_word
                 }
             }
@@ -2023,7 +2087,7 @@ priv fn pack_image_full(
                     continue
                 }
                 let l = blks_links[li]
-                let is_b_link = is_uncond_b_word(l.orig_word)
+                let is_b_link = is_uncond_b_word(l.orig_word) || is_bl_word(l.orig_word)
                 if l.orig_word != x86_jit.A64_NOP && !is_b_link {
                     // Direct `±1 MiB` `b.cond`/`cbz`/`cbnz` `CondTaken` links are paired onto
                     // their matching `NOP` fallback slot's `cond_off` field below.
@@ -2702,8 +2766,18 @@ priv fn compile_block_with_opt_ro(
     exit_live: u8,
     stub_opts: x86_jit.StubCompileOptions,
     ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
 ) -> x86_jit.CompileStubOutcome fails { x86_jit.JitError } {
-    if ro_bytes_folding_active(jit, ro_bytes.len()) {
+    let use_ro = ro_bytes_folding_active(jit, ro_bytes.len())
+    let use_vol = jit.volatile_meta && jit.tso && !vol_ranges.is_empty()
+    if use_vol {
+        let empty_ro: [u8] = []
+        let eff_ro = if use_ro { ro_bytes } else { empty_ro }
+        x86_jit.compile_block_outcome_with_stubs_and_ro_vol(insns, jit, exit_live, stub_opts, eff_ro, vol_base, vol_end, vol_ranges, vol_access)?
+    } else if use_ro {
         x86_jit.compile_block_outcome_with_stubs_and_ro(insns, jit, exit_live, stub_opts, ro_bytes)?
     } else {
         x86_jit.compile_block_outcome_with_stubs(insns, jit, exit_live, stub_opts)?
@@ -2715,8 +2789,18 @@ priv fn compile_region_with_opt_ro(
     jit: x86_jit.JitOptions,
     stub_opts: x86_jit.StubCompileOptions,
     ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
 ) -> x86_jit.CompileRegionOutcome fails { x86_jit.JitError } {
-    if ro_bytes_folding_active(jit, ro_bytes.len()) {
+    let use_ro = ro_bytes_folding_active(jit, ro_bytes.len())
+    let use_vol = jit.volatile_meta && jit.tso && !vol_ranges.is_empty()
+    if use_vol {
+        let empty_ro: [u8] = []
+        let eff_ro = if use_ro { ro_bytes } else { empty_ro }
+        x86_jit.compile_region_outcome_with_stats_and_ro_vol(reg, jit, stub_opts, eff_ro, vol_base, vol_end, vol_ranges, vol_access)?
+    } else if use_ro {
         x86_jit.compile_region_outcome_with_stats_and_ro(reg, jit, stub_opts, ro_bytes)?
     } else {
         x86_jit.compile_region_outcome_with_stats(reg, jit, stub_opts)?
@@ -2733,6 +2817,8 @@ priv fn compile_one_item(
     cfg: CompileConfig,
     skip_hook_vas: [u64],
     lse2_strict_rvas: [u64],
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
     item: WaveItem,
     wave_hints: [JtRegs],
 ) -> BatchOutcome {
@@ -2891,9 +2977,9 @@ priv fn compile_one_item(
             exit_live,
         )
         refine_region_side_exit_liveness(data, spans, pdata, cfg, cur_root, skip_hook_vas, mut reg)
-        try compile_region_with_opt_ro(reg, blk_jit, stub_opts, ro_bytes)
+        try compile_region_with_opt_ro(reg, blk_jit, stub_opts, ro_bytes, base_va, std.u64.saturating_add(base_va, cfg.img_size), vol_ranges, vol_access)
     } else {
-        match move (try compile_block_with_opt_ro(insns.view_of(), blk_jit, exit_live, stub_opts, ro_bytes)) {
+        match move (try compile_block_with_opt_ro(insns.view_of(), blk_jit, exit_live, stub_opts, ro_bytes, base_va, std.u64.saturating_add(base_va, cfg.img_size), vol_ranges, vol_access)) {
             .Err(e) => .Err(e)
             .Ok(.Bailout { at_rip, reason }) => .Ok(.Bailout { at_rip, reason })
             .Ok(.Compiled(sb)) => {
@@ -3057,6 +3143,8 @@ priv fn compile_batch(
     cfg: CompileConfig,
     skip_hook_vas: [u64],
     lse2_strict_rvas: [u64],
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
     lo: u64,
@@ -3065,7 +3153,7 @@ priv fn compile_batch(
     let out: Vec<BatchOutcome> = Vec.with_capacity(hi - lo)
     let i = lo
     while i < hi {
-        out.push(compile_one_item(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items[i], wave_hints))
+        out.push(compile_one_item(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, vol_ranges, vol_access, wave_items[i], wave_hints))
         i += 1u64
     }
     out
@@ -3081,6 +3169,8 @@ priv fn compile_wave_seq(
     cfg: CompileConfig,
     skip_hook_vas: [u64],
     lse2_strict_rvas: [u64],
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
 ) -> Vec<Vec<BatchOutcome>> {
@@ -3090,7 +3180,7 @@ priv fn compile_wave_seq(
     for bi in 0u64..n_batches {
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        batches.push(compile_batch(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi))
+        batches.push(compile_batch(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, vol_ranges, vol_access, wave_items, wave_hints, lo, hi))
     }
     batches
 }
@@ -3105,19 +3195,21 @@ priv fn compile_wave_par(
     cfg: CompileConfig,
     skip_hook_vas: [u64],
     lse2_strict_rvas: [u64],
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
     workers: u32,
 ) -> Vec<Vec<BatchOutcome>> needs { std.tasks.Tasks } {
     let total = wave_items.len()
     if workers <= 1u32 || total < PARALLEL_MIN_BLOCKS {
-        return compile_wave_seq(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints)
+        return compile_wave_seq(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, vol_ranges, vol_access, wave_items, wave_hints)
     }
     let n_batches = (total + PARALLEL_BATCH_BLOCKS - 1u64) / PARALLEL_BATCH_BLOCKS
     std.tasks.for_n_bounded(n_batches, workers.to_u64()) { bi =>
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        compile_batch(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi)
+        compile_batch(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, vol_ranges, vol_access, wave_items, wave_hints, lo, hi)
     }
 }
 
@@ -3140,6 +3232,7 @@ priv fn init_prewarm_state(
 
     let stats = PrewarmStats { pdata_functions, pdata_chained }
     let visited: Set<u64> = Set.new()
+    let profile_only: Set<u64> = Set.new()
     let queue: Vec<QueueItem> = []
 
     for i in 0u64..seeds.len() {
@@ -3157,7 +3250,10 @@ priv fn init_prewarm_state(
                 .CrtInit => stats.roots_crt += 1u64
                 .UnwindHandler => stats.roots_unwind += 1u64
                 .JumpTable => stats.roots_jump_table += 1u64
-                .Profile => stats.roots_profile += 1u64
+                .Profile => {
+                    stats.roots_profile += 1u64
+                    let _ = profile_only.insert(s.va)
+                }
                 .Explicit => stats.roots_explicit += 1u64
             }
         }
@@ -3177,6 +3273,7 @@ priv fn init_prewarm_state(
         jt_reanalyze: Map.new()
         block_insn_counts: Map.new()
         jt_sites: Set.new()
+        profile_only
     }
 }
 
@@ -3296,12 +3393,16 @@ priv fn apply_wave_batches(
                 if is_new_jt_site {
                     state.stats.jump_tables_discovered += 1u64
                 }
+                let src_is_static = state.profile_only.is_empty() || !state.profile_only.contains(outcome.va)
                 let elen = outcome.edges.len()
                 for ei in 0u64..elen {
                     let edge = std.mem.replace(
                         mut outcome.edges[ei],
                         EdgeSpec { target: 0u64, depth: 0u32, is_jt: false, same_pdata_root: false, hint: .None },
                     )
+                    if src_is_static && !state.profile_only.is_empty() {
+                        let _ = state.profile_only.remove(edge.target)
+                    }
                     if edge.is_jt && is_new_jt_site {
                         state.stats.jump_table_targets += 1u64
                     }
@@ -3361,6 +3462,12 @@ priv fn finish_prewarm(
     state.block_insn_counts = Map.new()
     state.jt_sites = Set.new()
 
+    let profile_only = std.mem.take(mut state.profile_only)
+    let defer_sorted: Vec<u64> = if profile_only.is_empty() {
+        []
+    } else {
+        sort_dedup_u64(profile_only.items_view())
+    }
     let compiled = std.mem.take(mut state.compiled)
     let stub_sites = std.mem.take(mut state.stub_sites)
     let eff_stubs = opts.stubs
@@ -3392,6 +3499,7 @@ priv fn finish_prewarm(
         opts.jit.opt_region,
         skip_hook_vas,
         opts.effective_split_hot_cold(),
+        defer_sorted.view_of(),
     )?
     image.opt = state.opt
     compiled = []
@@ -3422,6 +3530,10 @@ priv fn recompile_block_for_verify(
     va: u64,
     stub_opts: x86_jit.StubCompileOptions,
     ro_bytes: [u8],
+    vol_base: u64,
+    vol_end: u64,
+    vol_ranges: [(u32, u32)],
+    vol_access: [u32],
 ) -> Option<(x86_jit.CompiledBlock, Vec<x86_jit.StubPatchSite>)> {
     let .Some(rva) = va_to_exec_rva(spans, cfg.base_va, va) else {
         return .None
@@ -3496,12 +3608,12 @@ priv fn recompile_block_for_verify(
             exit_live,
         )
         refine_region_side_exit_liveness(data, spans, pdata, eff_cfg, cur_root, skip_hook_vas, mut reg)
-        match move (try compile_region_with_opt_ro(reg, eff_cfg.jit, stub_opts, ro_bytes)) {
+        match move (try compile_region_with_opt_ro(reg, eff_cfg.jit, stub_opts, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)) {
             .Ok(.Compiled(cr)) => .Some((move cr.stub_block.block, move cr.stub_block.stub_sites))
             _ => .None
         }
     } else {
-        match move (try compile_block_with_opt_ro(insns.view_of(), eff_cfg.jit, exit_live, stub_opts, ro_bytes)) {
+        match move (try compile_block_with_opt_ro(insns.view_of(), eff_cfg.jit, exit_live, stub_opts, ro_bytes, vol_base, vol_end, vol_ranges, vol_access)) {
             .Ok(.Compiled(sb)) => .Some((move sb.block, move sb.stub_sites))
             _ => .None
         }
@@ -3634,6 +3746,8 @@ priv fn prewarm_spans_seq(
     pdata_chained: u64,
     opts: PrewarmOptions,
     is_pe: bool = false,
+    vol_ranges: [(u32, u32)] = [],
+    vol_access: [u32] = [],
 ) -> PrewarmResult fails { AotCacheError } {
     validate_name_component(name)?
     validate_prewarm_opts(opts, eff_jit)?
@@ -3654,7 +3768,7 @@ priv fn prewarm_spans_seq(
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_seq(data, spans, ro_spans, data_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
+        let batches = compile_wave_seq(data, spans, ro_spans, data_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), vol_ranges, vol_access, wave_items.view_of(), wave_hints.view_of())
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -3679,6 +3793,8 @@ priv fn prewarm_spans_par(
     pdata_chained: u64,
     opts: PrewarmOptions,
     is_pe: bool = false,
+    vol_ranges: [(u32, u32)] = [],
+    vol_access: [u32] = [],
 ) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
     validate_name_component(name)?
     validate_prewarm_opts(opts, eff_jit)?
@@ -3700,7 +3816,7 @@ priv fn prewarm_spans_par(
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_par(data, spans, ro_spans, data_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
+        let batches = compile_wave_par(data, spans, ro_spans, data_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), vol_ranges, vol_access, wave_items.view_of(), wave_hints.view_of(), workers)
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -4413,6 +4529,8 @@ priv struct PreparedPe {
     seeds: Vec<SeedRoot>
     pdata_functions: u64
     pdata_chained: u64
+    vol_ranges: Vec<(u32, u32)>
+    vol_access: Vec<u32>
 }
 
 priv fn prepare_pe(
@@ -4508,6 +4626,22 @@ priv fn prepare_pe(
         seeds.push(SeedRoot { va, source: .Explicit })
     }
 
+    let vol_ranges: Vec<(u32, u32)> = []
+    let vol_access: Vec<u32> = []
+    if eff_jit.volatile_meta && eff_jit.tso {
+        let vm_opt: Option<pe_image.VolatileMetadata> = match (try pe.volatile_metadata_at_base(base_va)) {
+            .Ok(opt) => opt
+            .Err(_) => .None
+        }
+        if vm_opt is .Some(vm) {
+            vol_ranges.reserve(vm.ranges.len())
+            for r in vm.ranges {
+                vol_ranges.push((r.start_rva, r.end_rva))
+            }
+            vol_access = move vm.access_rvas
+        }
+    }
+
     PreparedPe {
         base_va
         pref_base
@@ -4521,6 +4655,8 @@ priv fn prepare_pe(
         seeds: move seeds
         pdata_functions
         pdata_chained
+        vol_ranges: move vol_ranges
+        vol_access: move vol_access
     }
 }
 
@@ -4557,6 +4693,8 @@ pub fn prewarm_pe(
         prep.pdata_chained,
         opts,
         true,
+        prep.vol_ranges.view_of(),
+        prep.vol_access.view_of(),
     )?
 }
 
@@ -4587,6 +4725,8 @@ pub fn prewarm_pe_parallel(
         prep.pdata_chained,
         opts,
         true,
+        prep.vol_ranges.view_of(),
+        prep.vol_access.view_of(),
     )?
 }
 

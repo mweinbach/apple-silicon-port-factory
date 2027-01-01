@@ -76,6 +76,11 @@ pub struct ComputePipeline {
     pub reflection: Option<shader_types.ShaderReflection>
     pub cache_key: shader_types.Hash128
     pub support_icb: bool = false
+    pub reads_tex: bool = true
+    pub writes_tex: bool = true
+    pub reads_buf: bool = true
+    pub writes_buf: bool = true
+    pub access_plan: shader_types.StageAccessPlan = shader_types.StageAccessPlan.unknown()
 }
 
 priv fn validate_threadgroup_dims(tg: [u32; 3]) -> u32 fails { PipelineError } {
@@ -413,6 +418,13 @@ priv fn finalize_compute(prep: PreparedCompute, pso: port_metal4.ComputePipeline
         reflection: prep.stage.reflection.clone()
         cache_key: prep.key
         support_icb: prep.opts.support_icb == port_metal4.ICB_SUPPORT_ENABLED
+        reads_tex: (prep.stage.reads_srv_tex ?? true) || (prep.stage.reads_uav_tex ?? true)
+        writes_tex: prep.stage.writes_uav_tex ?? true
+        reads_buf: (prep.stage.reads_srv_buf ?? true)
+            || (prep.stage.reads_uav_buf ?? true)
+            || (prep.stage.reads_cbv_buf ?? true)
+        writes_buf: prep.stage.writes_uav_buf ?? true
+        access_plan: prep.stage.access_plan.clone()
     }
 }
 
@@ -777,6 +789,11 @@ pub fn ComputePipeline.clone_retained(p: ComputePipeline) -> ComputePipeline nee
         reflection: p.reflection.clone()
         cache_key: p.cache_key
         support_icb: p.support_icb
+        reads_tex: p.reads_tex
+        writes_tex: p.writes_tex
+        reads_buf: p.reads_buf
+        writes_buf: p.writes_buf
+        access_plan: p.access_plan.clone()
     }
 }
 

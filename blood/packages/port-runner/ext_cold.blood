@@ -59,6 +59,19 @@ priv struct ExtColdStates {
     d11_initialized: std.sync.Atomic<u32>
     d10_initialized: std.sync.Atomic<u32>
     d3d12_trace_enabled: std.sync.Atomic<u32>
+    d3d_cs_ctx: std.sync.Atomic<u64>
+    upscaler_hw_caps: std.sync.Atomic<u32>
+    present_qos_promoted: std.sync.Atomic<u32>
+    cached_bb_sc_va: std.sync.Atomic<u64>
+    cached_bb_idx: std.sync.Atomic<u32>
+    cached_vram_seq: std.sync.Atomic<u64>
+    cached_vram_adp_va: std.sync.Atomic<u64>
+    cached_vram_ns: std.sync.Atomic<u64>
+    cached_vram_budget: std.sync.Atomic<u64>
+    cached_vram_usage: std.sync.Atomic<u64>
+    cached_vram_avail: std.sync.Atomic<u64>
+    cached_vram_resv: std.sync.Atomic<u64>
+    cached_vram_unified: std.sync.Atomic<u32>
 }
 
 priv linear struct ExtHandle {
@@ -110,6 +123,19 @@ priv fn new_ext_cold_states() -> ExtColdStates needs { port_guest_mem.GuestMemSy
         d11_initialized: std.sync.Atomic.new(0u32)
         d10_initialized: std.sync.Atomic.new(0u32)
         d3d12_trace_enabled: std.sync.Atomic.new(0u32)
+        d3d_cs_ctx: std.sync.Atomic.new(0u64)
+        upscaler_hw_caps: std.sync.Atomic.new(0u32)
+        present_qos_promoted: std.sync.Atomic.new(0u32)
+        cached_bb_sc_va: std.sync.Atomic.new(0u64)
+        cached_bb_idx: std.sync.Atomic.new(0u32)
+        cached_vram_seq: std.sync.Atomic.new(0u64)
+        cached_vram_adp_va: std.sync.Atomic.new(0u64)
+        cached_vram_ns: std.sync.Atomic.new(0u64)
+        cached_vram_budget: std.sync.Atomic.new(0u64)
+        cached_vram_usage: std.sync.Atomic.new(0u64)
+        cached_vram_avail: std.sync.Atomic.new(0u64)
+        cached_vram_resv: std.sync.Atomic.new(0u64)
+        cached_vram_unified: std.sync.Atomic.new(0u32)
     }
 }
 
@@ -122,6 +148,11 @@ priv fn close_ext_cold_states(move c: ExtColdStates) {
         ngx_host, ngx_present_pending: _, ngx_present_epoch: _, stage_cache,
         d3dx_vfs_gen: _, gpu_vendor_vfs_gen: _, d3dcompiler_vfs_gen: _,
         d11_initialized: _, d10_initialized: _, d3d12_trace_enabled: _,
+        d3d_cs_ctx: _, upscaler_hw_caps: _,
+        present_qos_promoted: _, cached_bb_sc_va: _, cached_bb_idx: _,
+        cached_vram_seq: _, cached_vram_adp_va: _, cached_vram_ns: _,
+        cached_vram_budget: _, cached_vram_usage: _, cached_vram_avail: _, cached_vram_resv: _,
+        cached_vram_unified: _,
     } = c
     std.sync.Shared.release_mutex(move stage_cache)
     let _ = std.sync.Mutex.into_inner(move ngx_host)
@@ -229,16 +260,28 @@ priv fn bump_ext_ngx_present_epoch(ext: ExtHandle) {
     std.sync.Shared.with(ext.inner) { ex => let _ = ex.ngx_present_epoch.fetch_add(1u32, .Release) }
 }
 
-priv fn mark_ext_dlss_cubin_retired(ext: ExtHandle) {
-    std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin_has_retired.store(1u32, .Release) }
+priv fn mark_ext_dlss_cubin_retired(ext: ExtHandle) needs { port_guest_mem.GuestMemSys } {
+    let ctx = std.sync.Shared.with(ext.inner) { ex =>
+        ex.dlss_cubin_has_retired.store(1u32, .Release)
+        ex.d3d_cs_ctx.load(.Acquire)
+    }
+    if ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(ctx, 4u32, 1u32)
+    }
 }
 
 priv fn has_ext_dlss_cubin_retired(ext: ExtHandle) -> bool {
     std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin_has_retired.load(.Acquire) != 0u32 }
 }
 
-priv fn clear_ext_dlss_cubin_retired(ext: ExtHandle) {
-    std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin_has_retired.store(0u32, .Release) }
+priv fn clear_ext_dlss_cubin_retired(ext: ExtHandle) needs { port_guest_mem.GuestMemSys } {
+    let ctx = std.sync.Shared.with(ext.inner) { ex =>
+        ex.dlss_cubin_has_retired.store(0u32, .Release)
+        ex.d3d_cs_ctx.load(.Acquire)
+    }
+    if ctx != 0u64 {
+        port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(ctx, 4u32, 0u32)
+    }
 }
 
 /// Apply resolved `DlssEnvConfig` (`CLI > env > manifest > defaults`) to `ext`.
@@ -339,6 +382,25 @@ priv fn destroy_ext_cold_states(
     std.sync.Shared.with(ext.inner) { e => destroy_ext_cold_inner(e, is_timeout) }
 }
 
+/// Drain all previously queued async D3D12 command-list calls before touching
+/// `ext.d3d12` synchronously. Must be called strictly outside `ext.d3d12.mu`.
+priv fn flush_d3d_cs(ext: ExtHandle) needs { port_guest_mem.GuestMemSys } {
+    let ctx = std.sync.Shared.with(ext.inner) { ex => ex.d3d_cs_ctx.load(.Acquire) }
+    if ctx == 0u64 {
+        return
+    }
+    let target: u64 = 0u64
+    if port_guest_mem.GuestMemSys.d3d_cs_flush_begin(ctx, mut target) != 0i32 {
+        return
+    }
+    defer port_guest_mem.GuestMemSys.d3d_cs_flush_end(ctx)
+    loop {
+        if port_guest_mem.GuestMemSys.d3d_cs_flush_wait(ctx, target) != 0i32 {
+            return
+        }
+    }
+}
+
 priv fn destroy_ext_cold_inner(
     e: ExtColdStates,
     is_timeout: bool,
@@ -403,15 +465,23 @@ priv fn destroy_ext_cold_inner(
                             e.dlss_cubin.with { mut dc => destroy_dlss_cubin_state(mut dc, mut be.dev) }
                             has_dlss_cubin = false
                         }
+                        e.cached_bb_sc_va.store(0u64, .Release)
+                        e.cached_vram_adp_va.store(0u64, .Release)
                         dxgi_st.destroy_with_device(mut be.dev)
                         d3d12_st.backend.push(move be)
                     } else {
+                        e.cached_bb_sc_va.store(0u64, .Release)
+                        e.cached_vram_adp_va.store(0u64, .Release)
                         dxgi_st.destroy()
                     }
                     let _ = (try d3d12_st.close_trace()).is_ok()
                     d3d12_st.destroy()
                 }
-                .None => dxgi_st.destroy()
+                .None => {
+                    e.cached_bb_sc_va.store(0u64, .Release)
+                    e.cached_vram_adp_va.store(0u64, .Release)
+                    dxgi_st.destroy()
+                }
             }
             .None => if move d3d12_opt is .Some(d3d12_st) {
                 for i in 0u64..ngx_td.d3d12_com_vas.len() {

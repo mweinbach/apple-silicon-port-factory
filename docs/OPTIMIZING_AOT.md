@@ -82,8 +82,10 @@ recorded fallback. The application can print its PASS marker before the
 coverage check fails. Keep the exit status and boot report with the marker.
 
 Complete offline PE prewarm (`--aot-max-blocks 0`) adds native restart entries
-at memory instructions and their successors. This costs more disk space and
-prewarm time. A bounded block budget retains the original discovery order.
+at memory instructions and their successors when `PORT_AOT_STRICT=fail` or
+`PORT_AOT_EXCEPTION_ENTRIES=1` is set (default off otherwise to avoid 3–4×
+code bloat on large binaries; `PORT_AOT_EXCEPTION_ENTRIES=0` disables them).
+A bounded block budget retains the original discovery order.
 Handler roots include validated MinGW landing pads and explicit continuations
 after illegal instructions. Rewarm old images after changing the compiler digest.
 
@@ -163,6 +165,37 @@ Full verification and reporting add overhead. Collect performance measurements i
 runs with the same code-generation settings. Use a different cache directory for the control
 and set `PORT_AOT_OPT`, `PORT_JIT_OPT` and both interpreter settings to zero. Measure the two interpreter settings
 independently on workloads with substantial interpreter use.
+
+## Train the Blood disk cache on missed entry points
+
+On macOS, use a writable, private disk cache with the same runner, guest images and
+code-generation options for every step. Replace `--pe "$exe"` with your usual manifest,
+game directory and virtual drive arguments when needed. Prewarm DLLs that are loaded
+dynamically as separate inputs when they are absent from the initial module list.
+
+```sh
+runner=out/port-runner
+export PORT_AOT_DIR="$PWD/out/aot-training"
+"$runner" --pe "$exe" --prewarm-aot
+PORT_AOT=2 PORT_AOT_STRICT=report "$runner" --pe "$exe" --aot-only --report-json training.json
+# Exit normally to flush pending hits. Repeat the prewarm with the new entry points.
+"$runner" --pe "$exe" --prewarm-aot
+PORT_AOT=1 PORT_AOT_STRICT=report "$runner" --pe "$exe" --aot-only --report-json replay.json
+```
+
+The background tracker collects block lookup misses from loaded disk modules by
+image hash and module-relative RVA. The per-thread site collector and pending
+profile are bounded. Background ticks and clean shutdown merge the counts into
+`profile/*.tsv`. The next prewarm reads these entry points, including sites beyond
+the boot report’s top 16. A bailout or trap needs a different fix because that
+block already had native code. Read-only sessions and ordinary cache loads do
+not write these training samples.
+
+Check the execution mode, loaded blocks, AOT misses, runtime compilation count,
+runtime JIT instructions and interpreter fallback instructions in each report.
+Use `--aot-only` to exclude runtime JIT. Interpreter fallback is still possible.
+Use strict failure mode for a zero-fallback gate. A rounded coverage percentage
+alone cannot prove that every guest instruction ran from the cache.
 
 ## Build a signed macOS runner and train it on missed entries
 

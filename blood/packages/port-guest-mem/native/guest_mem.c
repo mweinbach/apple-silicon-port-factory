@@ -213,6 +213,14 @@ void aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len) {
     memmove((void *)(uintptr_t)dst_addr, src, (size_t)len);
 }
 
+uint64_t aspf_mem_slice_ptr(const uint8_t *src) {
+    return (uint64_t)(uintptr_t)src;
+}
+
+uint64_t aspf_mem_slice_ptr_u64(const uint64_t *src) {
+    return (uint64_t)(uintptr_t)src;
+}
+
 void aspf_mem_write_stderr(const uint8_t *src, uint64_t len) {
     if (len == 0 || src == NULL) {
         return;
@@ -2193,6 +2201,10 @@ uint64_t aspf_thr_self_id(void) {
 #endif
 }
 
+void aspf_thr_yield(void) {
+    (void)sched_yield();
+}
+
 // ---------------------------------------------------------------------------
 // 6. Bridge trampoline dispatch slot (loaded by arm64_trampoline.S)
 // ---------------------------------------------------------------------------
@@ -2975,6 +2987,133 @@ void aspf_sig_with_trap_frame(
     }
     _Alignas(16) uint8_t frame[512];
     cb((uint64_t)(uintptr_t)frame, (uint64_t)(uintptr_t)io, trap_thunk, jit_thunk);
+}
+
+typedef struct {
+    uint64_t trap_addr;
+    uint64_t prev_trap;
+    uint64_t *tls_slot;
+    uint64_t code_addr;
+    uint64_t cpu_addr;
+    uint64_t result;
+    uint32_t arm_mode;
+} aspf_fast_jit_pkt_t;
+
+static void aspf_fast_jit_thunk(uint64_t arg) {
+    aspf_fast_jit_pkt_t *p = (aspf_fast_jit_pkt_t *)(uintptr_t)arg;
+    uint8_t *t = (uint8_t *)(uintptr_t)p->trap_addr;
+    uint64_t *tls_slot = p->tls_slot;
+    atomic_store_explicit((_Atomic uint32_t *)(t + 0x110u), p->arm_mode, memory_order_relaxed);
+    atomic_signal_fence(memory_order_seq_cst);
+    *tls_slot = p->trap_addr;
+    atomic_signal_fence(memory_order_seq_cst);
+    uint64_t (*fn)(uint64_t) = NULL;
+    uintptr_t raw = (uintptr_t)p->code_addr;
+    memcpy(&fn, &raw, sizeof(fn));
+    uint64_t rv = fn(p->cpu_addr);
+    atomic_signal_fence(memory_order_seq_cst);
+    *tls_slot = p->prev_trap;
+    atomic_signal_fence(memory_order_seq_cst);
+    atomic_store_explicit((_Atomic uint32_t *)(t + 0x110u), 0u, memory_order_relaxed);
+    p->result = rv;
+}
+
+int32_t aspf_sig_call_jit_fast(
+    uint64_t trap_addr,
+    uint64_t sig_mask,
+    uint64_t code_addr,
+    uint64_t cpu_addr,
+    uint64_t regs_out,
+    uint64_t xmm_out,
+    uint64_t *io_out
+) {
+    if (io_out == NULL) {
+        return 3;
+    }
+    if (trap_addr == 0u || code_addr == 0u) {
+        io_out[0] = 1u;
+        return 3;
+    }
+    if ((trap_addr & 15u) != 0u || (regs_out & 7u) != 0u || (xmm_out & 15u) != 0u) {
+        io_out[0] = 2u;
+        return 3;
+    }
+    if (trap_addr > UINT64_MAX - 0x170u
+        || (regs_out != 0u && regs_out > UINT64_MAX - 272u)
+        || (xmm_out != 0u && xmm_out > UINT64_MAX - 256u))
+    {
+        io_out[0] = 4u;
+        return 3;
+    }
+    uint64_t life = atomic_load_explicit(&g_global_slots[13], memory_order_acquire);
+    if ((life & (1ull | sig_mask)) != sig_mask) {
+        io_out[0] = 5u;
+        return 3;
+    }
+    uint64_t *tls_slot = &g_tls_fast[12];
+    uint64_t prev_trap = *tls_slot;
+    if (__builtin_expect(prev_trap != 0u, 0)) {
+        uint64_t cur = prev_trap;
+        for (uint32_t depth = 0u; cur != 0u; ++depth) {
+            if (cur == trap_addr) {
+                io_out[0] = 6u;
+                return 3;
+            }
+            if ((cur & 15u) != 0u || depth >= 1024u) {
+                io_out[0] = 7u;
+                return 3;
+            }
+            uint64_t next = 0u;
+            memcpy(&next, (const uint8_t *)(uintptr_t)cur + 0x100u, sizeof(next));
+            cur = next;
+        }
+    }
+    uint8_t *t = (uint8_t *)(uintptr_t)trap_addr;
+    *(uint64_t *)(t + 0x100u) = prev_trap;
+    *(uint64_t *)(t + 0x108u) = sig_mask;
+    *(uint64_t *)(t + 0x160u) = regs_out;
+    *(uint64_t *)(t + 0x168u) = xmm_out;
+    atomic_store_explicit((_Atomic uint32_t *)(t + 0x110u), 0u, memory_order_relaxed);
+    atomic_store_explicit((_Atomic uint32_t *)(t + 0x114u), 0u, memory_order_relaxed);
+    aspf_fast_jit_pkt_t pkt;
+    pkt.trap_addr = trap_addr;
+    pkt.prev_trap = prev_trap;
+    pkt.tls_slot = tls_slot;
+    pkt.code_addr = code_addr;
+    pkt.cpu_addr = cpu_addr;
+    pkt.result = 0u;
+    pkt.arm_mode = (regs_out != 0u || xmm_out != 0u) ? 3u : 1u;
+    uint64_t landed = aspf_asm_anchor_enter(
+        (aspf_anchor_t *)(uintptr_t)trap_addr,
+        aspf_fast_jit_thunk,
+        (uint64_t)(uintptr_t)&pkt
+    );
+    if (__builtin_expect(landed == 0u, 1)) {
+        io_out[0] = pkt.result;
+        return 1;
+    }
+    aspf_mem_release_held_atomic_stripes();
+    atomic_store_explicit((_Atomic uint32_t *)(t + 0x110u), 0u, memory_order_release);
+    g_tls_fast[12] = prev_trap;
+    uint32_t valid = atomic_load_explicit((_Atomic uint32_t *)(t + 0x114u), memory_order_acquire);
+    if (valid != 1u || landed != 0x50534947464C5431ULL) {
+        io_out[0] = 8u;
+        io_out[1] = landed;
+        return 3;
+    }
+    uint32_t fsig = 0u, fesr = 0u, fkind = 0u;
+    uint64_t faddr = 0u, fpc = 0u;
+    memcpy(&fsig, t + 0x118u, sizeof(fsig));
+    memcpy(&fesr, t + 0x11Cu, sizeof(fesr));
+    memcpy(&fkind, t + 0x124u, sizeof(fkind));
+    memcpy(&faddr, t + 0x128u, sizeof(faddr));
+    memcpy(&fpc, t + 0x130u, sizeof(fpc));
+    io_out[0] = (uint64_t)fsig;
+    io_out[1] = faddr;
+    io_out[2] = (uint64_t)fesr;
+    io_out[3] = fpc;
+    io_out[4] = (uint64_t)fkind;
+    return 2;
 }
 
 int32_t aspf_sig_raise(int32_t sig) {

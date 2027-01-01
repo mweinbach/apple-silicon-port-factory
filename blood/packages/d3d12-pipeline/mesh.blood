@@ -190,6 +190,12 @@ pub struct MeshPipeline {
     pub ms_reflection: Option<shader_types.ShaderReflection> = .None
     pub ps_reflection: Option<shader_types.ShaderReflection> = .None
     pub support_icb: bool = false
+    pub uses_uav: bool = true
+    pub writes_uav_tex: bool = true
+    pub writes_uav_buf: bool = true
+    pub pre_raster_reads_srv_tex: bool = true
+    pub pre_raster_reads_srv_buf: bool = true
+    pub pre_raster_reads_vb_cbv: bool = true
 }
 
 /// Translate `d.depth_stencil` into a Metal `DepthStencilDesc` (disabled when
@@ -363,7 +369,7 @@ priv fn build_prepared_mesh(
     move ms_stage: CompiledStage,
     move ps_stage: Option<CompiledStage>,
     pso_key: shader_types.Hash128,
-) -> PreparedMesh {
+) -> PreparedMesh needs { port_metal4.Metal4Ffi } {
     ms_stage.reflection = merge_stage_reflection(move ms_stage.reflection, desc.ms_reflection)
     as_stage = match move as_stage {
         .Some(st) => {
@@ -375,7 +381,24 @@ priv fn build_prepared_mesh(
     ps_stage = match move ps_stage {
         .Some(st) => {
             st.reflection = merge_stage_reflection(move st.reflection, desc.ps_reflection)
-            .Some(move st)
+            let elide = match desc.pixel {
+                .Some(ps_src) => can_elide_null_fragment(
+                    ps_src,
+                    st,
+                    vm.blend,
+                    desc.rtv_formats.view_of(),
+                    vm.sample_count,
+                    desc.sample_mask,
+                    desc.compile_opts,
+                )
+                .None => false
+            }
+            if elide {
+                port_metal4.release(st.lib.handle())
+                .None
+            } else {
+                .Some(move st)
+            }
         }
         .None => .None
     }
@@ -403,10 +426,24 @@ priv fn build_prepared_mesh(
     opts.req_mesh_tg_x = resolved_mesh_tg[0]
     opts.req_mesh_tg_y = resolved_mesh_tg[1]
     opts.req_mesh_tg_z = resolved_mesh_tg[2]
+    let mesh_tg_total = resolved_mesh_tg[0].to_u64() * resolved_mesh_tg[1].to_u64() * resolved_mesh_tg[2].to_u64()
+    if mesh_tg_total > 0u64 && mesh_tg_total <= 1024u64 {
+        opts.max_total_threads_per_mesh_tg = mesh_tg_total.to_u32()
+        if (mesh_tg_total % 32u64) == 0u64 {
+            opts.flags |= port_metal4.MESH_PSO_FLAG_MESH_TG_MULT_EXEC_WIDTH
+        }
+    }
     if as_stage.is_some() {
         opts.req_object_tg_x = resolved_obj_tg[0]
         opts.req_object_tg_y = resolved_obj_tg[1]
         opts.req_object_tg_z = resolved_obj_tg[2]
+        let obj_tg_total = resolved_obj_tg[0].to_u64() * resolved_obj_tg[1].to_u64() * resolved_obj_tg[2].to_u64()
+        if obj_tg_total > 0u64 && obj_tg_total <= 1024u64 {
+            opts.max_total_threads_per_object_tg = obj_tg_total.to_u32()
+            if (obj_tg_total % 32u64) == 0u64 {
+                opts.flags |= port_metal4.MESH_PSO_FLAG_OBJECT_TG_MULT_EXEC_WIDTH
+            }
+        }
     }
     if !desc.linking.object.is_null() { opts.flags |= port_metal4.MESH_PSO_FLAG_SUPPORT_OBJECT_BINARY_LINK }
     if !desc.linking.mesh.is_null() { opts.flags |= port_metal4.MESH_PSO_FLAG_SUPPORT_MESH_BINARY_LINK }
@@ -589,6 +626,48 @@ priv fn finalize_mesh(
         ms_reflection: prep.ms_stage.reflection.clone()
         ps_reflection: ps_refl
         support_icb: prep.opts.support_icb == port_metal4.ICB_SUPPORT_ENABLED
+        uses_uav: stage_uses_uav(prep.ms_stage.uses_uav, prep.slot_plan)
+            || match prep.as_stage {
+                .Some(as_s) => stage_uses_uav(as_s.uses_uav, prep.slot_plan)
+                .None => false
+            }
+            || match prep.ps_stage {
+                .Some(ps_s) => stage_uses_uav(ps_s.uses_uav, prep.slot_plan)
+                .None => false
+            }
+        writes_uav_tex: stage_uses_uav(prep.ms_stage.writes_uav_tex, prep.slot_plan)
+            || match prep.as_stage {
+                .Some(as_s) => stage_uses_uav(as_s.writes_uav_tex, prep.slot_plan)
+                .None => false
+            }
+            || match prep.ps_stage {
+                .Some(ps_s) => stage_uses_uav(ps_s.writes_uav_tex, prep.slot_plan)
+                .None => false
+            }
+        writes_uav_buf: stage_uses_uav(prep.ms_stage.writes_uav_buf, prep.slot_plan)
+            || match prep.as_stage {
+                .Some(as_s) => stage_uses_uav(as_s.writes_uav_buf, prep.slot_plan)
+                .None => false
+            }
+            || match prep.ps_stage {
+                .Some(ps_s) => stage_uses_uav(ps_s.writes_uav_buf, prep.slot_plan)
+                .None => false
+            }
+        pre_raster_reads_srv_tex: (prep.ms_stage.reads_srv_tex ?? true)
+            || match prep.as_stage {
+                .Some(as_s) => as_s.reads_srv_tex ?? true
+                .None => false
+            }
+        pre_raster_reads_srv_buf: (prep.ms_stage.reads_srv_buf ?? true)
+            || match prep.as_stage {
+                .Some(as_s) => as_s.reads_srv_buf ?? true
+                .None => false
+            }
+        pre_raster_reads_vb_cbv: (prep.ms_stage.reads_cbv_buf ?? true)
+            || match prep.as_stage {
+                .Some(as_s) => as_s.reads_cbv_buf ?? true
+                .None => false
+            }
     }
 }
 
@@ -727,6 +806,12 @@ pub fn MeshPipeline.clone_retained(p: MeshPipeline) -> MeshPipeline needs { port
         ms_reflection: p.ms_reflection.clone()
         ps_reflection: p.ps_reflection.clone()
         support_icb: p.support_icb
+        uses_uav: p.uses_uav
+        writes_uav_tex: p.writes_uav_tex
+        writes_uav_buf: p.writes_uav_buf
+        pre_raster_reads_srv_tex: p.pre_raster_reads_srv_tex
+        pre_raster_reads_srv_buf: p.pre_raster_reads_srv_buf
+        pre_raster_reads_vb_cbv: p.pre_raster_reads_vb_cbv
     }
 }
 

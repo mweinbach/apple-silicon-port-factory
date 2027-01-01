@@ -396,12 +396,10 @@ pub fn D3d12Device.swapchain_present_with_min_duration(
     if id.generation == 0 || i >= dev.swapchains.slots.len() || dev.swapchains.slots[i].generation != id.generation {
         fail .StaleHandle { kind: "SwapchainId", raw: id.to_raw() }
     }
-    let .Some(sc) = std.mem.replace(mut dev.swapchains.slots[i].value, .None) else {
+    if dev.swapchains.slots[i].value.is_empty() {
         fail .StaleHandle { kind: "SwapchainId", raw: id.to_raw() }
     }
-    let out = try sc.present_with_min_duration(sync_interval, flags, min_duration_override)
-    dev.swapchains.slots[i].value = .Some(move sc)
-    match out { .Ok(_) => {}, .Err(e) => fail e }
+    dev.swapchains.slots[i].value[0].present_with_min_duration(sync_interval, flags, min_duration_override)?
 }
 
 test "resolve_present_min_duration and display_sync threshold" {

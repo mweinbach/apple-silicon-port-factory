@@ -658,6 +658,205 @@ priv fn verify_after_pass(
 /// hint passes are skipped while mandatory soundness checks (IR verification,
 /// live-`undef` PHI guard/refinement & safety, inline root-constant bounds and
 /// root-buffer lane scalarization, and compute/fragment convergence) still run.
+// Disabled: promoting dynamically indexed private allocas (e.g. `[36 x i32]`)
+// into `threadgroup` memory consumes 9-14 KiB/TG, cuts occupancy, and doubles
+// register spills on Apple Silicon compared to keeping private allocas in
+// thread address space (where LLVM can SROA/schedule them).
+priv const MAX_TG_LOCAL_BYTES: u64 = 0u64
+
+priv fn opt_const_ptr_byte_offset(
+    shader: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    ptr: u64,
+    base: u64,
+    depth: u32,
+) -> Option<u32> {
+    if ptr == base {
+        return .Some(0u32)
+    }
+    if depth == 0u32 || ptr >= defs.len() {
+        return .None
+    }
+    if ptr < shader.values.len() {
+        if shader.values[ptr].data is .Address { base: b, bytes } {
+            if b == base {
+                return .Some(bytes)
+            }
+            return .None
+        }
+    }
+    let .Some((bi, ii)) = defs[ptr] else { return .None }
+    let inst = shader.blocks[bi].code[ii]
+    match inst.op {
+        .Memory(.Bitcast) if !inst.args.is_empty() => {
+            opt_const_ptr_byte_offset(shader, defs, inst.args[0], base, depth - 1u32)
+        }
+        .Memory(.Offset { bytes, strides }) if !inst.args.is_empty() => {
+            let .Some(cur) = opt_const_ptr_byte_offset(shader, defs, inst.args[0], base, depth - 1u32) else {
+                return .None
+            }
+            let acc = cur.to_u64() + bytes.to_u64()
+            if acc > std.u32.MAX.to_u64() {
+                return .None
+            }
+            for k in 0u64..strides.len() {
+                if 1u64 + k >= inst.args.len() {
+                    return .None
+                }
+                let .Ok(idx) = try shader.uint(inst.args[1u64 + k]) else { return .None }
+                let prod = idx.to_u64() * strides[k].to_u64()
+                acc += prod
+                if acc > std.u32.MAX.to_u64() {
+                    return .None
+                }
+            }
+            .Some(acc.to_u32())
+        }
+        _ => .None
+    }
+}
+
+priv fn plan_compat_locals(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    mut hints: dxil_bind.OptHints,
+) {
+    if plan.memory.local_words.is_empty() || shader.disable_optimizations {
+        return
+    }
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(shader.values.len())
+    for _ in 0u64..shader.values.len() {
+        defs.push(.None)
+    }
+    for bi in 0u64..shader.blocks.len() {
+        let code = shader.blocks[bi].code
+        for ii in 0u64..code.len() {
+            if code[ii].result is .Some(rid) && rid < defs.len() {
+                defs[rid] = .Some((bi, ii))
+            }
+        }
+    }
+    // 1. Promote 2..=4-word private allocas with constant-offset stores and at
+    //    least one dynamic load into scalar registers with branchless select trees.
+    // 2. Collect remaining dynamically indexed private allocas in compute shaders
+    //    for interleaved threadgroup SRAM promotion within 16 KiB.
+    let tg_threads: u32 = if is_compute_shader(shader) {
+        match plan.reflection.info {
+            .Compute { threadgroup_size } => {
+                let prod = threadgroup_size[0].to_u64()
+                    * threadgroup_size[1].to_u64()
+                    * threadgroup_size[2].to_u64()
+                if prod >= 1u64 && prod <= 256u64 { prod.to_u32() } else { 0u32 }
+            }
+            _ => 0u32
+        }
+    } else {
+        0u32
+    }
+    let tg_cands: Vec<(u64, u32, u64)> = []
+    for id in plan.memory.local_words.keys_view() {
+        let .Some(w) = plan.memory.local_words.get_cloned(id) else { continue }
+        if w < 2u32
+            || hints.omitted_values.contains(id)
+            || plan.memory.atomics.contains(id)
+            || plan.memory.half_allocs.contains(id)
+        {
+            continue
+        }
+        let ok = true
+        let all_stores_const = true
+        let has_dyn_load = false
+        let has_dyn_store = false
+        let uses: u64 = 0u64
+        for blk in shader.blocks {
+            if !ok { break }
+            for inst in blk.code {
+                for aid in inst.args {
+                    if plan.memory.origin_of(aid) == .Some(id) {
+                        let allowed = match inst.op {
+                            .Memory(.Alloca { .. })
+                            | .Memory(.Offset { .. })
+                            | .Memory(.Bitcast)
+                            | .Memory(.Lifetime)
+                            | .Memory(.Load)
+                            | .Memory(.Store)
+                            | .Phi(_)
+                            | .Select => true
+                            _ => false
+                        }
+                        if !allowed {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                if !ok { break }
+                if inst.op is .Memory(.Store) && !inst.args.is_empty() {
+                    let ptr = inst.args[0]
+                    if plan.memory.origin_of(ptr) == .Some(id) {
+                        uses += 1u64
+                        let is_const = opt_const_ptr_byte_offset(shader, defs.view_of(), ptr, id, 16u32) is .Some(bytes)
+                            && (bytes % 4u32) == 0u32
+                            && (bytes >> 2u32) < w
+                        if !is_const {
+                            all_stores_const = false
+                            has_dyn_store = true
+                        }
+                    }
+                } else if inst.op is .Memory(.Load) && !inst.args.is_empty() {
+                    let ptr = inst.args[0]
+                    if plan.memory.origin_of(ptr) == .Some(id) {
+                        uses += 1u64
+                        let is_const = opt_const_ptr_byte_offset(shader, defs.view_of(), ptr, id, 16u32) is .Some(bytes)
+                            && (bytes % 4u32) == 0u32
+                            && (bytes >> 2u32) < w
+                        if !is_const {
+                            has_dyn_load = true
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue
+        }
+        if w <= 4u32 && all_stores_const && has_dyn_load {
+            hints.scalar_locals.insert(id, w)
+        } else if tg_threads > 0u32 && (has_dyn_load || has_dyn_store) {
+            tg_cands.push((id, w, uses))
+        }
+    }
+    if tg_threads == 0u32 || tg_cands.is_empty() {
+        return
+    }
+    let used_bytes = plan.memory.shared_bytes
+    if used_bytes >= MAX_TG_LOCAL_BYTES {
+        return
+    }
+    // Sort by (uses desc, words desc, id asc).
+    for i in 1u64..tg_cands.len() {
+        let cur = tg_cands[i]
+        let j = i
+        while j > 0u64 {
+            let prev = tg_cands[j - 1u64]
+            let better = cur.2 > prev.2
+                || (cur.2 == prev.2 && cur.1 > prev.1)
+                || (cur.2 == prev.2 && cur.1 == prev.1 && cur.0 < prev.0)
+            if !better { break }
+            tg_cands[j] = prev
+            j -= 1u64
+        }
+        tg_cands[j] = cur
+    }
+    for cand in tg_cands {
+        let need = cand.1.to_u64() * tg_threads.to_u64() * 4u64
+        if need > 0u64 && used_bytes + need <= MAX_TG_LOCAL_BYTES {
+            hints.tg_locals.insert(cand.0, cand.1)
+            used_bytes += need
+        }
+    }
+}
+
 pub fn optimize_shader(
     shader: dxil_parse.Shader,
     plan: dxil_bind.BindingPlan,
@@ -812,6 +1011,9 @@ pub fn optimize_shader(
             mut hints,
             mut stats,
         )?
+    }
+    if run_opt && cfg.profile == .Compat {
+        plan_compat_locals(cur_shader, cur_plan, mut hints)
     }
 
     hints.function_constants = passes.function_constants || cfg.function_constants

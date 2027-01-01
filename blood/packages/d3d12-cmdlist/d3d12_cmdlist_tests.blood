@@ -2246,8 +2246,9 @@ test "cs_implicit_uav_barrier defaults off, guards unbarriered dispatch pairs, e
         let b2 = rt.cmdlist_info(cmd)?.barrier_emit_count
         rt.resource_barrier(mut dev, cmd, [.Uav { resource: .None }])?
         let b_after_uav = rt.cmdlist_info(cmd)?.barrier_emit_count
-        // Global UAV barrier flushes both an intra-encoder compute barrier and a render->compute queue barrier.
-        assert b_after_uav == b2 + 2u64
+        // Global UAV barrier flushes an intra-encoder compute barrier (no render-stage
+        // UAV ran in this command list, so no render->compute queue barrier is emitted).
+        assert b_after_uav == b2 + 1u64
         assert !rt.cmdlists.slots[cmd.index()].value.enc.unbarriered_dispatch
         rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
         assert rt.cmdlist_info(cmd)?.barrier_emit_count == b_after_uav
@@ -2274,6 +2275,12 @@ test "cs_implicit_uav_barrier defaults off, guards unbarriered dispatch pairs, e
         let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
         try { dev.create_rtv(.Some(rt_tex), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
         rt.clear_render_target_view(dev, cmd, rtv_cpu, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        // Deferred RTV clear keeps the open compute encoder alive until flushed;
+        // transitioning `rt_tex` flushes the standalone clear pass and breaks the encoder.
+        assert rt.cmdlist_info(cmd)?.compute_encoder_count == 1u64
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.transition_all(
+            rt_tex, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE,
+        )])?
         rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
         assert rt.cmdlist_info(cmd)?.compute_encoder_count == 2u64
         let b_after_reopen = rt.cmdlist_info(cmd)?.barrier_emit_count
@@ -2471,6 +2478,7 @@ fragment float4 ps_bar(constant RootArgs &r [[buffer(2)]]) {
             dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, ds_desc, d3d12_resources.STATE_DEPTH_WRITE, .None, "d3d12-test-w35-ds")?
         } catch { e => fail CmdError.from_resource(e) }
         let (_, uav_va) = make_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "d3d12-test-w35-uav")?
+        let (probe_uav, _) = make_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "d3d12-test-w35-puav")?
         let (probe_a, _) = make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-test-w35-pa")?
         let (probe_b, _) = make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-test-w35-pb")?
         let (probe_c, _) = make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-test-w35-pc")?
@@ -2531,7 +2539,9 @@ fragment float4 ps_bar(constant RootArgs &r [[buffer(2)]]) {
         assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
         assert !rt.cmdlists.slots[ci].value.enc.pending_barrier.needs_render_pass_break
         assert (rt.cmdlists.slots[ci].value.enc.pending_barrier.after_stages & port_metal4.STAGE_FRAGMENT) != 0u64
-        assert (rt.cmdlists.slots[ci].value.enc.pending_barrier.before_stages & port_metal4.STAGE_FRAGMENT) != 0u64
+        // Render-stage UAV consumer ordering is deferred to `pending_render_uav_after`
+        // (and flushed on the next UAV-using draw) instead of stalling non-UAV passes.
+        assert (rt.cmdlists.slots[ci].value.enc.pending_render_uav_after & port_metal4.STAGE_FRAGMENT) != 0u64
 
         // Draw 3: blue in [0..6) at depth = 0.75, verifies UAV == magic.
         // Depth 0.25/0.50 from pass 1 must be preserved across the split so [0..4) stays red/green!
@@ -2554,9 +2564,17 @@ fragment float4 ps_bar(constant RootArgs &r [[buffer(2)]]) {
         assert direct_pb.before_stages == port_metal4.STAGE_FRAGMENT
 
         // 4. Mid-pass un-elided PIXEL_SHADER_RESOURCE -> INDEX_BUFFER transition
-        //    (probe_a is COMMON so state_matched == false) must break the pass.
+        //    (probe_a is COMMON so state_matched == false) stays inline via a queue
+        //    barrier (`keep_ruav_ro`, since both states are read-only and unbound
+        //    `probe_a` cannot be written by the open pass). An UNORDERED_ACCESS ->
+        //    INDEX_BUFFER transition on a buffer while the open pass writes buffer
+        //    UAVs (`had_ruav_wbuf`) must break the pass.
         rt.resource_barrier(mut dev, cmd, [
             ResourceBarrier.transition_all(probe_a, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_INDEX_BUFFER),
+        ])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .Render(_)
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(probe_uav, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_INDEX_BUFFER),
         ])?
         assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
         // Draw 4: yellow in [6..8).
@@ -2565,29 +2583,44 @@ fragment float4 ps_bar(constant RootArgs &r [[buffer(2)]]) {
         rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
         assert rt.cmdlist_info(cmd)?.render_pass_count == 3u64
 
-        // 5. Merged leftover test: step 2's UAV barrier kept compute-consumer
-        //    `b_c` pending with `STAGE_FRAGMENT` in `after_stages`, so merging
-        //    an un-elided INDEX_BUFFER -> PIXEL_SHADER_RESOURCE transition now
-        //    carries `STAGE_FRAGMENT -> STAGE_FRAGMENT` and must conservatively
-        //    break the render pass rather than calling barrierAfterEncoderStages.
+        // 5. Read-only INDEX_BUFFER -> PIXEL_SHADER_RESOURCE on `probe_c` stays
+        //    inline via `keep_ruav_ro`. Transitioning `probe_uav` back to
+        //    UNORDERED_ACCESS defers its render-UAV WAR break until a subsequent
+        //    UAV-buffer-writing draw (Draw 5), and a COMMON -> PIXEL_SHADER_RESOURCE
+        //    barrier breaks immediately when it merges with `STAGE_FRAGMENT`.
         rt.resource_barrier(mut dev, cmd, [
             ResourceBarrier.transition_all(probe_c, d3d12_resources.STATE_INDEX_BUFFER, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
         ])?
-        assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
-        // Draw 5: white in [8..10).
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .Render(_)
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(probe_uav, d3d12_resources.STATE_INDEX_BUFFER, d3d12_resources.STATE_UNORDERED_ACCESS),
+        ])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .Render(_)
+        assert (rt.cmdlists.slots[ci].value.enc.enc_pending_uav_write_break_mask & 2u8) != 0u8
+        // Draw 5: white in [8..10) — UAV-writing draw triggers the deferred WAR break into pass 4.
         rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 8, top: 0, right: 10, bottom: 2 }])?
         rt.set_graphics_root_32bit_constants(cmd, 0u32, [0u32, std.f32.to_bits(0.50f32), 0x00FF_FFFFu32, 0u32], 0u32)?
         rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
         assert rt.cmdlist_info(cmd)?.render_pass_count == 4u64
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(probe_c, d3d12_resources.STATE_COMMON, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+        ])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
 
         // 6. Replay log must have zero invalid render BarrierAfterEnc ops and must
-        //    record the valid V|O|M -> F intra-pass barrier from step 1.
+        //    record the valid V|O|M -> F render barrier emitted for step 1.
         let saw_valid_render_intra = false
         for op in rt.cmdlists.slots[ci].value.enc.replay.ops.view_of() {
             if op is .BarrierAfterEnc { is_compute: false, after, before, .. } {
                 assert (after & (std.u64.MAX ^ STAGE_MASK_RENDER_INTRA_AFTER)) == 0u64
                 assert (before & (std.u64.MAX ^ STAGE_MASK_RENDER_INTRA_BEFORE)) == 0u64
                 if after == STAGE_MASK_RENDER_INTRA_AFTER && before == port_metal4.STAGE_FRAGMENT {
+                    saw_valid_render_intra = true
+                }
+            } else if op is .BarrierAfterQueue { is_compute: false, after, before, .. } {
+                if (after & STAGE_MASK_RENDER_INTRA_AFTER) == STAGE_MASK_RENDER_INTRA_AFTER
+                    && (before & port_metal4.STAGE_FRAGMENT) != 0u64
+                {
                     saw_valid_render_intra = true
                 }
             }
@@ -2665,5 +2698,475 @@ fragment float4 ps_bar(constant RootArgs &r [[buffer(2)]]) {
         rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
         assert rt.cmdlist_info(cmd)?.render_pass_count == 1u64
         rt.close_command_list(dev, cmd)?
+    }
+}
+
+test "begin_ext_command_buffer splits prior CB, placed spans check byte overlap, and texture pre-raster SRV barrier defers" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let rt_flags = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        let tdesc = d3d12_resources.texture_2d_desc(28u32, 16u32, 16u32, 1u16, 1u16, 1u32, rt_flags)
+        let ai = try { dev.get_resource_allocation_info(tdesc)? } catch { e => fail CmdError.from_resource(e) }
+        let stride = ((ai.size_in_bytes + ai.alignment - 1u64) / ai.alignment) * ai.alignment
+        let heap = try {
+            dev.create_heap(d3d12_types.HeapDesc {
+                size_in_bytes: stride * 2u64
+                properties: d3d12_resources.heap_props_default()
+                alignment: ai.alignment
+                flags: 0u32
+            }, "r18-split-heap")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let tex_a = try { dev.create_placed_resource(heap, 0u64, tdesc, d3d12_resources.STATE_RENDER_TARGET, .None, "r18-a")? } catch { e => fail CmdError.from_resource(e) }
+        let tex_b = try { dev.create_placed_resource(heap, stride, tdesc, d3d12_resources.STATE_RENDER_TARGET, .None, "r18-b")? } catch { e => fail CmdError.from_resource(e) }
+        let tex_ov = try { dev.create_placed_resource(heap, 0u64, tdesc, d3d12_resources.STATE_RENDER_TARGET, .None, "r18-ov")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 2u32 }, "r18-rtv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let ra = try { dev.get_desc_heap(rtv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(tex_a), .None, ra)? } catch { e => fail CmdError.from_resource(e) }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "r18-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        let ci = cmd.index()
+
+        // 1. Disjoint vs overlapping placed-heap resources in the same heap.
+        let rtv_view = try { dev.read_target_view(ra)? } catch { e => fail CmdError.from_resource(e) }
+        rt.cmdlists.slots[ci].value.enc.open_rtvs.push(rtv_view)
+        assert resource_matches_open_attachment_kind(dev, rt.cmdlists.slots[ci].value.enc, tex_a) == 1u32
+        assert resource_matches_open_attachment_kind(dev, rt.cmdlists.slots[ci].value.enc, tex_b) == 0u32
+        assert resource_matches_open_attachment_kind(dev, rt.cmdlists.slots[ci].value.enc, tex_ov) == 2u32
+        rt.cmdlists.slots[ci].value.enc.open_rtvs.clear()
+
+        // 2. Texture RT -> PSR | NPSR defers STAGE_MASK_RENDER_PRE into pending_pre_srv_tex_after
+        //    and GENERIC_READ on a texture strips buffer-only VB/IB/indirect stage bits.
+        rt.cmdlists.slots[ci].value.enc.pending_pre_srv_tex_after = 0u64
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(
+                tex_b,
+                d3d12_resources.STATE_RENDER_TARGET,
+                d3d12_resources.STATE_PIXEL_SHADER_RESOURCE | d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+        ])?
+        assert (rt.cmdlists.slots[ci].value.enc.pending_barrier.before_stages & STAGE_MASK_RENDER_PRE) == 0u64
+        assert (rt.cmdlists.slots[ci].value.enc.pending_barrier.before_stages & port_metal4.STAGE_FRAGMENT) != 0u64
+        assert (rt.cmdlists.slots[ci].value.enc.pending_pre_srv_tex_after & port_metal4.STAGE_FRAGMENT) != 0u64
+        let tex_gr = d3d12_state_to_metal_stages_opts(d3d12_resources.STATE_GENERIC_READ, false, false, false, false)
+        assert (tex_gr & STAGE_MASK_RENDER_PRE) == 0u64
+
+        // 3. Prior work + begin_ext_command_buffer splits CB on the same allocator and submits cleanly.
+        rt.clear_render_target_view(dev, cmd, ra, [0.25f32, 0.5f32, 0.75f32, 1.0f32], [])?
+        let ext_cb = rt.begin_ext_command_buffer(dev, cmd)?
+        assert !ext_cb.is_null()
+        assert rt.cmdlists.slots[ci].value.pre_split_cbs.len() == 1u64
+        assert rt.cmdlists.slots[ci].value.enc.stat_cb_pre_split == 1u64
+        rt.finish_ext_command_buffer(cmd, [])?
+        rt.clear_render_target_view(dev, cmd, ra, [1.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        rt.close_command_list(dev, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        let _ = rt.queue_wait_idle_ms(dev, q, 5000u64)?
+    }
+}
+
+test "single-subresource target view cache reuses views across command list resets" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        let desc = d3d12_resources.texture_2d_desc(
+            28u32, 16u32, 16u32, 2u16, 3u16, 1u32,
+            d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET | d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+        let rid = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                desc, d3d12_resources.STATE_RENDER_TARGET, .None, "tv-cache-tex",
+            )?
+        } catch { e => fail CmdError.from_resource(e) }
+        let res = try { dev.get_resource(rid)? } catch { e => fail CmdError.from_resource(e) }
+        let .Some(base_tex) = res.mtl_texture() else {
+            assert false
+            return
+        }
+        let fmt = res.mtl_format()
+        let rraw = rid.to_raw()
+        let ci = cmd.index()
+        let v0 = get_or_create_single_target_view(mut rt.cmdlists.slots[ci].value, rraw, base_tex, fmt, port_metal4.TEXTURE_TYPE_2D, 1u32, 0u32)?
+        let v1 = get_or_create_single_target_view(mut rt.cmdlists.slots[ci].value, rraw, base_tex, fmt, port_metal4.TEXTURE_TYPE_2D, 1u32, 0u32)?
+        let v2 = get_or_create_single_target_view(mut rt.cmdlists.slots[ci].value, rraw, base_tex, fmt, port_metal4.TEXTURE_TYPE_2D, 1u32, 1u32)?
+        assert v0.handle().bits() == v1.handle().bits()
+        assert v0.handle().bits() != v2.handle().bits()
+        assert rt.cmdlists.slots[ci].value.enc.target_view_cache.len() == 2u64
+        rt.close_command_list(dev, cmd)?
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        let ci2 = cmd.index()
+        let v3 = get_or_create_single_target_view(mut rt.cmdlists.slots[ci2].value, rraw, base_tex, fmt, port_metal4.TEXTURE_TYPE_2D, 1u32, 0u32)?
+        assert v3.handle().bits() == v0.handle().bits()
+        assert rt.cmdlists.slots[ci2].value.enc.target_view_cache.len() == 2u64
+    }
+}
+
+test "per-resource blit span and deferred compute barrier tracking elide disjoint barriers" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        let bdesc = d3d12_resources.buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        let ba = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE, bdesc, d3d12_resources.STATE_COPY_SOURCE, .None, "ba")? } catch { e => fail CmdError.from_resource(e) }
+        let bb = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE, bdesc, d3d12_resources.STATE_COPY_DEST, .None, "bb")? } catch { e => fail CmdError.from_resource(e) }
+        let bc = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE, bdesc, d3d12_resources.STATE_COPY_DEST, .None, "bc")? } catch { e => fail CmdError.from_resource(e) }
+        let ci = cmd.index()
+        // Disjoint destination buffers and disjoint sub-ranges emit zero intra-encoder barriers.
+        rt.copy_buffer_region(dev, cmd, bb, 0u64, ba, 0u64, 64u64)?
+        rt.copy_buffer_region(dev, cmd, bb, 64u64, ba, 64u64, 64u64)?
+        rt.copy_buffer_region(dev, cmd, bc, 0u64, ba, 0u64, 64u64)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == 0u64
+        // Reading a range written by an earlier copy in the same encoder emits one barrier.
+        rt.copy_buffer_region(dev, cmd, bc, 64u64, bb, 16u64, 32u64)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == 1u64
+        assert rt.cmdlists.slots[ci].value.enc.stat_ecs_blit == 1u64
+
+        // Per-resource deferred compute barriers: writing ba then UAV(bc) or UAV(ba) + disjoint dispatch (bc) skips;
+        // dispatch reading ba or Transition(ba, UAV -> INDIRECT_ARGUMENT) followed by force_read_buf emits.
+        end_active_encoder_raw(mut rt.cmdlists.slots[ci].value.state, mut rt.cmdlists.slots[ci].value.enc)
+        let ce = ensure_compute_encoder(dev, mut rt.cmdlists.slots[ci].value, port_metal4.STAGE_DISPATCH)?
+        let ra = ba.to_raw()
+        let rb = bb.to_raw()
+        let rc = bc.to_raw()
+        let enc_b0 = rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs
+        rt.cmdlists.slots[ci].value.enc.disp_w_bufs = [ra]
+        rt.cmdlists.slots[ci].value.enc.disp_unb_mask = 0u8
+        note_compute_dispatch_written_exact(mut rt.cmdlists.slots[ci].value.enc)
+        // UAV barrier on untouched rc produces no pending entry.
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.uav(.Some(bc))])?
+        assert !has_pending_compute_disp_deferred(rt.cmdlists.slots[ci].value.enc)
+        // UAV -> INDIRECT_ARGUMENT on ba defers without flushing immediately onto the compute encoder.
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.transition_all(ba, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_INDIRECT_ARGUMENT)])?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b0
+        assert has_pending_compute_disp_deferred(rt.cmdlists.slots[ci].value.enc)
+        // Disjoint dispatch reading rb and writing rc skips the barrier.
+        rt.cmdlists.slots[ci].value.enc.disp_r_bufs = [rb]
+        rt.cmdlists.slots[ci].value.enc.disp_w_bufs = [rc]
+        rt.cmdlists.slots[ci].value.enc.disp_unb_mask = 0u8
+        sync_compute_disp_deferred_exact(mut rt.cmdlists.slots[ci].value, ce, false, false, true, true)
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b0
+        // Indirect dispatch (disp_unb_mask |= 4) must emit the barrier.
+        rt.cmdlists.slots[ci].value.enc.disp_r_bufs.clear()
+        rt.cmdlists.slots[ci].value.enc.disp_unb_mask = 4u8
+        sync_compute_disp_deferred_exact(mut rt.cmdlists.slots[ci].value, ce, false, false, true, false)
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b0 + 1u64
+        assert rt.cmdlists.slots[ci].value.enc.stat_ecs_disp == 1u64
+        // Global UAV(null) only hazards resources written/read since last barrier.
+        rt.cmdlists.slots[ci].value.enc.disp_w_bufs = [ra]
+        rt.cmdlists.slots[ci].value.enc.disp_r_bufs.clear()
+        rt.cmdlists.slots[ci].value.enc.disp_unb_mask = 0u8
+        note_compute_dispatch_written_exact(mut rt.cmdlists.slots[ci].value.enc)
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.uav(.None)])?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b0 + 1u64
+        rt.cmdlists.slots[ci].value.enc.disp_w_bufs = [rc]
+        rt.cmdlists.slots[ci].value.enc.disp_r_bufs.clear()
+        sync_compute_disp_deferred_exact(mut rt.cmdlists.slots[ci].value, ce, false, false, false, true)
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b0 + 1u64
+        rt.cmdlists.slots[ci].value.enc.disp_w_bufs = [ra]
+        sync_compute_disp_deferred_exact(mut rt.cmdlists.slots[ci].value, ce, false, false, false, true)
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b0 + 2u64
+        // STAGE_AS consumer barrier in pending_barrier is deferred lazily until STAGE_AS is requested.
+        rt.cmdlists.slots[ci].value.enc.disp_w_bufs = [ra]
+        rt.cmdlists.slots[ci].value.enc.disp_r_bufs.clear()
+        note_compute_dispatch_written_exact(mut rt.cmdlists.slots[ci].value.enc)
+        let enc_b1 = rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs
+        rt.cmdlists.slots[ci].value.enc.pending_barrier.merge(PendingBarrier {
+            after_stages: port_metal4.STAGE_DISPATCH
+            before_stages: STAGE_AS
+            visibility: port_metal4.VISIBILITY_DEVICE
+            needs_render_pass_break: false
+        })
+        flush_barrier_on_active_encoder(mut rt.cmdlists.slots[ci].value)
+        assert rt.cmdlists.slots[ci].value.enc.enc_queue_sync.emitted_ecs == 0u64
+        assert (rt.cmdlists.slots[ci].value.enc.pending_as_enc_after & port_metal4.STAGE_DISPATCH) != 0u64
+        // Requesting STAGE_COPY_SOURCE on disjoint bc defers without an immediate barrier;
+        // copying untouched bb emits 0 barriers, while copying ra emits 1.
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.transition_all(bc, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE)])?
+        assert rt.cmdlists.slots[ci].value.enc.enc_queue_sync.emitted_ecs == 0u64
+        rt.copy_buffer_region(dev, cmd, bb, 0u64, bc, 0u64, 32u64)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b1
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.transition_all(ba, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE)])?
+        rt.copy_buffer_region(dev, cmd, bb, 32u64, ba, 0u64, 32u64)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b1 + 1u64
+        // Same-stage dispatch barrier preserves ra in cs_pre_blit_w: copying disjoint bc
+        // still emits 0 barriers, while copying ra emits 1 and clears cs_pre_blit_w.
+        rt.cmdlists.slots[ci].value.enc.disp_w_bufs = [ra]
+        rt.cmdlists.slots[ci].value.enc.disp_r_bufs.clear()
+        note_compute_dispatch_written_exact(mut rt.cmdlists.slots[ci].value.enc)
+        emit_compute_disp_intra_barrier(mut rt.cmdlists.slots[ci].value, ce)
+        assert cs_track_contains(rt.cmdlists.slots[ci].value.enc.cs_pre_blit_w.view_of(), ra)
+        let enc_b2 = rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs
+        rt.copy_buffer_region(dev, cmd, bb, 64u64, bc, 0u64, 32u64)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b2
+        rt.copy_buffer_region(dev, cmd, bb, 96u64, ba, 0u64, 32u64)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b2 + 1u64
+        assert rt.cmdlists.slots[ci].value.enc.cs_pre_blit_w.is_empty()
+        // Requesting STAGE_AS now emits the deferred barrier.
+        let enc_b3 = rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs
+        let _ = ensure_compute_encoder(dev, mut rt.cmdlists.slots[ci].value, STAGE_AS)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_enc_cs == enc_b3 + 1u64
+        rt.close_command_list(dev, cmd)?
+    }
+}
+
+test "uav barrier defers inside read-only and disjoint-class render passes until conflicting write" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 16u32, 16u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "ruav-rt")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_heap = try { dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32, flags: d3d12_resources.DESC_HEAP_FLAG_NONE, node_mask: 0u32 }, "ruav-rtvh")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_id), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+        let uav_buf = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE, d3d12_resources.buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), d3d12_resources.STATE_UNORDERED_ACCESS, .None, "ruav-buf")? } catch { e => fail CmdError.from_resource(e) }
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        let ci = cmd.index()
+        rt.set_cmdlist_replayable(cmd, true)?
+        rt.om_set_render_targets(dev, cmd, [rtv_cpu], .None)?
+
+        // 1. Read-only UAV render pass + global UAV(null) stays open and sets mask 3.
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[ci].value, 1u32, 0u8)?
+        rt.cmdlists.slots[ci].value.enc.enc_written_stages = STAGE_MASK_RENDER
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav = true
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wtex = false
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wbuf = false
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.uav(.None)])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .Render(_)
+        assert rt.cmdlists.slots[ci].value.enc.enc_pending_uav_write_break_mask == 3u8
+        assert rt.cmdlists.slots[ci].value.enc.stat_rp_break_bar_uav == 0u64
+        // Subsequent read-only draw keeps the same render pass open.
+        let rp0 = rt.cmdlists.slots[ci].value.enc.render_pass_count
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[ci].value, 1u32, 0u8)?
+        assert rt.cmdlists.slots[ci].value.enc.render_pass_count == rp0
+        // Subsequent UAV-buffer-writing draw breaks the pass and clears the mask.
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[ci].value, 1u32, 2u8)?
+        assert rt.cmdlists.slots[ci].value.enc.render_pass_count == rp0 + 1u64
+        assert rt.cmdlists.slots[ci].value.enc.stat_rp_break_bar_uav == 1u64
+        assert rt.cmdlists.slots[ci].value.enc.enc_pending_uav_write_break_mask == 0u8
+
+        // 2. Texture-writing UAV render pass + UAV(buf) stays open with mask 2; tex write stays open, buf write breaks.
+        rt.cmdlists.slots[ci].value.enc.enc_written_stages = STAGE_MASK_RENDER
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav = true
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wtex = true
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wbuf = false
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.uav(.Some(uav_buf))])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .Render(_)
+        assert rt.cmdlists.slots[ci].value.enc.enc_pending_uav_write_break_mask == 2u8
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[ci].value, 1u32, 1u8)?
+        assert rt.cmdlists.slots[ci].value.enc.render_pass_count == rp0 + 1u64
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[ci].value, 1u32, 2u8)?
+        assert rt.cmdlists.slots[ci].value.enc.render_pass_count == rp0 + 2u64
+        assert rt.cmdlists.slots[ci].value.enc.stat_rp_break_bar_uav == 2u64
+
+        // 3. Texture-writing UAV render pass + global UAV(null) breaks immediately.
+        rt.cmdlists.slots[ci].value.enc.enc_written_stages = STAGE_MASK_RENDER
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav = true
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wtex = true
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wbuf = false
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.uav(.None)])?
+        assert rt.cmdlists.slots[ci].value.state.active_encoder is .None
+        assert rt.cmdlists.slots[ci].value.enc.stat_rp_break_bar_uav == 3u64
+        rt.close_command_list(dev, cmd)?
+    }
+}
+
+test "render uav close defers producer barrier until close and validates under metal 4" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "d3d12-test-ruav-q")?
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 16u32, 16u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "ruav-def-rt")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_heap = try { dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32, flags: d3d12_resources.DESC_HEAP_FLAG_NONE, node_mask: 0u32 }, "ruav-def-rtvh")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_id), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        let ci = cmd.index()
+        rt.set_cmdlist_replayable(cmd, true)?
+        rt.om_set_render_targets(dev, cmd, [rtv_cpu], .None)?
+
+        // Case 1: Render(UAV) -> Compute -> Close publishes deferred render-UAV on compute close.
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[ci].value, 1u32, 1u8)?
+        rt.cmdlists.slots[ci].value.enc.enc_written_stages = STAGE_MASK_RENDER
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav = true
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wtex = true
+        rt.cmdlists.slots[ci].value.enc.enc_had_render_uav_wbuf = false
+        end_active_encoder_raw(mut rt.cmdlists.slots[ci].value.state, mut rt.cmdlists.slots[ci].value.enc)
+        let _ = open_fresh_compute_encoder(mut rt.cmdlists.slots[ci].value, false)?
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_after_stages == 0u64
+        assert rt.cmdlists.slots[ci].value.enc.cl_dirty_render_uav == 3u8
+        rt.cmdlists.slots[ci].value.enc.enc_written_stages = port_metal4.STAGE_DISPATCH
+        rt.resource_barrier(mut dev, cmd, [ResourceBarrier.uav(.None)])?
+        assert (rt.cmdlists.slots[ci].value.enc.pending_render_uav_after & STAGE_MASK_RENDER) == STAGE_MASK_RENDER
+        rt.close_command_list(dev, cmd)?
+        assert rt.cmdlists.slots[ci].value.enc.cl_dirty_render_uav == 0u8
+        assert rt.cmdlists.slots[ci].value.enc.stat_bar_after_stages >= 1u64
+        let saw_r1 = false
+        for op in rt.cmdlists.slots[ci].value.enc.replay.ops.view_of() {
+            if op is .BarrierAfterStages { after, before, .. } && (after & STAGE_MASK_RENDER) == STAGE_MASK_RENDER && before == STAGE_MASK_ALL {
+                saw_r1 = true
+            }
+        }
+        assert saw_r1
+        try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+
+        // Case 2: Render(UAV) -> UAV barrier (leaves active_encoder == .None) -> Close opens barrier compute encoder.
+        let alloc2 = rt.create_command_allocator(dev, .Direct)?
+        let cmd2 = rt.create_command_list(dev, .Direct, alloc2, .None)?
+        let ci2 = cmd2.index()
+        rt.set_cmdlist_replayable(cmd2, true)?
+        rt.om_set_render_targets(dev, cmd2, [rtv_cpu], .None)?
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[ci2].value, 1u32, 1u8)?
+        rt.cmdlists.slots[ci2].value.enc.enc_written_stages = STAGE_MASK_RENDER
+        rt.cmdlists.slots[ci2].value.enc.enc_had_render_uav = true
+        rt.cmdlists.slots[ci2].value.enc.enc_had_render_uav_wtex = true
+        rt.resource_barrier(mut dev, cmd2, [ResourceBarrier.uav(.None)])?
+        assert rt.cmdlists.slots[ci2].value.state.active_encoder is .None
+        assert rt.cmdlists.slots[ci2].value.enc.stat_bar_after_stages == 0u64
+        assert rt.cmdlists.slots[ci2].value.enc.cl_dirty_render_uav == 3u8
+        rt.close_command_list(dev, cmd2)?
+        assert rt.cmdlists.slots[ci2].value.enc.cl_dirty_render_uav == 0u8
+        assert rt.cmdlists.slots[ci2].value.enc.stat_bar_after_stages >= 1u64
+        let saw_r2 = false
+        for op in rt.cmdlists.slots[ci2].value.enc.replay.ops.view_of() {
+            if op is .BarrierAfterStages { after, before, .. } && (after & STAGE_MASK_RENDER) == STAGE_MASK_RENDER && before == STAGE_MASK_ALL {
+                saw_r2 = true
+            }
+        }
+        assert saw_r2
+        rt.execute_command_lists(mut dev, q, [cmd2])?
+        rt.queue_wait_idle(dev, q)?
+    }
+}
+
+test "tight cl close publishes only unresolved hazards and readback blits" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "d3d12-test-tight-q")?
+        let up_bytes = zero_bytes(64u64)
+        let (up, _) = make_upload_buf(mut dev, up_bytes.view_of(), "tight-up")?
+        let (dst_def, _) = make_default_buf(mut dev, 64u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_DEST, "tight-def")?
+        let rb = make_readback_buf(mut dev, 64u64, "tight-rb")?
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 16u32, 16u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "tight-rt")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_heap = try { dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32, flags: d3d12_resources.DESC_HEAP_FLAG_NONE, node_mask: 0u32 }, "tight-rtvh")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_id), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
+
+        // 1. Upload -> DEFAULT copy with no trailing barrier emits 0 close producer barriers.
+        let a1 = rt.create_command_allocator(dev, .Direct)?
+        let c1 = rt.create_command_list(dev, .Direct, a1, .None)?
+        rt.copy_buffer_region(dev, c1, dst_def, 0u64, up, 0u64, 64u64)?
+        rt.close_command_list(dev, c1)?
+        assert rt.cmdlists.slots[c1.index()].value.enc.stat_bar_after_stages == 0u64
+
+        // 2. Copy into READBACK buffer emits exactly 1 STAGE_BLIT -> STAGE_BLIT producer barrier.
+        let a2 = rt.create_command_allocator(dev, .Direct)?
+        let c2 = rt.create_command_list(dev, .Direct, a2, .None)?
+        rt.set_cmdlist_replayable(c2, true)?
+        rt.copy_buffer_region(dev, c2, rb, 0u64, dst_def, 0u64, 64u64)?
+        rt.close_command_list(dev, c2)?
+        assert rt.cmdlists.slots[c2.index()].value.enc.stat_bar_after_stages == 1u64
+        let saw_bb = false
+        for op in rt.cmdlists.slots[c2.index()].value.enc.replay.ops.view_of() {
+            if op is .BarrierAfterStages { after, before, .. } && after == port_metal4.STAGE_BLIT && before == port_metal4.STAGE_BLIT {
+                saw_bb = true
+            }
+        }
+        assert saw_bb
+
+        // 3. Render (no UAV, no occlusion vis) close emits 0 producer barriers
+        //    (cross-CL RT/DS overlap is synced consumer-side by `unbarriered_rt_overflow = true`).
+        let a3 = rt.create_command_allocator(dev, .Direct)?
+        let c3 = rt.create_command_list(dev, .Direct, a3, .None)?
+        rt.set_cmdlist_replayable(c3, true)?
+        rt.om_set_render_targets(dev, c3, [rtv_cpu], .None)?
+        let _ = ensure_render_encoder(dev, mut rt.cmdlists.slots[c3.index()].value, 1u32, 0u8)?
+        rt.cmdlists.slots[c3.index()].value.enc.enc_written_stages = STAGE_MASK_RENDER
+        rt.close_command_list(dev, c3)?
+        assert rt.cmdlists.slots[c3.index()].value.enc.stat_bar_after_stages == 0u64
+
+        // 4. Compute dispatch + trailing UAV -> PSR transition emits (DISPATCH|AS) -> FRAGMENT.
+        let a4 = rt.create_command_allocator(dev, .Direct)?
+        let c4 = rt.create_command_list(dev, .Direct, a4, .None)?
+        rt.set_cmdlist_replayable(c4, true)?
+        let _ = open_fresh_compute_encoder(mut rt.cmdlists.slots[c4.index()].value, false)?
+        rt.cmdlists.slots[c4.index()].value.enc.enc_written_stages = port_metal4.STAGE_DISPATCH
+        rt.resource_barrier(mut dev, c4, [
+            ResourceBarrier.transition_all(dst_def, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+        ])?
+        rt.close_command_list(dev, c4)?
+        assert rt.cmdlists.slots[c4.index()].value.enc.stat_bar_after_stages == 1u64
+        let saw_df = false
+        for op in rt.cmdlists.slots[c4.index()].value.enc.replay.ops.view_of() {
+            if op is .BarrierAfterStages { after, before, .. } && after == (port_metal4.STAGE_DISPATCH | STAGE_AS) && before == port_metal4.STAGE_FRAGMENT {
+                saw_df = true
+            }
+        }
+        assert saw_df
+
+        rt.execute_command_lists(mut dev, q, [c1, c2, c3, c4])?
+        rt.queue_wait_idle(dev, q)?
+
+        // 5. COPY command list still publishes conservatively on close.
+        let qc = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_COPY }, "d3d12-test-tight-cq")?
+        let a5 = rt.create_command_allocator(dev, .Copy)?
+        let c5 = rt.create_command_list(dev, .Copy, a5, .None)?
+        rt.copy_buffer_region(dev, c5, dst_def, 0u64, up, 0u64, 64u64)?
+        rt.close_command_list(dev, c5)?
+        assert rt.cmdlists.slots[c5.index()].value.enc.stat_bar_after_stages >= 1u64
+        rt.execute_command_lists(mut dev, qc, [c5])?
+        rt.queue_wait_idle(dev, qc)?
     }
 }

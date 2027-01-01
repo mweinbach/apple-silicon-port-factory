@@ -1019,7 +1019,32 @@ priv fn record_runner_present_ex(
                 }
                 move pure_out
             } else {
-                ds.pipeline.on_present(ev)
+                let cur_frame = ds.pipeline.limits.frames_presented()
+                let skip_poll = ds.pipeline.control_dir.is_some()
+                    && cur_frame >= 32u64
+                    && (cur_frame & 3u64) != 0u64
+                    && ds.pipeline.pending_capture_count() == 0u64
+                if skip_poll {
+                    let pure_out = ds.pipeline.on_present_pure(ev, [])
+                    if ds.pipeline.control_dir is .Some(cd)
+                        && ds.pipeline.live_ctl.should_write_status(false, pure_out.frame)
+                    {
+                        let status = ds.pipeline.live_ctl.build_status(
+                            ds.pipeline.pid,
+                            ev.hwnd,
+                            ev.api.as_str(),
+                            pure_out.frame,
+                            ev.width,
+                            ev.height,
+                            ev.now_ns,
+                            ds.pipeline.pending_capture_count(),
+                        )
+                        let _ = (try cd.write_status(status)).is_ok()
+                    }
+                    move pure_out
+                } else {
+                    ds.pipeline.on_present(ev)
+                }
             }
             let ex: Option<(u8, str)> = if out.should_exit {
                 let r = out.stop_reason.as_str()

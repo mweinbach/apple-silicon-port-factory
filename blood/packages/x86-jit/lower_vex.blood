@@ -75,6 +75,9 @@ priv fn emit_clear_ymm_hi(mut em: Emitter, d: u8) {
         if (em.ymm_clean_mask & bit) != 0u16 {
             return
         }
+        if (em.ymm_dirty_pending & bit) != 0u16 {
+            emit_flush_ymm_dirty(mut em)
+        }
         let br_pos = em.a.tbnz(PINNED_BUDGET_REG, 1u32)
         em.ymm_clears.push(YmmClearSite { br_pos, resume_pos: em.a.pos(), mask: bit.to_u32() })
         em.ymm_clean_mask = em.ymm_clean_mask | bit
@@ -102,10 +105,47 @@ priv fn emit_sync_ymm_dirty(mut em: Emitter, d: u8, v_hi: u32) {
     emit_sync_ymm_dirty_only(mut em, d, v_hi)
 }
 
+priv fn emit_flush_ymm_dirty_raw(
+    mut a: a64_encode.Asm,
+    cpu_r: u32,
+    pin_regs: bool,
+    mask: u16,
+) {
+    if mask == 0u16 {
+        return
+    }
+    // Preserves `NZCV`, `R_T0..R_T6`, and all pinned guest GPRs/XMMs.
+    a.ldr(16u32, R_TMP, cpu_r, O_YMM_DIRTY)
+    a.movz(false, R_TMP2, mask.to_u32(), 0u32)
+    a.logic_rr(false, 1u32, R_TMP, R_TMP, R_TMP2, 0u32, 0u32)
+    a.str(16u32, R_TMP, cpu_r, O_YMM_DIRTY)
+    if pin_regs {
+        stub_logic_imm64(mut a, 1u32, PINNED_BUDGET_REG, PINNED_BUDGET_REG, XBUD_FLAG_YMM_DIRTY)
+    }
+}
+
+priv fn emit_flush_ymm_dirty(mut em: Emitter) {
+    if em.ymm_dirty_pending == 0u16 {
+        return
+    }
+    let mask = em.ymm_dirty_pending
+    em.ymm_dirty_pending = 0u16
+    let cpu_r = em.cpu_reg()
+    emit_flush_ymm_dirty_raw(mut em.a, cpu_r, em.opts.pin_regs, mask)
+}
+
 priv fn emit_sync_ymm_dirty_only(mut em: Emitter, d: u8, v_hi: u32) {
+    let bit16 = 1u16 << d.to_u16()
+    em.ymm_clean_mask = em.ymm_clean_mask & (0xFFFFu16 ^ bit16)
+    if em.opts.pin_regs {
+        // Defer conservative `ymm_dirty` OR to the next exit/clear/helper/bailout
+        // (matching `ymm_dirty` conservative semantics and avoiding per-op FP->INT
+        // moves, `ldrh`/`strh`, and branches on AVX2-256 loops).
+        em.ymm_dirty_pending = em.ymm_dirty_pending | bit16
+        return
+    }
     let mask = 1u32 << d.to_u32()
     let cpu_r = em.cpu_reg()
-    em.ymm_clean_mask = em.ymm_clean_mask & (0xFFFFu16 ^ (1u16 << d.to_u16()))
     em.a.fmov_fg(true, R_T0, v_hi)
     em.a.v_umov_d(R_T1, v_hi, 1u32)
     em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 0u32)
@@ -606,6 +646,9 @@ priv fn lower_vzeroupper(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep 
         }
         if em.ymm_clean_mask == 0xFFFFu16 {
             return .Continue
+        }
+        if em.ymm_dirty_pending != 0u16 {
+            emit_flush_ymm_dirty(mut em)
         }
         let br_pos = em.a.tbnz(PINNED_BUDGET_REG, 1u32)
         em.ymm_clears.push(YmmClearSite { br_pos, resume_pos: em.a.pos(), mask: 0xFFFFu32 })

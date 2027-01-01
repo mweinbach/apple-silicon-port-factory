@@ -687,6 +687,7 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
 
     let traps_box = std.sync.Mutex.new(move new_traps)
     let labels_box = std.sync.Mutex.new(move unres_labels)
+    let plain_ctx = std.sync.Shared.with(h.inner) { ri => ri.atomics.plain_ctx.load(.Acquire) }
     let builtins_non_empty = !new_builtins.is_empty()
     with_meta(h) { mut meta =>
         let traps_vec = traps_box.with { mut tv => std.mem.take(mut tv) }
@@ -697,6 +698,12 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                 meta.hook_dirty = true
                 if fast_thunk_kind_for_target(pair.1) is .Some(ftk) {
                     meta.fast_thunk_entries.push((pair.0, ftk))
+                } else if plain_ctx != 0u64 {
+                    let pkind = plain_kind_for_target(pair.1)
+                    if pkind != 0u64 {
+                        plain_insert_alias_locked(plain_ctx, pair.0, pkind)
+                        meta.fast_thunk_entries.push((pair.0, .PlainHostInt))
+                    }
                 }
                 if band_slot(pair.1, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
                     let kid32 = kid.to_u32()

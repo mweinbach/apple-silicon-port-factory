@@ -646,17 +646,24 @@ test "phase1e movs and stos single rep overlap and df bailout" {
             cases.push(p1e_case_mem("rep_movsq_$cnt", [0xF3u8, 0x48u8, 0xA5u8, 0xC3u8], clone_cpu(c), pat.clone(), sr, FlagMask.strict_all(), false, P1E_JIT))
             cases.push(p1e_case_mem("rep_stosq_$cnt", [0xF3u8, 0x48u8, 0xABu8, 0xC3u8], move c, pat.clone(), sr, FlagMask.strict_all(), false, P1E_JIT))
         }
-        // Backward overlap (`dst < src`) runs inline; forward overlap (`src < dst < src + n`) bails.
+        // Backward overlap stays on the wide forward path.
         let cbk = clone_cpu(base)
         cbk.gpr[x86_cpu.GPR_RSI] = 0x84u64
         cbk.gpr[x86_cpu.GPR_RDI] = 0x80u64
         cbk.gpr[x86_cpu.GPR_RCX] = 24u64
         cases.push(p1e_case_mem("rep_movsb_bwd_ov", [0xF3u8, 0xA4u8, 0xC3u8], move cbk, pat.clone(), sr, FlagMask.strict_all(), false, P1E_JIT))
-        let cfwd = clone_cpu(base)
-        cfwd.gpr[x86_cpu.GPR_RSI] = 0x80u64
-        cfwd.gpr[x86_cpu.GPR_RDI] = 0x84u64
-        cfwd.gpr[x86_cpu.GPR_RCX] = 24u64
-        cases.push(p1e_case_mem("rep_movsb_fwd_ov", [0xF3u8, 0xA4u8, 0xC3u8], move cfwd, pat.clone(), sr, FlagMask.strict_all(), false, P1E_BAIL))
+        // A later load must observe the previous store. An unaligned gap
+        // smaller than the guest element also exercises partial-byte aliasing.
+        for gap in [1u64, 3u64, 8u64, 15u64, 16u64] {
+            let cfwd = clone_cpu(base)
+            cfwd.gpr[x86_cpu.GPR_RSI] = 0x80u64
+            cfwd.gpr[x86_cpu.GPR_RDI] = 0x80u64 + gap
+            cfwd.gpr[x86_cpu.GPR_RCX] = 31u64
+            cases.push(p1e_case_mem("rep_movsb_fwd_$gap", [0xF3u8, 0xA4u8, 0xC3u8], clone_cpu(cfwd), pat.clone(), sr, FlagMask.strict_all(), false, P1E_JIT))
+            cases.push(p1e_case_mem("rep_movsw_fwd_$gap", [0xF3u8, 0x66u8, 0xA5u8, 0xC3u8], clone_cpu(cfwd), pat.clone(), sr, FlagMask.strict_all(), false, P1E_JIT))
+            cases.push(p1e_case_mem("rep_movsd_fwd_$gap", [0xF3u8, 0xA5u8, 0xC3u8], clone_cpu(cfwd), pat.clone(), sr, FlagMask.strict_all(), false, P1E_JIT))
+            cases.push(p1e_case_mem("rep_movsq_fwd_$gap", [0xF3u8, 0x48u8, 0xA5u8, 0xC3u8], move cfwd, pat.clone(), sr, FlagMask.strict_all(), false, P1E_JIT))
+        }
         // DF == 1 bails cleanly.
         let cdf = clone_cpu(base)
         cdf.df = true

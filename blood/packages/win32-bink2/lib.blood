@@ -35,6 +35,21 @@ pub fn abi_version() -> u32 {
 // Additive hooks for KB2v HEVC decode, Bink Audio PCM output, and async decode
 // ---------------------------------------------------------------------------
 
+/// Call a registered Win64 OS file callback on the calling guest thread.
+/// The first argument is always the address of the same writable file slot.
+/// A failed invocation is distinct from a successful call returning zero.
+/// Open takes the opaque name and returns a 32-bit success flag. Read takes
+/// a writable buffer and count, and returns bytes read. Seek takes an absolute
+/// 64-bit position. The seek and close callback return values are unused.
+pub service OsFileHook default OsFileHook.Unavailable {
+    fn call(fn_va: u64, slot_va: u64, arg1: u64, arg2: u64) -> Option<u64>
+}
+
+/// Standalone users without a guest execution engine cannot call guest code.
+pub layer OsFileHook.Unavailable: OsFileHook {
+    fn call(_fn_va: u64, _slot_va: u64, _arg1: u64, _arg2: u64) -> Option<u64> { .None }
+}
+
 /// Hook supplying hardware/external HEVC decoding for `KB2v` streams.
 pub service Kb2vDecodeHook default Kb2vDecodeHook.Unavailable {
     fn is_available() -> bool
@@ -480,7 +495,20 @@ priv struct SubtitleEntry {
     text_va: u64
 }
 
+// BinkSetOSFileCallbacks registers process-wide defaults. Copy them per
+// successful open, as later registrations must not change an active stream.
+@derive(Copy)
+priv struct OsStream {
+    slot: u64
+    mapping: u64
+    read_fn: u64
+    seek_fn: u64
+    close_fn: u64
+    base: u64
+}
+
 priv enum StreamBacking {
+    GuestFile { file: OsStream, len: u64 }
     Memory { base_va: u64, len: u64 }
     Owned { bytes: Vec<u8> }
 }
@@ -489,6 +517,7 @@ priv fn stream_backing_len(b: StreamBacking) -> u64 {
     match b {
         .Memory { base_va: _, len } => len
         .Owned { bytes } => bytes.len()
+        .GuestFile { file: _, len } => len
     }
 }
 
@@ -852,7 +881,7 @@ pub fn Bink2State.close_buffer(mut state: Bink2State, hbuf: u64) -> bool {
 /// the owned `GuestHeap`. Idempotent.
 pub fn Bink2State.destroy_with_hooks(
     mut state: Bink2State,
-) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook } {
+) needs { port_guest_mem.GuestMemSys, Kb2vDecodeHook, OsFileHook } {
     if state.destroyed {
         return
     }
@@ -860,6 +889,7 @@ pub fn Bink2State.destroy_with_hooks(
         if state.bink_slots[i].alive {
             let body = std.mem.replace(mut state.bink_slots[i].body, .None)
             if body is .Some(inst) {
+                close_guest_file(inst.backing)
                 if inst.kb2v_dec_handle != 0u64 {
                     Kb2vDecodeHook.close_decoder(inst.kb2v_dec_handle)
                 }
@@ -919,7 +949,7 @@ pub fn Bink2State.destroy_with_hooks(
 /// Call `destroy_with_hooks()` (or close streams via `bink_close_with_hooks()`)
 /// when a custom `Kb2vDecodeHook` (such as `Kb2vDecodeHook.VideoToolbox`) is active.
 pub fn Bink2State.destroy(mut state: Bink2State) needs { port_guest_mem.GuestMemSys } {
-    provide { Kb2vDecodeHook.Unavailable } {
+    provide { Kb2vDecodeHook.Unavailable, OsFileHook.Unavailable } {
         state.destroy_with_hooks()
     }
 }

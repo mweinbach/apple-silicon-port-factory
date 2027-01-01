@@ -331,12 +331,16 @@ test "honors fast_math, native_min_float, rtz_half_pack, and precise veto" {
     assert cfg.native_min_float
     assert cfg.rtz_half_pack
     let emitted = emit_shader(sh, plan, dxil_bind.OptHints.empty(), cfg)?
-    assert !emitted.msl.contains("#pragma clang fp contract(off)")
     assert emitted.msl.contains("#pragma clang fp contract(fast)")
     assert emitted.msl.contains("half v$r_hadd;")
     assert emitted.msl.contains("fma(")
     assert emitted.msl.contains("uint(as_type<ushort>(half(")
-    assert emitted.msl.contains("#pragma METAL fp math_mode(safe)")
+    let fast_pos = emitted.msl.find("#pragma clang fp contract(fast)")?
+    let reassoc_pos = emitted.msl.find("#pragma clang fp reassociate(off)")?
+    let off_pos = emitted.msl.find("#pragma clang fp contract(off)")?
+    assert reassoc_pos > fast_pos
+    assert off_pos > reassoc_pos
+    assert !emitted.msl.contains("#pragma METAL fp math_mode(safe)")
 }
 
 test "emits parallel PHI cycle swap in structured loop and refines undef PHI edges" {
@@ -439,7 +443,7 @@ test "emits switch, scoped multi-exit loop, and block-selector fallback for irre
     assert sw_em.msl.contains("case 1u:")
     assert sw_em.msl.contains("default:")
 
-    // Multi-exit natural loop -> Scoped schedule.
+    // Multi-exit natural loop -> Structured loop with local exit selector.
     let sh_me = make_cs(6u8, [1u32, 1u32, 1u32])
     let cond = push_val(mut sh_me, dxil_parse.BOOL, .Bits(1u64))
     sh_me.blocks = [
@@ -450,9 +454,73 @@ test "emits switch, scoped multi-exit loop, and block-selector fallback for irre
         dxil_parse.Block { code: [], exit: .Return },
     ]
     let me_em = plan_and_emit(sh_me, dxil_bind.OptHints.empty())?
-    assert me_em.msl.contains("uint _bb = 0u;")
-    assert me_em.msl.contains("do {")
-    assert me_em.msl.contains("} while (_bb == 1u);")
+    assert !me_em.msl.contains("uint _bb = 0u;")
+    assert me_em.msl.contains("uint _le_1 = 0u;")
+    assert me_em.msl.contains("while (true) {")
+    assert me_em.msl.contains("_le_1 = 0u;")
+    assert me_em.msl.contains("_le_1 = 1u;")
+    assert me_em.msl.contains("if (_le_1 == 0u)")
+
+    // Switch nested inside a loop: no flag when arms stay in loop; `_swb` flag when exiting loop.
+    let sh_swl = make_cs(6u8, [1u32, 1u32, 1u32])
+    let ssel = push_val(mut sh_swl, dxil_parse.UINT, .Zero)
+    let scond = push_val(mut sh_swl, dxil_parse.BOOL, .Bits(1u64))
+    sh_swl.blocks = [
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block {
+            code: []
+            exit: .Switch {
+                selector: ssel
+                default_target: 3u64
+                cases: [dxil_parse.SwitchCase { value: 0u32, target: 2u64 }]
+            }
+        },
+        dxil_parse.Block { code: [], exit: .Jump(3u64) },
+        dxil_parse.Block { code: [], exit: .Branch { cond: scond, yes: 1u64, no: 4u64 } },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let swl_em = plan_and_emit(sh_swl, dxil_bind.OptHints.empty())?
+    assert !swl_em.msl.contains("uint _bb = 0u;")
+    assert swl_em.msl.contains("switch (0u)")
+    assert !swl_em.msl.contains("_swb_")
+
+    let sh_swb = make_cs(6u8, [1u32, 1u32, 1u32])
+    let bsel = push_val(mut sh_swb, dxil_parse.UINT, .Zero)
+    sh_swb.blocks = [
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block {
+            code: []
+            exit: .Switch {
+                selector: bsel
+                default_target: 2u64
+                cases: [dxil_parse.SwitchCase { value: 0u32, target: 3u64 }]
+            }
+        },
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let swb_em = plan_and_emit(sh_swb, dxil_bind.OptHints.empty())?
+    assert !swb_em.msl.contains("uint _bb = 0u;")
+    assert swb_em.msl.contains("bool _swb_1 = false;")
+    assert swb_em.msl.contains("if (_swb_1)")
+
+    // Reducible loop with overlapping non-post-dominated crossover -> Scoped fallback.
+    let sh_sc = make_cs(6u8, [1u32, 1u32, 1u32])
+    let scc = push_val(mut sh_sc, dxil_parse.BOOL, .Bits(1u64))
+    sh_sc.blocks = [
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block { code: [], exit: .Branch { cond: scc, yes: 2u64, no: 3u64 } },
+        dxil_parse.Block { code: [], exit: .Branch { cond: scc, yes: 4u64, no: 5u64 } },
+        dxil_parse.Block { code: [], exit: .Branch { cond: scc, yes: 5u64, no: 6u64 } },
+        dxil_parse.Block { code: [], exit: .Jump(7u64) },
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block { code: [], exit: .Jump(7u64) },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let sc_em = plan_and_emit(sh_sc, dxil_bind.OptHints.empty())?
+    assert !sc_em.msl.contains("uint _bb = 0u;")
+    assert sc_em.msl.contains("while (true) {")
+    assert sc_em.msl.contains("uint _r_1 =")
 
     // Irreducible CFG: 0 -> {1, 2}, 1 -> {2, 3}, 2 -> {1, 3}.
     let sh_irr = make_cs(6u8, [1u32, 1u32, 1u32])
@@ -1403,4 +1471,87 @@ test "emits msad, native 16-bit ushort ops, and half textures" {
     assert em.msl.contains("as_type<ushort>(")
     assert em.msl.contains("pf_msad(")
     assert em.msl.contains("inline uint pf_msad(")
+}
+
+test "compat hoists static descriptors and honors COMPAT_BOUNDS_CHECK and metadata flags" {
+    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    sh.resources.push(make_res(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .Raw, "sb"))
+    sh.resources.push(make_res(.Srv, 1u32, 0u32, 1u32, .Some(1u32), .Texture2d { component: 9u32 }, "tx"))
+    sh.resources.push(make_res(.Sampler, 0u32, 0u32, 0u32, .Some(0u32), .Sampler, "sp"))
+    sh.resources.push(make_res(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Raw, "ub"))
+    let f_ch = push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let f_ld = push_val(mut sh, .Other, .Function("dx.op.rawBufferLoad.i32"))
+    let f_st = push_val(mut sh, .Other, .Function("dx.op.rawBufferStore.i32"))
+    let f_sl = push_val(mut sh, .Other, .Function("dx.op.sampleLevel.f32"))
+    let b0 = push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let b3 = push_val(mut sh, dxil_parse.BYTE, .Bits(3u64))
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let u1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let u4 = push_val(mut sh, dxil_parse.UINT, .Bits(4u64))
+    let uu = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let f0 = push_val(mut sh, dxil_parse.FLOAT, .Zero)
+    let fu = push_val(mut sh, dxil_parse.FLOAT, .Undef)
+    let bf = push_val(mut sh, dxil_parse.BOOL, .Zero)
+    let m1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let hb = push_val(mut sh, .Handle, .Result)
+    let ht = push_val(mut sh, .Handle, .Result)
+    let hs = push_val(mut sh, .Handle, .Result)
+    let hu = push_val(mut sh, .Handle, .Result)
+    let l0 = push_val(mut sh, .Resource(.U32), .Result)
+    let l1 = push_val(mut sh, .Resource(.U32), .Result)
+    let x0 = push_val(mut sh, dxil_parse.UINT, .Result)
+    let x1 = push_val(mut sh, dxil_parse.UINT, .Result)
+    let s0 = push_val(mut sh, .Resource(.F32), .Result)
+    let s1 = push_val(mut sh, .Resource(.F32), .Result)
+    let sum = push_val(mut sh, dxil_parse.UINT, .Result)
+    sh.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(hb), .Dx { opcode: 57u32, callee: f_ch }, [b0, u0, u0, bf])
+            inst_of(0, 1, .Some(ht), .Dx { opcode: 57u32, callee: f_ch }, [b0, u1, u1, bf])
+            inst_of(0, 2, .Some(hs), .Dx { opcode: 57u32, callee: f_ch }, [b3, u0, u0, bf])
+            inst_of(0, 3, .Some(hu), .Dx { opcode: 57u32, callee: f_ch }, [b1, u0, u0, bf])
+            inst_of(0, 4, .Some(l0), .Dx { opcode: 139u32, callee: f_ld }, [hb, u0, uu, m1, u4])
+            inst_of(0, 5, .Some(l1), .Dx { opcode: 139u32, callee: f_ld }, [hb, u4, uu, m1, u4])
+            inst_of(0, 6, .Some(x0), .Extract(0u32), [l0])
+            inst_of(0, 7, .Some(x1), .Extract(0u32), [l1])
+            inst_of(0, 8, .Some(s0), .Dx { opcode: 62u32, callee: f_sl }, [ht, hs, f0, f0, fu, fu, uu, uu, uu, f0])
+            inst_of(0, 9, .Some(s1), .Dx { opcode: 62u32, callee: f_sl }, [ht, hs, f0, f0, fu, fu, uu, uu, uu, f0])
+            inst_of(0, 10, .Some(sum), .Binary { code: 0u32, flags: 0u32 }, [x0, x1])
+            inst_of(0, 11, .None, .Dx { opcode: 140u32, callee: f_st }, [hu, u0, uu, sum, uu, uu, uu, m1, u4])
+        ]
+        exit: .Return
+    }]
+    let _ = s0
+    let _ = s1
+    let tgt = shader_types.MetalTarget.macos(27u16, 0u16)
+    let opts = shader_types.CompileOptions.default()
+    let rs = dxil_bind.covering_root_signature(sh, 0u32)?
+
+    let p_compat = dxil_bind.plan_shader_with_profile(sh, .Some(rs.clone()), opts, .Compat, tgt, true)?
+    let e_compat = emit_shader(sh, p_compat, dxil_bind.OptHints.empty(), p_compat.config)?
+    assert e_compat.msl.contains("pf_load_raw(")
+    assert e_compat.msl.contains("pf_store_raw(")
+    assert e_compat.msl.contains("uint pf_w =")
+    assert !e_compat.msl.contains("pf_load_sz(")
+    assert !e_compat.msl.contains("t.meta")
+    assert e_compat.msl.contains("pf_hdp")
+    assert e_compat.msl.contains("pf_hdt")
+    assert e_compat.msl.contains("pf_hds")
+    assert !e_compat.msl.contains("!= nullptr)")
+
+    let opts_bc = shader_types.CompileOptions.default()
+    opts_bc.compatibility_flags = dxbc_core.COMPAT_BOUNDS_CHECK
+    let p_bc = dxil_bind.plan_shader_with_profile(sh, .Some(rs.clone()), opts_bc, .Compat, tgt, true)?
+    let e_bc = emit_shader(sh, p_bc, dxil_bind.OptHints.empty(), p_bc.config)?
+    assert e_bc.msl.contains("pf_load_sz(")
+    assert e_bc.msl.contains("pf_store_sz(")
+    assert e_bc.msl.contains("pf_hdz")
+    assert !e_bc.msl.contains("pf_load_raw(")
+
+    let p_dbg = dxil_bind.plan_shader_with_profile(sh, .Some(rs), opts, .DebugFaults, tgt, true)?
+    let e_dbg = emit_shader(sh, p_dbg, dxil_bind.OptHints.empty(), p_dbg.config)?
+    assert !e_dbg.msl.contains("pf_load_raw(")
+    assert !e_dbg.msl.contains("pf_hdp")
+    assert e_dbg.msl.contains("t.meta")
 }

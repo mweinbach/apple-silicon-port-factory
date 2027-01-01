@@ -258,7 +258,7 @@ priv fn lower_kmovw(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -
         }
         if op1.kind == .Mem {
             if validate_mem(ins, op1.mem, false) is .Some(r) { return .Bailout(r) }
-            emit_load_avx512_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
+            emit_load_avx512_ptr_or_bail(mut em, R_T0, ins.ip, done_count)
             emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T0)
             em.a.ldr(64u32, R_ADDR, em.cpu_reg(), O_AVX512_STATE)
             em.a.str(64u32, R_T0, R_ADDR, AVX512_OFF_K + kd.to_u32() * 8u32)
@@ -277,8 +277,8 @@ priv fn lower_kmovw(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -
         }
         if op0.kind == .Mem {
             if validate_mem(ins, op0.mem, false) is .Some(r) { return .Bailout(r) }
-            emit_load_avx512_ptr_or_bail(mut em, R_T5, ins.ip, done_count)
-            em.a.ldr(16u32, R_T0, R_T5, AVX512_OFF_K + ks.to_u32() * 8u32)
+            emit_load_avx512_ptr_or_bail(mut em, R_T1, ins.ip, done_count)
+            em.a.ldr(16u32, R_T0, R_T1, AVX512_OFF_K + ks.to_u32() * 8u32)
             emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), 16u32, R_T0)
             return .Continue
         }
@@ -634,9 +634,11 @@ priv fn lower_evex_pmadd52(mut em: Emitter, ins: x86_ir.DecodedInsn, high: bool,
     let op2 = ins.op(2u8)
     let is_mem = op2.kind == .Mem
     let s2: u8 = 0u8
+    let xras_saved = false
     if is_mem {
         if validate_mem(ins, op2.mem, false) is .Some(r) { return .Bailout(r) }
         emit_x87_flush_top(mut em)
+        xras_saved = emit_xras_save(mut em)
         emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_T5)
     } else {
         let .Some(i2) = validate_evex_vec_reg(op2, vl) else { return .Bailout(.UnsupportedOperand) }
@@ -649,6 +651,7 @@ priv fn lower_evex_pmadd52(mut em: Emitter, ins: x86_ir.DecodedInsn, high: bool,
     if is_mem {
         let use_tso = em_needs_load_tso(em, op2.mem, ins.addr_size_bits, ins.next_ip(), vl.to_u64())
         emit_load_mem_vec_to_sp(mut em, R_T5, 128u32, n128, use_tso)
+        emit_xras_restore(mut em, xras_saved)
     } else {
         emit_load_zmm_to_sp(mut em, s2, 128u32, n128)
     }

@@ -685,6 +685,15 @@ priv fn clone_compiled_stage_retained(s: CompiledStage) -> CompiledStage needs {
         dxbc_translation: s.dxbc_translation.clone()
         dxbc_decl_threadgroup: s.dxbc_decl_threadgroup
         dxil_numthreads: s.dxil_numthreads
+        uses_uav: s.uses_uav
+        reads_srv_tex: s.reads_srv_tex
+        reads_srv_buf: s.reads_srv_buf
+        reads_cbv_buf: s.reads_cbv_buf
+        writes_uav_tex: s.writes_uav_tex
+        writes_uav_buf: s.writes_uav_buf
+        reads_uav_tex: s.reads_uav_tex
+        reads_uav_buf: s.reads_uav_buf
+        access_plan: s.access_plan.clone()
         from_rw_disk: s.from_rw_disk
     }
 }
@@ -700,6 +709,15 @@ priv enum LoweredStage {
         dxbc_translation: Option<native_dxbc.Translation>
         dxbc_decl_threadgroup: Option<[u32; 3]>
         dxil_numthreads: Option<[u32; 3]>
+        uses_uav: Option<bool>
+        reads_srv_tex: Option<bool>
+        reads_srv_buf: Option<bool>
+        reads_cbv_buf: Option<bool>
+        writes_uav_tex: Option<bool>
+        writes_uav_buf: Option<bool>
+        reads_uav_tex: Option<bool>
+        reads_uav_buf: Option<bool>
+        access_plan: shader_types.StageAccessPlan = shader_types.StageAccessPlan.unknown()
         math_mode: i32
     }
     ReadyMetallib {
@@ -780,6 +798,15 @@ priv fn lower_shader_stage(
                 dxbc_translation: .None
                 dxbc_decl_threadgroup: .None
                 dxil_numthreads: .None
+                uses_uav: .None
+                reads_srv_tex: .None
+                reads_srv_buf: .None
+                reads_cbv_buf: .None
+                writes_uav_tex: .None
+                writes_uav_buf: .None
+                reads_uav_tex: .None
+                reads_uav_buf: .None
+                access_plan: shader_types.StageAccessPlan.unknown()
                 math_mode: compile_opts.math_mode
             }
         }
@@ -852,6 +879,15 @@ priv fn lower_shader_stage(
                     dxbc_translation: .Some(move translation)
                     dxbc_decl_threadgroup: decl_tg
                     dxil_numthreads: .None
+                    uses_uav: .None
+                    reads_srv_tex: .None
+                    reads_srv_buf: .None
+                    reads_cbv_buf: .None
+                    writes_uav_tex: .None
+                    writes_uav_buf: .None
+                    reads_uav_tex: .None
+                    reads_uav_buf: .None
+                    access_plan: shader_types.StageAccessPlan.unknown()
                     math_mode
                 }
             }
@@ -903,6 +939,15 @@ priv fn lower_dxil_to_ready(
         dxbc_translation: .None
         dxbc_decl_threadgroup: .None
         dxil_numthreads: dxil_nt
+        uses_uav: .Some(translation.uses_uav)
+        reads_srv_tex: .Some(translation.reads_srv_tex)
+        reads_srv_buf: .Some(translation.reads_srv_buf)
+        reads_cbv_buf: .Some(translation.reads_cbv_buf)
+        writes_uav_tex: .Some(translation.writes_uav_tex)
+        writes_uav_buf: .Some(translation.writes_uav_buf)
+        reads_uav_tex: .Some(translation.reads_uav_tex)
+        reads_uav_buf: .Some(translation.reads_uav_buf)
+        access_plan: translation.access_plan.clone()
         math_mode
     }
 }
@@ -916,7 +961,7 @@ priv fn finish_lowered_stage(
 ) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match move lowered {
         .Cached(cs) => (move cs, .None)
-        .ReadyMsl { key, source, entry, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, math_mode, .. } => {
+        .ReadyMsl { key, source, entry, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, uses_uav, reads_srv_tex, reads_srv_buf, reads_cbv_buf, writes_uav_tex, writes_uav_buf, reads_uav_tex, reads_uav_buf, access_plan, math_mode, .. } => {
             let lib = compile_msl_library(
                 compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
             )?
@@ -927,6 +972,15 @@ priv fn finish_lowered_stage(
                 dxbc_translation: move dxbc_translation
                 dxbc_decl_threadgroup
                 dxil_numthreads
+                uses_uav
+                reads_srv_tex
+                reads_srv_buf
+                reads_cbv_buf
+                writes_uav_tex
+                writes_uav_buf
+                reads_uav_tex
+                reads_uav_buf
+                access_plan: move access_plan
             }
             (move cs, .Some(key))
         }
@@ -1222,7 +1276,7 @@ priv fn finish_lowered_stage_cached_timed(
 ) -> (CompiledStage, Option<shader_types.Hash128>, StageLibTiming) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match move lowered {
         .Cached(cs) => (move cs, .None, StageLibTiming.zero())
-        .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, math_mode } => {
+        .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, uses_uav, reads_srv_tex, reads_srv_buf, reads_cbv_buf, writes_uav_tex, writes_uav_buf, reads_uav_tex, reads_uav_buf, access_plan, math_mode } => {
             let (rw_dir, fb_dir, ver_tag, cache_only, sc_box, prefer_online) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
                 (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone(), c.cache_only, c.stage_compiler_box, c.prefer_online_over_rw_disk)
             }
@@ -1310,6 +1364,15 @@ priv fn finish_lowered_stage_cached_timed(
                 dxbc_translation: move dxbc_translation
                 dxbc_decl_threadgroup
                 dxil_numthreads
+                uses_uav
+                reads_srv_tex
+                reads_srv_buf
+                reads_cbv_buf
+                writes_uav_tex
+                writes_uav_buf
+                reads_uav_tex
+                reads_uav_buf
+                access_plan: move access_plan
                 from_rw_disk
             }
             (move cs, .Some(key), StageLibTiming { wait_ns, compile_ns })

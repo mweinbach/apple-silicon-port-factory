@@ -2643,8 +2643,11 @@ priv fn dispatch_ext_gpu_vendor_ngx(
     x0: u64, x1: u64, x2: u64, x3: u64,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     // Recursive calls from inside a hosted NGX snippet DLL (e.g. `nvapi64.dll`
-    // or `NVSDK_NGX_Parameter`) must not re-enter `NgxDllHostHook`.
-    if runner_in_ngx_host_call(h) {
+    // or `NVSDK_NGX_Parameter`) and FidelityFX exports (which never invoke
+    // `NgxDllHostHook`) skip allocating `NgxDeferredWork`.
+    let ffx_lo = win32_gpu_vendor.DISPATCH_BASE + win32_gpu_vendor.FFX_FIRST_SLOT * win32_gpu_vendor.DISPATCH_STRIDE
+    let ffx_hi = win32_gpu_vendor.DISPATCH_BASE + win32_gpu_vendor.STREAMLINE_FIRST_SLOT * win32_gpu_vendor.DISPATCH_STRIDE
+    if (va >= ffx_lo && va < ffx_hi) || runner_in_ngx_host_call(h) {
         return provide {
             RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
             win32_gpu_vendor.NgxDllHostHook.Unsupported,

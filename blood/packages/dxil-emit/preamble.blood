@@ -9,6 +9,8 @@ namespace dxil_emit
 @derive(Copy, Eq)
 priv struct HelperFlags {
     pub need_buf_rw: bool
+    pub need_buf_rw_vec: bool = false
+    pub need_buf_rw_raw: bool = false
     pub need_buf_rw_a2: bool = false
     pub need_residency: bool = false
     pub need_pos_f32: bool
@@ -72,19 +74,13 @@ priv fn helper_flags_none() -> HelperFlags {
     }
 }
 
-priv fn helper_flags_has_fp(f: HelperFlags) -> bool {
-    f.need_pos_f32
-        || f.need_min_max
-        || f.need_saturate
-        || f.need_fract
+priv fn helper_flags_has_fp(f: HelperFlags, fast_compat: bool) -> bool {
+    (!fast_compat && (f.need_min_max || f.need_saturate || f.need_fract))
         || f.need_ftou32
         || f.need_ftoi32
         || f.need_ftou64
         || f.need_ftoi64
         || f.need_fto16
-        || f.need_pack_half
-        || f.need_unpack_half
-        || f.need_binary64
         || f.need_typed_buffer
         || f.need_gather_coord
         || f.need_gather_cmp
@@ -102,13 +98,304 @@ template<typename T> struct PFTable { constant T* slots; };
 static_assert(sizeof(PFBuffer) == 24 && sizeof(PFReadBuffer) == 24 && sizeof(PFSampler) == 24 && sizeof(PFTexture<texture2d<float>>) == 24, "descriptor ABI");
 "#
 
-// Overflow-safe bounds checks (`offset <= size && size - offset >= 4ul`) avoid
-// 64-bit wraparound near `UINT64_MAX` on unsized root buffers (`size = ~0ul`).
-priv const BUF_RW_MSL: str = r#"template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
-    return p != nullptr && offset <= size && (size - offset) >= 4ul ? p[offset >> 2] : 0u;
+// Overflow-safe, loop-invariant-limit bounds checks (`size >= N && offset <= size - N`)
+// allow LLVM to hoist `p != nullptr && size >= N` and `size - N` out of loops while
+// avoiding 64-bit wraparound near `UINT64_MAX` on unsized root buffers (`size = ~0ul`).
+// Keep direct `constant` pointer dereferences (no `&pf_zero_u4` pointer select) so
+// Apple AGX preserves constant-bank preloading and avoids register-spill inflation.
+priv const BUF_RW_MSL: str = r#"template<typename P> static inline __attribute__((always_inline)) uint pf_load(P p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 4ul && offset <= (size - 4ul)) ? p[offset >> 2] : 0u;
 }
-inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
-    if (p != nullptr && offset <= size && (size - offset) >= 4ul) p[offset >> 2] = bits;
+template<typename P> static inline __attribute__((always_inline)) uint pf_load_sz(P p, ulong size, ulong offset) {
+    return ((offset + 4ul) <= size) ? p[offset >> 2] : 0u;
+}
+static inline __attribute__((always_inline)) void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
+    if (p != nullptr && size >= 4ul && offset <= (size - 4ul)) p[offset >> 2] = bits;
+}
+static inline __attribute__((always_inline)) void pf_store_sz(device uint* p, ulong size, ulong offset, uint bits) {
+    if ((offset + 4ul) <= size) p[offset >> 2] = bits;
+}
+"#
+
+// Unchecked 32-bit word-indexed buffer load/store helpers emitted strictly for
+// `Profile.Compat` when `COMPAT_BOUNDS_CHECK` is unset and no residency status
+// is requested (matching Metal Shader Converter's `bounds_checking = 0` and
+// 32-bit word indexing, avoiding 64-bit `mul`/`add`/`lshr` on Apple AGX).
+// `Profile.Strict`, `Profile.DebugFaults`, and `COMPAT_BOUNDS_CHECK != 0`
+// continue to use the bounds-checked `pf_load*` / `pf_store*` helpers above.
+priv const BUF_RW_RAW_MSL: str = r#"template<typename P> static inline __attribute__((always_inline)) uint pf_load_raw(P p, uint w) {
+    return p[w];
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_raw(constant uint* p, uint w) {
+    return uint2(*reinterpret_cast<constant packed_uint2*>(p + w));
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_raw(const device uint* p, uint w) {
+    return uint2(*reinterpret_cast<const device packed_uint2*>(p + w));
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_raw(device uint* p, uint w) {
+    return uint2(*reinterpret_cast<const device packed_uint2*>(p + w));
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_raw(constant uint* p, uint w) {
+    return uint3(*reinterpret_cast<constant packed_uint3*>(p + w));
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_raw(const device uint* p, uint w) {
+    return uint3(*reinterpret_cast<const device packed_uint3*>(p + w));
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_raw(device uint* p, uint w) {
+    return uint3(*reinterpret_cast<const device packed_uint3*>(p + w));
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_raw(constant uint* p, uint w) {
+    return uint4(*reinterpret_cast<constant packed_uint4*>(p + w));
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_raw(const device uint* p, uint w) {
+    return uint4(*reinterpret_cast<const device packed_uint4*>(p + w));
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_raw(device uint* p, uint w) {
+    return uint4(*reinterpret_cast<const device packed_uint4*>(p + w));
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_cbv_raw(constant uint* p, uint w) {
+    return *reinterpret_cast<constant uint4*>(p + w);
+}
+static inline __attribute__((always_inline)) void pf_store_raw(device uint* p, uint w, uint bits) {
+    p[w] = bits;
+}
+static inline __attribute__((always_inline)) void pf_store2_raw(device uint* p, uint w, uint2 v) {
+    *reinterpret_cast<device packed_uint2*>(p + w) = packed_uint2(v);
+}
+static inline __attribute__((always_inline)) void pf_store3_raw(device uint* p, uint w, uint3 v) {
+    *reinterpret_cast<device packed_uint3*>(p + w) = packed_uint3(v);
+}
+static inline __attribute__((always_inline)) void pf_store4_raw(device uint* p, uint w, uint4 v) {
+    *reinterpret_cast<device packed_uint4*>(p + w) = packed_uint4(v);
+}
+"#
+
+priv const BUF_RW_VEC_MSL: str = r#"template<typename P> static inline __attribute__((always_inline)) uint2 pf_load2_oob(P p, ulong size, ulong offset) {
+    return uint2(pf_load(p, size, offset), pf_load(p, size, offset + 4ul));
+}
+template<typename P> static inline __attribute__((always_inline)) uint3 pf_load3_oob(P p, ulong size, ulong offset) {
+    return uint3(pf_load(p, size, offset), pf_load(p, size, offset + 4ul), pf_load(p, size, offset + 8ul));
+}
+template<typename P> static inline __attribute__((always_inline)) uint4 pf_load4_oob(P p, ulong size, ulong offset) {
+    return uint4(pf_load(p, size, offset), pf_load(p, size, offset + 4ul), pf_load(p, size, offset + 8ul), pf_load(p, size, offset + 12ul));
+}
+static inline __attribute__((always_inline)) void pf_store2_oob(device uint* p, ulong size, ulong offset, uint2 v) {
+    pf_store(p, size, offset, v.x);
+    pf_store(p, size, offset + 4ul, v.y);
+}
+static inline __attribute__((always_inline)) void pf_store3_oob(device uint* p, ulong size, ulong offset, uint3 v) {
+    pf_store(p, size, offset, v.x);
+    pf_store(p, size, offset + 4ul, v.y);
+    pf_store(p, size, offset + 8ul, v.z);
+}
+static inline __attribute__((always_inline)) void pf_store4_oob(device uint* p, ulong size, ulong offset, uint4 v) {
+    pf_store(p, size, offset, v.x);
+    pf_store(p, size, offset + 4ul, v.y);
+    pf_store(p, size, offset + 8ul, v.z);
+    pf_store(p, size, offset + 12ul, v.w);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_cbv(constant uint* p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 8ul && offset <= (size - 8ul)) ? uint2(*reinterpret_cast<constant packed_uint2*>(p + (offset >> 2))) : uint2(0u);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_cbv(constant uint* p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 12ul && offset <= (size - 12ul)) ? uint3(*reinterpret_cast<constant packed_uint3*>(p + (offset >> 2))) : uint3(0u);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_cbv(constant uint* p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 16ul && offset <= (size - 16ul)) ? *reinterpret_cast<constant uint4*>(p + (offset >> 2)) : uint4(0u);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_cbv_p(constant uint* p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 16ul && offset <= (size - 16ul)) ? uint4(*reinterpret_cast<constant packed_uint4*>(p + (offset >> 2))) : uint4(0u);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_struct(constant uint* p, ulong size, ulong offset) {
+    return pf_load2_cbv(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_struct(const device uint* p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 8ul && offset <= (size - 8ul)) ? uint2(*reinterpret_cast<const device packed_uint2*>(p + (offset >> 2))) : uint2(0u);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_struct(device uint* p, ulong size, ulong offset) {
+    return pf_load2_struct(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_struct(constant uint* p, ulong size, ulong offset) {
+    return pf_load3_cbv(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_struct(const device uint* p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 12ul && offset <= (size - 12ul)) ? uint3(*reinterpret_cast<const device packed_uint3*>(p + (offset >> 2))) : uint3(0u);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_struct(device uint* p, ulong size, ulong offset) {
+    return pf_load3_struct(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_struct(constant uint* p, ulong size, ulong offset) {
+    return pf_load4_cbv_p(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_struct(const device uint* p, ulong size, ulong offset) {
+    return (p != nullptr && size >= 16ul && offset <= (size - 16ul)) ? uint4(*reinterpret_cast<const device packed_uint4*>(p + (offset >> 2))) : uint4(0u);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_struct(device uint* p, ulong size, ulong offset) {
+    return pf_load4_struct(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2(constant uint* p, ulong size, ulong offset) {
+    return __builtin_expect(p != nullptr && size >= 8ul && offset <= (size - 8ul), 1)
+        ? uint2(*reinterpret_cast<constant packed_uint2*>(p + (offset >> 2)))
+        : pf_load2_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2(const device uint* p, ulong size, ulong offset) {
+    return __builtin_expect(p != nullptr && size >= 8ul && offset <= (size - 8ul), 1)
+        ? uint2(*reinterpret_cast<const device packed_uint2*>(p + (offset >> 2)))
+        : pf_load2_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2(device uint* p, ulong size, ulong offset) {
+    return pf_load2(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3(constant uint* p, ulong size, ulong offset) {
+    return __builtin_expect(p != nullptr && size >= 12ul && offset <= (size - 12ul), 1)
+        ? uint3(*reinterpret_cast<constant packed_uint3*>(p + (offset >> 2)))
+        : pf_load3_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3(const device uint* p, ulong size, ulong offset) {
+    return __builtin_expect(p != nullptr && size >= 12ul && offset <= (size - 12ul), 1)
+        ? uint3(*reinterpret_cast<const device packed_uint3*>(p + (offset >> 2)))
+        : pf_load3_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3(device uint* p, ulong size, ulong offset) {
+    return pf_load3(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4(constant uint* p, ulong size, ulong offset) {
+    return __builtin_expect(p != nullptr && size >= 16ul && offset <= (size - 16ul), 1)
+        ? uint4(*reinterpret_cast<constant packed_uint4*>(p + (offset >> 2)))
+        : pf_load4_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4(const device uint* p, ulong size, ulong offset) {
+    return __builtin_expect(p != nullptr && size >= 16ul && offset <= (size - 16ul), 1)
+        ? uint4(*reinterpret_cast<const device packed_uint4*>(p + (offset >> 2)))
+        : pf_load4_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4(device uint* p, ulong size, ulong offset) {
+    return pf_load4(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) void pf_store2(device uint* p, ulong size, ulong offset, uint2 v) {
+    if (__builtin_expect(p != nullptr && size >= 8ul && offset <= (size - 8ul), 1)) {
+        *reinterpret_cast<device packed_uint2*>(p + (offset >> 2)) = packed_uint2(v);
+        return;
+    }
+    pf_store2_oob(p, size, offset, v);
+}
+static inline __attribute__((always_inline)) void pf_store3(device uint* p, ulong size, ulong offset, uint3 v) {
+    if (__builtin_expect(p != nullptr && size >= 12ul && offset <= (size - 12ul), 1)) {
+        *reinterpret_cast<device packed_uint3*>(p + (offset >> 2)) = packed_uint3(v);
+        return;
+    }
+    pf_store3_oob(p, size, offset, v);
+}
+static inline __attribute__((always_inline)) void pf_store4(device uint* p, ulong size, ulong offset, uint4 v) {
+    if (__builtin_expect(p != nullptr && size >= 16ul && offset <= (size - 16ul), 1)) {
+        *reinterpret_cast<device packed_uint4*>(p + (offset >> 2)) = packed_uint4(v);
+        return;
+    }
+    pf_store4_oob(p, size, offset, v);
+}
+// Compat size-only variants: safe when null descriptors carry `size == 0`
+// (or non-null 64 KiB zero-backed root CBVs) and `offset + N` cannot wrap 64-bit.
+static inline __attribute__((always_inline)) uint2 pf_load2_cbv_sz(constant uint* p, ulong size, ulong offset) {
+    return ((offset + 8ul) <= size) ? uint2(*reinterpret_cast<constant packed_uint2*>(p + (offset >> 2))) : uint2(0u);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_cbv_sz(constant uint* p, ulong size, ulong offset) {
+    return ((offset + 12ul) <= size) ? uint3(*reinterpret_cast<constant packed_uint3*>(p + (offset >> 2))) : uint3(0u);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_cbv_sz(constant uint* p, ulong size, ulong offset) {
+    return ((offset + 16ul) <= size) ? *reinterpret_cast<constant uint4*>(p + (offset >> 2)) : uint4(0u);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_cbv_p_sz(constant uint* p, ulong size, ulong offset) {
+    return ((offset + 16ul) <= size) ? uint4(*reinterpret_cast<constant packed_uint4*>(p + (offset >> 2))) : uint4(0u);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_struct_sz(constant uint* p, ulong size, ulong offset) {
+    return pf_load2_cbv_sz(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_struct_sz(const device uint* p, ulong size, ulong offset) {
+    return ((offset + 8ul) <= size) ? uint2(*reinterpret_cast<const device packed_uint2*>(p + (offset >> 2))) : uint2(0u);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_struct_sz(device uint* p, ulong size, ulong offset) {
+    return pf_load2_struct_sz(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_struct_sz(constant uint* p, ulong size, ulong offset) {
+    return pf_load3_cbv_sz(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_struct_sz(const device uint* p, ulong size, ulong offset) {
+    return ((offset + 12ul) <= size) ? uint3(*reinterpret_cast<const device packed_uint3*>(p + (offset >> 2))) : uint3(0u);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_struct_sz(device uint* p, ulong size, ulong offset) {
+    return pf_load3_struct_sz(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_struct_sz(constant uint* p, ulong size, ulong offset) {
+    return pf_load4_cbv_p_sz(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_struct_sz(const device uint* p, ulong size, ulong offset) {
+    return ((offset + 16ul) <= size) ? uint4(*reinterpret_cast<const device packed_uint4*>(p + (offset >> 2))) : uint4(0u);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_struct_sz(device uint* p, ulong size, ulong offset) {
+    return pf_load4_struct_sz(static_cast<const device uint*>(p), size, offset);
+}
+template<typename P> static inline __attribute__((always_inline)) uint2 pf_load2_sz_oob(P p, ulong size, ulong offset) {
+    return uint2(pf_load_sz(p, size, offset), pf_load_sz(p, size, offset + 4ul));
+}
+template<typename P> static inline __attribute__((always_inline)) uint3 pf_load3_sz_oob(P p, ulong size, ulong offset) {
+    return uint3(pf_load_sz(p, size, offset), pf_load_sz(p, size, offset + 4ul), pf_load_sz(p, size, offset + 8ul));
+}
+template<typename P> static inline __attribute__((always_inline)) uint4 pf_load4_sz_oob(P p, ulong size, ulong offset) {
+    return uint4(pf_load_sz(p, size, offset), pf_load_sz(p, size, offset + 4ul), pf_load_sz(p, size, offset + 8ul), pf_load_sz(p, size, offset + 12ul));
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_sz(constant uint* p, ulong size, ulong offset) {
+    return __builtin_expect((offset + 8ul) <= size, 1) ? uint2(*reinterpret_cast<constant packed_uint2*>(p + (offset >> 2))) : pf_load2_sz_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_sz(const device uint* p, ulong size, ulong offset) {
+    return __builtin_expect((offset + 8ul) <= size, 1) ? uint2(*reinterpret_cast<const device packed_uint2*>(p + (offset >> 2))) : pf_load2_sz_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint2 pf_load2_sz(device uint* p, ulong size, ulong offset) {
+    return pf_load2_sz(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_sz(constant uint* p, ulong size, ulong offset) {
+    return __builtin_expect((offset + 12ul) <= size, 1) ? uint3(*reinterpret_cast<constant packed_uint3*>(p + (offset >> 2))) : pf_load3_sz_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_sz(const device uint* p, ulong size, ulong offset) {
+    return __builtin_expect((offset + 12ul) <= size, 1) ? uint3(*reinterpret_cast<const device packed_uint3*>(p + (offset >> 2))) : pf_load3_sz_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint3 pf_load3_sz(device uint* p, ulong size, ulong offset) {
+    return pf_load3_sz(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_sz(constant uint* p, ulong size, ulong offset) {
+    return __builtin_expect((offset + 16ul) <= size, 1) ? uint4(*reinterpret_cast<constant packed_uint4*>(p + (offset >> 2))) : pf_load4_sz_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_sz(const device uint* p, ulong size, ulong offset) {
+    return __builtin_expect((offset + 16ul) <= size, 1) ? uint4(*reinterpret_cast<const device packed_uint4*>(p + (offset >> 2))) : pf_load4_sz_oob(p, size, offset);
+}
+static inline __attribute__((always_inline)) uint4 pf_load4_sz(device uint* p, ulong size, ulong offset) {
+    return pf_load4_sz(static_cast<const device uint*>(p), size, offset);
+}
+static inline __attribute__((always_inline)) void pf_store2_sz(device uint* p, ulong size, ulong offset, uint2 v) {
+    if (__builtin_expect((offset + 8ul) <= size, 1)) {
+        *reinterpret_cast<device packed_uint2*>(p + (offset >> 2)) = packed_uint2(v);
+        return;
+    }
+    pf_store_sz(p, size, offset, v.x);
+    pf_store_sz(p, size, offset + 4ul, v.y);
+}
+static inline __attribute__((always_inline)) void pf_store3_sz(device uint* p, ulong size, ulong offset, uint3 v) {
+    if (__builtin_expect((offset + 12ul) <= size, 1)) {
+        *reinterpret_cast<device packed_uint3*>(p + (offset >> 2)) = packed_uint3(v);
+        return;
+    }
+    pf_store_sz(p, size, offset, v.x);
+    pf_store_sz(p, size, offset + 4ul, v.y);
+    pf_store_sz(p, size, offset + 8ul, v.z);
+}
+static inline __attribute__((always_inline)) void pf_store4_sz(device uint* p, ulong size, ulong offset, uint4 v) {
+    if (__builtin_expect((offset + 16ul) <= size, 1)) {
+        *reinterpret_cast<device packed_uint4*>(p + (offset >> 2)) = packed_uint4(v);
+        return;
+    }
+    pf_store_sz(p, size, offset, v.x);
+    pf_store_sz(p, size, offset + 4ul, v.y);
+    pf_store_sz(p, size, offset + 8ul, v.z);
+    pf_store_sz(p, size, offset + 12ul, v.w);
 }
 "#
 
@@ -183,6 +470,10 @@ priv const MIN_MAX_MSL: str = r#"inline float pf_max(float a, float b) { return 
 inline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }
 "#
 
+priv const MIN_MAX_FAST_MSL: str = r#"inline float pf_max(float a, float b) { return fmax(a, b); }
+inline float pf_min(float a, float b) { return fmin(a, b); }
+"#
+
 // D3D11.3 §3.2.2 / DXIL Saturate: clamps to [0.0, 1.0], maps NaN to +0.0, and
 // flushes -0.0 to +0.0 without chaining float min/max.
 priv const SATURATE_MSL: str = r#"inline float pf_saturate(float x) {
@@ -190,10 +481,16 @@ priv const SATURATE_MSL: str = r#"inline float pf_saturate(float x) {
 }
 "#
 
+priv const SATURATE_FAST_MSL: str = r#"inline float pf_saturate(float x) { return saturate(x); }
+"#
+
 // DXIL Frc: returns NaN for +/-Inf and NaN rather than platform-defined fract(Inf).
 priv const FRACT_MSL: str = r#"inline float pf_fract(float x) {
     return isfinite(x) ? fract(x) : (x - x);
 }
+"#
+
+priv const FRACT_FAST_MSL: str = r#"inline float pf_fract(float x) { return fract(x); }
 "#
 
 priv const FTOU32_MSL: str = r#"inline uint pf_ftou(float x) {
@@ -536,12 +833,21 @@ priv fn emit_preamble(
     }
     out.push_str(DESCRIPTOR_ABI_MSL)
 
-    let guard_helpers = cfg.fast_math && helper_flags_has_fp(flags)
-    if guard_helpers {
-        out.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
+    let fast_compat = cfg.fast_math && cfg.is_compat()
+    // Emit pure-integer/bitcast helpers under the module's fast-math mode when enabled:
+    // Clang merges `math_mode(safe)` function attributes onto any caller that inlines
+    // a helper defined inside a `math_mode(safe)` pragma region, even with zero FP ops.
+    if cfg.fast_math {
+        out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
     }
     if flags.need_buf_rw {
         out.push_str(BUF_RW_MSL)
+    }
+    if flags.need_buf_rw_vec {
+        out.push_str(BUF_RW_VEC_MSL)
+    }
+    if flags.need_buf_rw_raw {
+        out.push_str(BUF_RW_RAW_MSL)
     }
     if flags.need_buf_rw_a2 {
         out.push_str(BUF_RW_A2_MSL)
@@ -554,30 +860,6 @@ priv fn emit_preamble(
     }
     if flags.need_pos_f32x4 {
         out.push_str(POS_F32X4_MSL)
-    }
-    if flags.need_min_max {
-        out.push_str(MIN_MAX_MSL)
-    }
-    if flags.need_saturate {
-        out.push_str(SATURATE_MSL)
-    }
-    if flags.need_fract {
-        out.push_str(FRACT_MSL)
-    }
-    if flags.need_ftou32 {
-        out.push_str(FTOU32_MSL)
-    }
-    if flags.need_ftoi32 {
-        out.push_str(FTOI32_MSL)
-    }
-    if flags.need_ftou64 {
-        out.push_str(FTOU64_MSL)
-    }
-    if flags.need_ftoi64 {
-        out.push_str(FTOI64_MSL)
-    }
-    if flags.need_fto16 {
-        out.push_str(FTO16_MSL)
     }
     if flags.need_div32 {
         out.push_str(DIV32_MSL)
@@ -618,6 +900,47 @@ priv fn emit_preamble(
     if flags.need_counter {
         out.push_str(COUNTER_MSL)
     }
+    if flags.need_spec_flags {
+        out.push_str("constant uint pf_spec_flags [[function_constant(0)]];\n")
+    }
+    if fast_compat && flags.need_min_max {
+        out.push_str(MIN_MAX_FAST_MSL)
+    }
+    if fast_compat && flags.need_saturate {
+        out.push_str(SATURATE_FAST_MSL)
+    }
+    if fast_compat && flags.need_fract {
+        out.push_str(FRACT_FAST_MSL)
+    }
+
+    let guard_helpers = cfg.fast_math && helper_flags_has_fp(flags, fast_compat)
+    if guard_helpers {
+        out.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
+    }
+    if flags.need_min_max && !fast_compat {
+        out.push_str(MIN_MAX_MSL)
+    }
+    if flags.need_saturate && !fast_compat {
+        out.push_str(SATURATE_MSL)
+    }
+    if flags.need_fract && !fast_compat {
+        out.push_str(FRACT_MSL)
+    }
+    if flags.need_ftou32 {
+        out.push_str(FTOU32_MSL)
+    }
+    if flags.need_ftoi32 {
+        out.push_str(FTOI32_MSL)
+    }
+    if flags.need_ftou64 {
+        out.push_str(FTOU64_MSL)
+    }
+    if flags.need_ftoi64 {
+        out.push_str(FTOI64_MSL)
+    }
+    if flags.need_fto16 {
+        out.push_str(FTO16_MSL)
+    }
     if flags.need_gather_coord {
         out.push_str(GATHER_COORD_MSL)
     }
@@ -632,10 +955,7 @@ priv fn emit_preamble(
     } else if flags.need_ray_query {
         out.push_str(dxil_ray.ray_query_preamble())
     }
-    if flags.need_spec_flags {
-        out.push_str("constant uint pf_spec_flags [[function_constant(0)]];\n")
-    }
-    if cfg.fast_math {
+    if guard_helpers {
         out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
     }
     let wave_pre = try {

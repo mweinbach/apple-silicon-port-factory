@@ -15,6 +15,9 @@ priv struct FrameInterpMeta {
     out_h: u32
 }
 
+priv const D3D_CS_SENTINEL_TEMPORAL_EVAL: u64 = 0xFFFF_4433_44FF_0001u64
+priv const D3D_CS_SLOT_TEMPORAL_EVAL: u32 = 0x501u32
+
 @derive(Copy, Eq)
 priv struct TemporalMeta {
     flags: u32
@@ -22,6 +25,30 @@ priv struct TemporalMeta {
     out_w: u32
     out_h: u32
     has_nonzero_offsets: bool
+    ever_ok: bool = false
+    last_ok_w: u32 = 0u32
+    last_ok_h: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct QueuedTemporalEval {
+    handle: u64
+    sc: d3d12_extras.MetalFxScaler
+    cmd_list_va: u64
+    color_va: u64
+    depth_va: u64
+    motion_va: u64
+    exposure_va: u64
+    output_va: u64
+    render_width: u32
+    render_height: u32
+    jitter_x_bits: u32
+    jitter_y_bits: u32
+    mv_scale_x_bits: u32
+    mv_scale_y_bits: u32
+    pre_exposure_bits: u32
+    flags: u32
+    sdesc_opt: Option<d3d12_resources.SpatialScalerDesc>
 }
 
 priv struct TemporalDenoisedMeta {
@@ -50,6 +77,9 @@ priv struct UpscalerTable {
     spatial_desc: Map<u64, d3d12_resources.SpatialScalerDesc>
     spatial_fb: Map<SpatialFbKey, d3d12_extras.MetalFxScaler>
     retired_scalers: Vec<d3d12_extras.MetalFxScaler>
+    next_temporal_seq: u64
+    pending_temporal: Map<u64, QueuedTemporalEval>
+    async_temporal_err: bool
 }
 
 priv fn new_upscaler_table() -> UpscalerTable {
@@ -62,6 +92,9 @@ priv fn new_upscaler_table() -> UpscalerTable {
         spatial_desc: Map.new()
         spatial_fb: Map.new()
         retired_scalers: []
+        next_temporal_seq: 1u64
+        pending_temporal: Map.new()
+        async_temporal_err: false
     }
 }
 
@@ -126,6 +159,7 @@ priv fn destroy_upscaler_table(
             f.destroy(mut dev)
         }
     }
+    tbl.pending_temporal = Map.new()
     reclaim_retired_upscalers(mut tbl, mut dev)
 }
 
@@ -169,7 +203,19 @@ priv fn resolve_d3d12_resource_dxgi_format(
     va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if va == 0u64 { return 0u32 }
-    let .Some(st) = try_take_ready_d3d12_com(ext) else { return 0u32 }
+    // Resource creation and release are never queued on the async D3D12 CS ring,
+    // and resource DXGI formats are immutable, so skip draining `d3d_cs` here.
+    let fast: Option<u32> = std.sync.Shared.with(ext.inner) { ex_h =>
+        std.sync.Shared.with_mutex(ex_h.d3d12.mu) { inner =>
+            if inner.state == LAZY_READY && !inner.val.is_empty() {
+                .Some(resolve_d3d12_resource_dxgi_format_st(inner.val[0], va))
+            } else {
+                .None
+            }
+        }
+    }
+    if fast is .Some(fmt) { return fmt }
+    let .Some(st) = try_take_ready_d3d12_com_no_flush(ext) else { return 0u32 }
     let fmt = resolve_d3d12_resource_dxgi_format_st(st, va)
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
     fmt
@@ -188,7 +234,7 @@ priv fn resolve_d3d12_mtl_tex_st(
     }
 }
 
-priv fn try_take_ready_d3d12_com(
+priv fn try_take_ready_d3d12_com_no_flush(
     ext: ExtHandle,
 ) -> Option<win32_d3d12_com.D3d12ComState> needs { port_guest_mem.GuestMemSys } {
     match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d12) }) {
@@ -199,6 +245,13 @@ priv fn try_take_ready_d3d12_com(
         }
         .Busy => .None
     }
+}
+
+priv fn try_take_ready_d3d12_com(
+    ext: ExtHandle,
+) -> Option<win32_d3d12_com.D3d12ComState> needs { port_guest_mem.GuestMemSys } {
+    flush_d3d_cs(ext)
+    try_take_ready_d3d12_com_no_flush(ext)
 }
 
 priv fn ds_hex_u32(v: u32) -> str {
@@ -220,12 +273,10 @@ priv fn ds_create_nt_event(
     port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
     let init_u8: u8 = if initial_state { 1u8 } else { 0u8 }
     let st_opt: Option<i32> = with_nt_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(nt) {
-            let v = win32_ntdll.nt_create_event(
-                mut nt, out_va, win32_ntdll.EVENT_ALL_ACCESS, 0u64, win32_ntdll.EVENT_TYPE_NOTIFICATION, init_u8,
-            )
-            slot = .Some(move nt)
-            .Some(v)
+        if !slot.is_empty() {
+            .Some(win32_ntdll.nt_create_event(
+                mut slot[0], out_va, win32_ntdll.EVENT_ALL_ACCESS, 0u64, win32_ntdll.EVENT_TYPE_NOTIFICATION, init_u8,
+            ))
         } else {
             .None
         }
@@ -257,12 +308,10 @@ priv fn ds_duplicate_nt_event(
     let out_va = page.0
     port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
     let st_opt: Option<i32> = with_nt_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(nt) {
-            let v = win32_ntdll.nt_duplicate_object(
-                mut nt, std.u64.MAX, master, std.u64.MAX, out_va, 0u32, 0u32, win32_ntdll.DUPLICATE_SAME_ACCESS,
-            )
-            slot = .Some(move nt)
-            .Some(v)
+        if !slot.is_empty() {
+            .Some(win32_ntdll.nt_duplicate_object(
+                mut slot[0], std.u64.MAX, master, std.u64.MAX, out_va, 0u32, 0u32, win32_ntdll.DUPLICATE_SAME_ACCESS,
+            ))
         } else {
             .None
         }
@@ -318,8 +367,8 @@ priv fn ds_set_nt_event_state(
 ) -> bool needs { port_guest_mem.GuestMemSys } {
     if handle == 0u64 { return false }
     let res_opt: Option<(bool, Vec<u64>)> = with_nt_slot(h) { mut slot =>
-        if slot is .Some(nt) {
-            .Some(ds_apply_nt_event_state(nt, handle, signaled, aliases))
+        if !slot.is_empty() {
+            .Some(ds_apply_nt_event_state(slot[0], handle, signaled, aliases))
         } else {
             .None
         }
@@ -353,10 +402,8 @@ priv fn ds_close_nt_event(
 ) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     if handle == 0u64 { return false }
     let st_opt: Option<i32> = with_nt_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(nt) {
-            let v = win32_ntdll.nt_close(mut nt, handle)
-            slot = .Some(move nt)
-            .Some(v)
+        if !slot.is_empty() {
+            .Some(win32_ntdll.nt_close(mut slot[0], handle))
         } else {
             .None
         }
@@ -911,6 +958,79 @@ priv fn create_upscaler_with_desc(
     }
 }
 
+/// Execute a queued steady-state `.Temporal` MetalFX evaluation on the async
+/// D3D12 command-stream worker thread in exact ring order (must be called
+/// strictly outside both `ext.upscalers` and `ext.d3d12.mu`). Returns
+/// `(ready, ok, err_line)`.
+priv fn run_queued_temporal_eval(
+    ext: ExtHandle,
+    seq: u64,
+) -> (bool, bool, str) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let q_opt = with_upscalers_ext(ext) { mut tbl => tbl.pending_temporal.lookup(seq) }
+    let .Some(q) = q_opt else {
+        return (true, true, "")
+    }
+    let (ready, hr, new_fb_opt): (bool, i32, Option<(d3d12_resources.SpatialScalerDesc, d3d12_extras.MetalFxScaler)>) =
+        std.sync.Shared.with(ext.inner) { ex_h =>
+            std.sync.Shared.with_mutex(ex_h.d3d12.mu) { mut inner =>
+                if inner.state != LAZY_READY || inner.val.is_empty() {
+                    return (false, win32_abi_core.S_OK, .None)
+                }
+                let .Some(cmd_id) = resolve_d3d12_cmdlist_id(inner.val[0], q.cmd_list_va) else {
+                    return (true, win32_abi_core.E_INVALIDARG, .None)
+                }
+                if inner.val[0].backend.is_empty() {
+                    return (true, win32_abi_core.E_FAIL, .None)
+                }
+                let c_rid_opt = inner.val[0].resource_id(q.color_va)
+                let o_rid_opt = inner.val[0].resource_id(q.output_va)
+                let enc = port_metal4.TemporalScalerEncode.basic(
+                    resolve_d3d12_mtl_tex_st(inner.val[0], q.color_va),
+                    resolve_d3d12_mtl_tex_st(inner.val[0], q.depth_va),
+                    resolve_d3d12_mtl_tex_st(inner.val[0], q.motion_va),
+                    resolve_d3d12_mtl_tex_st(inner.val[0], q.output_va),
+                )
+                enc.exposure_tex = resolve_d3d12_mtl_tex_st(inner.val[0], q.exposure_va)
+                enc.reactive_mask_tex = port_metal4.Texture.null()
+                enc.content_width = q.render_width
+                enc.content_height = q.render_height
+                enc.pre_exposure = std.f32.from_bits(q.pre_exposure_bits)
+                enc.jitter_offset_x = std.f32.from_bits(q.jitter_x_bits)
+                enc.jitter_offset_y = std.f32.from_bits(q.jitter_y_bits)
+                enc.motion_vector_scale_x = std.f32.from_bits(q.mv_scale_x_bits)
+                enc.motion_vector_scale_y = std.f32.from_bits(q.mv_scale_y_bits)
+                enc.flags = q.flags
+                let (r_hr, created_fb) = eval_temporal_or_spatial_fb(
+                    ext, q.handle, q.sc,
+                    mut inner.val[0].backend[0].cmd,
+                    mut inner.val[0].backend[0].dev,
+                    inner.val[0].backend[0].psos.compiler(),
+                    cmd_id, enc, c_rid_opt, o_rid_opt, q.sdesc_opt,
+                )
+                (true, r_hr, created_fb)
+            }
+        }
+    if !ready {
+        return (false, true, "")
+    }
+    if new_fb_opt is .Some((nfb_desc, nfb)) {
+        store_temporal_spatial_fb(ext, q.handle, nfb_desc, nfb)
+    }
+    let failed = hr != win32_abi_core.S_OK
+    with_upscalers_ext(ext) { mut tbl =>
+        let _ = tbl.pending_temporal.remove(seq)
+        if failed {
+            tbl.async_temporal_err = true
+        }
+    }
+    if failed {
+        let hr_s = win32_abi_core.format_hex_u64(hr.to_u64())
+        (true, false, "[d3d-cs] async temporal eval failed handle=${q.handle} hr=$hr_s")
+    } else {
+        (true, true, "")
+    }
+}
+
 priv fn evaluate_upscaler_handle(
     h: RunnerHandle,
     ext: ExtHandle,
@@ -947,6 +1067,80 @@ priv fn evaluate_upscaler_handle(
         }
     }
 
+    let flags: u32 = (if desc.reset { port_metal4.FX_TEMPORAL_ENC_RESET } else { 0u32 })
+        | (if desc.depth_reversed { port_metal4.FX_TEMPORAL_ENC_DEPTH_REVERSED } else { 0u32 })
+    if sc is .Temporal(_) && !try_dlss45
+        && desc.cmd_list_va != 0u64 && desc.color_va != 0u64
+        && desc.depth_va != 0u64 && desc.motion_va != 0u64 && desc.output_va != 0u64
+    {
+        if tm_opt is .Some(tm) && tm.ever_ok
+            && !tm.has_nonzero_offsets
+            && desc.render_width == tm.last_ok_w
+            && desc.render_height == tm.last_ok_h
+            && desc.color_origin_x == 0u32 && desc.color_origin_y == 0u32
+            && desc.depth_origin_x == 0u32 && desc.depth_origin_y == 0u32
+            && desc.motion_origin_x == 0u32 && desc.motion_origin_y == 0u32
+            && desc.reactive_origin_x == 0u32 && desc.reactive_origin_y == 0u32
+            && desc.output_origin_x == 0u32 && desc.output_origin_y == 0u32
+        {
+            let pe_f = std.f32.from_bits(desc.pre_exposure_bits)
+            let jx_f = std.f32.from_bits(desc.jitter_x_bits)
+            let jy_f = std.f32.from_bits(desc.jitter_y_bits)
+            let mx_f = std.f32.from_bits(desc.mv_scale_x_bits)
+            let my_f = std.f32.from_bits(desc.mv_scale_y_bits)
+            let floats_ok = std.f32.is_finite(pe_f) && pe_f > 0.0f32
+                && std.f32.is_finite(jx_f) && std.f32.is_finite(jy_f)
+                && std.f32.is_finite(mx_f) && std.f32.is_finite(my_f)
+            if floats_ok {
+                let (cs_ctx, tr_on) = std.sync.Shared.with(ext.inner) { ex =>
+                    (ex.d3d_cs_ctx.load(.Acquire), ex.d3d12_trace_enabled.load(.Relaxed))
+                }
+                if cs_ctx != 0u64 && tr_on == 0u32 {
+                    let q = QueuedTemporalEval {
+                        handle
+                        sc
+                        cmd_list_va: desc.cmd_list_va
+                        color_va: desc.color_va
+                        depth_va: desc.depth_va
+                        motion_va: desc.motion_va
+                        exposure_va: desc.exposure_va
+                        output_va: desc.output_va
+                        render_width: desc.render_width
+                        render_height: desc.render_height
+                        jitter_x_bits: desc.jitter_x_bits
+                        jitter_y_bits: desc.jitter_y_bits
+                        mv_scale_x_bits: desc.mv_scale_x_bits
+                        mv_scale_y_bits: desc.mv_scale_y_bits
+                        pre_exposure_bits: desc.pre_exposure_bits
+                        flags
+                        sdesc_opt
+                    }
+                    let queued = with_upscalers_ext(ext) { mut tbl =>
+                        if tbl.async_temporal_err || tbl.pending_temporal.len() >= 16u64 {
+                            false
+                        } else {
+                            let seq = if tbl.next_temporal_seq == 0u64 { 1u64 } else { tbl.next_temporal_seq }
+                            tbl.next_temporal_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
+                            tbl.pending_temporal.insert(seq, q)
+                            if port_guest_mem.GuestMemSys.d3d_cs_enqueue_custom(
+                                cs_ctx, D3D_CS_SENTINEL_TEMPORAL_EVAL, seq, 0u64, 0u64, 0u64,
+                                D3D_CS_SLOT_TEMPORAL_EVAL, 1i32,
+                            ) != 0i32 {
+                                true
+                            } else {
+                                let _ = tbl.pending_temporal.remove(seq)
+                                false
+                            }
+                        }
+                    }
+                    if queued {
+                        return win32_abi_core.S_OK
+                    }
+                }
+            }
+        }
+    }
+
     let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_FAIL }
     let .Some(cmd_id) = resolve_d3d12_cmdlist_id(st, desc.cmd_list_va) else {
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
@@ -956,14 +1150,13 @@ priv fn evaluate_upscaler_handle(
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         return win32_abi_core.E_FAIL
     }
-    let flags: u32 = (if desc.reset { port_metal4.FX_TEMPORAL_ENC_RESET } else { 0u32 })
-        | (if desc.depth_reversed { port_metal4.FX_TEMPORAL_ENC_DEPTH_REVERSED } else { 0u32 })
     let new_fb_opt: Option<(d3d12_resources.SpatialScalerDesc, d3d12_extras.MetalFxScaler)> = .None
     let updated_tm_offsets: Option<bool> = .None
     let new_td_opt: Option<(d3d12_extras.MetalFxScaler, TemporalDenoisedMeta, bool)> = .None
     let mark_retired = false
     let dlss45_load_log: Option<str> = .None
     let dlss45_first_eval = false
+    let used_dlss45 = false
     let hr: i32 = match sc {
         .Spatial(_) => {
             let .Some(c_rid) = st.resource_id(desc.color_va) else {
@@ -1054,6 +1247,7 @@ priv fn evaluate_upscaler_handle(
                 }
             }
             if dlss45_ran {
+                used_dlss45 = true
                 win32_abi_core.S_OK
             } else {
                 let any_off = desc.color_origin_x != 0u32 || desc.color_origin_y != 0u32
@@ -1228,6 +1422,24 @@ priv fn evaluate_upscaler_handle(
             }
         }
     }
+    if hr >= 0i32 && sc is .Temporal(_) && !used_dlss45 && new_fb_opt.is_none() {
+        let need_mark = match tm_opt {
+            .Some(tm) => !tm.ever_ok || tm.last_ok_w != desc.render_width || tm.last_ok_h != desc.render_height
+            .None => false
+        }
+        if need_mark {
+            with_upscalers_ext(ext) { mut tbl =>
+                if tbl.temporal_meta.lookup(handle) is .Some(tm) {
+                    tbl.temporal_meta.insert(handle, TemporalMeta {
+                        ever_ok: true
+                        last_ok_w: desc.render_width
+                        last_ok_h: desc.render_height
+                        ..tm
+                    })
+                }
+            }
+        }
+    }
     if move new_td_opt is .Some((nsc, ntdm, old_encoded)) {
         let drop_now: Option<d3d12_extras.MetalFxScaler> = .None
         let staged_ntdm = std.sync.Mutex.new(Option<TemporalDenoisedMeta>.Some(move ntdm))
@@ -1289,19 +1501,24 @@ priv layer RunnerUpscalerBackendHook(
     fn is_available(mode: win32_gpu_vendor.UpscalerMode) -> bool {
         let policy = with_meta(h) { mut m => m.upscaler_mode }
         if policy == UPSCALER_MODE_OFF { return false }
-        let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else { return false }
-        defer dev.destroy()
+        if policy == UPSCALER_MODE_SPATIAL && !(mode is .Spatial) { return false }
+        let caps = std.sync.Shared.with(ext.inner) { ex => ex.upscaler_hw_caps.load(.Acquire) }
+        if (caps & 16u32) == 0u32 {
+            let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else { return false }
+            defer dev.destroy()
+            let c: u32 = 16u32
+            if (try dev.supports_spatial_scaler()).ok() ?? false { c |= 1u32 }
+            if (try d3d12_extras.device_supports_temporal_scaler(dev)).ok() ?? false { c |= 2u32 }
+            if (try d3d12_extras.device_supports_temporal_denoised_scaler(dev)).ok() ?? false { c |= 4u32 }
+            if (try d3d12_extras.device_supports_frame_interpolator(dev)).ok() ?? false { c |= 8u32 }
+            std.sync.Shared.with(ext.inner) { ex => ex.upscaler_hw_caps.store(c, .Release) }
+            caps = c
+        }
         match mode {
-            .Spatial => (try dev.supports_spatial_scaler()).ok() ?? false
-            .Temporal => if policy == UPSCALER_MODE_SPATIAL { false } else {
-                (try d3d12_extras.device_supports_temporal_scaler(dev)).ok() ?? false
-            }
-            .TemporalDenoised => if policy == UPSCALER_MODE_SPATIAL { false } else {
-                (try d3d12_extras.device_supports_temporal_denoised_scaler(dev)).ok() ?? false
-            }
-            .FrameInterp => if policy == UPSCALER_MODE_SPATIAL { false } else {
-                (try d3d12_extras.device_supports_frame_interpolator(dev)).ok() ?? false
-            }
+            .Spatial => (caps & 1u32) != 0u32
+            .Temporal => (caps & 2u32) != 0u32
+            .TemporalDenoised => (caps & 4u32) != 0u32
+            .FrameInterp => (caps & 8u32) != 0u32
         }
     }
 
@@ -1339,7 +1556,9 @@ priv layer RunnerUpscalerBackendHook(
             added
         }
         if retired_any {
-            // Retire rather than destroy synchronously while command buffers may still be in flight.
+            // Drain any queued async temporal evals referencing the retired
+            // scaler before marking it eligible for reclamation.
+            flush_d3d_cs(ext)
             mark_ext_dlss_cubin_retired(ext)
         }
     }
@@ -1880,7 +2099,9 @@ priv struct IcbReclaimTracker {
     has_completed_gpu_epoch: bool = false
     completed_gpu_epoch: u64 = 0u64
     recorded_cls: Map<u64, u64> = Map.new()
-    fence_epochs: Vec<(u64, u64, u64)> = []
+    queue_last_submit: Map<u64, u64> = Map.new()
+    queue_completed: Map<u64, u64> = Map.new()
+    fence_epochs: Vec<(u64, u64, u64, u64)> = []
 }
 
 @derive(Copy, Eq)
@@ -1944,7 +2165,7 @@ priv fn apply_d3d12_icb_reclaim_cell(
     snap_dispatches: u64,
     require_idle: bool,
     action: IcbReclaimAction,
-) {
+) needs { port_guest_mem.GuestMemSys } {
     std.sync.Shared.with_mutex(cell.mu) { mut inner =>
         if inner.state != LAZY_READY || inner.val.is_empty() { return }
         let .Some(ist) = inner.val[0].icb_pool_stats() else { return }
@@ -1969,6 +2190,11 @@ priv fn apply_d3d12_icb_reclaim_cell(
             }
             .None => {}
         }
+        let cs_ctx = inner.val[0].d3d_cs_ctx
+        if cs_ctx != 0u64 {
+            let act = if inner.val[0].icb_pool_stats() is .Some(st_after) && st_after.active_chunks > 0u64 { 1u32 } else { 0u32 }
+            port_guest_mem.GuestMemSys.d3d_fence_set_inhibit(cs_ctx, 1u32, act)
+        }
     }
 }
 
@@ -1979,18 +2205,26 @@ priv fn try_reclaim_d3d12_icb_pool(
     completed_val: u64,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     // Step 1: snapshot pool & queue stats strictly without acquiring `h.meta`.
+    flush_d3d_cs(ext)
     let snap = std.sync.Shared.with(ext.inner) { ex_h => snapshot_d3d12_icb_cell(ex_h.d3d12) }
     let .Some((snap_dispatches, in_flight, num_queues)) = snap else { return }
 
     // Step 2: compute safe reclaim target under `h.meta` (strictly outside `d3d12.mu`).
     let action: IcbReclaimAction = with_meta(h) { mut m =>
-        if fence_va != 0u64 && num_queues == 1u64 {
-            let kept: Vec<(u64, u64, u64)> = []
+        if fence_va != 0u64 {
+            let kept: Vec<(u64, u64, u64, u64)> = []
             for row in m.icb_tracker.fence_epochs {
                 if row.0 == fence_va && row.1 <= completed_val {
                     if !m.icb_tracker.has_completed_gpu_epoch || row.2 > m.icb_tracker.completed_gpu_epoch {
                         m.icb_tracker.has_completed_gpu_epoch = true
                         m.icb_tracker.completed_gpu_epoch = row.2
+                    }
+                    let qv = row.3
+                    if qv != 0u64 {
+                        let prev_q = m.icb_tracker.queue_completed.lookup(qv)
+                        if prev_q is .None || row.2 > (prev_q ?? 0u64) {
+                            m.icb_tracker.queue_completed.insert(qv, row.2)
+                        }
                     }
                 } else {
                     kept.push(row)
@@ -2003,6 +2237,7 @@ priv fn try_reclaim_d3d12_icb_pool(
             match min_rec {
                 .None => {
                     m.icb_tracker.fence_epochs.clear()
+                    m.icb_tracker.queue_last_submit.clear()
                     m.icb_tracker.has_completed_gpu_epoch = true
                     m.icb_tracker.completed_gpu_epoch = m.icb_tracker.current_epoch
                     .ReclaimAll
@@ -2014,6 +2249,52 @@ priv fn try_reclaim_d3d12_icb_pool(
             match min_rec {
                 .None => .ReclaimThrough(safe)
                 .Some(me) => if me == 0u64 { .None } else { .ReclaimThrough(std.num.min(safe, me - 1u64)) }
+            }
+        } else if m.icb_tracker.has_completed_gpu_epoch {
+            let done_qs: Vec<u64> = []
+            let blocked = false
+            let has_active = false
+            let min_active = std.u64.MAX
+            let has_done = false
+            let max_done = 0u64
+            let qcomp = m.icb_tracker.queue_completed
+            m.icb_tracker.queue_last_submit.for_each { qv, last_ep =>
+                match qcomp.lookup(qv) {
+                    .Some(ce) => {
+                        if ce >= last_ep {
+                            done_qs.push(qv)
+                            if !has_done || ce > max_done {
+                                has_done = true
+                                max_done = ce
+                            }
+                        } else {
+                            if !has_active || ce < min_active {
+                                has_active = true
+                                min_active = ce
+                            }
+                        }
+                    }
+                    .None => blocked = true
+                }
+            }
+            for dq in done_qs {
+                let _ = m.icb_tracker.queue_last_submit.remove(dq)
+            }
+            let safe_opt: Option<u64> = if blocked {
+                .None
+            } else if has_active {
+                .Some(min_active)
+            } else if has_done {
+                .Some(max_done)
+            } else {
+                .None
+            }
+            match safe_opt {
+                .Some(safe) => match min_rec {
+                    .None => .ReclaimThrough(safe)
+                    .Some(me) => if me == 0u64 { .None } else { .ReclaimThrough(std.num.min(safe, me - 1u64)) }
+                }
+                .None => .None
             }
         } else {
             .None
@@ -2060,17 +2341,53 @@ priv fn note_d3d12_icb_call(
         try_reclaim_d3d12_icb_pool(h, ext, 0u64, 0u64)
         return
     }
+    if va == win32_d3d12_com.com_slot_va(.Queue, 10u64) && rcx != 0u64 && r8 != 0u64 {
+        let num = rdx & 0xFFFF_FFFFu64
+        if num > 0u64 {
+            let has_rec = with_meta(h) { m => !m.icb_tracker.recorded_cls.is_empty() }
+            if has_rec {
+                let cls: Vec<u64> = []
+                let overflow = num > 64u64
+                if !overflow {
+                    for i in 0u64..num {
+                        let ptr_va = std.u64.wrapping_add(r8, i * 8u64)
+                        if (try port_guest_mem.rd_u64(ptr_va)) is .Ok(cv) {
+                            cls.push(cv)
+                        } else {
+                            overflow = true
+                            break
+                        }
+                    }
+                }
+                let _ = with_meta(h) { mut m =>
+                    let touched = overflow
+                    if !touched {
+                        for cv in cls {
+                            if m.icb_tracker.recorded_cls.contains(cv) {
+                                touched = true
+                                break
+                            }
+                        }
+                    }
+                    if touched {
+                        m.icb_tracker.queue_last_submit.insert(rcx, m.icb_tracker.current_epoch)
+                    }
+                }
+            }
+        }
+        return
+    }
     if va == win32_d3d12_com.com_slot_va(.Queue, 14u64) && res == .Some(0u64) && rdx != 0u64 {
         let next_ep = with_meta(h) { mut m =>
             let sig_ep = m.icb_tracker.current_epoch
             if m.icb_tracker.fence_epochs.len() >= ICB_FENCE_EPOCH_CAP {
-                let trimmed: Vec<(u64, u64, u64)> = []
+                let trimmed: Vec<(u64, u64, u64, u64)> = []
                 for i in 1u64..m.icb_tracker.fence_epochs.len() {
                     trimmed.push(m.icb_tracker.fence_epochs[i])
                 }
                 m.icb_tracker.fence_epochs = move trimmed
             }
-            m.icb_tracker.fence_epochs.push((rdx, r8, sig_ep))
+            m.icb_tracker.fence_epochs.push((rdx, r8, sig_ep, rcx))
             m.icb_tracker.current_epoch = std.u64.wrapping_add(sig_ep, 1u64)
             m.icb_tracker.current_epoch
         }

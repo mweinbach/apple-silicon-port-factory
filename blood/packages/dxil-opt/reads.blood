@@ -139,7 +139,7 @@ priv fn tex_obs_merge(mut dst: TexObs, src: TexObs) -> bool {
     changed
 }
 
-priv fn tex_obs_record(mut obs: TexObs, inst: dxil_parse.Inst, plan: dxil_bind.BindingPlan) {
+priv fn tex_obs_record(mut obs: TexObs, shader: dxil_parse.Shader, inst: dxil_parse.Inst, plan: dxil_bind.BindingPlan) {
     if obs.all {
         return
     }
@@ -172,10 +172,39 @@ priv fn tex_obs_record(mut obs: TexObs, inst: dxil_parse.Inst, plan: dxil_bind.B
         }
         return
     }
-    let is_barrier = opcode == 80u32
-        || opcode == 157u32
+    if opcode == 80u32 {
+        // DXIL `barrier(mode)`: bits 1 (UAVFenceGlobal) and 2 (UAVFenceThreadGroup)
+        // order UAV memory; TGSM-only barriers (bit 3) do not observe UAV writes.
+        let mode: u32 = if !inst.args.is_empty() {
+            (try shader.uint(inst.args[0])).ok() ?? 15u32
+        } else {
+            15u32
+        }
+        if (mode & 6u32) == 0u32 {
+            return
+        }
+        obs.all = true
+        obs.regs = Set.new()
+        return
+    }
+    if opcode == 244u32 {
+        // SM 6.8 `barrierByMemoryType(memory, semantics)`: bit 0 is UAV memory.
+        let mem: u32 = if !inst.args.is_empty() {
+            (try shader.uint(inst.args[0])).ok() ?? 15u32
+        } else {
+            15u32
+        }
+        if (mem & 1u32) == 0u32 {
+            return
+        }
+        obs.all = true
+        obs.regs = Set.new()
+        return
+    }
+    let is_barrier = opcode == 157u32
         || opcode == 159u32
-        || (opcode >= 244u32 && opcode <= 246u32)
+        || opcode == 245u32
+        || opcode == 246u32
     if is_barrier {
         obs.all = true
         obs.regs = Set.new()
@@ -254,7 +283,7 @@ priv fn run_terminal_texture_writes(
         for b in 0u64..n {
             let obs = tex_obs_empty()
             for inst in shader.blocks[b].code {
-                tex_obs_record(mut obs, inst, plan)
+                tex_obs_record(mut obs, shader, inst, plan)
             }
             live_in.push(move obs)
             live_out.push(tex_obs_empty())
@@ -311,7 +340,7 @@ priv fn run_terminal_texture_writes(
                         }
                     }
                 }
-                tex_obs_record(mut seen, inst, plan)
+                tex_obs_record(mut seen, shader, inst, plan)
             }
         }
         return

@@ -42,6 +42,7 @@ fn end_active_ml_encoder(
         }
         enc.barrier_after_stages(STAGE_ML, STAGE_MASK_ALL_WITH_ML, vis)
         cl.enc.barrier_emit_count += 1u64
+        cl.enc.stat_bar_after_stages += 1u64
         cl.enc.enc_written_stages |= STAGE_ML
         cl.ml_written_stages |= STAGE_ML
         cl.enc.pending_barrier.merge(PendingBarrier {
@@ -63,6 +64,7 @@ fn end_active_ml_encoder(
 fn open_ext_ml_encoder(
     dev: d3d12_resources.D3d12Device,
     mtl: port_metal4.Device,
+    alloc_mtl: port_metal4.CommandAllocator,
     mut cl: GraphicsCommandList,
 ) -> port_metal4.MlEncoder needs { port_metal4.Metal4Ffi } fails { CmdError } {
     if !cl.active_ml_encoder.is_null() {
@@ -73,7 +75,11 @@ fn open_ext_ml_encoder(
     }
     flush_all_pending_clears(dev, mut cl)?
     let prior_vis = cl.enc.enc_close_vis | cl.enc.pending_barrier.visibility
-    end_active_encoder_raw(mut cl.state, mut cl.enc)
+    if cl.state.active_encoder is .Render(_) {
+        cl.enc.stat_rp_break_other += 1u64
+    }
+    end_active_encoder_and_publish(mut cl)
+    maybe_split_cb_before_ml(alloc_mtl, mtl, mut cl)?
     let enc = try { cl.cb.ml_encoder()? } catch { e => fail err_from_metal(e) }
     let vis = port_metal4.VISIBILITY_DEVICE | (prior_vis & port_metal4.VISIBILITY_RESOURCE_ALIAS)
     enc.barrier_after_queue_stages(STAGE_MASK_ALL_WITH_ML, STAGE_ML, vis)
@@ -90,6 +96,7 @@ fn open_ext_ml_encoder(
     cl.enc.enc_written_stages = 0u64
     cl.enc.enc_close_vis = vis
     cl.enc.has_unreplayable_ext = true
+    cl.enc.has_ml_work = true
     enc
 }
 

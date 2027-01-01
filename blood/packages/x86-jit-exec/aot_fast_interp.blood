@@ -920,7 +920,7 @@ priv fn run_aot_only_fast_fallback(
     aot: AotCodeTable,
     mut pinned_aot: bool,
     mut stats: x86_exec.JitBurstStats,
-) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch, FastHostCall } {
     if remaining == 0u64 {
         return .None
     }
@@ -1250,15 +1250,15 @@ priv fn run_aot_only_fast_fallback(
 }
 
 priv fn state_fast_cache_stats_for_test(state: JitExecState) -> (u64, u64, u64, u64, u64) {
-    std.sync.Shared.with_mutex(state.inner) { mut slot =>
-        let fs = slot.fast_cache.stats()
-        let ls = slot.fast_cache.loop_stats()
-        let as_ = slot.fast_cache.interp_arm64_stats()
-        let ls2 = slot.loop_cache.loop_stats()
-        let as2 = slot.loop_cache.interp_arm64_stats()
+    std.sync.Shared.with_mutex(state.inner) { mut _jv =>
+        let fs = _jv[0].fast_cache.stats()
+        let ls = _jv[0].fast_cache.loop_stats()
+        let as_ = _jv[0].fast_cache.interp_arm64_stats()
+        let ls2 = _jv[0].loop_cache.loop_stats()
+        let as2 = _jv[0].loop_cache.interp_arm64_stats()
         (
             fs.fills,
-            fs.fast_steps + slot.loop_cache.stats().fast_steps,
+            fs.fast_steps + _jv[0].loop_cache.stats().fast_steps,
             ls.loop_iters + ls2.loop_iters,
             as_.prefix_steps + as2.prefix_steps,
             fs.invalidations,
